@@ -176,6 +176,13 @@ def test_timeout_is_its_own_verdict(quiet: Callable[[], None]) -> None:
     quiet()
 
 
+@pytest.mark.parametrize("reason", ["timeout", "canceled"])
+def test_every_timeout_has_the_same_detail(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    monkeypatch.setattr(z3.Solver, "check", lambda self: z3.unknown)
+    monkeypatch.setattr(z3.Solver, "reason_unknown", lambda self: reason)
+    assert run_solver(TRUE, LIMIT) == SolverResult(TIMEOUT, "timeout", "z3")
+
+
 def test_giving_up_is_unknown_with_a_reason() -> None:
     everywhere_met = "(assert (forall ((b (Array Int Int))) (exists ((k Int)) (= (select b k) (f k)))))"
     result = run_solver(f"(declare-fun f (Int) Int){everywhere_met}", LIMIT)

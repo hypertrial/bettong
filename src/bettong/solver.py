@@ -283,7 +283,8 @@ def run_solver(smtlib: str, timeout_seconds: float, engine: str = "z3") -> Solve
         return result(Verdict.UNSAT)
     # A keyboard interrupt is reported in other words, so "canceled" is the timeout too.
     timed_out = "timeout" in reason or "canceled" in reason
-    return result(Verdict.TIMEOUT if timed_out else Verdict.UNKNOWN, reason)
+    # One detail for every timeout, because it reaches the evidence and so the claim digest.
+    return result(Verdict.TIMEOUT, "timeout") if timed_out else result(Verdict.UNKNOWN, reason)
 
 
 class FakeSolver:

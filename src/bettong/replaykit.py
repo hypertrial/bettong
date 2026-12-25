@@ -40,8 +40,14 @@ class KitResult:
     the record), status ("verified" or "inconclusive"), verdict and detail, the last three as in ReplayResult.
     A kit is fully replayed only when at least one record is "verified" and every record with a recorded SAT or UNSAT
     is. The other recorded verdicts decide nothing and are always inconclusive.
+
+    claim_digest and status are those of the kit's manifest, or None without one. They say what the evidence is
+    bound to, and the replay does not vouch for it: anyone can make a kit that replays. To know that it is the
+    published claim, compare both with the publication or the ledger.
     """
 
+    claim_digest: str | None
+    status: str | None
     verified: int
     inconclusive: int
     records: tuple[dict[str, str], ...]
@@ -122,7 +128,8 @@ def verify_replay_kit(
     Not checked, because the kit cannot show it: which units are missing (only how many), the manifest's
     text and figure (they need the lab's formatter), the ledger event the attestation names, and what the claim
     digest leaves out: each record's validator, the audit's inputs and generated_by, the manifest's status and the
-    attestation itself. A bare kit, without a manifest, binds nothing to a claim, and nor does a draft.
+    attestation itself. A bare kit, without a manifest, binds nothing to a claim, and nor does a draft. So a
+    kit that passes is the published claim only if claim_digest and status in the result are those published.
 
     Raises ValidationError: kit_path_unsafe (a symlink or special file), kit_sums_invalid, kit_missing_file,
     kit_unlisted_file, kit_digest_mismatch, invalid_json, contract_mismatch, kit_audit_mismatch,
@@ -132,7 +139,7 @@ def verify_replay_kit(
     Raises PreconditionError: file_missing (no kit_dir) and file_unreadable. No side effects.
     """
     files = _read_kit(kit_dir)
-    contract, evidence = _check_content(files)
+    contract, evidence, manifest = _check_content(files)
     records = []
     for record in evidence:
         result = replay_evidence(
@@ -149,7 +156,13 @@ def verify_replay_kit(
             }
         )
     verified = sum(item["status"] == "verified" for item in records)
-    return KitResult(verified, len(records) - verified, tuple(records))
+    return KitResult(
+        claim_digest=None if manifest is None else manifest["claim_digest"],
+        status=None if manifest is None else manifest["status"],
+        verified=verified,
+        inconclusive=len(records) - verified,
+        records=tuple(records),
+    )
 
 
 def _read_kit(kit_dir: Path) -> dict[str, bytes]:
@@ -190,8 +203,10 @@ def _find_files(kit_dir: Path) -> set[str]:
     return found
 
 
-def _check_content(files: Mapping[str, bytes]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Check that the kit's documents are valid and agree. Return the contract, and evidence by unit_ref."""
+def _check_content(
+    files: Mapping[str, bytes],
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None]:
+    """Check that the kit's documents are valid and agree. Return the contract, evidence by unit_ref, manifest."""
     documents = {name: loads_strict(data) for name, data in files.items()}
     if None in documents.values():  # it would pass for an absent file below
         raise _refused("schema_invalid", "a file in the kit holds only null")
@@ -237,7 +252,7 @@ def _check_content(files: Mapping[str, bytes]) -> tuple[dict[str, Any], list[dic
     if attestation is None:
         if manifest is not None and manifest["attestation"] is not None:
             raise _refused("kit_missing_file", "the manifest names an attestation that the kit lacks")
-        return contract, evidence
+        return contract, evidence, manifest
     if manifest is None:
         raise _refused("kit_missing_file", "the kit has an attestation but not the manifest it is about")
     sessions = {record["validator"]["actor"]["session_id"] for record in evidence}
@@ -249,7 +264,7 @@ def _check_content(files: Mapping[str, bytes]) -> tuple[dict[str, Any], list[dic
     )
     if manifest["attestation"] not in (None, digest_of(attestation)):
         raise _refused("attestation_mismatch", "the manifest names another attestation")
-    return contract, evidence
+    return contract, evidence, manifest
 
 
 def _source_key(source: Mapping[str, Any]) -> tuple[str, str, str]:

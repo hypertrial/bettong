@@ -142,8 +142,9 @@ def build_manifest(
     but draft, which may have neither; evidence_content_sha256 covers each record except its digest and
     validator, in any order, and audit_content_sha256 the audit's investigation, contract hash, frame and counts;
     attestation is the digest of the attestation; supersedes is the claim digest of the edition replaced.
-    Raises ValidationError: field_unknown (fields has a name outside FIELDS), source_invalid, and the other
-    codes of validate_manifest and validate_contract. No side effects.
+    Raises ValidationError: field_unknown (fields has a name outside FIELDS), source_invalid, contract_mismatch
+    (also for a record or an audit of another contract), and the other codes of validate_manifest, check_evidence
+    and validate_contract. No side effects.
     """
     if not fields.keys() <= set(FIELDS):
         raise ValidationError(
@@ -151,15 +152,21 @@ def build_manifest(
             code="field_unknown",
             next_action=f"Use only: {', '.join(FIELDS)}.",
         )
+    validate_contract(contract)
+    contract_sha256 = contract_content_sha256(contract)
+    for record in evidence or ():
+        check_evidence(record)
     manifest = {
         **dict.fromkeys(FIELDS),
         **fields,
         "schema": "bettong.manifest/2",
         "investigation": contract.get("investigation"),
         "status": status,
-        "contract_content_sha256": contract_content_sha256(contract),
-        "evidence_content_sha256": None if evidence is None else _evidence_content_sha256(evidence),
-        "audit_content_sha256": None if audit is None else _audit_content_sha256(audit),
+        "contract_content_sha256": contract_sha256,
+        "evidence_content_sha256": None
+        if evidence is None
+        else _evidence_content_sha256(evidence, contract_sha256),
+        "audit_content_sha256": None if audit is None else _audit_content_sha256(audit, contract_sha256),
         "sources": sorted(
             ({**source, "url": public_url(source.get("url", ""))} for source in sources), key=digest_of
         ),
@@ -180,12 +187,19 @@ def claim_digest_for(manifest: Mapping[str, Any]) -> str:
     return digest_of({key: value for key, value in manifest.items() if key not in _NOT_CLAIMED})
 
 
-def _evidence_content_sha256(evidence: Sequence[Mapping[str, Any]]) -> str:
+def _evidence_content_sha256(evidence: Sequence[Mapping[str, Any]], contract_sha256: str) -> str:
+    """Return the digest of records that pass check_evidence. Raises ValidationError (contract_mismatch)."""
+    if any(record["contract"]["content_sha256"] != contract_sha256 for record in evidence):
+        raise _refused("contract_mismatch", "an evidence record was made under another contract")
     records = [{k: v for k, v in record.items() if k not in _NOT_EVIDENCE} for record in evidence]
     return digest_of(sorted(records, key=digest_of))
 
 
-def _audit_content_sha256(audit: Mapping[str, Any]) -> str:
+def _audit_content_sha256(audit: Mapping[str, Any], contract_sha256: str) -> str:
+    """Return the digest of an audit's claim. Raises ValidationError (schema_invalid, contract_mismatch)."""
+    validate_instance("audit-report", audit)
+    if audit["contract_content_sha256"] != contract_sha256:
+        raise _refused("contract_mismatch", "the audit was made under another contract")
     return digest_of({name: audit[name] for name in _AUDITED})
 
 
@@ -205,8 +219,9 @@ def validate_manifest(
     contract: its own validity, the content hash and investigation, and the status its mode allows
     (exploratory: draft or preliminary; other modes: anything but preliminary).
     read_file (published name -> bytes): the bytes of every listed file match its digest.
-    audit (an audit report): its schema, and that audit_content_sha256 is about it.
-    evidence (sealed records; needs contract): each passes check_evidence, evidence_content_sha256 is about
+    audit (an audit report): its schema, that it was made under the manifest's contract, and that
+    audit_content_sha256 is about it.
+    evidence (sealed records; needs contract): each passes check_evidence and names that contract, evidence_content_sha256 is about
     exactly these records, and evidence.csv equals a rebuild.
     formatter (needs evidence): every one of FIELDS and the figure equal what the formatter gives now.
     Nothing is derived for a draft, which carries no claims. An attestation is not checked here.
@@ -251,15 +266,18 @@ def validate_manifest(
     if draft:
         return
     if audit is not None:
-        validate_instance("audit-report", audit)
-        if manifest["audit_content_sha256"] != _audit_content_sha256(audit):
+        if manifest["audit_content_sha256"] != _audit_content_sha256(
+            audit, manifest["contract_content_sha256"]
+        ):
             raise _refused(
                 "audit_mismatch", "the manifest was made from an audit with another frame or counts"
             )
     if evidence is None or contract is None:
         return
     rows = evidence_rows(evidence)
-    if manifest["evidence_content_sha256"] != _evidence_content_sha256(evidence):
+    if manifest["evidence_content_sha256"] != _evidence_content_sha256(
+        evidence, manifest["contract_content_sha256"]
+    ):
         raise _refused("evidence_mismatch", "the manifest was made from other evidence records")
     fields, rebuilt = derive_publication(rows, contract["publication"]["csv_columns"], formatter)
     digests = {name: sha256_hex(data) for name, data in rebuilt.items()}

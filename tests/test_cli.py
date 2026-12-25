@@ -1617,6 +1617,20 @@ def test_a_kit_of_decisive_and_undecided_records_replays_fully(
     )
 
 
+def test_replay_reports_the_claim_a_kit_is_bound_to(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bound = _formatted_kit(tmp_path)
+    manifest = json.loads((bound / "manifest.json").read_text(encoding="utf-8"))
+    for kit, claim in (
+        (bound, (manifest["claim_digest"], "candidate")),
+        (_kit(tmp_path / "bare"), (None, None)),
+    ):
+        run = invoke(capsys, ["replay", str(kit)])
+        assert run.code == 0
+        assert (run.envelope["data"]["claim_digest"], run.envelope["data"]["status"]) == claim
+
+
 def test_a_kit_without_a_solver_verifies_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     kit = _kit(tmp_path)
     run = invoke(capsys, ["replay", str(kit), "--solver", "none"])
@@ -2320,6 +2334,73 @@ def test_an_envelope_that_stdout_refuses_exits_5_and_logs_write_failed(tmp_path:
         5,
         ["write_failed"],
     )
+
+
+NO_STDOUT_SCRIPT = r"""
+import os
+import sys
+
+from bettong.cli import CommandResult, lab_main, main, run_command
+
+os.close(1)  # as a shell's >&- leaves it
+sys.stdout = None
+path, mode = sys.argv[1:]
+taken = open(path, "w") if mode == "before" else None  # a lab's file, which gets the number 1
+
+
+def work():
+    file = taken or open(path, "w")
+    file.write("the lab's line")
+    file.flush()
+    print("an adapter's print")
+    return CommandResult({})
+
+
+codes = [
+    run_command("probe", work, debug=False, pretty=False),
+    main(["capabilities"]),
+    lab_main(["demo"], slug="lab", data_env="LAB_DATA_DIR", repo=".", adapters=None),
+]
+sys.exit(codes != [5, 5, 5])
+"""
+
+
+@pytest.mark.parametrize("mode", ["before", "during"])
+def test_a_stdout_closed_at_start_ends_like_a_closed_pipe_and_no_lab_file_gets_the_envelope(
+    tmp_path: Path, mode: str
+) -> None:
+    done = subprocess.run(
+        [sys.executable, "-c", NO_STDOUT_SCRIPT, str(tmp_path / "lab.txt"), mode],
+        capture_output=True,
+        text=True,
+        env=_script_env(),
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout) == (0, ""), done.stderr
+    logs = [json.loads(line) for line in done.stderr.splitlines()]
+    assert [(log["command"], log["exit_code"], log["codes"][-1]) for log in logs] == [
+        (command, 5, "write_failed") for command in ("probe", "capabilities", "lab demo")
+    ]
+    assert (tmp_path / "lab.txt").read_text(encoding="utf-8") == "the lab's line"
+
+
+def test_the_console_script_without_a_stdout_logs_one_line() -> None:
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; from bettong.cli import main; sys.exit(main(['capabilities']))",
+    ]
+    done = subprocess.run(
+        ["/bin/sh", "-c", 'exec "$@" >&-', "sh", *command],
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_script_env(),
+        timeout=60,
+        check=False,
+    )
+    (line,) = done.stderr.splitlines()
+    assert (done.returncode, json.loads(line)["codes"]) == (5, ["write_failed"])
 
 
 # init, validate and formatters: the data env name and the formatter's own refusals.

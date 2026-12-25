@@ -64,7 +64,8 @@ kit's `manifest.json`, each with its SHA-256), `errors` and `data`:
   `*-evidence.csv` holds one row per unit, and `*-figure.svg` is the figure.
 - `kit/`: the replay kit. `evidence/` holds one record per unit, next to `audit.json`, `manifest.json`,
   `attestation.json` and `SHA256SUMS`. Anyone can check it offline with
-  `uv run --no-sync bettong replay <kit folder>`.
+  `uv run --no-sync bettong replay <kit folder>`. Exit 0 means that the records replay. Compare `claim_digest` and
+  `status` in its data with the manifest in `publication/` to know that the kit is the published claim.
 
 ## Determinism
 

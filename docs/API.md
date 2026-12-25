@@ -29,7 +29,7 @@ match `inspect.signature`, with module prefixes removed from the annotations.
 
 ### `__version__`
 
-The package version, `"1.0.0"`. It matches the version in `pyproject.toml`.
+The package version, `"1.1.0"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -551,8 +551,8 @@ Returns a manifest that `validate_manifest(manifest, contract=contract)` accepts
 `FIELDS`; the rest are null. `sources` holds `id`, `url` and `sha256` for each file, stored sorted with the query
 and fragment of each URL dropped. `files` maps published names to SHA-256 digests. `evidence` and `audit` are the
 records and the audit report that the manifest is about. Every status but `draft` needs both, and a draft may have
-neither (`schema_invalid`). `attestation` is the digest of the attestation. `supersedes` is the claim digest of the edition it replaces. Raises `ValidationError`
-`field_unknown`, `source_invalid`, and the codes of `validate_manifest` and `validate_contract`. No side effects.
+neither (`schema_invalid`). Both must be made under `contract` (`contract_mismatch`). `attestation` is the digest of the attestation. `supersedes` is the claim digest of the edition it replaces. Raises `ValidationError`
+`field_unknown`, `source_invalid`, and the codes of `validate_manifest`, `check_evidence` and `validate_contract`. No side effects.
 
 Two fields bind the evidence and the audit to the claim digest. Both are null in a draft.
 
@@ -580,8 +580,8 @@ validate_manifest(
 Checks the manifest, and derives again whatever the other arguments allow. It always checks the schema, the
 draft rule, the file names, the source URLs and the claim digest. With `contract`, it checks the contract's
 validity, hash and investigation, and the status its mode allows. With `read_file`, it checks the bytes of every
-listed file. With `audit`, it checks the audit's schema and `audit_content_sha256`. With `evidence` (sealed records,
-needing `contract`), it checks each record, checks `evidence_content_sha256`, and rebuilds `evidence.csv`. With
+listed file. With `audit`, it checks the audit's schema, its contract hash and `audit_content_sha256`. With `evidence` (sealed records,
+needing `contract`), it checks each record and its contract hash, checks `evidence_content_sha256`, and rebuilds `evidence.csv`. With
 `formatter` (needing `evidence`), it checks every field and the figure against the formatter's output. Nothing is
 derived for a draft.
 
@@ -649,13 +649,23 @@ codes of the validators it calls. Raises `PreconditionError` `file_missing` or `
 ### `KitResult`
 
 ```python
-KitResult(verified: int, inconclusive: int, records: tuple[dict[str, str], ...]) -> None
+KitResult(
+    claim_digest: str | None,
+    status: str | None,
+    verified: int,
+    inconclusive: int,
+    records: tuple[dict[str, str], ...],
+) -> None
 KitResult.fully_replayed -> bool   # property
 ```
 
 `records` holds one dict per evidence record, sorted by `unit_ref`, with `unit_ref`, `digest`, `recorded`
 (the verdict the record holds), `status`, `verdict` and `detail`. `fully_replayed` is True only when at least one
 record was verified, and every record that holds SAT or UNSAT was verified.
+
+`claim_digest` and `status` are those of the kit's manifest, and None without one. A full replay shows that the
+records replay, not that they are the published claim, because anyone can make a kit that replays. Compare both
+values with the publication or the ledger to know that.
 
 ## bettong.regression
 
@@ -1202,7 +1212,7 @@ left untouched. `next_action` tells the agent what to do next.
 
 The `bettong` command. Every command also takes `--json` and `--debug`. An empty path argument is a usage error
 (`usage_invalid`, exit 2), in a lab's own command line too. When stdout does not take the envelope, for example
-because its pipe is closed, the log line has the code `write_failed`, and the exit code is not 0.
+because its pipe is closed or it was closed at start, the log line has the code `write_failed`, and the exit code is not 0.
 
 - `capabilities`: prints the capability manifest.
 - `doctor --data-dir PATH [--contract PATH]`: checks Python, the data directory, the store lock and a contract.
@@ -1212,7 +1222,9 @@ because its pipe is closed, the log line has the code `write_failed`, and the ex
 - `validate {contract,registry,manifest,evidence} PATH [--formatter MODULE:ATTRIBUTE]`: validates one file.
 - `check --repo PATH --data-dir PATH`: collects every problem in a consumer repository and one data root. Changes
   nothing.
-- `replay PATH [--solver {z3,none}]`: replays one evidence record, or a replay kit. Exit 0 only when verified.
+- `replay PATH [--solver {z3,none}]`: replays one evidence record, or a replay kit. Exit 0 only when verified,
+  which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
+  in the data (null without a manifest) with the publication or the ledger.
 
 A lab's own command line, from `lab_main`, has these verbs: `doctor`, `freeze`, `fetch`, `audit --window W`,
 `qualify`, `candidate`, `attest`, `promote`, `correct --reason R`, `replay` and `demo`.

@@ -17,8 +17,8 @@ from typing import Any
 import pytest
 from instances import DIGEST_A, DIGEST_B, DIGEST_C, FEED_URL, with_value
 
-from bettong.audit import build_audit
-from bettong.canonical import canonical_json_bytes, digest_of, sha256_hex
+from bettong.audit import FRAME_KIND, build_audit
+from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.contracts import contract_content_sha256
 from bettong.errors import BettongError, PreconditionError
 from bettong.evidence import build_evidence
@@ -72,14 +72,20 @@ def record(
 
 EVIDENCE = [record("widget-1", FEASIBLE), record("widget-2", INFEASIBLE), record("widget-3", EMPTY)]
 ROWS = evidence_rows(EVIDENCE)
-AUDIT = build_audit(
-    contract=CONTRACT,
-    frame={"kind": "confirmation", "window": "synthetic window"},
-    evidence=EVIDENCE,
-    expected_refs=["widget-1", "widget-2", "widget-3"],
-    inputs={},
-    actor=OPERATOR,
-)
+
+
+def audit_of(contract: dict[str, Any], evidence: list[dict[str, Any]]) -> dict[str, Any]:
+    return build_audit(
+        contract=contract,
+        frame={"kind": FRAME_KIND[contract["mode"]], "window": "synthetic window"},
+        evidence=evidence,
+        expected_refs=[item["subject"]["ref"] for item in evidence],
+        inputs={},
+        actor=OPERATOR,
+    )
+
+
+AUDIT = audit_of(CONTRACT, EVIDENCE)
 
 
 class Formatter:
@@ -225,6 +231,7 @@ def test_a_draft_with_claims_figure_text_or_files_is_refused(changes: dict[str, 
 def test_the_contract_mode_limits_the_status(mode: str, status: str) -> None:
     contract = frozen_contract(mode=mode)
     arguments: dict[str, Any] = {"contract": contract, "status": status, "attestation": DIGEST_A}
+    arguments |= {"evidence": [], "audit": audit_of(contract, [])}
     if status == "draft":
         arguments |= {"fields": {}, "files": {}, "evidence": None, "audit": None}
     allowed = {"draft", "preliminary"} if mode == "exploratory" else set(STATUSES) - {"preliminary"}
@@ -313,6 +320,19 @@ def test_a_manifest_of_another_contract_is_refused(field: str) -> None:
     altered = resealed(manifest(), **{field: "other-widgets" if field == "investigation" else DIGEST_A})
     validate_manifest(altered)
     refusal(lambda: validate_manifest(altered, contract=CONTRACT), "contract_mismatch")
+
+
+def test_evidence_or_an_audit_of_another_contract_or_shape_is_refused() -> None:
+    other = {"content_sha256": DIGEST_A, "version": 1}
+    foreign = [EVIDENCE[0], seal_record({**EVIDENCE[1], "contract": other})]
+    for changes, code in (
+        ({"evidence": foreign}, "contract_mismatch"),
+        ({"audit": {**AUDIT, "contract_content_sha256": DIGEST_A}}, "contract_mismatch"),
+        ({"evidence": [{}]}, "schema_invalid"),
+        ({"audit": {}}, "schema_invalid"),
+    ):
+        refusal(lambda changes=changes: manifest(**changes), code)
+        refusal(lambda changes=changes: check(manifest(), **changes), code)
 
 
 def test_a_contract_altered_after_the_freeze_is_refused() -> None:

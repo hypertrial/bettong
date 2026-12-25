@@ -136,6 +136,15 @@ def _stdout_discarded() -> Iterator[None]:
     The file descriptor is redirected too, so a child process an adapter starts cannot write into the document.
     """
     real = sys.stdout
+    if (
+        real is None
+    ):  # descriptor 1 was closed at start: a file opened since may have its number, so leave it alone
+        with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
+            os.set_inheritable(
+                sink.fileno(), True
+            )  # if it got the number 1, a child has a stdout to write to
+            yield
+        return
     real.flush()
     saved = os.dup(1)
     with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
@@ -165,7 +174,7 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
     BettongError becomes its entry in errors. Any other exception becomes code "internal" with the type name only,
     and its text never leaves the process. KeyboardInterrupt becomes "interrupted". Data that is not strict JSON
     (unserialisable values, NaN or infinity) becomes "internal" with empty data, so stdout still holds one document.
-    An envelope that stdout does not take, such as a closed pipe, adds the error write_failed (exit 5).
+    An envelope that stdout does not take, because its pipe or the stream itself is closed, adds the error write_failed (exit 5).
     Exit code: 0 with no errors; otherwise the first of 2, 5, 3, 4 that an error carries, else 1.
 
     Side effects: prints the envelope on stdout; writes one JSON line on stderr, the event command_finished, with
@@ -219,10 +228,13 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
         code = _exit_code(errors)
         text = _envelope(name, artifacts, errors, {}, pretty)
     try:
+        if sys.stdout is None:  # print would drop the text without an error
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
         print(text, flush=True)
     except OSError as error:
-        with open(os.devnull, "w") as sink:
-            os.dup2(sink.fileno(), 1)  # or the interpreter fails at exit, on what is still buffered
+        if sys.stdout is not None:
+            with open(os.devnull, "w") as sink:
+                os.dup2(sink.fileno(), 1)  # or the interpreter fails at exit, on what is still buffered
         errors = [
             *errors,
             PreconditionError(
@@ -329,7 +341,7 @@ def _dispatch(
     argparse's message. Raises nothing; --help raises SystemExit(0) from argparse, which is not the envelope.
     """
     arguments = list(argv)
-    pretty = sys.stdout.isatty() and "--json" not in arguments
+    pretty = sys.stdout is not None and sys.stdout.isatty() and "--json" not in arguments
     try:
         args = _parser(commands, prog=prog, shared=shared).parse_args(arguments)
     except ValidationError as error:  # raised by _Parser.error, so argparse writes nothing
@@ -596,6 +608,8 @@ def _replay(args: argparse.Namespace) -> CommandResult:
     z3-solver, none does not (those records are then inconclusive). Only a verified record, or a kit that is fully
     replayed (every recorded SAT or UNSAT re-derived, and at least one verified), is a success. Otherwise the error
     is BlockedError (replay_inconclusive, exit 3) with next_action by cause, and the data still holds every record.
+    Success means that the records replay, not that they are the published claim: compare a kit's claim_digest and
+    status, null without a manifest, with the publication or the ledger.
     Raises ValidationError and PreconditionError from the replay (for example solver_missing with z3 absent, and
     verdict_mismatch for a record whose verdict is wrong). Side effects: a solver run resets Z3's process-wide
     parameters.
@@ -606,6 +620,8 @@ def _replay(args: argparse.Namespace) -> CommandResult:
         kit = verify_replay_kit(path, solver=solver)
         data: dict[str, Any] = {
             "kind": "kit",
+            "claim_digest": kit.claim_digest,
+            "status": kit.status,
             "verified": kit.verified,
             "inconclusive": kit.inconclusive,
             "fully_replayed": kit.fully_replayed,
@@ -1574,7 +1590,8 @@ COMMANDS: dict[str, _Command] = {
         exit_codes=(0, 1, 2, 5),
     ),
     "replay": _Command(
-        purpose="Re-derive the verdict of an evidence record or a replay kit. Exit 0 only when verified.",
+        purpose="Re-derive the verdict of an evidence record or a replay kit. Exit 0 only when verified. "
+        "Compare a kit's claim_digest and status with the publication to know it is the published claim.",
         run=_replay,
         arguments=(
             (("path",), {"type": _path, "help": "an evidence record file, or a replay kit folder"}),
@@ -1583,7 +1600,7 @@ COMMANDS: dict[str, _Command] = {
                 {"choices": ("z3", "none"), "default": "z3", "help": "solver for smtlib records"},
             ),
         ),
-        outputs=("kind", "status", "verdict", "fully_replayed", "records"),
+        outputs=("kind", "claim_digest", "status", "verdict", "fully_replayed", "records"),
         exit_codes=(0, 1, 2, 3, 4, 5),
         side_effects=("resets Z3's process-wide parameters while it solves",),
     ),

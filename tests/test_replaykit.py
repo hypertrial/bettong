@@ -190,6 +190,9 @@ def test_a_kit_round_trips_with_the_real_solver(tmp_path: Path, absent: tuple[st
         )
     ]
 
+    bound = parts.get("manifest", {})
+    assert (result.claim_digest, result.status) == (bound.get("claim_digest"), bound.get("status"))
+
     # The check any reader can make with hashlib alone.
     listed = [line.split("  ") for line in (out / SUMS).read_text(encoding="utf-8").splitlines()]
     assert [(name, digest) for digest, name in listed] == list(digests.items())
@@ -882,5 +885,5 @@ def test_a_kit_is_fully_replayed_only_when_every_decisive_record_is_verified_and
         for index, (recorded, status) in enumerate(outcomes)
     )
     verified = sum(status == "verified" for _, status in outcomes)
-    result = KitResult(verified, len(outcomes) - verified, records)
+    result = KitResult(None, None, verified, len(outcomes) - verified, records)
     assert result.fully_replayed is replayed

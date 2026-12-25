@@ -49,7 +49,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    - `formatter`: only when the publication has text or a figure. Its methods must be deterministic. Set
      `figure_name` to `figure.<extension>` if it writes a figure.
    - `controls`: `NegativeControl` items with input shaped like real input. At least one must expect UNSAT,
-     and one must expect SAT, unless a golden claim's whole outcome is `SAT`. Otherwise qualify fails.
+     and one must expect SAT, unless a golden claim's outcome includes a `SAT`, as `SAT,UNSAT` does. Otherwise qualify fails.
 
 5. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the
    reader, the checker and the second methods, so they spend solver calls. Set `regression.golden_sha256` to its
@@ -120,6 +120,8 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
     ```
 
     Then run `bettong replay <kit folder> --solver z3`. It exits 0 only when every decisive record is verified.
+    That says the records replay, not that they are the published claim: also compare `claim_digest` and `status` in
+    its data with the manifest in `publication/`. Both are null in a kit without a manifest.
     It never runs the re-decider: an `smtlib` record is verified by the solver alone.
     `bettong replay` has no lab adapter, so records that need one are inconclusive (exit 3). Replay those with the
     lab's own `replay` verb.

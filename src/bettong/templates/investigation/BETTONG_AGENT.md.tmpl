@@ -142,7 +142,7 @@ zero.
   replays `lean-input` records. Without it those replays are inconclusive, and qualify blocks.
 - `controls`: `NegativeControl(name, observations, reported, expected)`. Each is a deliberately wrong input, shaped
   like real input, with the verdict a correct checker must give. At least one must expect UNSAT,
-  and one must expect SAT unless a golden claim's whole outcome is `SAT`. Otherwise `qualify` fails
+  and one must expect SAT unless a golden claim's outcome includes a `SAT`, as `SAT,UNSAT` does. Otherwise `qualify` fails
   (`negative_control_failed`).
 - `formatter`: a `FormatterAdapter` for the publication text. `derive_fields(evidence_rows)` returns any of `subject`,
   `result`, `example`, `figure_alt` and `limitation`; a missing one is published as null. If it sets `figure_name` to
@@ -201,6 +201,8 @@ zero.
   Promoting it retires the old one, and the old edition stays as it is until then.
 - No verb writes a replay kit. In lab code, call `build_replay_kit` from `bettong.replaykit` with the stored contract,
   audit, evidence, edition and attestation, then check the folder with `bettong replay <kit folder> --solver z3`.
+  Exit 0 means that the records replay. Compare `claim_digest` and `status` in its data with the manifest in
+  `publication/` to know that the kit is the published claim.
 
 ## Commands
 Run the lab CLI from the repo root: `uv run --no-sync python -m <module>.cli <verb> [flags]`.
