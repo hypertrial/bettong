@@ -87,7 +87,8 @@ class Ledger:
 
         Params: event has investigation, phase, actor (a dict), action and status, and optionally inputs,
         outputs and error. The ledger sets schema, seq, id, at, prev_hash and hash. expected_head is what
-        head() returned when the caller decided to append; None appends after whatever is there.
+        head() returned when the caller decided to append, or {} for an empty ledger; None appends after whatever
+        is there.
         Raises the errors listed on the class, PreconditionError (ledger_moved, retryable) when the last event
         is no longer expected_head, and ValidationError: event_field_reserved when event sets a
         chain field, schema_invalid or not_canonical when it is malformed.
@@ -103,7 +104,7 @@ class Ledger:
             )
         with self._locked(write=True) as descriptor:
             events = self._read(descriptor)
-            if expected_head is not None and _head_of(events) != expected_head:
+            if expected_head is not None and (_head_of(events) or {}) != expected_head:
                 raise PreconditionError(
                     f"another event was added to ledger {self.path} in the meantime",
                     code="ledger_moved",

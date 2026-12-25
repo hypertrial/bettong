@@ -588,6 +588,7 @@ def test_a_forged_candidate_is_not_attested(at: At, change: str) -> None:
             parts["sources"] = parts["sources"][:1]
         elif change == "supersedes":
             parts["supersedes"] = "a" * 64
+        parts |= {"evidence": list(evidence(run).values()), "audit": asset(run, "audit")}
         forged = build_manifest(contract=run.contract, status="candidate", fields=text, **parts)
         claim = "a" * 64 if change == "claim" else forged["claim_digest"]
         outputs = {"manifest": run.store.put_asset(forged), "claim": claim}
@@ -1037,6 +1038,7 @@ def test_a_promotion_event_alone_publishes_nothing(at: At, case: str, code: str)
         if case == "another text":  # with digests that fit it
             parts = {name: manifest[name] for name in ("sources", "files", "supersedes")}
             text = {"result": "0 of 3 published means disagree", "figure_alt": manifest["figure_alt"]}
+            parts |= {"evidence": list(evidence(run).values()), "audit": asset(run, "audit")}
             manifest = build_manifest(contract=run.contract, status="candidate", fields=text, **parts)
         signed = "a" * 64 if case == "another attestation" else run.state.digests["attestation"]
         edition = run.store.put_asset({**manifest, "status": "promoted", "attestation": signed})

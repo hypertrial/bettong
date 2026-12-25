@@ -99,6 +99,8 @@ def make_parts(
         fields={"result": "1 of 3 published means disagree"},
         sources=sources,
         files={"evidence.csv": sha256_hex(files["evidence.csv"]), "figure.svg": DIGEST_A},
+        evidence=records,
+        audit=audit,
     )
     parts = {"contract": contract, "audit": audit, "evidence": records, "manifest": manifest}
     return attested(parts)

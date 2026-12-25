@@ -21,7 +21,7 @@ from bettong.errors import PreconditionError, ValidationError
 from bettong.evidence import ReplayAdapter, check_evidence, replay_evidence
 from bettong.ledger import required_statements, verify_attestation
 from bettong.policy import unexamined_claims
-from bettong.publication import evidence_rows, require_public_urls, validate_manifest
+from bettong.publication import require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
 from bettong.solver import DECISIVE, Solver
 
@@ -115,12 +115,14 @@ def verify_replay_kit(
 
     Checks: only regular files, all listed in SHA256SUMS with the right digest; one contract throughout;
     audit rows and evidence match one to one in unit, source, verdict and digest; the audit's counts; public
-    source urls; the manifest, which must cite the id, url and sha256 of every evidence source, with
-    evidence.csv rebuilt from the evidence; when there is an attestation, or the manifest is attested, promoted
+    source urls; the manifest, whose claim digest covers the evidence and the audit's frame and counts, and which
+    must cite the id, url and sha256 of every evidence source, with evidence.csv rebuilt from the evidence; when there is an attestation, or the manifest is attested, promoted
     or retired, that the contract is not exploratory, the audit passes audit_failures and every claim has
     evidence; the attestation, which must be about that manifest and from a session that made none of the evidence.
     Not checked, because the kit cannot show it: which units are missing (only how many), the manifest's
-    text and figure (they need the lab's formatter), and the ledger event the attestation names.
+    text and figure (they need the lab's formatter), the ledger event the attestation names, and what the claim
+    digest leaves out: each record's validator, the audit's inputs and generated_by, the manifest's status and the
+    attestation itself. A bare kit, without a manifest, binds nothing to a claim, and nor does a draft.
 
     Raises ValidationError: kit_path_unsafe (a symlink or special file), kit_sums_invalid, kit_missing_file,
     kit_unlisted_file, kit_digest_mismatch, invalid_json, contract_mismatch, kit_audit_mismatch,
@@ -223,7 +225,7 @@ def _check_content(files: Mapping[str, bytes]) -> tuple[dict[str, Any], list[dic
     _check_audit(audit, evidence, failed)
 
     if manifest is not None:
-        validate_manifest(manifest, contract=contract, rows=evidence_rows(evidence))
+        validate_manifest(manifest, contract=contract, evidence=evidence, audit=audit)
         failed += sorted({failure["code"] for failure in unexamined_claims(contract, evidence)})
         if failed and (attestation is not None or manifest["status"] in _QUALIFIED):
             raise _refused(

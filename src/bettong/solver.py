@@ -259,7 +259,7 @@ def run_solver(smtlib: str, timeout_seconds: float, engine: str = "z3") -> Solve
         ) from error
     try:
         names, declared = _commands(smtlib)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:  # str() of a deeply nested name recurses
         return result(Verdict.ERROR, f"payload refused: {error}")
     try:
         for name in sorted(declared):

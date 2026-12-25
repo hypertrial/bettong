@@ -232,6 +232,8 @@ def _attested_kit(base: Path) -> Path:
         fields={"result": "1 of 3 published means disagree"},
         sources=sources,
         files={"evidence.csv": sha256_hex(files["evidence.csv"])},
+        evidence=records,
+        audit=_audit(contract, records),
     )
     attestation = {
         "schema": "bettong.attestation/1",
@@ -1006,8 +1008,14 @@ def _formatted_kit(base: Path, result: str | None = None) -> Path:
             "evidence.csv": sha256_hex(files["evidence.csv"]),
             "figure.svg": sha256_hex(figure.read_bytes()),
         },
+        evidence=records,
+        audit=_audit(contract, records),
     )
-    documents = {"contract.json": contract, "manifest.json": document}
+    documents = {
+        "contract.json": contract,
+        "audit.json": _audit(contract, records),
+        "manifest.json": document,
+    }
     documents |= {f"evidence/{record['digest']}.json": record for record in records}
     return _write_kit(base / "kit", documents)
 
@@ -1037,11 +1045,12 @@ def test_a_formatter_given_an_instance_is_used_as_it_is(
     assert run.code == 0
 
 
-def test_a_kit_folder_without_its_contract_is_missing_input(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("name", ["contract.json", "audit.json"])
+def test_a_kit_folder_without_its_contract_or_audit_is_missing_input(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     kit = _formatted_kit(tmp_path)
-    (kit / "contract.json").unlink()
+    (kit / name).unlink()
     run = invoke(capsys, ["validate", "manifest", str(kit / "manifest.json"), "--formatter", "lab:Formatter"])
     assert (run.code, [error["code"] for error in run.envelope["errors"]]) == (
         5,
@@ -1694,12 +1703,15 @@ def _hand_made(lab: Lab, status: str) -> None:
     contract = json.loads((lab.repo / f"contracts/{SLUG}-contract-v1.json").read_text(encoding="utf-8"))
     fields = {key: promoted_manifest[key] for key in ("limitation", "figure_alt", "example")}
     fields["result"] = "1 of 3 published means disagree (hand made)"
+    records = [_evidence(unit, contract) for unit in UNITS]
     document = build_manifest(
         contract=contract,
         status=status,
         fields=fields,
         sources=promoted_manifest["sources"],
         files={},
+        evidence=records,
+        audit=_audit(contract, records),
         attestation=promoted_manifest["attestation"] if status == "promoted" else None,
     )
     name = f"{SLUG}-{document['claim_digest'][:16]}.json"
@@ -2094,24 +2106,23 @@ def test_an_allowed_host_is_covered_by_an_endpoint_either_way_round_and_without_
     assert (run.code, _codes(run)) == ((0, set()) if covered else (2, {"host_not_registered"}))
 
 
-# Empty values: an empty --data-dir never becomes the current folder, and an empty --contract is a path.
+# Empty values: an empty path never becomes the current folder.
 
 
 def test_an_empty_data_dir_is_refused_and_is_not_the_current_folder(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
 ) -> None:
     run = invoke(capsys, ["doctor", "--data-dir", ""])
-    assert (run.code, _codes(run)) == (5, {"data_root_not_absolute"})
+    assert (run.code, _codes(run)) == (2, {"usage_invalid"})
     run = invoke(capsys, ["check", "--repo", str(promoted.repo), "--data-dir", ""])
-    assert run.code == 5
-    assert "data_root_not_absolute" in _codes(run)
+    assert (run.code, _codes(run)) == (2, {"usage_invalid"})
 
 
-def test_an_empty_contract_path_is_a_path_and_is_not_the_default(
+def test_an_empty_contract_path_is_refused_and_is_not_the_default(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     run = invoke(capsys, ["doctor", "--data-dir", str(_data(tmp_path)), "--contract", ""])
-    assert (run.code, _codes(run)) == (5, {"file_unreadable"})
+    assert (run.code, _codes(run)) == (2, {"usage_invalid"})
 
 
 # Output at the file descriptor: an adapter's child process, and the restore of stdout after a command.

@@ -462,7 +462,7 @@ def test_a_lab_replay_without_a_replay_adapter_says_to_give_one(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("variable_set", [False, True], ids=["variable-unset", "variable-set"])
-def test_an_empty_data_dir_is_a_missing_data_root_and_never_falls_back_to_the_variable(
+def test_an_empty_data_dir_is_a_usage_error_and_never_falls_back_to_the_variable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable_set: bool
 ) -> None:
     lab = make_lab(tmp_path)
@@ -471,7 +471,7 @@ def test_an_empty_data_dir_is_a_missing_data_root_and_never_falls_back_to_the_va
     else:
         monkeypatch.delenv(DATA_ENV, raising=False)
     result = run(lab, ["fetch", "--data-dir", "", *OPERATOR])
-    assert (result.code, codes(result)) == (5, ["data_root_missing"])
+    assert (result.code, codes(result)) == (2, ["usage_invalid"])
 
 
 def _solver_calls(lab: Lab) -> int:

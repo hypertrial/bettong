@@ -545,13 +545,15 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     sees no run state, so it cannot notice that a ledger lost its last events; the next Run.open does.
 
     Raises PolicyDeniedError: role_not_allowed, and contract_version_frozen when the ledger pins other content
-    for this version. Raises PreconditionError (previous_version_not_frozen), ValidationError
+    for this version. Raises PreconditionError: previous_version_not_frozen, and ledger_moved
+    (retryable) when another event was added since the ledger was read. Raises ValidationError
     (investigation_mismatch), and the errors of load_json, validate_contract, Ledger and write_atomic.
     Side effects: appends one event, also for a failure, and replaces the file. A draft that would not be a
     valid contract once frozen, or a ledger of another investigation, is refused before either is touched.
     """
     draft = load_json(contract_path)
     validate_instance("contract", draft)
+    head = ledger.head() or {}  # read before anything is judged
     events = _events_of(ledger, draft["investigation"])
     version = draft["version"]
     action = _freeze_action(version)
@@ -582,7 +584,16 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
             )
         outputs = {"contract": sha256}
         if pinned is None:
-            _append(ledger, draft, actor, "freeze_contract", action, inputs=inputs, outputs=outputs)
+            _append(
+                ledger,
+                draft,
+                actor,
+                "freeze_contract",
+                action,
+                inputs=inputs,
+                outputs=outputs,
+                expected_head=head,
+            )
         if draft != sealed:
             write_atomic(contract_path, canonical_json_bytes(sealed) + b"\n")
         return PhaseResult("freeze_contract", outputs, {"version": version, "mode": sealed["mode"]})
@@ -731,7 +742,7 @@ def _ingest_local(run: Run, path: Path) -> str:
     except OSError as error:
         raise read_failure(path, error) from error
     run.usage.charge(run.policy, objects=1, total_bytes=size)
-    return run.store.ingest_file(path)
+    return run.store.ingest_file(path, max_bytes=size)  # the file may still be growing
 
 
 @_phase
@@ -1232,7 +1243,8 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     included. The outcome of a claim in regression.expected is the verdict of its unit; for several units,
     their verdicts in the order of unit_ref, joined by commas. Its units need not be expected units.
 
-    Raises BlockedError (not_qualified) naming every failed code. The asset is kept, and its digest is in the
+    Raises BlockedError (not_qualified) naming every failed code, also when the replay is cut short after a
+    failure was found: then the code that stopped it is named too. The asset is kept, and its digest is in the
     outputs of the blocked event. Raises PreconditionError (golden_drift, no_negative_controls),
     ValidationError (audit_mismatch, verdict_mismatch), and the errors of check_population and every phase.
     """
@@ -1258,15 +1270,29 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
         ],
         "controls": controls,
     }
-    decisive = [record for record in _records(run) if record["verdict"] in DECISIVE]
-    failures = [
-        {"code": "replay_inconclusive", "next_action": f"Make {record['digest']} replay: {found.detail}"}
-        for record in decisive
-        if (found := _replay(run, record)).status != "verified"
-    ]
     gate = _gate_failures(run, audit, results, None)
-    failures += [failure for failure in gate if failure["code"] != "attestation_missing"]
-    results |= {"replay": len(decisive), "failures": failures}
+    failures = [failure for failure in gate if failure["code"] != "attestation_missing"]
+    replayed = 0
+    try:
+        for record in _records(run):
+            if record["verdict"] in DECISIVE:
+                found = _replay(run, record)
+                replayed += 1
+                if found.status != "verified":
+                    action = f"Make {record['digest']} replay: {found.detail}"
+                    failures.append({"code": "replay_inconclusive", "next_action": action})
+    except (BettongError, KeyboardInterrupt) as error:
+        code = error.code if isinstance(error, BettongError) else "interrupted"
+        if code not in NOT_JUDGED or not failures:
+            raise
+        # The error alone would look harmless, and hide the failures already found.
+        failures.append(
+            {
+                "code": code,
+                "next_action": "Not every record was replayed. Fix the other failures, then run it again.",
+            }
+        )
+    results |= {"replay": replayed, "failures": failures}
     run._kept = {name: run.store.put_asset(results)}
     _stop_on(failures, "not_qualified", f"The asset {run._kept[name]} lists what to do for each.")
     return results
@@ -1380,6 +1406,8 @@ def _manifest(
         fields=fields,
         sources=_load(run, "sources"),
         files=files,
+        evidence=_records(run),
+        audit=_load(run, "audit"),
         supersedes=superseded,
     )
 
@@ -1535,7 +1563,8 @@ def _check_manifest(run: Run, manifest: Mapping[str, Any]) -> None:
     validate_manifest(
         manifest,
         contract=run.contract,
-        rows=evidence_rows(_records(run)),
+        evidence=_records(run),
+        audit=_load(run, "audit"),
         formatter=run.adapters.formatter,
         read_file=lambda name: run.store.get_asset_bytes(manifest["files"][name]),
     )

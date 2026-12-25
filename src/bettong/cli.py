@@ -45,7 +45,7 @@ from bettong.pipeline import (
     validate_population,
 )
 from bettong.policy import Policy
-from bettong.publication import FormatterAdapter, evidence_rows, validate_manifest
+from bettong.publication import FormatterAdapter, validate_manifest
 from bettong.replaykit import verify_replay_kit
 from bettong.scaffold import init_investigation
 from bettong.schemas import KINDS, load_schema, validate_instance
@@ -165,6 +165,7 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
     BettongError becomes its entry in errors. Any other exception becomes code "internal" with the type name only,
     and its text never leaves the process. KeyboardInterrupt becomes "interrupted". Data that is not strict JSON
     (unserialisable values, NaN or infinity) becomes "internal" with empty data, so stdout still holds one document.
+    An envelope that stdout does not take, such as a closed pipe, adds the error write_failed (exit 5).
     Exit code: 0 with no errors; otherwise the first of 2, 5, 3, 4 that an error carries, else 1.
 
     Side effects: prints the envelope on stdout; writes one JSON line on stderr, the event command_finished, with
@@ -217,7 +218,20 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
         ]
         code = _exit_code(errors)
         text = _envelope(name, artifacts, errors, {}, pretty)
-    print(text)
+    try:
+        print(text, flush=True)
+    except OSError as error:
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), 1)  # or the interpreter fails at exit, on what is still buffered
+        errors = [
+            *errors,
+            PreconditionError(
+                f"the envelope could not be written to stdout: {error.strerror}",
+                code="write_failed",
+                next_action="Check what the command did, then run it again and read stdout to its end.",
+            ),
+        ]
+        code = _exit_code(errors)
     log: dict[str, Any] = {
         "at": utc_now(),
         "level": "info" if code == 0 else "error",
@@ -326,6 +340,13 @@ def _dispatch(
 
 def _reraise(error: BaseException) -> CommandResult:
     raise error
+
+
+def _path(text: str) -> str:
+    """Return a path argument as it is. An empty one is a usage error, because Path("") is the current folder."""
+    if not text:
+        raise argparse.ArgumentTypeError("the path is empty")
+    return text
 
 
 def _parser(
@@ -484,8 +505,8 @@ def _validate(args: argparse.Namespace) -> CommandResult:
 
     Params: kind is one of contract, registry, manifest, evidence; path is the file; formatter (manifest only)
     is module:attribute naming the lab's formatter. With a formatter, path must be the manifest.json of a replay
-    kit: its contract and evidence records are read from that folder, and the manifest is checked against them
-    and the formatter's text and figure. The import does not change sys.path. A class attribute is instantiated.
+    kit: its contract, audit and evidence records are read from that folder, and the manifest is checked against
+    them and the formatter's text and figure. The import does not change sys.path. A class attribute is instantiated.
     Raises ValidationError (the codes of load_contract, load_registry, check_evidence and validate_manifest;
     usage_invalid when --formatter is given for another kind; formatter_invalid for a bad module:attribute), and
     PreconditionError (validation_input_missing, formatter_unavailable with the type name only, file_missing).
@@ -512,24 +533,27 @@ def _validate(args: argparse.Namespace) -> CommandResult:
 
 
 def _validate_kit_manifest(path: Path, formatter: str) -> None:
-    """Check the manifest of a replay kit against the kit's contract, evidence and the formatter.
+    """Check the manifest of a replay kit against the kit's contract, audit, evidence and the formatter.
 
-    Raises PreconditionError (validation_input_missing) when path is not manifest.json of a kit with a contract.json,
-    and the errors of _formatter, load_contract, check_evidence and validate_manifest. No side effects.
+    Raises PreconditionError (validation_input_missing) when path is not manifest.json of a kit with a contract.json
+    and an audit.json, and the errors of _formatter, load_contract and validate_manifest. No side effects.
     """
     kit = path.parent
-    if path.name != "manifest.json" or not (kit / "contract.json").is_file():
+    needed = (kit / "contract.json", kit / "audit.json")
+    if path.name != "manifest.json" or not all(item.is_file() for item in needed):
         raise PreconditionError(
-            "the formatter needs the manifest.json of a replay kit, with its contract and evidence",
+            "the formatter needs the manifest.json of a replay kit, with its contract, audit and evidence",
             code="validation_input_missing",
             next_action="Pass the manifest.json inside a replay kit folder, or drop --formatter.",
         )
     contract = load_contract(kit / "contract.json")
     evidence = [load_json(item) for item in sorted((kit / "evidence").glob("*.json"))]
-    for record in evidence:
-        check_evidence(record)
     validate_manifest(
-        load_json(path), contract=contract, rows=evidence_rows(evidence), formatter=_formatter(formatter)
+        load_json(path),
+        contract=contract,
+        evidence=evidence,
+        audit=load_json(kit / "audit.json"),
+        formatter=_formatter(formatter),
     )
 
 
@@ -1177,8 +1201,8 @@ def _lab_contract(lab: _Lab, args: argparse.Namespace) -> Path:
 
 
 def _lab_data_dir(lab: _Lab, args: argparse.Namespace) -> Path:
-    """Return --data-dir when it is given, even empty, else the lab's data variable. Raises PreconditionError
-    (data_root_missing) when the value is empty. Never falls back to the variable when --data-dir is given."""
+    """Return --data-dir when it is given, else the lab's data variable. Raises PreconditionError
+    (data_root_missing) when that is unset or empty."""
     value = os.environ.get(lab.data_env, "") if args.data_dir is None else args.data_dir
     if not value:
         raise PreconditionError(
@@ -1444,14 +1468,26 @@ _DEBUG = (
 _SHARED = (_JSON, _DEBUG)
 _DATA_DIR = (
     ("--data-dir",),
-    {"required": True, "metavar": "PATH", "help": "the investigation's data root, an absolute path"},
+    {
+        "required": True,
+        "type": _path,
+        "metavar": "PATH",
+        "help": "the investigation's data root, an absolute path",
+    },
 )
 _LAB_FLAGS = (
     (
         ("--data-dir",),
-        {"metavar": "PATH", "help": "the data root, an absolute path; default: the data variable"},
+        {
+            "type": _path,
+            "metavar": "PATH",
+            "help": "the data root, an absolute path; default: the data variable",
+        },
     ),
-    (("--contract",), {"metavar": "PATH", "help": "the contract; default: the highest contract version"}),
+    (
+        ("--contract",),
+        {"type": _path, "metavar": "PATH", "help": "the contract; default: the highest contract version"},
+    ),
     (("--agent-id",), {"metavar": "ID", "help": "the agent that acts; required by verbs that record"}),
     (("--session-id",), {"metavar": "ID", "help": "the session that acts; required by verbs that record"}),
     (("--role",), {"choices": ROLES, "help": "role of this session; default operator, attest: verifier"}),
@@ -1471,14 +1507,17 @@ COMMANDS: dict[str, _Command] = {
         run=_capabilities,
         arguments=(),
         outputs=("capability manifest",),
-        exit_codes=(0, 1, 2),
+        exit_codes=(0, 1, 2, 5),
     ),
     "doctor": _Command(
         purpose="Check Python, the data dir, the store lock and optionally a contract. Changes nothing.",
         run=_doctor,
         arguments=(
             _DATA_DIR,
-            (("--contract",), {"metavar": "PATH", "help": "a contract file to check as well"}),
+            (
+                ("--contract",),
+                {"type": _path, "metavar": "PATH", "help": "a contract file to check as well"},
+            ),
         ),
         outputs=("checks",),
         exit_codes=(0, 1, 2, 3, 5),
@@ -1488,7 +1527,10 @@ COMMANDS: dict[str, _Command] = {
         run=_init,
         arguments=(
             (("slug",), {"help": "the investigation's slug"}),
-            (("--into",), {"required": True, "metavar": "PATH", "help": "the consumer repository"}),
+            (
+                ("--into",),
+                {"required": True, "type": _path, "metavar": "PATH", "help": "the consumer repository"},
+            ),
             (
                 ("--data-env",),
                 {"metavar": "VAR_NAME", "help": "environment variable that names the data root"},
@@ -1506,7 +1548,7 @@ COMMANDS: dict[str, _Command] = {
                 ("kind",),
                 {"choices": ("contract", "registry", "manifest", "evidence"), "help": "what to validate"},
             ),
-            (("path",), {"help": "the file to validate"}),
+            (("path",), {"type": _path, "help": "the file to validate"}),
             (
                 ("--formatter",),
                 {
@@ -1522,7 +1564,10 @@ COMMANDS: dict[str, _Command] = {
         purpose="Check a consumer repo and one investigation's data root, collecting every problem. Changes nothing.",
         run=_check,
         arguments=(
-            (("--repo",), {"required": True, "metavar": "PATH", "help": "the consumer repository"}),
+            (
+                ("--repo",),
+                {"required": True, "type": _path, "metavar": "PATH", "help": "the consumer repository"},
+            ),
             _DATA_DIR,
         ),
         outputs=("checks",),
@@ -1532,7 +1577,7 @@ COMMANDS: dict[str, _Command] = {
         purpose="Re-derive the verdict of an evidence record or a replay kit. Exit 0 only when verified.",
         run=_replay,
         arguments=(
-            (("path",), {"help": "an evidence record file, or a replay kit folder"}),
+            (("path",), {"type": _path, "help": "an evidence record file, or a replay kit folder"}),
             (
                 ("--solver",),
                 {"choices": ("z3", "none"), "default": "z3", "help": "solver for smtlib records"},

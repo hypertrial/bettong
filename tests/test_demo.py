@@ -23,7 +23,7 @@ from bettong.canonical import file_sha256
 from bettong.contracts import contract_content_sha256, validate_contract
 from bettong.evidence import check_evidence
 from bettong.ledger import Ledger
-from bettong.publication import claim_digest_for, evidence_rows, validate_manifest
+from bettong.publication import claim_digest_for, validate_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "synthetic-widgets"
@@ -308,7 +308,8 @@ def test_the_manifest_and_contract_pass_their_schemas_and_digests(demo: Demo) ->
     assert contract["regression"]["golden_sha256"] == file_sha256(EXAMPLE / "golden.csv")
 
     manifest = json.loads((kit / "manifest.json").read_text(encoding="utf-8"))
-    validate_manifest(manifest, contract=contract, rows=evidence_rows(_records(demo.out / "kit")))
+    audit = json.loads((kit / "audit.json").read_text(encoding="utf-8"))
+    validate_manifest(manifest, contract=contract, evidence=_records(kit), audit=audit)
     assert manifest["status"] == "promoted"
     assert manifest["contract_content_sha256"] == frozen
     assert manifest["claim_digest"] == claim_digest_for(manifest) == _data(demo)["claim_digest"]
