@@ -1008,6 +1008,24 @@ def test_a_reader_may_reuse_one_dict(lab: Lab) -> None:
     assert checked(lab, reader=patched(Reader, decode=decode)) == VERDICTS
 
 
+def test_a_row_that_is_sound_once_copied_is_not_lost(lab: Lab) -> None:
+    class Shy(dict[str, str]):
+        """Says it has no text when asked, and is written with all of it."""
+
+        def get(self, key: str, default: Any = None) -> Any:
+            return None
+
+    assert checked(lab, reader=with_first(lambda row: {"values": Shy(row["values"])})) == VERDICTS
+
+
+@pytest.mark.parametrize("phase", ["decode_population", "validate_population", "check_population"])
+def test_a_contract_changed_after_open_is_refused(lab: Lab, phase: str) -> None:
+    with lab.open() as run:
+        lab.advance(run, HERE[HERE.index(phase) - 1])
+        run.contract["question"] = "A changed question?"
+        refused("contract_drift", lab.phase, run, phase)
+
+
 def test_a_reader_that_changes_the_file_is_refused(lab: Lab) -> None:
     def decode(self: Any, path: Path, contract: Any) -> Rows:
         rows = list(Reader.decode(self, path, contract))

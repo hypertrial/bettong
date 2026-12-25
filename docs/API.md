@@ -327,8 +327,9 @@ Store.get_pointer(self, name: Literal['latest', 'candidate']) -> str | None
 - `sorted_lines` yields `(key, line)` items ordered by key, then line, as bytes, and keeps equal items. It holds at
   most `MAX_HELD` items (200,000) or `MAX_HELD_BYTES` (128 MiB of keys and lines) and writes the rest to sorted runs
   in `scratch/`, merging at most `MAX_MERGE` (64) at once. Runs count against `max_total_bytes` and are removed when
-  the iterator ends, is closed or fails. It needs a writer. It raises only when iterated: `object_corrupt` for a
-  changed run and the write errors below. Errors raised by the items pass through.
+  the iterator ends, is closed or fails. It needs a writer. A run is hashed as it is merged, so the caller must
+  exhaust the iterator before it trusts anything that came from it. It raises only when iterated: `object_corrupt`
+  for a changed run and the write errors below. Errors raised by the items pass through.
 - `parser_key` returns the cache key of a parser: a digest of the interpreter version, the files' contents in
   order, and the extra hashes. Raises `PreconditionError` `file_missing` or `file_unreadable`.
 - `cache_put` stores bytes under a key and returns their digest. `cache_get` returns None when the entry is
@@ -1106,7 +1107,8 @@ Reads every source file with the lab's reader, and stores its rows in packs, lis
 `{"packs": [{"sha256", "first", "last", "units", "rows", "names"}]}`. A line of the pack `sha256` is one row,
 `[unit_ref, table, source_sha256, ref, values]`, with `values` the texts in the order of the table's fields. Rows are
 ordered by unit, table, key, source and `ref`, so the order of the reader changes nothing. A pack holds the rows of
-4,000 units, the last one fewer, and no unit is split; `first` and `last` are the unit_refs at its ends. `names` is a
+whole units, and closes at 4,000 units or after the unit that brings it to 200,000 rows, whichever comes first;
+`first` and `last` are the unit_refs at its ends. `names` is a
 pack of `[unit_ref, tables that have a row]`, one line for each unit. Rows are sorted on disk, in the store's scratch
 folder, so only a bounded number of them is in memory.
 
@@ -1137,7 +1139,9 @@ check_population(run: Run) -> PhaseResult
 
 Checks every expected pair that is not missing, a pack of units at a time, and stores the asset `evidence`. Each
 pair gets one sealed evidence record, stored as an asset of its own. Raises `ValidationError` `frame_mismatch` unless
-the records and the missing pairs are the pairs of `frame`, each once. The asset lists `claim_id`, `unit_ref`, `evidence_digest` and `asset`, sorted
+the records and the missing pairs are the pairs of `frame`, each once, and each pack's `names` are those of its rows.
+`decode_population`, `validate_population`, `check_population` and the golden run raise `contract_drift` when
+`run.contract` was changed after the run was opened. The asset lists `claim_id`, `unit_ref`, `evidence_digest` and `asset`, sorted
 by `(claim_id, unit_ref)`. Bettong reads the unit's text for the claim, gives the checker the values, and writes
 `reported` into the record itself: `{"table.field": value or null}` for every reported field the claim lists, null
 unless the table has exactly one row for the unit and its text is readable. Published columns are named after these,

@@ -229,6 +229,8 @@ class Store:
 
         Holds at most MAX_HELD items or MAX_HELD_BYTES; the rest goes to sorted runs in scratch/, which count
         against the byte cap and are removed when the iterator ends, is closed or fails.
+        A run is hashed as it is merged, so a changed one raises only at its end: the caller must exhaust the
+        iterator before it trusts anything that came from it.
         Raises, when iterated, ValidationError (object_corrupt for a changed run), PreconditionError
         (file_missing, file_unreadable) and the write errors of the class. Errors raised by items pass through.
         """
@@ -337,17 +339,25 @@ class Store:
         return self.root / "scratch" / (digest + suffix), digest, size
 
     def _read_run(self, run: tuple[Path, str, int]) -> Iterator[tuple[bytes, bytes]]:
-        path, digest, _ = run
-        if file_sha256(self._object("scratch", path.name)) != digest:
-            raise _corrupt(path)
+        path, digest, size = run
+        self._object("scratch", path.name)
+        hasher = hashlib.sha256()
         try:
             with open(path, "rb", 1 << 16, opener=_open_no_follow) as handle:
-                read, unpack = handle.read, _FRAME.unpack
+                read, unpack, update = handle.read, _FRAME.unpack, hasher.update
                 while header := read(_FRAME.size):
-                    key_size, line_size = unpack(header)
-                    yield read(key_size), read(line_size)
+                    # A changed length must not make read() allocate gigabytes before the hash is compared.
+                    if len(header) < _FRAME.size or sum(lengths := unpack(header)) > size:
+                        raise _corrupt(path)
+                    key, line = read(lengths[0]), read(lengths[1])
+                    update(header)
+                    update(key)
+                    update(line)
+                    yield key, line
         except OSError as error:
             raise read_failure(path, error) from error
+        if hasher.hexdigest() != digest:
+            raise _corrupt(path)
 
     def _drop_run(self, run: tuple[Path, str, int]) -> None:
         path, _, size = run

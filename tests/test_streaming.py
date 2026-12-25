@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lab import Checker, Lab, Scripted, asset, publishable, refused, remembered_events, write_json
+from lab import Checker, Lab, Scripted, asset, patched, publishable, refused, remembered_events, write_json
 
 from bettong import pipeline
 from bettong import store as store_module
@@ -105,10 +105,11 @@ def make(
     claims: tuple[str, ...] = ("mean",),
     seed: int | None = None,
     second: Rows | None = None,
+    **changes: Any,
 ) -> Lab:
     """An exploratory lab whose reader yields rows from one source file, and second from another."""
     root.mkdir()
-    lab = Lab(root, freeze=False, **claims_contract(*claims))
+    lab = Lab(root, freeze=False, **claims_contract(*claims), **changes)
     write_json(lab.archive_path, rows)  # type: ignore[arg-type]
     lab.requests = [{"source_id": "archive", "path": str(lab.archive_path)}]
     if second is not None:
@@ -302,6 +303,17 @@ def test_index_is_true_and_no_unit_is_split(tmp_path: Path, monkeypatch: pytest.
         assert len(everything) == len(first) + len(second)
         ends = [(entry["first"], entry["last"]) for entry in observed["packs"]]
         assert all(last < start for (_, last), (start, _) in zip(ends, ends[1:], strict=False))
+
+
+def test_a_pack_also_closes_after_the_unit_that_fills_it_with_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pipeline, "PACK_ROWS", 5)
+    lab = make(tmp_path / "lab", rows_of(UNITS), seed=3)  # units of 3, 2 and 1 rows, in turn
+    with lab.open() as run:
+        lab.advance(run, "check_population")
+        assert [(entry["units"], entry["rows"]) for entry in index(run)] == [(2, 5), *[(3, 6)] * 4]
+        assert len(records(run)) == len(UNITS)
 
 
 # Every refusal, at pack boundaries
@@ -532,6 +544,7 @@ DAMAGE = {
     [
         ("validate_population", "names"),
         ("check_population", "observations"),
+        ("check_population", "names"),
         ("check_population", "units"),
     ],
 )
@@ -579,7 +592,10 @@ LIES = {
         {**packs[1], "sha256": packs[0]["sha256"], "names": packs[0]["names"]},
         *packs[2:],
     ],
+    "names": lambda packs: [{**packs[0], "names": packs[1]["names"]}, *packs[1:]],
 }
+# What check_population must refuse. Every other lie must leave the truth as it is.
+REFUSED = {"exchanged": "frame_mismatch", "names": "frame_mismatch"}
 
 
 @pytest.mark.parametrize("lie", LIES)
@@ -601,9 +617,12 @@ def test_a_lying_index_never_changes_a_result(
             return {"packs": LIES[lie](found["packs"])} if digest == target else found
 
         monkeypatch.setattr(Store, "get_asset", lying)
-        try:
-            result = lab.phase(run, phase)
-        except BettongError:
+        if phase == "check_population" and lie in REFUSED:
+            refused(REFUSED[lie], lab.phase, run, phase)
+            return
+        result = lab.phase(run, phase)
+        if (phase, lie) == ("validate_population", "names"):  # no rows are read here: the check refuses it
+            refused("frame_mismatch", lab.phase, run, "check_population")
             return
     assert result.outputs == truth.outputs
 
@@ -714,6 +733,32 @@ def test_golden_and_controls_are_unaffected(
     assert scratch(lab) == []
 
 
+class Own(str):
+    """A text of the reader's own kind: never equal to anything, and it cannot be copied by pickling."""
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    def __reduce__(self) -> str:
+        raise TypeError("not for pickling")
+
+
+def test_golden_rows_hold_none_of_the_readers_objects(tmp_path: Path) -> None:
+    def decode(self: Any, path: Path, contract: Any) -> Iterator[dict[str, Any]]:
+        for row in type(plain).decode(self, path, contract):
+            values = {name: Own(text) for name, text in row["values"].items()}
+            yield {**row, "unit_ref": Own(row["unit_ref"]), "ref": Own(row["ref"]), "values": values}
+
+    lab = publishable(tmp_path)
+    plain = lab.adapters["reader"]
+    lab.adapters["reader"] = patched(type(plain), decode=decode)
+    with lab.open() as run:
+        lab.advance(run, "build_audit_report")
+        assert lab.phase(run, "qualify_investigation").data["failures"] == []
+
+
 # Peak memory, run by hand
 
 MEMORY = """
@@ -723,7 +768,12 @@ sys.path.insert(0, sys.argv[1])
 import test_streaming as t
 
 units = int(sys.argv[3])
-lab = t.make(Path(sys.argv[2]), [], [f"u{n:07d}" for n in range(units)])
+budgets = {**t.exploratory_contract()["budgets"], "max_runtime_seconds": 10_000}
+lab = t.make(Path(sys.argv[2]), [], [f"u{n:07d}" for n in range(units)], budgets=budgets)
+
+class Undecided(t.Checker):
+    def check(self, claim_id, unit_ref, rows, contract):
+        return {**t.claim_result(*t.FEASIBLE, unit_ref=unit_ref, claim_id=claim_id), "verdict": "UNKNOWN"}
 
 class Generated(t.Reader):
     def decode(self, path, contract):
@@ -736,16 +786,17 @@ class Generated(t.Reader):
                        "values": {"n": str(reading), "reading": "2"}}
 
 lab.adapters["reader"] = Generated(lab.adapters["reader"].expected)
+lab.adapters["checker"] = Undecided()
 report = {}
 with lab.open() as run:
     lab.phase(run, "register_sources")
     lab.phase(run, "acquire_sources")
-    for name in ("decode_population", "validate_population"):
+    scale = 1 if sys.platform == "darwin" else 1024
+    for name in ("decode_population", "validate_population", "check_population"):
         start = time.monotonic()
         lab.phase(run, name)
         report[name] = round(time.monotonic() - start, 1)
-scale = 1 if sys.platform == "darwin" else 1024
-report["peak"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+        report["peak after " + name] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
 print(json.dumps(report))
 """
 
@@ -766,4 +817,9 @@ def test_peak_memory_does_not_grow_with_the_population(tmp_path: Path) -> None:
         assert result.returncode == 0, result.stderr
         found[units] = json.loads(result.stdout)
     print(found)
-    assert found[100_000]["peak"] <= 1.3 * found[10_000]["peak"], found
+    small, large = found[10_000], found[100_000]
+    assert large["peak after validate_population"] <= 1.3 * small["peak after validate_population"], found
+    # The evidence asset is still one list in memory, so checking grows with the units. Holding their rows would
+    # cost over 10 kB a unit.
+    grown = large["peak after check_population"] - small["peak after check_population"]
+    assert grown <= 3_000 * 90_000, found

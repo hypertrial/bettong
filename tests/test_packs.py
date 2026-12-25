@@ -353,6 +353,31 @@ def test_two_sorts_at_once_and_one_feeding_another(store: Store, monkeypatch: py
     assert _files(store.root) == {}
 
 
+CHANGES = {
+    "last byte": lambda data: data[:-1] + b"y",
+    "cut short": lambda data: data[:-1],
+    "half a header": lambda data: data + b"\1",
+    "huge length": lambda data: b"\xff" * 8 + data[8:],
+}
+
+
+@pytest.mark.parametrize("merge", [64, 2])  # read by the last merge, or by a round before it
+@pytest.mark.parametrize("change", CHANGES)
+def test_a_changed_run_is_refused_by_the_time_it_ends(
+    store: Store, monkeypatch: pytest.MonkeyPatch, change: str, merge: int
+) -> None:
+    monkeypatch.setattr(store_module, "MAX_HELD", 4)
+    monkeypatch.setattr(store_module, "MAX_MERGE", merge)
+
+    def items() -> Iterator[Item]:
+        yield from ((b"%02d" % number, b"x") for number in range(12))
+        for run in (store.root / "scratch").iterdir():  # three runs, all written, none read yet
+            run.write_bytes(CHANGES[change](run.read_bytes()))
+
+    assert _code(list, store.sorted_lines(items())) == "object_corrupt"
+    assert _files(store.root) == {}
+
+
 # --- external sort: scratch and caps ---
 
 
