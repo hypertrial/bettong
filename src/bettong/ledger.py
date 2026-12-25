@@ -1,4 +1,4 @@
-"""Actors, the hash-chained ledger, resumable run state and verifier attestations (SPEC 7.6, 12)."""
+"""Actors, the hash-chained ledger, resumable run state and verifier attestations."""
 
 import errno
 import os

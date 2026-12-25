@@ -1,6 +1,6 @@
-"""The promotion gate: every fault is refused, collected and explained (SPEC 7.4, 7.5, 9, 10, 12, 15 suite 10).
+"""The promotion gate: every fault is refused, collected and explained.
 
-Expectations come from the spec and the interface sheet. Each test starts from one valid case, a dict of
+Each test starts from one valid case, a dict of
 can_promote's five arguments. gate() checks on every call what must hold for all results.
 """
 

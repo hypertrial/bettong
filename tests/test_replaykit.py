@@ -1,6 +1,6 @@
-"""Replay kits: round trips, every tamper refused, and builds that fail (SPEC 2, 7.3 to 7.6, 15.10, 15.14, 17).
+"""Replay kits: round trips, every tamper refused, and builds that fail.
 
-Expectations come from the spec text and the interface sheet. Assertions use error codes only. write_kit lays a
+Assertions use error codes only. write_kit lays a
 kit out by hand, so a forged kit has a consistent SHA256SUMS and only the inner checks can refuse it. The replays
 with run_solver use the real Z3 and must fail, not skip, when it is missing.
 """

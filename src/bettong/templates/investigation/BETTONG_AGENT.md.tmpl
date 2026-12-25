@@ -194,6 +194,8 @@ zero.
 - A later doubt about a promoted edition is answered with `correct --reason R`, under a new contract version (above).
   It opens a new state that supersedes the edition. Run every phase again, then attest and promote the new edition.
   Promoting it retires the old one, and the old edition stays as it is until then.
+- No verb writes a replay kit. In lab code, call `build_replay_kit` from `bettong.replaykit` with the stored contract,
+  audit, evidence, edition and attestation, then check the folder with `bettong replay <kit folder> --solver z3`.
 
 ## Commands
 Run the lab CLI from the repo root: `uv run --no-sync python -m <module>.cli <verb> [flags]`.

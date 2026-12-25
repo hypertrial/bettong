@@ -1,4 +1,4 @@
-"""The bettong command line through main() and run_command (SPEC 8, 13, 15 suites 13 and 14).
+"""The bettong command line through main() and run_command.
 
 Covers the one-envelope contract, the exit codes, and each command: capabilities, doctor, init, validate, check and
 replay. Everything runs in process with capsys, on a tmp_path, except four subprocess cases at the end: the installed
@@ -58,7 +58,7 @@ UNITS = {"widget-1": FEASIBLE, "widget-2": INFEASIBLE, "widget-3": EMPTY}
 ENVELOPE_KEYS = {"status", "command", "bettong_version", "artifacts", "errors", "data"}
 ERROR_KEYS = {"code", "message", "next_action", "retryable"}
 LOG_KEYS = {"at", "level", "event", "command", "exit_code", "codes"}
-SPEC_6_NAMES = (
+PUBLIC_NAMES = (
     "BettongError",
     "ValidationError",
     "BlockedError",
@@ -904,7 +904,7 @@ def test_init_reports_each_artifact_with_its_digest(
         assert item["sha256"] == sha256_hex(Path(item["path"]).read_bytes())
     assert set(env["data"]["created"]) == {item["path"] for item in env["artifacts"]}
     assert (env["data"]["reused"], env["data"]["data_env"]) == ([], "WIDGETS_DATA_DIR")
-    assert f"bettong=={bettong.__version__}" in env["data"]["next_action"]
+    assert f"bettong[solver]=={bettong.__version__}" in env["data"]["next_action"]
 
 
 SLUG_FILES = (
@@ -2015,8 +2015,8 @@ def test_a_formatter_that_refuses_exits_with_the_code_of_its_refusal(
 
 
 def test_the_package_exports_every_name_that_spec_6_lists() -> None:
-    assert len(set(SPEC_6_NAMES)) == len(SPEC_6_NAMES)
-    assert set(SPEC_6_NAMES) <= set(bettong.__all__)
+    assert len(set(PUBLIC_NAMES)) == len(PUBLIC_NAMES)
+    assert set(PUBLIC_NAMES) <= set(bettong.__all__)
     assert all(hasattr(bettong, name) for name in bettong.__all__)
 
 

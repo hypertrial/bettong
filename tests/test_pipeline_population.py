@@ -1,6 +1,6 @@
-"""The pipeline from freeze_contract to check_population (SPEC 2, 7.2, 9 to 12, 15, 17).
+"""The pipeline from freeze_contract to check_population.
 
-Expectations come from the spec text and the interface sheet. The lab is in lab.py. Only the clean run uses the
+The lab is in lab.py. Only the clean run uses the
 real Z3, and it must fail, not skip, when Z3 is missing.
 """
 

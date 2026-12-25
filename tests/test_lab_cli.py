@@ -1,4 +1,4 @@
-"""The lab's command line, lab_main (SPEC 13 and 14; interface sheet "M5 design" and "M5 corrections").
+"""The lab's command line, lab_main.
 
 The verbs run the real pipeline on the toy lab of tests/lab.py, laid out as a consumer repository: contract,
 registry, golden file, config, publication folder and ledger folder. Sources are local files, so nothing reaches

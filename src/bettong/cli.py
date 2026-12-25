@@ -1,4 +1,4 @@
-"""The bettong command line: one JSON envelope per command (SPEC 8, 13), and the lab CLI that the scaffold generates."""
+"""The bettong command line: one JSON envelope per command, and the lab CLI that the scaffold generates."""
 
 import argparse
 import contextlib
@@ -252,7 +252,7 @@ def _envelope(
 
 
 def capability_manifest() -> dict[str, Any]:
-    """Return the capability manifest (SPEC 7.6): every command with its flags, outputs, exit codes and side effects,
+    """Return the capability manifest: every command with its flags, outputs, exit codes and side effects,
     and the package's modules, schemas, verdicts, contract modes and limits.
 
     Commands come from COMMANDS, the table the parser is built from, so the two cannot drift. limits are all 0:
@@ -876,7 +876,7 @@ def _listed(folder: Path, pattern: str, *, dirs: bool = False) -> list[Path]:
 
 
 def _text_files(folder: Path) -> list[Path]:
-    """Return the text files under folder that must not hold a parent-directory step (SPEC 17), sorted.
+    """Return the text files under folder that must not hold a parent-directory step, sorted.
 
     A missing folder has none. One that cannot be walked raises read_failure, so it is not taken for empty.
     """
@@ -1338,7 +1338,7 @@ def lab_main(
     credentials: Callable[[str], Mapping[str, str]] | None = None,
     synthetic: Mapping[str, SyntheticCase] = SYNTHETIC_CASES,
 ) -> int:
-    """Run a lab's own command line: the verbs of SPEC 13 and 14 for one investigation, with one envelope each.
+    """Run a lab's own command line: one investigation's verbs, each with one envelope.
 
     Params: argv is the command line without the program name; slug names the investigation; data_env names the
     environment variable for its data root (used when --data-dir is absent); repo is the consumer repo; adapters
@@ -1346,10 +1346,14 @@ def lab_main(
     are the cases of demo, under SYNTHETIC_EXPECTED's names.
     Shared flags: --data-dir, --contract (default: the highest contracts/<slug>-contract-vN.json), --agent-id,
     --session-id (required by verbs that record), --role (default operator, attest: verifier), --git-revision
-    (required by verbs that open a run), --json, --debug. The verbs are those of _lab_commands.
+    (required by verbs that open a run), --json, --debug.
+    Verbs: doctor; freeze; fetch (register and acquire the requests); audit --window W (decode, validate,
+    check, replicate, build the audit); qualify; candidate; attest; promote; correct --reason R; replay (every
+    evidence record in the state); demo (the checker on the synthetic cases).
 
-    Returns the exit code of run_command. Raises nothing itself. Side effects: as the verb's, and the envelope on
-    stdout and the log line on stderr.
+    Returns the exit code of run_command. Raises nothing itself, except that --help exits through
+    SystemExit(0), as main does. Side effects: as the verb's, and the envelope on stdout and the log line on
+    stderr.
     """
     lab = _Lab(slug, data_env, Path(repo), adapters, tuple(requests), credentials, synthetic)
     return _dispatch(argv, _lab_commands(lab), prog=slug, shared=(*_LAB_FLAGS, *_SHARED), prefix=f"{slug} ")

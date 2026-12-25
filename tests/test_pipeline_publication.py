@@ -1,6 +1,6 @@
-"""The pipeline from replicate_independent to promote_publication, replays and corrections (SPEC 2, 7, 10 to 12).
+"""The pipeline from replicate_independent to promote_publication, replays and corrections.
 
-Expectations come from the spec text and the interface sheet. The lab is publishable() in lab.py: one SAT, one
+The lab is publishable() in lab.py: one SAT, one
 UNSAT and one UNAVAILABLE unit at a minimum coverage of 2/3. forge() plays a dishonest or broken session that
 writes the ledger and the state by hand; it uses only public calls.
 """

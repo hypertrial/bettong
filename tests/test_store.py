@@ -1,4 +1,4 @@
-"""Private store: addressing, dedupe, corruption, caps, pointers, path safety and the writer lock (spec suite 4)."""
+"""Private store: addressing, dedupe, corruption, caps, pointers, path safety and the writer lock."""
 
 import errno
 import hashlib

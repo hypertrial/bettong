@@ -1,4 +1,4 @@
-"""Investigation contracts and data-source registries: loading, validation and content hashing (SPEC 7.1, 7.2)."""
+"""Investigation contracts and data-source registries: loading, validation and content hashing."""
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path

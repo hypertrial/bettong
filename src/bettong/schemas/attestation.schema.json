@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Verifier attestation (SPEC 7.6)",
+  "title": "Verifier attestation",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "subject_digest", "actor", "statements", "ledger_ref", "at"],

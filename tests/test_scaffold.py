@@ -1,8 +1,8 @@
-"""Scaffold (SPEC 14, SPEC 15 suite 12): the generated tree, refusals, reuse, rollback and bettong.mk.
+"""Scaffold: the generated tree, refusals, reuse, rollback and bettong.mk.
 
 Covers what init_investigation writes, what it refuses or undoes, how the generated Makefile include behaves
 under make, how the generated synthetic test behaves under pytest (section 9), and that BETTONG_AGENT.md names only
-what the source has (section 10). Expected file lists come from SPEC 14 and the interface sheet, written out by hand.
+what the source has (section 10). Expected file lists are written out by hand.
 Each test writes only into its own temp folder, and the shared module folder is only read.
 """
 
@@ -80,7 +80,7 @@ def module_of(slug: str) -> str:
 
 
 def expected_files(slug: str) -> set[str]:
-    """The SPEC 14 tree for slug, ledger included."""
+    """The expected tree for slug, ledger included."""
     module = module_of(slug)
     return {
         "BETTONG_AGENT.md",
@@ -206,7 +206,7 @@ def test_result_lists_the_files_it_wrote(scaffolded: Scaffolded) -> None:
     assert relative(scaffolded.result.created, scaffolded.repo) == expected_files(scaffolded.slug)
     assert scaffolded.result.reused == ()
     assert scaffolded.result.data_env == f"{module.upper()}_DATA_DIR"
-    assert f"bettong=={bettong.__version__}" in scaffolded.result.next_action
+    assert f"bettong[solver]=={bettong.__version__}" in scaffolded.result.next_action
 
 
 @pytest.mark.parametrize("slug", ["ab", "a" + "b" * 63])

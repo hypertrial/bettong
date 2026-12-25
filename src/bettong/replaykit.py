@@ -1,4 +1,4 @@
-"""Replay kits: a folder that lets anyone check an investigation's evidence offline (SPEC 7.3 to 7.6)."""
+"""Replay kits: a folder that lets anyone check an investigation's evidence offline."""
 
 import re
 import stat

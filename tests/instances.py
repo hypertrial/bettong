@@ -1,8 +1,8 @@
-"""Builders for one minimal valid instance of each of the ten Bettong kinds (SPEC 7), plus path edit helpers.
+"""Builders for one minimal valid instance of each of the ten Bettong kinds, plus path edit helpers.
 
 Every builder returns a fresh dict, so callers may mutate the result. Names are synthetic and hosts end in
 .example. Evidence is sealed with seal_record; other kinds carry fixed lowercase digests. Later suites import
-these builders, so keep them valid against SPEC 7 and free of domain names.
+these builders, so keep them valid against the schemas and free of domain names.
 """
 
 import copy

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Bettong investigation contract (SPEC 7.1)",
+  "title": "Bettong investigation contract",
   "type": "object",
   "additionalProperties": false,
   "required": [

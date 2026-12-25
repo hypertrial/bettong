@@ -1,6 +1,6 @@
-"""Evidence: sealing, offline replay, tampering, population mismatch, refusals and URL redaction (SPEC 2, 7.3, 15.8).
+"""Evidence: sealing, offline replay, tampering, population mismatch, refusals and URL redaction.
 
-Expectations come from the spec text and the interface sheet. Assertions use error codes only. The replays with
+Assertions use error codes only. The replays with
 run_solver use the real Z3 and must fail, not skip, when it is missing.
 """
 

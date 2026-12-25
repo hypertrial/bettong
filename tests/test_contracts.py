@@ -1,6 +1,6 @@
-"""Contracts and data-sources registries: cross-field rules, content hashing, drift and file loading (SPEC 7.1, 7.2).
+"""Contracts and data-sources registries: cross-field rules, content hashing, drift and file loading.
 
-Expectations come from the spec text and the interface sheet. Assertions use error codes only.
+Assertions use error codes only.
 """
 
 import copy

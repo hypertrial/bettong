@@ -1,4 +1,4 @@
-"""Golden-witness regression, negative-control harness and qualification gate (SPEC 7.1, 10, 15 suite 9)."""
+"""Golden-witness regression, negative-control harness and qualification gate."""
 
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy

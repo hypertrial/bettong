@@ -1,0 +1,6 @@
+unit,kind,count,min,mean,max,reading
+golden-1,published,2,1.0,2.0,3.0,
+golden-1,reading,,,,,1.0
+golden-1,reading,,,,,3.0
+golden-2,published,1,1.0,3.0,1.0,
+golden-2,reading,,,,,1.0

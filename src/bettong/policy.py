@@ -1,4 +1,4 @@
-"""Contract policy: allowed hosts, budgets, usage counters and gate results (SPEC 9)."""
+"""Contract policy: allowed hosts, budgets, usage counters and gate results."""
 
 import re
 from collections.abc import Mapping
@@ -133,7 +133,7 @@ def can_promote(
       not exactly regression.expected
     - attestation_missing, not_verifier, attestation_incomplete (lacks one of required_statements, or of all
       STATEMENTS when the contract is invalid). An attestation is needed even when
-      requires_verifier_attestation is false, because SPEC 7.5 lets nothing be promoted without one.
+      requires_verifier_attestation is false, because nothing may be promoted without one.
     Contradictory units never fail a gate. No side effects.
 
     Not checked here, because the arguments cannot show it: that the attestation is recorded in the ledger,

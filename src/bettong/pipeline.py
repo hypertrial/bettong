@@ -1,4 +1,4 @@
-"""The investigation pipeline: lab adapters, resumable runs and the phase functions (SPEC 10, 11, 12).
+"""The investigation pipeline: lab adapters, resumable runs and the phase functions.
 
 A phase stores its assets, appends one ledger event, then saves the run state. The state decides what counts:
 a result whose state was never saved is not used, and running the phase again replaces it.
@@ -119,7 +119,8 @@ class ReaderAdapter(Protocol):
 
         An observation has unit_ref, claim_id, kind ("reported" or "record"), source_sha256, ref and values.
         ref locates it in the file, and differs between the records of one unit. values maps each field to
-        raw, value, status ("ok", "missing", "invalid", "clipped" or "qualified") and reason. A missing or
+        raw, value, status ("ok", "missing", "invalid", "clipped" or "qualified") and reason. A value is a
+        rational in lowest terms ("5/2", never "2.5"): use format_rational(parse_rational(raw)). A missing or
         invalid value is null, never zero, and so is one whose raw text is blank.
         """
         ...
@@ -150,6 +151,12 @@ class IndependentAdapter(Protocol):
 class Adapters:
     """The lab code, and the second methods, that a run uses.
 
+    reader decodes source files. checker checks each unit. independent recounts the totals; it is needed when
+    the contract requires replication. lean is the LeanBridge for lean-input payloads, and for engine lean or
+    both. formatter derives publication text and the figure. solver decides smtlib payloads, by run_solver
+    unless replaced. replay re-derives lean-input and exact payloads. controls are the negative controls of
+    qualification.
+
     The solver's results must name the contract's solver.engine. A control holds what the checker is given for
     one unit: observations are its records, and reported is a whole reported observation, not only its values.
     """
@@ -175,7 +182,15 @@ class PhaseResult:
 
 @dataclass
 class Run:
-    """One session's work under one contract. Open it with Run.open, and use it as a context manager."""
+    """One session's work under one contract. Open it with Run.open, and use it as a context manager.
+
+    Every phase that takes a Run runs the same steps. First, the store must be open for writing, the
+    ledger must still hold the head saved in the state, the session's role must allow the phase, the phase
+    before it must have produced its digests (phase_out_of_order), and runtime must be left in the budget.
+    Then it does its work, and appends one ledger event: ok, blocked or failed. Last, it saves the state with
+    the new ledger head and the spend. A failure is recorded the same way and raised again. The state then
+    keeps its phase and digests, so a retry starts from the same point. Runtime spent is charged either way.
+    """
 
     contract: dict[str, Any]
     policy: Policy
@@ -399,7 +414,7 @@ def _phase[**P](
     def run_phase(run: Run, *args: P.args, **kwargs: P.kwargs) -> PhaseResult:
         run.store.require_writer()  # a closed run has no lock, so it must not touch the state file
         run.ledger.verify(run.state.ledger_head)
-        run._action = f"run {run.contract['mode']}"  # SPEC 10: exploratory findings are tagged in the ledger
+        run._action = f"run {run.contract['mode']}"  # exploratory findings are tagged in the ledger
         run._kept, run._judged_on, run._then, run._aside = {}, None, None, False
         inputs = {"contract": run.state.contract_content_sha256}
         run._started = time.monotonic()
@@ -583,7 +598,11 @@ def _freeze_action(version: int) -> str:
 
 
 def frozen_as(events: Iterable[Mapping[str, Any]], version: int) -> str | None:
-    """Return the content hash that the first freeze of version pinned, or None."""
+    """Return the content hash that the first freeze of version pinned, or None when none was recorded.
+
+    events are ledger events of one investigation, in order, as Ledger.events returns them. Only an ok
+    freeze_contract event for this version counts. Pure: it reads its arguments and changes nothing.
+    """
     wanted = ("freeze_contract", _freeze_action(version), "ok")
     return next(
         (

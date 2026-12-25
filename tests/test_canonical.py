@@ -1,4 +1,4 @@
-"""Canonical JSON, sealed records, strict loading, atomic writes and the error envelope (spec suite 1)."""
+"""Canonical JSON, sealed records, strict loading, atomic writes and the error envelope."""
 
 import copy
 import errno

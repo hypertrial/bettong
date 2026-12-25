@@ -51,7 +51,7 @@ BANNED_ACRONYM_HASHES = frozenset(
 
 _WORD = re.compile(r"[A-Za-z0-9]+")
 _URL = re.compile(r"https?://[^\s\"'`()\[\]>]+")  # "<" stays in so placeholders like <host> are seen whole
-ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "json-schema.org"})
+ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "json-schema.org", "www.w3.org"})  # last: SVG namespace
 ALLOWED_SUFFIXES = (".example", ".test", ".invalid")
 # (repo-relative path, stripped line) pairs that may contain a parent-directory reference. Empty for now.
 ALLOWED_TRAVERSAL_LINES: frozenset[tuple[str, str]] = frozenset()

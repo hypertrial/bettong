@@ -1,4 +1,4 @@
-"""LeanBridge against small re-decider scripts, and the agreement rule (SPEC 2.6, 2.8, 2.9, 11, 15.7, 17).
+"""LeanBridge against small re-decider scripts, and the agreement rule.
 
 The re-deciders are Python scripts written to tmp_path and run by this interpreter; no Lean is needed.
 """
