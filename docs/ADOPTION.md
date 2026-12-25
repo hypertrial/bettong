@@ -53,7 +53,8 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
 
 5. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the
    reader, the checker and the second methods, so they spend solver calls. Set `regression.golden_sha256` to its
-   SHA-256, and `regression.expected` to each claim id's outcome. The zero placeholder blocks.
+   SHA-256, and `regression.expected` to each claim id's outcome. The zero placeholder blocks. `freeze` refuses a contract
+   whose `expected` leaves out a claim (`contract_invalid`).
 
 6. Fill the contract, `contracts/<slug>-contract-v1.json`. Replace every TODO, and replace the `4/5` placeholder in
    `promotion`. Keep `policy.allowed_hosts` empty for local files. Put the units under `extensions` as `x_...` keys,

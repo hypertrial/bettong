@@ -23,6 +23,7 @@ from lab import (
     CONTROLS,
     FEED_URL,
     GOLDEN,
+    OTHER_CLAIM,
     VERDICTS,
     VERIFIER,
     Clock,
@@ -46,9 +47,11 @@ from lab import (
     refused,
     remembered_events,
     saved,
+    two_claims,
     write_json,
 )
 
+from bettong import pipeline
 from bettong.canonical import digest_of, sha256_hex
 from bettong.contracts import load_contract
 from bettong.errors import NOT_JUDGED, BettongError, BlockedError, PolicyDeniedError
@@ -1441,3 +1444,56 @@ def test_records_of_an_earlier_edition_can_be_replayed(at: At) -> None:
         assert run.state.phase == "open_correction"
     lab.adapters["formatter"] = SECOND
     lab.reach(PROMOTE)
+
+
+# Every claim is examined: a claim with no evidence record stops qualify, attest and promote, and publishes nothing.
+
+
+def _gate_codes(error: BettongError) -> set[str]:
+    """The codes that a gate refusal lists in its message, as "gates failed: a, b"."""
+    return set(error.message.removeprefix("gates failed: ").split(", "))
+
+
+def test_a_claim_the_reader_never_yields_stops_qualify_and_publishes_nothing(tmp_path: Path) -> None:
+    lab = two_claims(tmp_path, examined=False)
+    error = refused("not_qualified", lab.reach, "qualify_investigation")
+    assert _gate_codes(error) == {"claim_not_examined", "missing_units"}
+    assert list(lab.publication_dir.iterdir()) == []
+
+
+def test_a_claim_whose_only_record_is_unavailable_is_examined_and_a_healthy_pair_promotes(
+    tmp_path: Path,
+) -> None:
+    lab = two_claims(tmp_path)
+    lab.reach("promote_publication")
+    assert len(list(lab.publication_dir.iterdir())) == 3  # the edition's json, evidence.csv and figure.svg
+
+
+@pytest.mark.parametrize(
+    ("stage", "target", "code"),
+    [
+        pytest.param("build_publication_candidate", "attest_publication", "not_qualified", id="attest"),
+        pytest.param("attest_publication", "promote_publication", "not_promotable", id="promote"),
+    ],
+)
+def test_attest_and_promote_refuse_a_claim_whose_record_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, target: str, code: str
+) -> None:
+    """Attest and promote do not read the reader again: they read the evidence the state holds. So the record of the
+    second claim is dropped from that evidence, and the audit rebuild is set to the stored audit (it would differ
+    first with audit_mismatch). The claim gate is the only one left to fail.
+    """
+    lab = two_claims(tmp_path)
+    lab.reach(stage)
+    records = pipeline._records
+    monkeypatch.setattr(
+        pipeline,
+        "_records",
+        lambda run: [
+            record for record in records(run) if record["subject"]["grain"]["claim_id"] != OTHER_CLAIM
+        ],
+    )
+    monkeypatch.setattr(pipeline, "_checked_audit", lambda run: pipeline._load(run, "audit"))
+    error = refused(code, lab.reach, target)
+    assert _gate_codes(error) == {"claim_not_examined"}
+    assert list(lab.publication_dir.iterdir()) == []

@@ -82,7 +82,7 @@ new version. Before you freeze, set and check:
 - `budgets` (below), and `policy.allowed_hosts`. A local file needs no host.
 - `regression`. `golden_ref` is normally `investigations/<slug>/golden.json`, written in the reader's format.
   `golden_sha256` is its SHA-256; the zero placeholder blocks. `expected` maps each claim id to its outcome, for example
-  `{"main": "SAT"}`. With several units, the outcome is their verdicts in unit_ref order, joined by commas.
+  `{"main": "SAT"}`. Every claim needs one, or `freeze` refuses. With several units, the outcome is their verdicts in unit_ref order, joined by commas.
 - `solver.engine` is `z3`. A solver result must name that engine (`engine_mismatch`). `testing.FakeSolver` reports
   `fake`, so it cannot serve a pipeline run.
 
@@ -135,7 +135,8 @@ zero.
   added. Each must be an int equal to the audit's count, or the phase fails (`replication_mismatch`). Only totals
   are compared, not units.
 - `lean`: a `LeanBridge`, the external re-decider. Its command and timeout must equal the contract's
-  `solver.independent.command` and `timeout_seconds` (`command_not_allowed` otherwise). It decides `lean-input` derivations, and every decisive unit when the engine is `lean` or `both`.
+  `solver.independent.command` and `timeout_seconds` (`command_not_allowed` otherwise). It decides `lean-input`
+  derivations, and every decisive unit when the engine is `lean` or `both`.
 - `replay`: a callable that takes an evidence record and returns a `Verdict`. It decides `exact` derivations and
   replays `lean-input` records. Without it those replays are inconclusive, and qualify blocks.
 - `controls`: `NegativeControl(name, observations, reported, expected)`. Each is a deliberately wrong input, shaped
@@ -177,7 +178,7 @@ zero.
 
 ## Qualify, attest and promote
 - `qualify` runs every gate that needs no attestation: the golden file, the controls, a replay of every decisive
-  record, coverage, the inconclusive count, and missing or blocked units. On failure it stops with
+  record, coverage, the inconclusive count, missing or blocked units, and evidence for every claim. On failure it stops with
   `not_qualified`, naming each failed code.
 - `attest` runs in a fresh verifier session. It runs the checks again with its own adapters: the audit from the
   evidence and the units the reader expects now, the replays, the golden file, the controls, the recount, and the

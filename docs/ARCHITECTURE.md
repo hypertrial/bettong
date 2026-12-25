@@ -84,6 +84,7 @@ An ERROR, or a SAT and an UNSAT together, gives ERROR.
 - Evidence: each record is sealed, its payload matches its digest, and its verdict derives again.
 - Audit: coverage meets `promotion.min_coverage` with no unexplained gap. Inconclusive units stay within
   `promotion.max_inconclusive`. Missing and blocked units fail.
+- Claims: every claim in the contract has at least one evidence record (`claim_not_examined`).
 - Replication: the recount's totals equal the audit's headline counts.
 - Qualification: the golden file gives its expected outcomes, each control gives its expected verdict, and every
   decisive record replays.

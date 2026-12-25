@@ -291,6 +291,47 @@ def publishable(root: Path, **changes: Any) -> Lab:
     return lab
 
 
+OTHER_CLAIM = "other"
+OTHER_UNIT = "widget-3"  # the only unit of OTHER_CLAIM: EMPTY, so its one record is UNAVAILABLE
+OTHER_GOLDEN = "golden-3"  # the golden file's unit of OTHER_CLAIM, so the golden file can pin it
+
+
+def two_claims(root: Path, *, examined: bool = True) -> Lab:
+    """A frozen, publishable lab with two claims: "mean" on widget-1 and widget-2, and OTHER_CLAIM on OTHER_UNIT.
+
+    With examined False, the reader never yields OTHER_UNIT, so OTHER_CLAIM has no evidence record. The golden
+    file has OTHER_GOLDEN for OTHER_CLAIM, so regression.expected can name both claims.
+    """
+    golden = {**GOLDEN, OTHER_GOLDEN: EMPTY}
+    claims = [
+        {"id": "mean", "description": "Published mean matches readings.", "population_id": "widgets"},
+        {"id": OTHER_CLAIM, "description": "The unit without readings.", "population_id": "widgets"},
+    ]
+    regression = {
+        "golden_ref": "golden.json",
+        "golden_sha256": sha256_hex(json.dumps(golden).encode()),
+        "expected": {"mean": "SAT,UNSAT", OTHER_CLAIM: "UNAVAILABLE"},
+    }
+    promotion = {"min_coverage": "2/3", "max_inconclusive": 1, "require_independent_replication": False}
+    lab = Lab(root, claims=claims, regression=regression, promotion=promotion)
+    write_json(lab.golden_path, golden)
+
+    def decode(self: Any, path: Path, contract: dict[str, Any]) -> Any:
+        for item in Reader.decode(self, path, contract):
+            if item["unit_ref"] == OTHER_UNIT and not examined:
+                continue
+            if item["unit_ref"] in (OTHER_UNIT, OTHER_GOLDEN):
+                item = {**item, "claim_id": OTHER_CLAIM}
+            yield item
+
+    def check(self: Any, records: Any, reported: dict[str, Any], contract: dict[str, Any]) -> dict[str, Any]:
+        return {**Checker.check(self, records, reported, contract), "claim_id": reported["claim_id"]}
+
+    reader = patched(Reader, decode=decode, expected_units=lambda self, contract: list(CASES))
+    lab.adapters = {"reader": reader, "checker": patched(Checker, check=check), "formatter": Formatter()}
+    return lab
+
+
 def refused(code: str, call: Callable[..., Any], *args: Any, **options: Any) -> BettongError:
     """Return the error of a call that must fail with code."""
     with pytest.raises(BettongError) as caught:

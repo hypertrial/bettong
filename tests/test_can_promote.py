@@ -15,7 +15,7 @@ from instances import ALL_STATEMENTS, DIGEST_A, DIGEST_B, attestation, with_valu
 from bettong.audit import tally
 from bettong.canonical import digest_of
 from bettong.errors import BettongError
-from bettong.policy import Policy, can_promote
+from bettong.policy import Policy, can_promote, unexamined_claims
 from bettong.testing import exploratory_contract, frozen_contract
 
 ARGUMENTS = ("contract", "audit", "regression_results", "attestation", "policy")
@@ -369,3 +369,32 @@ def test_junk_at_any_depth_never_raises(name: str) -> None:
                 except BettongError:
                     pass  # junk without a canonical form cannot be sealed
             gate(edited)
+
+
+# Every claim is examined: a claim with no evidence record is a gate failure, whatever verdict its records give.
+
+TWO_CLAIMS = {"claims": [{"id": "mean"}, {"id": "other"}]}
+
+
+def _record(claim: str, verdict: str = "SAT") -> dict[str, Any]:
+    return {"subject": {"ref": f"{claim}-unit", "grain": {"claim_id": claim}}, "verdict": verdict}
+
+
+@pytest.mark.parametrize(
+    ("records", "missing"),
+    [
+        pytest.param([_record("mean")], ["other"], id="no-record-for-other"),
+        pytest.param([_record("other")], ["mean"], id="no-record-for-mean"),
+        pytest.param([], ["mean", "other"], id="no-records"),
+        pytest.param([_record("mean"), _record("other")], [], id="both-examined"),
+        pytest.param([_record("mean"), _record("other", "UNAVAILABLE")], [], id="unavailable-counts"),
+        pytest.param([_record("mean", "UNSAT"), _record("other", "ERROR")], [], id="any-verdict-counts"),
+    ],
+)
+def test_each_claim_without_a_record_is_one_claim_not_examined(
+    records: list[dict[str, Any]], missing: list[str]
+) -> None:
+    failures = unexamined_claims(TWO_CLAIMS, records)
+    assert [failure["code"] for failure in failures] == ["claim_not_examined"] * len(missing)
+    for claim, failure in zip(missing, failures, strict=True):
+        assert f"{claim!r}" in failure["next_action"]

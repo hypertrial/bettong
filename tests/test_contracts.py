@@ -153,6 +153,27 @@ def test_dangling_reference_is_refused(path: tuple[str | int, ...], value: Any) 
     _assert_rejects(with_value(contract(), path, value), "contract_invalid")
 
 
+def _with_second_claim(document: dict[str, Any]) -> dict[str, Any]:
+    claims = [*document["claims"], {"id": "rate", "description": "Rate.", "population_id": "widgets"}]
+    return with_value(document, ("claims",), claims)
+
+
+@pytest.mark.parametrize("mode", ["frozen", "prospective"])
+def test_a_sealed_contract_must_name_every_claim_in_regression_expected(mode: str) -> None:
+    _assert_rejects(with_value(_with_second_claim(contract()), ("mode",), mode), "contract_invalid")
+
+
+def test_an_exploratory_contract_may_leave_a_claim_out_of_regression_expected() -> None:
+    validate_contract(_with_second_claim(contract()))
+
+
+def test_a_sealed_contract_that_names_every_claim_is_valid() -> None:
+    document = with_value(
+        _with_second_claim(contract()), ("regression", "expected"), {"count": "SAT", "rate": "SAT"}
+    )
+    validate_contract(stamp(with_value(document, ("mode",), "frozen")))
+
+
 @pytest.mark.parametrize("section", ["populations", "claims", "tolerances", "rules"])
 def test_duplicate_id_within_a_section_is_refused(section: str) -> None:
     document = contract()

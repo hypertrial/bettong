@@ -147,7 +147,8 @@ load_contract(path: Path) -> dict[str, Any]
 
 Reads a contract file, validates it and returns it. Raises `PreconditionError` `file_missing` or
 `file_unreadable`; `ValidationError` `invalid_json`; and the codes of `validate_contract`, such as
-`contract_invalid`, `contract_drift` and `contract_unsealed`. No side effects.
+`contract_invalid`, `contract_drift` and `contract_unsealed`. Unless its mode is exploratory, a contract whose
+`regression.expected` misses one of its claims is `contract_invalid`. No side effects.
 
 ### `contract_content_sha256`
 
@@ -244,8 +245,17 @@ The last gate before publishing. `regression_results` is `{"golden": [...], "con
 failed gate and never raises for one. Codes include `publish_disabled`, `exploratory_not_promotable`,
 `coverage_below_minimum`, `missing_units`, `blocked_units`, `inconclusive_overrun`, `golden_regression`,
 `negative_control_failed`, `attestation_missing`, `not_verifier`, `attestation_incomplete` and `contract_mismatch`.
-Contradictory units never fail a gate. It does not check the ledger, the session separation or the budgets;
-`promote_publication` does. No side effects.
+Contradictory units never fail a gate. It does not check the ledger, the session separation, the budgets or that
+every claim has evidence; `promote_publication` does. No side effects.
+
+### `unexamined_claims`
+
+```python
+unexamined_claims(contract: Mapping[str, Any], evidence: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]
+```
+
+Not in `__all__`; the pipeline and the replay kit use it. Returns a gate failure `claim_not_examined` for each claim
+of the contract that no evidence record is about. A record with any verdict counts, `UNAVAILABLE` included. Pure.
 
 ## bettong.store
 
@@ -612,7 +622,9 @@ verify_replay_kit(
 Checks the kit from its folder alone, then replays every evidence record. A record whose solver or adapter is
 absent is inconclusive. The checks include regular files only, `SHA256SUMS` digests, one contract throughout,
 audit rows that match the evidence one to one, the audit's counts, public source URLs, the manifest's citations
-and the attestation. Raises `ValidationError` `kit_path_unsafe`, `kit_sums_invalid`, `kit_missing_file`,
+and the attestation. With an attestation, or a manifest that is attested, promoted or retired, a failed audit gate,
+an exploratory contract or a claim without evidence is `kit_not_qualified`. Raises `ValidationError`
+`kit_path_unsafe`, `kit_sums_invalid`, `kit_missing_file`,
 `kit_unlisted_file`, `kit_digest_mismatch`, `invalid_json`, `contract_mismatch`, `kit_audit_mismatch`,
 `duplicate_unit`, `kit_not_qualified`, `kit_source_uncited`, `source_invalid` or `attestation_mismatch`, and the
 codes of the validators it calls. Raises `PreconditionError` `file_missing` or `file_unreadable`. No side effects.
@@ -957,7 +969,8 @@ Freezes a contract file in place, and pins its version and content hash in the l
 becomes frozen. A prospective one needs the previous version frozen first. The result's output is `contract`, the
 content hash. Raises `PolicyDeniedError` `role_not_allowed` or `contract_version_frozen`, `PreconditionError`
 `previous_version_not_frozen`, `ValidationError` `investigation_mismatch`, and the errors of `load_json`,
-`validate_contract`, `Ledger` and `write_atomic`. Side effects: appends one freeze event, and replaces the file.
+`validate_contract`, `Ledger` and `write_atomic`. Side effects: appends one freeze event, also for a failure, and
+replaces the file. A draft that would not be valid once frozen is refused before either is touched.
 
 ### `register_sources`
 
@@ -1055,8 +1068,9 @@ qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult
 ```
 
 Runs every gate that needs no attestation, and stores the asset `qualification`. The gates are those of
-`can_promote`, applied to an audit rebuilt from the evidence, plus a replay of every decisive record. The golden
-file must be decodable by the reader. Raises `BlockedError` `not_qualified`, naming every failed code. The asset is
+`can_promote`, applied to an audit rebuilt from the evidence, plus a replay of every decisive record, and
+`claim_not_examined` for a claim without any evidence record. The same gates apply again in `attest_publication`
+and, except the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError` `not_qualified`, naming every failed code. The asset is
 kept, and its digest is in the blocked event. Raises `PreconditionError` `golden_drift` or `no_negative_controls`,
 `ValidationError` `audit_mismatch` or `verdict_mismatch`, and the errors of `check_population` and every phase.
 

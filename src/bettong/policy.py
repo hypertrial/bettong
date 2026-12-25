@@ -1,7 +1,7 @@
 """Contract policy: allowed hosts, budgets, usage counters and gate results."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Self
 
@@ -138,7 +138,8 @@ def can_promote(
 
     Not checked here, because the arguments cannot show it: that the attestation is recorded in the ledger,
     comes from a separate session and matches the claim digest (promote_publication checks this), that the
-    audit's frame is the real unit list, and that budgets were kept.
+    audit's frame is the real unit list, that every claim has evidence (unexamined_claims), and that budgets
+    were kept.
     """
     failures: list[dict[str, str]] = []
     declared = None
@@ -167,6 +168,26 @@ def can_promote(
     failures += _regression_failures(regression_results, valid_contract)
     failures += _attestation_failures(attestation, required_statements(contract) if declared else STATEMENTS)
     return GateResult(passed=not failures, failures=tuple(failures))
+
+
+def unexamined_claims(
+    contract: Mapping[str, Any], evidence: Sequence[Mapping[str, Any]]
+) -> list[dict[str, str]]:
+    """Return a gate failure, claim_not_examined, for each claim of contract that no evidence record is about.
+
+    A record with any verdict counts, UNAVAILABLE included. An audit cannot show this: its rows name units, not
+    claims. Params: a valid contract, and records that pass check_evidence. No side effects.
+    """
+    examined = {record["subject"]["grain"]["claim_id"] for record in evidence}
+    return [
+        _failure(
+            "claim_not_examined",
+            f"Have the reader give at least one unit for claim {claim['id']!r}, then run every phase from "
+            "decode_population again. Or remove the claim in a new contract version.",
+        )
+        for claim in contract["claims"]
+        if claim["id"] not in examined
+    ]
 
 
 def _regression_failures(results: object, contract: Mapping[str, Any] | None) -> list[dict[str, str]]:

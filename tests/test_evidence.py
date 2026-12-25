@@ -86,6 +86,7 @@ def assert_inconclusive(record: Mapping[str, Any], verdict: Verdict, **tools: An
 def test_record_carries_the_claim_and_is_stamped_from_the_contract() -> None:
     document = with_value(two_claims(), ("version",), 3)
     document = with_value(document, ("mode",), "frozen")
+    document = with_value(document, ("regression", "expected"), {"count": "SAT", "mean": "SAT"})
     document["content_sha256"] = contract_content_sha256(document)
     record = build_evidence(**arguments(contract=document))
     assert verify_seal(record)

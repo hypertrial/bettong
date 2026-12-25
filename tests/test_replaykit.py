@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from instances import DIGEST_A, FEED_URL, TIMESTAMP, with_value
 
-from bettong.audit import build_audit
+from bettong.audit import FRAME_KIND, build_audit
 from bettong.canonical import digest_of, seal_record, sha256_hex
 from bettong.errors import BettongError, PolicyDeniedError, PreconditionError
 from bettong.evidence import build_evidence
@@ -31,6 +31,7 @@ from bettong.testing import (
     INFEASIBLE,
     FakeSolver,
     claim_result,
+    exploratory_contract,
     frozen_contract,
     observations,
 )
@@ -75,13 +76,16 @@ def attest(manifest: dict[str, Any], **changes: Any) -> dict[str, Any]:
 
 
 def make_parts(
-    contract: dict[str, Any] = CONTRACT, evidence: list[Any] | None = None, missing: int = 0
+    contract: dict[str, Any] = CONTRACT,
+    evidence: list[Any] | None = None,
+    missing: int = 0,
+    status: str = "candidate",
 ) -> Parts:
     """A promoted investigation: contract, audit, evidence, manifest and attestation that all agree."""
     records = evidence or [make_record(unit, contract) for unit in CASES]
     audit = build_audit(
         contract=contract,
-        frame={"kind": "confirmation", "window": "synthetic window"},
+        frame={"kind": FRAME_KIND[contract["mode"]], "window": "synthetic window"},
         evidence=records,
         expected_refs=[*(r["subject"]["ref"] for r in records), *(f"absent-{n}" for n in range(missing))],
         inputs={},
@@ -91,7 +95,7 @@ def make_parts(
     sources = [{key: r["source"][key] for key in ("id", "url", "sha256")} for r in records]
     manifest = build_manifest(
         contract=contract,
-        status="candidate",
+        status=status,
         fields={"result": "1 of 3 published means disagree"},
         sources=sources,
         files={"evidence.csv": sha256_hex(files["evidence.csv"]), "figure.svg": DIGEST_A},
@@ -464,6 +468,16 @@ def unqualified(gate: str) -> Parts:
         return make_parts(frozen_contract(promotion=promotion), missing=1)
     if gate == "coverage_below_minimum":
         return make_parts(frozen_contract(promotion={**CONTRACT["promotion"], "min_coverage": "1"}))
+    if gate == "claim_not_examined":  # a second claim that no record is about
+        claims = [
+            *CONTRACT["claims"],
+            {"id": "other", "description": "No record.", "population_id": "widgets"},
+        ]
+        regression = {**CONTRACT["regression"], "expected": {"mean": "SAT", "other": "UNAVAILABLE"}}
+        contract = frozen_contract(claims=claims, regression=regression)
+        return make_parts(
+            contract, evidence=[make_record(unit, contract) for unit in ("widget-1", "widget-2")]
+        )
     verdict = {"blocked_units": "ERROR", "inconclusive_overrun": "UNKNOWN"}[gate]
     return make_parts(
         evidence=[*map(make_record, ("widget-1", "widget-2")), make_record("widget-3", verdict=verdict)]
@@ -471,21 +485,45 @@ def unqualified(gate: str) -> Parts:
 
 
 @pytest.mark.parametrize(
-    "gate", ["missing_units", "coverage_below_minimum", "blocked_units", "inconclusive_overrun"]
+    "gate",
+    [
+        "missing_units",
+        "coverage_below_minimum",
+        "blocked_units",
+        "inconclusive_overrun",
+        "claim_not_examined",
+    ],
 )
-def test_only_a_qualified_audit_can_stand_beside_a_published_manifest(tmp_path: Path, gate: str) -> None:
+def test_a_failed_gate_is_refused_whenever_an_attestation_is_supplied_whatever_the_status(
+    tmp_path: Path, gate: str
+) -> None:
     parts = unqualified(gate)
-    for status in ("attested", "promoted", "retired"):
+    for status in ("candidate", "attested", "promoted", "retired"):
         forged = {**parts, "manifest": {**parts["manifest"], "status": status}}
         error = refusal(lambda f=forged: build_replay_kit(tmp_path / "built", **f), "kit_not_qualified")
         assert error.message.endswith(f": {gate}")
-        by_hand = write_kit(tmp_path / status, forged)
+        by_hand = write_kit(tmp_path / f"by-hand-{status}", forged)
         refusal(lambda k=by_hand: verify_replay_kit(k), "kit_not_qualified")
     candidate = {**parts["manifest"], "status": "candidate", "attestation": None}
     build_replay_kit(tmp_path / "candidate", **{**bare(parts), "manifest": candidate})
     build_replay_kit(tmp_path / "bare", **bare(parts))
-    assert len(verify_replay_kit(tmp_path / "candidate").records) == 3
-    assert len(verify_replay_kit(tmp_path / "bare").records) == 3
+    assert len(verify_replay_kit(tmp_path / "candidate").records) == len(parts["evidence"])
+    assert len(verify_replay_kit(tmp_path / "bare").records) == len(parts["evidence"])
+
+
+def test_an_exploratory_kit_is_refused_when_attested_and_accepted_without_the_attestation(
+    tmp_path: Path,
+) -> None:
+    """The audit passes, so only the exploratory mode fails a gate: attested, the kit is refused, and without the
+    attestation a preliminary manifest is an allowed kit."""
+    parts = make_parts(exploratory_contract(), status="preliminary")
+    preliminary = {**parts["manifest"], "status": "preliminary"}
+    attested_kit = {**parts, "manifest": preliminary}
+    error = refusal(lambda: build_replay_kit(tmp_path / "built", **attested_kit), "kit_not_qualified")
+    assert error.message.endswith(": exploratory_not_promotable")
+    refusal(lambda: verify_replay_kit(write_kit(tmp_path / "by-hand", attested_kit)), "kit_not_qualified")
+    build_replay_kit(tmp_path / "bare", **{**bare(parts), "manifest": {**preliminary, "attestation": None}})
+    assert len(verify_replay_kit(tmp_path / "bare").records) == len(parts["evidence"])
 
 
 @pytest.mark.parametrize(

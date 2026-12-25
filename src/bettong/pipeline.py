@@ -66,7 +66,7 @@ from bettong.ledger import (
     required_statements,
     verify_attestation,
 )
-from bettong.policy import Policy, Usage, can_promote
+from bettong.policy import Policy, Usage, can_promote, unexamined_claims
 from bettong.publication import (
     FIELDS,
     FormatterAdapter,
@@ -547,8 +547,8 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     Raises PolicyDeniedError: role_not_allowed, and contract_version_frozen when the ledger pins other content
     for this version. Raises PreconditionError (previous_version_not_frozen), ValidationError
     (investigation_mismatch), and the errors of load_json, validate_contract, Ledger and write_atomic.
-    Side effects: appends one event, also for a failure once the investigation is known and the ledger is its
-    own, and replaces the file.
+    Side effects: appends one event, also for a failure, and replaces the file. A draft that would not be a
+    valid contract once frozen, or a ledger of another investigation, is refused before either is touched.
     """
     draft = load_json(contract_path)
     validate_instance("contract", draft)
@@ -556,14 +556,14 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     version = draft["version"]
     action = _freeze_action(version)
     inputs = {"draft": contract_content_sha256(draft)}
+    sealed = {**draft, "mode": "frozen" if draft["mode"] == "exploratory" else draft["mode"]}
+    sealed["content_sha256"] = sha256 = contract_content_sha256(sealed)
+    validate_contract(sealed)
 
     def freeze() -> PhaseResult:
         _require_role("freeze_contract", actor)
         if "content_sha256" in draft:
             validate_contract(draft)
-        sealed = {**draft, "mode": "frozen" if draft["mode"] == "exploratory" else draft["mode"]}
-        sealed["content_sha256"] = sha256 = contract_content_sha256(sealed)
-        validate_contract(sealed)
         if sealed["mode"] == "prospective":
             before = frozen_as(events, version - 1)
             if before is None:
@@ -1200,8 +1200,9 @@ def _checked_audit(run: Run) -> dict[str, Any]:
 def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     """Run every gate that needs no attestation, and store the asset "qualification".
 
-    The gates are those of can_promote, on an audit rebuilt from the evidence, and a replay of every decisive
-    record. The asset holds golden, controls, replay (the number of records replayed) and failures.
+    The gates are those of can_promote, on an audit rebuilt from the evidence, evidence for every claim of the
+    contract (claim_not_examined), and a replay of every decisive record. The asset holds golden, controls, replay
+    (the number of records replayed) and failures.
 
     The golden file must be one the reader can decode. Its units are checked like any other, second methods
     included. The outcome of a claim in regression.expected is the verdict of its unit; for several units,
@@ -1239,12 +1240,20 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
         for record in decisive
         if (found := _replay(run, record)).status != "verified"
     ]
-    gate = can_promote(run.contract, audit, results, None, run.policy)
-    failures += [failure for failure in gate.failures if failure["code"] != "attestation_missing"]
+    gate = _gate_failures(run, audit, results, None)
+    failures += [failure for failure in gate if failure["code"] != "attestation_missing"]
     results |= {"replay": len(decisive), "failures": failures}
     run._kept = {name: run.store.put_asset(results)}
     _stop_on(failures, "not_qualified", f"The asset {run._kept[name]} lists what to do for each.")
     return results
+
+
+def _gate_failures(
+    run: Run, audit: Mapping[str, Any], results: Mapping[str, Any], attestation: Mapping[str, Any] | None
+) -> list[dict[str, str]]:
+    """Return the failures of the gates that qualify, attest and promote share. audit must match the evidence."""
+    gate = can_promote(run.contract, audit, results, attestation, run.policy)
+    return [*gate.failures, *unexamined_claims(run.contract, _records(run))]
 
 
 def _stop_on(failures: Sequence[Mapping[str, str]], code: str, next_action: str) -> None:
@@ -1508,8 +1517,8 @@ def promote_publication(run: Run, *, publication_dir: Path) -> PhaseResult:
 
     Gates: the attestation must be the one its verifier's ledger event recorded, be about this claim, name the
     candidate's event and come from a session of its own, with no doubtful event after it; can_promote must
-    pass with the regression results that the verifier computed; the audit and the manifest are built again;
-    the edition must supersede the current one, if any; and a file already there must hold the same bytes.
+    pass with the regression results that the verifier computed; every claim must have evidence; the audit and
+    the manifest are built again; the edition must supersede the current one, if any; and a file already there must hold the same bytes.
 
     Raises BlockedError: not_promotable (naming every failed gate), attestation_outdated (since the attestation,
     a phase ran again, or a check or replay failed), formatter_missing. Raises ValidationError
@@ -1579,8 +1588,8 @@ def _judged_edition(run: Run) -> dict[str, Any]:
             "else. This session took part in another role, so its attestation no longer counts.",
         )
     _require_no_doubt(run, event["seq"])
-    gate = can_promote(run.contract, _checked_audit(run), _load(run, "verification"), attestation, run.policy)
-    _stop_on(gate.failures, "not_promotable", "Fix the failed gates, then qualify and attest again.")
+    failures = _gate_failures(run, _checked_audit(run), _load(run, "verification"), attestation)
+    _stop_on(failures, "not_promotable", "Fix the failed gates, then qualify and attest again.")
     _check_manifest(run, manifest)
     edition = {**attested, "status": "promoted"}
     validate_manifest(edition, contract=run.contract)

@@ -59,9 +59,10 @@ uv run --no-sync bettong init <slug> --into <repo>
 ```
 
 The command writes the investigation's files and never overwrites one. Files that every investigation shares are
-reused when they are already there and valid. On any other collision it exits with code 5 and lists the files. It reports the next action: pin the Bettong version, include `bettong.mk`, and
-implement the reader and checker stubs. The data root is read from the environment variable `<MODULE>_DATA_DIR`,
-where `<MODULE>` is the slug in upper case with hyphens replaced by underscores. `--data-env` names another one.
+reused when they are already there and valid. On any other collision it exits with code 5 and lists the files. It
+reports the next action: pin the Bettong version, include `bettong.mk`, and implement the reader and checker stubs.
+The data root is read from the environment variable `<MODULE>_DATA_DIR`, where `<MODULE>` is the slug in upper case
+with hyphens replaced by underscores. `--data-env` names another one.
 
 Other commands are `doctor`, `check`, `validate` and `replay`. Each prints one envelope on stdout and writes one
 log line on stderr. `docs/API.md` describes the envelope and the exit codes.

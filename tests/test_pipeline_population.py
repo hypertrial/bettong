@@ -193,6 +193,26 @@ def test_freeze_stamps_in_place_once(tmp_path: Path) -> None:
     assert event["outputs"] == {"contract": sha256}
 
 
+def _claims_with_a_second() -> list[dict[str, str]]:
+    return [
+        {"id": "mean", "description": "Published mean matches readings.", "population_id": "widgets"},
+        {"id": "other", "description": "The unit without readings.", "population_id": "widgets"},
+    ]
+
+
+@pytest.mark.parametrize("mode", ["exploratory", "prospective"])
+def test_freeze_refuses_a_draft_that_leaves_a_claim_out_of_regression_and_touches_nothing(
+    tmp_path: Path, mode: str
+) -> None:
+    lab = Lab(tmp_path, freeze=False, claims=_claims_with_a_second(), mode=mode)
+    before = [path.read_bytes() if path.exists() else None for path in (lab.contract_path, lab.ledger.path)]
+    refused("contract_invalid", lab.freeze)
+    assert [
+        path.read_bytes() if path.exists() else None for path in (lab.contract_path, lab.ledger.path)
+    ] == before
+    assert not lab.ledger.path.exists()
+
+
 def test_freeze_of_a_file_sealed_by_hand_adds_only_the_event(tmp_path: Path) -> None:
     lab = Lab(tmp_path, freeze=False)
     write_json(lab.contract_path, frozen_contract())

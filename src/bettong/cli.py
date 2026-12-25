@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import errno
 import fnmatch
 import importlib
 import inspect
@@ -651,8 +652,8 @@ def _check(args: argparse.Namespace) -> CommandResult:
     step is in the text files of src, contracts, config, investigations and tests, or in the top-level build files
     (relative_data_path). investigations/*/ledger.jsonl chains verify; in the data dir, each saved state's ledger head
     is in its ledger (an investigation without state there is chain-only, and says so), and the data dir holds one
-    investigation's state (data_root_shared). Each file of publication/ is an edition the ledgers promoted, or the
-    retired notice of one (edition_not_in_ledger); each promoted edition is there with its digest, and the retired
+    investigation's state (data_root_shared). Each entry of publication/ is README.md, an edition the ledgers
+    promoted, a file that such an edition names, or the retired notice of one (edition_not_in_ledger); each promoted edition is there with its digest, and the retired
     notice of each edition it supersedes is there too (edition_unpublished). Hidden files and *.tmp leftovers are
     ignored. A folder that cannot be listed is a failed check, not an empty one.
 
@@ -691,9 +692,9 @@ def _check(args: argparse.Namespace) -> CommandResult:
         record(name, None, detail)
         return value
 
-    def listed(name: str, folder: Path, pattern: str, *, dirs: bool = False) -> list[Path]:
+    def listed(name: str, folder: Path, pattern: str, *, kind: str = "file") -> list[Path]:
         try:
-            return _listed(folder, pattern, dirs=dirs)
+            return _listed(folder, pattern, kind=kind)
         except BettongError as error:
             record(name, error)
             return []
@@ -720,7 +721,7 @@ def _check(args: argparse.Namespace) -> CommandResult:
             )
 
     ledgers: dict[str, Path] = {}
-    for folder in listed("investigations", repo / "investigations", "*", dirs=True):
+    for folder in listed("investigations", repo / "investigations", "*", kind="dir"):
         for ledger in listed(f"investigations/{folder.name}", folder, "ledger.jsonl"):
             ledgers[folder.name] = ledger
     saved = {state.investigation for _, state in states}
@@ -818,31 +819,59 @@ def _check(args: argparse.Namespace) -> CommandResult:
         record("relative data paths", None)
 
     publication = repo / "publication"
-    promoted: dict[str, dict[str, Any]] = {}
-    superseded: set[str] = set()
+    expected: dict[str, str] = {}  # <inv>-<claim16>.json -> the edition digest that the ledgers promoted
+    notices: dict[str, str] = {}  # <inv>-<claim16>-retired.json -> the digest of the edition it retires
     for found in events.values():
         editions = _promoted_editions(found)
-        promoted.update({edition["edition"]: edition for edition in editions})
-        superseded.update(edition["edition"] for edition in editions[:-1])
-    recorded = {"promoted": set(promoted), "retired": superseded}
-    expected = {
-        f"{item['investigation']}-{item['claim'][:16]}.json": item["edition"] for item in promoted.values()
+        for edition in editions:
+            expected[f"{edition['investigation']}-{edition['claim'][:16]}.json"] = edition["edition"]
+        for old in editions[:-1]:  # each promotion retires the edition before it, which then needs its notice
+            notices[f"{old['investigation']}-{old['claim'][:16]}-retired.json"] = old["edition"]
+    entries = {path.name: path for path in listed("publication", publication, "*", kind="any")}
+    documents: dict[str, Any] = {}  # the manifests in publication/ that load, by name
+    for name, path in entries.items():
+        if name.endswith(".json") and os.path.isfile(path):  # a pipe would hang; is_file() can raise
+            try:
+                documents[name] = load_json(path)
+            except BettongError:
+                pass  # its own check reports the file
+    named_by = {name: _file_keys(document) for name, document in documents.items()}
+    named = {  # promote writes the files of an edition, never any for its retired notice
+        f"{name.removesuffix('.json')}-{key}"
+        for name, keys in named_by.items()
+        if name not in notices
+        for key in keys or []
     }
-    present = {path.name: path for path in listed("publication", publication, "*.json")}
-    notices: set[str] = set()  # the retired notices that the promoted editions require
-    for name in expected:
+    # an edition whose manifest is gone, or does not name its files, cannot tell its files apart from strays
+    unknown = [name.removesuffix(".json") + "-" for name in expected if named_by.get(name) is None]
+    known, by_hash = set(expected.values()), {contract_content_sha256(c): c for c in contracts.values()}
+    for name in sorted({*entries, *expected, *notices}):
+        path = publication / name
+        problems: list[BettongError]
         try:
-            manifest = load_json(present[name]) if name in present else None
-        except BettongError:
-            continue  # its own check reports the file
-        if isinstance(manifest, dict) and isinstance(manifest.get("supersedes"), str):
-            notices.add(f"{manifest.get('investigation')}-{manifest['supersedes'][:16]}-retired.json")
-    by_hash = {contract_content_sha256(c): c for c in contracts.values()}
-    for name in sorted({*present, *expected, *notices}):
-        problems = _publication_problems(
-            publication / name, name in present, expected.get(name), recorded, set(events), by_hash
-        )
-        record_many(_rel(repo, publication / name), problems)
+            if name in entries and not os.path.isfile(path):
+                problems = [_not_in_ledger(None, events)]  # a folder, a pipe or a broken link: never opened
+            elif name in expected:
+                problems = _edition_problems(path, name in entries, expected[name], known, events, by_hash)
+            elif name in notices:
+                problems = _notice_problems(path, name in entries, notices[name], by_hash)
+            elif name in named or name == "README.md":
+                problems = []
+            elif any(name.startswith(prefix) for prefix in unknown):
+                problems = []  # a file of an edition whose manifest is gone or unreadable: cannot be told apart
+            else:
+                problems = [_not_in_ledger(documents.get(name), events)]
+        except BettongError as error:  # one malformed file is one problem: the other checks still run
+            problems = [error]
+        except Exception:  # whatever the file holds, the checks of the other files must still run
+            problems = [
+                ValidationError(
+                    "this publication file could not be checked",
+                    code="publication_malformed",
+                    next_action="Move the file out of publication/, or restore it from the data root.",
+                )
+            ]
+        record_many(_rel(repo, path), problems)
     return CommandResult({"checks": checks}, errors=errors)
 
 
@@ -854,8 +883,9 @@ def _skipped(relative: Path) -> bool:
     return any(part.startswith(".") or part.endswith(".tmp") for part in relative.parts)
 
 
-def _listed(folder: Path, pattern: str, *, dirs: bool = False) -> list[Path]:
-    """Return the regular files (or, with dirs, the folders) of folder whose names match pattern, sorted.
+def _listed(folder: Path, pattern: str, *, kind: str = "file") -> list[Path]:
+    """Return the entries of folder whose names match pattern, sorted: its regular files, its folders (kind "dir"),
+    or every entry (kind "any").
 
     Hidden names and .tmp leftovers are left out. A missing folder is empty. A folder that cannot be listed raises
     read_failure: Path.glob would hide it, and an unreadable state or publication folder must not look empty.
@@ -871,7 +901,7 @@ def _listed(folder: Path, pattern: str, *, dirs: bool = False) -> list[Path]:
         for entry in entries
         if fnmatch.fnmatchcase(entry.name, pattern)
         and not _skipped(Path(entry.name))
-        and (entry.is_dir() if dirs else entry.is_file())
+        and (entry.is_file() if kind == "file" else entry.is_dir() if kind == "dir" else True)
     )
 
 
@@ -999,72 +1029,118 @@ def _promoted_editions(events: Sequence[Mapping[str, Any]]) -> list[dict[str, An
     return list(seen.values())
 
 
-def _publication_problems(
+def _edition_problems(
     path: Path,
     present: bool,
-    edition: str | None,
-    recorded: Mapping[str, set[str]],
-    readable: set[str],
+    digest: str,
+    known: set[str],
+    events: Mapping[str, object],
     by_hash: Mapping[str, Mapping[str, Any]],
 ) -> list[BettongError]:
-    """Return every problem of one file of publication/, checked against the ledgers' promotions. Empty when none.
+    """Return the problems of the manifest of a promoted edition, which must be the edition the ledgers promoted.
 
-    A required file that is not there (a promoted edition, or the retired notice of one it supersedes) is
-    edition_unpublished. The file must be valid under the contract its hash names, which must be among by_hash
-    (edition_contract_missing otherwise). It must be an edition the ledgers promoted, or the retired notice of one
-    that a later edition superseded: recorded maps each status to those editions' digests (edition_not_in_ledger).
-    readable names the investigations whose ledger was read; for any other, the advice is to restore the ledger. At
-    the path of a promoted edition, the file must be that edition (edition_unpublished). No side effects.
+    A missing file is edition_unpublished. Otherwise the file must be valid under the contract its hash names
+    (edition_contract_missing when none has that hash). Its content must be one of the known promoted editions
+    (edition_not_in_ledger), and it must be digest (edition_unpublished).
     """
     if not present:
         return [_unpublished()]
-    try:
-        manifest = load_json(path)
-    except BettongError as error:
-        return [error]
-    problems: list[BettongError] = []
+    manifest = load_json(path)
+    problems = _validated(path, manifest, by_hash)
+    if isinstance(manifest, dict) and digest_of({**manifest, "status": "promoted"}) not in known:
+        problems.append(_not_in_ledger(manifest, events))
+    if digest_of(manifest) != digest:
+        problems.append(_unpublished())
+    return problems
+
+
+def _notice_problems(
+    path: Path, present: bool, digest: str, by_hash: Mapping[str, Mapping[str, Any]]
+) -> list[BettongError]:
+    """Return the problems of the retired notice of a superseded edition, which must hold that edition retired.
+
+    Running promote again writes the current edition's missing notice; an older one must be restored. A file that is not that notice is not
+    overwritten by promote (publication_conflict), so it must be moved out first. Its manifest must be valid, have
+    status retired, and have the digest of the edition with status promoted.
+    """
+    if not present:
+        return [
+            PreconditionError(
+                "the retired notice of a superseded edition is not in publication/",
+                code="edition_unpublished",
+                next_action="Run the promote verb again, or restore the notice from version control.",
+            )
+        ]
+    manifest = load_json(path)
+    problems = _validated(path, manifest, by_hash)
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("status") != "retired"
+        or (digest_of({**manifest, "status": "promoted"}) != digest)
+    ):
+        problems.append(
+            PreconditionError(
+                "this file is not the retired notice of the edition it stands for",
+                code="edition_unpublished",
+                next_action="Move this file out of publication/, since promote never overwrites a file there, "
+                "then run the promote verb again, or restore the notice from version control.",
+            )
+        )
+    return problems
+
+
+def _validated(path: Path, manifest: Any, by_hash: Mapping[str, Mapping[str, Any]]) -> list[BettongError]:
+    """Return the problems of a manifest against the contract its hash names, and of its named files on disk."""
     key = manifest.get("contract_content_sha256") if isinstance(manifest, dict) else None
     contract = by_hash.get(key) if isinstance(key, str) else None
     if contract is None:
-        problems.append(
+        return [
             PreconditionError(
                 "this publication file was made under a contract that is not in contracts/",
                 code="edition_contract_missing",
                 next_action="Restore into contracts/ the contract this edition was made under.",
             )
-        )
+        ]
+
+    def read(name: str) -> bytes:
+        file = path.parent / f"{manifest['investigation']}-{manifest['claim_digest'][:16]}-{name}"
+        if file.exists() and not file.is_file():  # reading a named pipe would never return
+            raise read_failure(file, OSError(errno.EINVAL, "not a regular file"))
+        return _read_bytes(file)
+
+    try:
+        validate_manifest(manifest, contract=contract, read_file=read)
+    except BettongError as error:
+        return [error]
+    return []
+
+
+def _file_keys(document: object) -> list[str] | None:
+    """Return the names of the files that a manifest names, or None when its files are not a mapping."""
+    files = document.get("files") if isinstance(document, dict) else None
+    return [key for key in files if isinstance(key, str)] if isinstance(files, dict) else None
+
+
+def _not_in_ledger(document: object, events: Mapping[str, object]) -> ValidationError:
+    """Return edition_not_in_ledger for a file of publication/ that no readable ledger promotes."""
+    investigation = document.get("investigation") if isinstance(document, dict) else None
+    if isinstance(investigation, str) and investigation not in events:
+        advice = "Restore the ledger of this file's investigation, then run check again."
     else:
-
-        def read(name: str) -> bytes:
-            return _read_bytes(
-                path.parent / f"{manifest['investigation']}-{manifest['claim_digest'][:16]}-{name}"
-            )
-
-        try:
-            validate_manifest(manifest, contract=contract, read_file=read)
-        except BettongError as error:
-            problems.append(error)
-    if isinstance(manifest, dict):
-        known = recorded.get(str(manifest.get("status")), set())
-        if digest_of({**manifest, "status": "promoted"}) not in known:
-            problems.append(
-                ValidationError(
-                    "no readable ledger records this publication file as a promoted edition",
-                    code="edition_not_in_ledger",
-                    next_action="If promote wrote this file, the ledger has lost events: restore it. Otherwise "
-                    "remove the file from publication/."
-                    if str(manifest.get("investigation")) in readable
-                    else "Restore the ledger of this file's investigation, then run check again.",
-                )
-            )
-        if edition is not None and digest_of(manifest) != edition:
-            problems.append(_unpublished())
-    return problems
+        advice = (
+            "If promote wrote this file, the ledger has lost events: restore it. Otherwise remove the file from "
+            "publication/."
+        )
+    return ValidationError(
+        "no readable ledger records this publication file as a promoted edition",
+        code="edition_not_in_ledger",
+        next_action=advice,
+    )
 
 
 def _unpublished() -> PreconditionError:
     return PreconditionError(
-        "a promoted edition, or the retired notice of one it supersedes, is not in publication/ with its digest",
+        "a promoted edition is not in publication/ with its digest",
         code="edition_unpublished",
         next_action="Run the promote verb again, or restore the file from the data root, where the edition is kept "
         "as assets/<digest>.json.",

@@ -48,8 +48,8 @@ A module may import only from modules in an earlier layer. Layers, from the code
 | 4 | `ledger` | actors, the hash-chained ledger, `RunState`, attestations |
 | 5 | `evidence`, `scaffold` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates |
 | 6 | `audit`, `publication` | verdict tallies and coverage; manifests, evidence CSV, claim digest |
-| 7 | `policy`, `replaykit` | `Policy`, `Usage`, `GateResult`, `can_promote`; replay kits |
-| 8 | `fetch`, `regression` | bounded HTTPS fetch; golden checks, negative controls, `qualify` |
+| 7 | `policy` | `Policy`, `Usage`, `GateResult`, `can_promote` |
+| 8 | `fetch`, `regression`, `replaykit` | bounded HTTPS fetch; golden checks, negative controls, `qualify`; replay kits |
 | 9 | `pipeline` | adapter protocols, `Run`, the phase functions |
 | 10 | `testing` | synthetic cases, stub transport, `run_synthetic` |
 | 11 | `cli` | the `bettong` command and `lab_main` |
