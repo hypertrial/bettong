@@ -276,6 +276,10 @@ def run_state() -> dict[str, Any]:
     }
 
 
+def rules() -> dict[str, Any]:
+    return {"schema": "bettong.rules/1", "tables": [], "claims": []}
+
+
 BUILDERS: dict[str, Callable[[], dict[str, Any]]] = {
     "contract": contract,
     "data-sources": data_sources,
@@ -287,6 +291,7 @@ BUILDERS: dict[str, Callable[[], dict[str, Any]]] = {
     "exceptions": exceptions,
     "capability-manifest": capability_manifest,
     "run-state": run_state,
+    "rules": rules,
 }
 
 

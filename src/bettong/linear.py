@@ -2,6 +2,11 @@
 
 Finding may use Z3. Checking neither imports Z3 nor trusts anything from finding.
 
+A System is inequalities only. A Problem also has maxima and minima of its values, and equations; it falls into
+cases, each a System: one for every way to choose the member that attains each extreme, in itertools.product
+order. Its certificate is JSON values: {"point": ["..."]}, the value of every unknown, for SAT, and
+{"cases": [node, ...]}, one refutation for every case in that order, for UNSAT.
+
 A refutation is JSON values, and each of its nodes is exactly one of:
 - {"combine": [[i, "m"], ...]}: row numbers i, strictly increasing, and positive rationals m, such that the sum
   of m times row i has every coefficient 0 and a negative bound. That reads 0 <= a negative number.
@@ -14,14 +19,15 @@ import sys
 import time
 from bisect import insort
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import pairwise
+from functools import cache, cached_property, partial
+from itertools import pairwise, product
 from typing import Any
 
 from bettong.errors import BettongError, ValidationError
-from bettong.exact import format_rational, parse_rational
+from bettong.exact import _MAX_CHARS, format_rational, parse_rational
 from bettong.solver import _MAX_TIMEOUT_SECONDS, Verdict, _z3, check_timeout
 
 
@@ -97,6 +103,122 @@ class Found:
     detail: str
 
 
+@dataclass(frozen=True)
+class Value:
+    """One unknown true value: its limits, None where it has none, and whether it is a whole number."""
+
+    low: Fraction | None
+    high: Fraction | None
+    whole: bool
+
+
+@dataclass(frozen=True)
+class Extreme:
+    """The largest (kind "max") or smallest ("min") of the values that members number."""
+
+    kind: str
+    members: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Equation:
+    """sum(a * value i) + sum(b * extreme j) + constant RELATION 0, the relation "=", "<=" or ">=".
+
+    values holds the (i, a) pairs and extremes the (j, b) pairs. A number may appear twice, and a factor may be 0.
+    """
+
+    relation: str
+    values: tuple[tuple[int, Fraction], ...]
+    extremes: tuple[tuple[int, Fraction], ...]
+    constant: Fraction
+
+
+@dataclass(frozen=True)
+class Problem:
+    """Values, extremes of them, and the equations over both.
+
+    It fits when there are true values, each inside its limits and whole where required, such that every equation
+    holds with each extreme replaced by the actual maximum or minimum of its members.
+
+    Raises ValidationError (system_invalid) for a number out of range, an unknown kind or relation, an extreme
+    with no member or a repeated one, a limit, factor or constant that is not a Fraction, or a value of another
+    wrong type. A low limit above the high one is allowed.
+    """
+
+    values: tuple[Value, ...]
+    extremes: tuple[Extreme, ...]
+    equations: tuple[Equation, ...]
+
+    def __post_init__(self) -> None:
+        def numbered(number: object, size: int) -> bool:
+            return type(number) is int and 0 <= number < size
+
+        def pairs(terms: object, size: int) -> bool:
+            return type(terms) is tuple and all(
+                type(term) is tuple
+                and len(term) == 2
+                and numbered(term[0], size)
+                and isinstance(term[1], Fraction)
+                for term in terms
+            )
+
+        def limit(number: object) -> bool:
+            return number is None or isinstance(number, Fraction)
+
+        if not (
+            type(self.values) is tuple
+            and type(self.extremes) is tuple
+            and type(self.equations) is tuple
+            and all(
+                isinstance(v, Value) and limit(v.low) and limit(v.high) and type(v.whole) is bool
+                for v in self.values
+            )
+            and all(
+                isinstance(e, Extreme)
+                and e.kind in ("max", "min")
+                and type(e.members) is tuple
+                and e.members
+                and all(numbered(member, len(self.values)) for member in e.members)
+                and len(set(e.members)) == len(e.members)
+                for e in self.extremes
+            )
+            and all(
+                isinstance(q, Equation)
+                and q.relation in ("=", "<=", ">=")
+                and pairs(q.values, len(self.values))
+                and pairs(q.extremes, len(self.extremes))
+                and isinstance(q.constant, Fraction)
+                for q in self.equations
+            )
+        ):
+            raise ValidationError(
+                "not a problem over exact rationals",
+                code="system_invalid",
+                next_action="Number values and extremes from 0, and give every number as a Fraction.",
+            )
+
+    @cached_property
+    def _writable(self) -> bool:
+        """True when every number has a text of at most 1000 characters. Worked out once."""
+        numbers = [n for value in self.values for n in (value.low, value.high) if n is not None]
+        for equation in self.equations:
+            numbers += [factor for _, factor in (*equation.values, *equation.extremes)]
+            numbers.append(equation.constant)
+        try:
+            return all(len(format_rational(number)) <= _MAX_CHARS for number in numbers)
+        except ValidationError:  # more digits than the interpreter writes
+            return False
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What solve_problem decided. certificate is None unless the verdict is SAT or UNSAT."""
+
+    verdict: Verdict
+    certificate: dict[str, Any] | None
+    detail: str
+
+
 def row(coefficients: Mapping[int, Fraction], bound: Fraction) -> Row:
     """Return the Row of coefficients by variable, sorted and without zeros. System checks its values."""
     return Row(tuple(sorted((v, a) for v, a in coefficients.items() if a != 0)), bound)
@@ -121,17 +243,23 @@ def _number(text: object) -> Fraction | None:
         return None
 
 
+def _numbers(point: object, size: int) -> list[Fraction] | None:
+    """Return the values of a list or tuple of size canonical texts, or None for anything else."""
+    # The exact types: a subclass can misreport itself. isinstance only tells mypy what that leaves.
+    if type(point) not in (list, tuple) or not isinstance(point, list | tuple) or len(point) != size:
+        return None
+    values = [value for value in map(_number, point) if value is not None]
+    return values if len(values) == size else None
+
+
 def check_point(system: System, point: object) -> bool:
     """Return True when point, a list or tuple of the canonical text of every unknown, solves system.
 
     Anything else gives False. No errors and no side effects.
     """
-    # The exact types: a subclass can misreport itself. isinstance only tells mypy what that leaves.
-    if type(point) not in (list, tuple) or not isinstance(point, list | tuple) or len(point) != system.size:
-        return False
-    values = [value for value in map(_number, point) if value is not None]
+    values = _numbers(point, system.size)
     return (
-        len(values) == system.size
+        values is not None
         and all(sum(a * values[v] for v, a in row.coefficients) <= row.bound for row in system.rows)
         and all(values[v].denominator == 1 for v in system.whole)
     )
@@ -158,35 +286,123 @@ def _contradiction(rows: tuple[Row, ...], terms: object) -> bool:
     return bound < 0 and not any(coefficients.values())
 
 
-def check_refutation(system: System, refutation: object, *, max_splits: int = 1000) -> bool:
-    """Return True when refutation, in the module's format, proves that system has no solution.
-
-    Anything else, and a tree of more than max_splits splits, gives False. No errors and no side effects.
-    """
+def _splits(system: System, refutation: object, max_splits: int) -> int | None:
+    """Return the number of splits of a refutation of system, or None when it is not one of at most max_splits."""
     splits = 0
     pending: list[tuple[object, tuple[Row, ...]]] = [(refutation, ())]  # a stack: trees can be deep
     while pending:
         node, added = pending.pop()
         # A key of another type runs its own code when compared, and could raise.
         if type(node) is not dict or any(type(key) is not str for key in node):
-            return False
+            return None
         if node.keys() == {"combine"}:
             if not _contradiction(system.rows + added, node["combine"]):
-                return False
+                return None
         elif node.keys() == {"split", "low", "high"}:
             splits += 1
             split = node["split"]
             if splits > max_splits or type(split) is not list or len(split) != 2:
-                return False
+                return None
             variable, cut = split[0], _number(split[1])
             if type(variable) is not int or variable not in system.whole:
-                return False
+                return None
             if cut is None or cut.denominator != 1:
-                return False
+                return None
             low, high = _branches(variable, cut)
             pending += [(node["low"], (*added, low)), (node["high"], (*added, high))]
         else:
+            return None
+    return splits
+
+
+def check_refutation(system: System, refutation: object, *, max_splits: int = 1000) -> bool:
+    """Return True when refutation, in the module's format, proves that system has no solution.
+
+    Anything else, and a tree of more than max_splits splits, gives False. No errors and no side effects.
+    """
+    return _splits(system, refutation, max_splits) is not None
+
+
+def _case_count(problem: Problem) -> int:
+    """Return the number of cases, without listing them: the product can be huge."""
+    return math.prod(len(extreme.members) for extreme in problem.extremes)
+
+
+def _like_terms(terms: list[tuple[int, Fraction]]) -> dict[int, Fraction]:
+    """Return the factor of each value, those of a repeated one added together."""
+    total: dict[int, Fraction] = {}
+    for number, factor in terms:
+        total[number] = total.get(number, Fraction()) + factor
+    return total
+
+
+def _system(problem: Problem, choice: tuple[int, ...]) -> System:
+    """Return the system of the case in which choice[j] is the member that attains extreme j."""
+    rows: list[Row] = []
+    for number, value in enumerate(problem.values):
+        if value.low is not None:
+            rows.append(Row(((number, Fraction(-1)),), -value.low))
+        if value.high is not None:
+            rows.append(Row(((number, Fraction(1)),), value.high))
+    for extreme, chosen in zip(problem.extremes, choice, strict=True):
+        sign = Fraction(1 if extreme.kind == "max" else -1)  # max: member <= chosen; min: chosen <= member
+        rows += [row({m: sign, chosen: -sign}, Fraction()) for m in extreme.members if m != chosen]
+    for equation in problem.equations:
+        chosen_terms = [(choice[j], factor) for j, factor in equation.extremes]
+        terms = _like_terms([*equation.values, *chosen_terms])
+        if equation.relation != ">=":
+            rows.append(row(terms, -equation.constant))
+        if equation.relation != "<=":
+            rows.append(row({number: -factor for number, factor in terms.items()}, equation.constant))
+    whole = frozenset(number for number, value in enumerate(problem.values) if value.whole)
+    return System(len(problem.values), tuple(rows), whole)
+
+
+def _holds(problem: Problem, point: object) -> bool:
+    """Return True when point gives every value, and with the actual extremes of those everything holds."""
+    x = _numbers(point, len(problem.values))
+    if x is None:
+        return False
+    extremes = [(max if e.kind == "max" else min)(x[m] for m in e.members) for e in problem.extremes]
+    for t, value in zip(x, problem.values, strict=True):
+        if (value.low is not None and t < value.low) or (value.high is not None and t > value.high):
             return False
+        if value.whole and t.denominator != 1:
+            return False
+    for equation in problem.equations:
+        left = equation.constant + sum(a * x[i] for i, a in equation.values)
+        left += sum(b * extremes[j] for j, b in equation.extremes)
+        if not {"=": left == 0, "<=": left <= 0, ">=": left >= 0}[equation.relation]:
+            return False
+    return True
+
+
+def check_answer(
+    problem: Problem, verdict: str, certificate: object, *, max_cases: int = 1000, max_splits: int = 1000
+) -> bool:
+    """Return True when certificate, in the module's format, proves verdict, "SAT" or "UNSAT", for problem.
+
+    max_splits is over all the cases together. Anything else gives False, as do a problem with a number of more
+    than 1000 characters and, for UNSAT, more than max_cases cases. No errors and no side effects.
+    """
+    if type(certificate) is not dict or any(type(key) is not str for key in certificate):
+        return False
+    if not problem._writable:
+        return False
+    if verdict == Verdict.SAT:
+        return certificate.keys() == {"point"} and _holds(problem, certificate["point"])
+    if verdict != Verdict.UNSAT or certificate.keys() != {"cases"}:
+        return False
+    trees, count = certificate["cases"], _case_count(problem)
+    # The counts are compared before any case is listed, so a huge product costs nothing.
+    if type(trees) is not list or count > max_cases or len(trees) != count:
+        return False
+    left = max_splits
+    for choice, tree in zip(product(*(e.members for e in problem.extremes)), trees, strict=True):
+        used = _splits(_system(problem, choice), tree, left)
+        if used is None:
+            return False
+        left -= used
     return True
 
 
@@ -284,9 +500,9 @@ def _multipliers(z3: Any, context: Any, rows: tuple[Row, ...], deadline: float) 
 
 
 def _search(
-    system: System, deadline: float, max_splits: int
-) -> tuple[tuple[str, ...] | None, dict[str, Any] | None]:
-    """Return (point, None) or (None, refutation) by branch and bound.
+    system: System, deadline: float, max_splits: int, load: Callable[[], tuple[Any, Any]]
+) -> tuple[tuple[str, ...] | None, dict[str, Any] | None, int]:
+    """Return (point, None, splits) or (None, refutation, splits) by branch and bound. load gives Z3.
 
     The deepest open node is taken first, the newest and so the low side first. That alone can follow an endless
     branch past a solution close to the root, so while the deepest is more than three splits per whole unknown
@@ -308,7 +524,7 @@ def _search(
         combination = _from_bounds(rows)
         if combination is None:
             if z3 is None:
-                z3, context = _z3()
+                z3, context = load()
                 xs = [z3.Real(f"x{v}", context) for v in range(system.size)]
                 # An empty row left by _from_bounds always holds.
                 base = [_constraint(z3, context, row, xs) for row in system.rows if row.coefficients]
@@ -318,7 +534,7 @@ def _search(
             else:
                 fractional = [v for v in sorted(system.whole) if values[v].denominator != 1]
                 if not fractional:
-                    return tuple(map(_write, values)), None
+                    return tuple(map(_write, values)), None, splits
                 splits += 1
                 if splits > max_splits:
                     raise _Undecided(Verdict.UNKNOWN, "too_many_splits")
@@ -333,7 +549,24 @@ def _search(
                     insort(pending, entry, key=lambda open_node: len(open_node[1]))  # ordered by depth
                 continue
         node["combine"] = [[index, _write(multiplier)] for index, multiplier in combination]
-    return None, root
+    return None, root, splits
+
+
+def _attempt[T](search: Callable[[], T]) -> T | _Undecided:
+    """Return search(), or how it ended without an answer."""
+    try:
+        return search()
+    except _Undecided as stop:
+        return stop
+    except ValidationError as error:
+        if error.code != "invalid_rational":
+            raise
+        return _Undecided(Verdict.UNKNOWN, "number_too_long")
+    except Exception as error:  # Z3 can fail while building terms too, not only while solving
+        z3 = sys.modules.get("z3")
+        if z3 is None or not isinstance(error, z3.Z3Exception):
+            raise
+        return _stopped(str(error))
 
 
 def find(system: System, *, timeout_seconds: float, max_splits: int = 1000) -> Found:
@@ -353,20 +586,10 @@ def find(system: System, *, timeout_seconds: float, max_splits: int = 1000) -> F
     """
     check_timeout(timeout_seconds)
     deadline = time.monotonic() + min(timeout_seconds, _MAX_TIMEOUT_SECONDS)
-    try:
-        point, refutation = _search(system, deadline, max_splits)
-    except _Undecided as stop:
-        return Found(stop.verdict, None, None, stop.detail)
-    except ValidationError as error:
-        if error.code != "invalid_rational":
-            raise
-        return Found(Verdict.UNKNOWN, None, None, "number_too_long")
-    except Exception as error:  # Z3 can fail while building terms too, not only while solving
-        z3 = sys.modules.get("z3")
-        if z3 is None or not isinstance(error, z3.Z3Exception):
-            raise
-        failed = _stopped(str(error))
-        return Found(failed.verdict, None, None, failed.detail)
+    outcome = _attempt(lambda: _search(system, deadline, max_splits, cache(_z3)))
+    if isinstance(outcome, _Undecided):
+        return Found(outcome.verdict, None, None, outcome.detail)
+    point, refutation, _ = outcome
     if point is None:
         if not check_refutation(system, refutation, max_splits=max_splits):
             raise _uncertified()
@@ -374,3 +597,98 @@ def find(system: System, *, timeout_seconds: float, max_splits: int = 1000) -> F
     if not check_point(system, point):
         raise _uncertified()
     return Found(Verdict.SAT, point, None, "")
+
+
+def _between(problem: Problem) -> list[Fraction] | None:
+    """Return a point that fits one equation over real values with both limits, found without a solver, or None."""
+    boxes = [
+        (v.low, v.high)
+        for v in problem.values
+        if not v.whole and v.low is not None and v.high is not None and v.low <= v.high
+    ]
+    if len(problem.equations) != 1 or problem.extremes or len(boxes) != len(problem.values):
+        return None
+    equation = problem.equations[0]
+    terms = _like_terms(list(equation.values))
+    # The corners that make the left side smallest and largest.
+    least = [high if terms.get(i, 0) < 0 else low for i, (low, high) in enumerate(boxes)]
+    most = [low if terms.get(i, 0) < 0 else high for i, (low, high) in enumerate(boxes)]
+    bottom, top = (equation.constant + sum(a * x[i] for i, a in terms.items()) for x in (least, most))
+    if (equation.relation != ">=" and bottom > 0) or (equation.relation != "<=" and top < 0):
+        return None
+    if equation.relation != "=":
+        return least if equation.relation == "<=" else most
+    share = -bottom / (top - bottom) if top > bottom else Fraction()
+    return [low + share * (high - low) for low, high in zip(least, most, strict=True)]
+
+
+def _promise(problem: Problem, kind: str, member: int) -> tuple[bool, Fraction]:
+    """Sort first the member whose limit lets it reach furthest: highest for a max, lowest for a min."""
+    value = problem.values[member]
+    limit = value.high if kind == "max" else value.low
+    if limit is None:
+        return False, Fraction()
+    return True, -limit if kind == "max" else limit
+
+
+def _search_cases(problem: Problem, deadline: float, max_splits: int) -> tuple[Verdict, dict[str, Any]]:
+    """Return the verdict and certificate of problem: the first case that fits, or a refutation of every case."""
+    point = _between(problem)
+    if point is not None:
+        return Verdict.SAT, {"point": [_write(x) for x in point]}
+    load = cache(_z3)  # one context for all the cases
+    promising = [sorted(e.members, key=partial(_promise, problem, e.kind)) for e in problem.extremes]
+    trees: dict[tuple[int, ...], dict[str, Any] | None] = {}
+    left = max_splits
+    tree: dict[str, Any] | None = None
+    for choice in product(*promising):
+        if time.monotonic() >= deadline:
+            raise _Undecided(Verdict.TIMEOUT, "timeout")
+        system = _system(problem, choice)
+        # Every case has its rows in the same places, so the last refutation often does for this one too.
+        used = None if tree is None else _splits(system, tree, left)
+        if used is None:
+            found, tree, used = _search(system, deadline, left, load)
+            if found is not None:
+                return Verdict.SAT, {"point": list(found)}
+        trees[choice], left = tree, left - used
+    return Verdict.UNSAT, {
+        "cases": [trees[choice] for choice in product(*(e.members for e in problem.extremes))]
+    }
+
+
+def solve_problem(
+    problem: Problem, *, timeout_seconds: float, max_cases: int = 1000, max_splits: int = 1000
+) -> Answer:
+    """Return whether problem fits, with a certificate of the answer.
+
+    Params: timeout_seconds limits the whole call; max_cases limits the number of cases; max_splits limits the
+    splits on whole values of all the cases together. One equation over real values with both limits, and no
+    extreme, needs no Z3.
+
+    Cases are tried most promising first, and a refutation is used again for the next case when it holds there, so
+    that order decides which refutation a case gets.
+
+    Returns Answer with SAT and {"point": ...}, UNSAT and {"cases": ...}, or no certificate: UNKNOWN
+    (too_many_cases; too_many_splits; number_too_long; solver_gave_up) or TIMEOUT. The first case that decides
+    nothing ends the call. Every certificate has passed check_answer. The same input gives the same result with
+    one version of Z3.
+
+    Raises ValidationError (invalid_timeout), PreconditionError (solver_missing) when Z3 is needed and unusable,
+    and BettongError (certificate_invalid: a result failed its check, which is a defect).
+
+    Side effect: when Z3 is used, resets its global parameters to their defaults, in the whole process.
+    """
+    check_timeout(timeout_seconds)
+    deadline = time.monotonic() + min(timeout_seconds, _MAX_TIMEOUT_SECONDS)
+    if _case_count(problem) > max_cases:
+        return Answer(Verdict.UNKNOWN, None, "too_many_cases")
+    if not problem._writable:
+        return Answer(Verdict.UNKNOWN, None, "number_too_long")
+    outcome = _attempt(lambda: _search_cases(problem, deadline, max_splits))
+    if isinstance(outcome, _Undecided):
+        return Answer(outcome.verdict, None, outcome.detail)
+    verdict, certificate = outcome
+    if not check_answer(problem, verdict, certificate, max_cases=max_cases, max_splits=max_splits):
+        raise _uncertified()
+    return Answer(verdict, certificate, "")

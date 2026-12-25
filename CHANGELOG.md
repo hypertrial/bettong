@@ -2,9 +2,12 @@
 
 ## Unreleased
 
-- `bettong.linear` decides linear systems over exact rationals, some unknowns whole, and returns a solution or a
-  refutation that `check_point` and `check_refutation` verify without Z3. Nothing in the pipeline uses it yet, and it is not
-  part of the public API.
+- `bettong.linear` decides linear systems over exact rationals, some unknowns whole, and problems whose equations
+  hold maxima and minima, and returns a solution or a refutation that `check_point`, `check_refutation` and
+  `check_answer` verify without Z3. Nothing in the pipeline uses it yet, and it is not part of the public API.
+- `bettong.rules` turns declared tables and claims, with one unit's raw text, into a decision that `check_decision`
+  rebuilds and re-checks. It adds the schema kind `rules`. Nothing in the pipeline uses it yet, and it is not part of the
+  public API.
 - `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.
 - CI runs when a pull request is opened ready for review or marked ready, not on each push.
 

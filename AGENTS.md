@@ -44,7 +44,7 @@ A module may import only from modules in an earlier layer. Layers, from the code
 | 0 | `errors` | `BettongError` and its four subclasses; `call_adapter`, which turns adapter failures into codes |
 | 1 | `canonical`, `exact`, `solver` | canonical JSON, digests, seals; rationals; verdicts and `run_solver` |
 | 2 | `schemas`, `store`, `leanbridge`, `linear` | the JSON Schemas and their loader; the store; the re-decider subprocess; linear systems and their certificates |
-| 3 | `contracts` | contract and registry validation, loading and hashing |
+| 3 | `contracts`, `rules` | contract and registry validation, loading and hashing; declared rules applied to one unit's text |
 | 4 | `ledger` | actors, the hash-chained ledger, `RunState`, attestations |
 | 5 | `evidence`, `scaffold` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates |
 | 6 | `audit`, `publication` | verdict tallies and coverage; manifests, evidence CSV, claim digest |
@@ -95,7 +95,8 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | store | `tests/test_store.py` |
 | policy and fetch | `tests/test_policy.py`, `tests/test_fetch.py` |
 | solver and re-decider | `tests/test_solver.py`, `tests/test_leanbridge.py` |
-| linear systems and certificates | `tests/test_linear.py` |
+| linear systems and certificates | `tests/test_linear.py`, `tests/test_problems.py` |
+| declared rules | `tests/test_rules.py` |
 | evidence | `tests/test_evidence.py` |
 | audit | `tests/test_audit.py` |
 | regression | `tests/test_regression.py` |
