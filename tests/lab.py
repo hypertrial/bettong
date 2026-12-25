@@ -443,11 +443,12 @@ def stored_rows(run: Run) -> Rows:
         {
             "unit_ref": unit,
             "table": table,
+            "source_sha256": source,
             "ref": ref,
             "values": dict(zip(fields[table], values, strict=True)),
         }
         for pack in asset(run, "observations")["packs"]
-        for unit, table, _, ref, values in run.store.get_pack(pack["sha256"])
+        for unit, table, source, ref, values in run.store.get_pack(pack["sha256"])
     ]
 
 
