@@ -1,4 +1,4 @@
-"""The bettong command line through main() and run_command (SPEC 8, 13, 15 suites 13 and 14).
+"""The bettong command line through main() and run_command.
 
 Covers the one-envelope contract, the exit codes, and each command: capabilities, doctor, init, validate, check and
 replay. Everything runs in process with capsys, on a tmp_path, except four subprocess cases at the end: the installed
@@ -58,7 +58,7 @@ UNITS = {"widget-1": FEASIBLE, "widget-2": INFEASIBLE, "widget-3": EMPTY}
 ENVELOPE_KEYS = {"status", "command", "bettong_version", "artifacts", "errors", "data"}
 ERROR_KEYS = {"code", "message", "next_action", "retryable"}
 LOG_KEYS = {"at", "level", "event", "command", "exit_code", "codes"}
-SPEC_6_NAMES = (
+PUBLIC_NAMES = (
     "BettongError",
     "ValidationError",
     "BlockedError",
@@ -904,7 +904,7 @@ def test_init_reports_each_artifact_with_its_digest(
         assert item["sha256"] == sha256_hex(Path(item["path"]).read_bytes())
     assert set(env["data"]["created"]) == {item["path"] for item in env["artifacts"]}
     assert (env["data"]["reused"], env["data"]["data_env"]) == ([], "WIDGETS_DATA_DIR")
-    assert f"bettong=={bettong.__version__}" in env["data"]["next_action"]
+    assert f"bettong[solver]=={bettong.__version__}" in env["data"]["next_action"]
 
 
 SLUG_FILES = (
@@ -1776,6 +1776,262 @@ def test_a_superseded_edition_without_its_retired_notice_is_unpublished(
     assert (run.code, _codes(run)) == (5, {"edition_unpublished"})
 
 
+def _failing(run: Run) -> set[str]:
+    return {name for name, status in _checks(run).items() if status == "fail"}
+
+
+def _rewrite(path: Path, change: Callable[[Any], Any]) -> None:
+    path.write_text(json.dumps(change(json.loads(path.read_text(encoding="utf-8")))), encoding="utf-8")
+
+
+def _superseded_pair(lab: Lab) -> tuple[Path, Path, Path]:
+    """After a second edition: the retired notice, the superseded edition's manifest, the current edition's manifest."""
+    publication = lab.repo / "publication"
+    notice = next(publication.glob("*-retired.json"))
+    superseded = publication / notice.name.replace("-retired", "")
+    current = next(p for p in publication.glob("*.json") if "retired" not in p.name and p != superseded)
+    return notice, superseded, current
+
+
+def current_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# Each case damages the notice of the superseded edition, then gives the outcome of check.
+NOTICE_CASES = [
+    pytest.param(
+        lambda notice, superseded, current: notice.unlink(), (5, {"edition_unpublished"}), id="missing"
+    ),
+    pytest.param(
+        lambda notice, superseded, current: notice.write_bytes(superseded.read_bytes()),
+        (5, {"edition_unpublished"}),
+        id="holds-the-edition-as-promoted",
+    ),
+    pytest.param(
+        lambda notice, superseded, current: _rewrite(notice, lambda d: {**d, "status": "candidate"}),
+        (5, {"edition_unpublished"}),
+        id="holds-the-edition-as-candidate",
+    ),
+    pytest.param(
+        lambda notice, superseded, current: _rewrite(
+            notice, lambda d: {**current_json(current), "status": "retired"}
+        ),
+        (5, {"edition_unpublished"}),
+        id="holds-the-other-edition-retired",
+    ),
+    pytest.param(lambda notice, superseded, current: None, (0, set()), id="right"),
+]
+
+
+@pytest.mark.parametrize(("damage", "outcome"), NOTICE_CASES)
+def test_the_retired_notice_holds_its_superseded_edition_with_status_retired(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    promoted: Lab,
+    damage: Callable[..., Any],
+    outcome: Any,
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    _second_edition(lab)
+    notice, superseded, current = _superseded_pair(lab)
+    damage(notice, superseded, current)
+    run = _check(capsys, lab)
+    assert (run.code, _codes(run)) == outcome
+    assert _failing(run) == ({f"publication/{notice.name}"} if outcome[0] else set())
+
+
+STRAYS = [
+    pytest.param("extra.csv", lambda folder: (folder / "extra.csv").write_text("a,b\n"), id="unnamed-csv"),
+    pytest.param("old", lambda folder: (folder / "old").mkdir(), id="subfolder"),
+    pytest.param("notes.txt", lambda folder: (folder / "notes.txt").write_text("notes"), id="text-file"),
+    pytest.param(
+        "widgets-ffff0000ffff0000-figure.svg",
+        lambda folder: (folder / "widgets-ffff0000ffff0000-figure.svg").write_text("<svg/>"),
+        id="figure-of-no-edition",
+    ),
+]
+
+
+@pytest.mark.parametrize(("name", "make"), STRAYS)
+def test_a_stray_in_publication_is_reported_by_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab, name: str, make: Callable[[Path], Any]
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    make(lab.repo / "publication")
+    run = _check(capsys, lab)
+    assert (run.code, _codes(run)) == (2, {"edition_not_in_ledger"})
+    assert _failing(run) == {f"publication/{name}"}
+
+
+def test_a_readme_in_publication_is_not_a_stray(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    (lab.repo / "publication" / "README.md").write_text("Notes.\n", encoding="utf-8")
+    run = _check(capsys, lab)
+    assert (run.code, run.envelope["errors"]) == (0, [])
+
+
+def _stray(repo: Path, name: str, text: str) -> str:
+    (repo / "publication" / name).write_text(text, encoding="utf-8")
+    return name
+
+
+def _edited_edition(change: Callable[[Any], Any]) -> Callable[[Path], str]:
+    def damage(repo: Path) -> str:
+        path = _manifest_file(repo)
+        _rewrite(path, change)
+        return path.name
+
+    return damage
+
+
+SHAPE_CODES = {"edition_not_in_ledger", "edition_unpublished", "schema_invalid"}
+# Each case damages one publication file. Its problem is that file's alone, and the other checks are still listed.
+MALFORMED = [
+    pytest.param(
+        lambda repo: _stray(repo, "list.json", "[]"), 2, {"edition_not_in_ledger"}, id="stray-not-an-object"
+    ),
+    pytest.param(
+        lambda repo: _stray(repo, "text.json", '"\\ud800"'),
+        2,
+        {"edition_not_in_ledger"},
+        id="stray-lone-surrogate",
+    ),
+    pytest.param(
+        _edited_edition(lambda document: []),
+        5,
+        {"edition_contract_missing", "edition_unpublished"},
+        id="edition-not-an-object",
+    ),
+    pytest.param(_edited_edition(lambda d: {**d, "files": []}), 2, SHAPE_CODES, id="files-not-a-mapping"),
+    pytest.param(
+        _edited_edition(lambda d: {**d, "investigation": 5}), 2, SHAPE_CODES, id="investigation-not-a-string"
+    ),
+    pytest.param(
+        _edited_edition(lambda d: {**d, "claim_digest": 5}), 2, SHAPE_CODES, id="claim-digest-not-a-string"
+    ),
+    pytest.param(
+        _edited_edition(lambda d: {**d, "result": "\ud800"}),
+        2,
+        {"not_canonical"},
+        id="lone-surrogate-in-text",
+    ),
+]
+
+
+@pytest.mark.parametrize(("damage", "exit_code", "codes"), MALFORMED)
+def test_a_malformed_publication_file_is_one_problem_and_every_other_check_still_runs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    promoted: Lab,
+    damage: Callable[[Path], str],
+    exit_code: int,
+    codes: set[str],
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    healthy = set(_checks(_check(capsys, lab)))
+    name = damage(lab.repo)
+    before = snapshot(tmp_path)
+    run = _check(capsys, lab)
+    assert (run.code, _codes(run)) == (exit_code, codes)
+    assert _failing(run) == {f"publication/{name}"}
+    assert set(_checks(run)) == healthy | {f"publication/{name}"}
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("as_folder", [False, True], ids=["file", "subfolder"])
+def test_a_file_or_folder_named_like_a_retired_notice_sidecar_is_a_stray(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab, as_folder: bool
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    _second_edition(lab)
+    notice, _, _ = _superseded_pair(lab)
+    stray = lab.repo / "publication" / notice.name.replace("-retired.json", "-retired-evidence.csv")
+    if as_folder:
+        stray.mkdir()
+    else:
+        stray.write_text("a,b\n", encoding="utf-8")
+    run = _check(capsys, lab)
+    assert (run.code, _codes(run)) == (2, {"edition_not_in_ledger"})
+    assert _failing(run) == {f"publication/{stray.name}"}
+
+
+@pytest.mark.parametrize(("damage", "outcome"), [case for case in NOTICE_CASES if case.values[1][0]])
+def test_a_missing_or_wrong_notice_also_says_to_restore_it_from_version_control(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    promoted: Lab,
+    damage: Callable[..., Any],
+    outcome: Any,
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    _second_edition(lab)
+    damage(*_superseded_pair(lab))
+    run = _check(capsys, lab)
+    assert _codes(run) == {"edition_unpublished"}
+    (error,) = [error for error in run.envelope["errors"] if error["code"] == "edition_unpublished"]
+    assert "restore the notice from version control" in error["next_action"]
+
+
+def _check_in_a_process(lab: Lab) -> tuple[int, dict[str, Any]]:
+    """Run check as its own process, so that a hang is a timeout failure and not a stuck test run."""
+    done = subprocess.run(
+        [sys.executable, "-m", "bettong.cli", "check", "--repo", str(lab.repo), "--data-dir", str(lab.data)],
+        capture_output=True,
+        text=True,
+        env=_script_env(),
+        timeout=30,
+        check=False,
+    )
+    return done.returncode, json.loads(done.stdout)
+
+
+def _pipe_as_stray(lab: Lab) -> Path:
+    return lab.repo / "publication" / "x.json"
+
+
+def _pipe_as_manifest(lab: Lab) -> Path:
+    return _manifest_file(lab.repo)
+
+
+def _pipe_as_notice(lab: Lab) -> Path:
+    _second_edition(lab)
+    return _superseded_pair(lab)[0]
+
+
+def _pipe_as_named_file(lab: Lab) -> Path:
+    return lab.repo / "publication" / (_manifest_file(lab.repo).name.removesuffix(".json") + "-evidence.csv")
+
+
+needs_fifo = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+
+
+@needs_fifo
+@pytest.mark.parametrize(
+    "where",
+    [
+        pytest.param(_pipe_as_stray, id="stray-json"),
+        pytest.param(_pipe_as_manifest, id="promoted-manifest"),
+        pytest.param(_pipe_as_notice, id="retired-notice"),
+        pytest.param(_pipe_as_named_file, id="file-a-manifest-names"),
+    ],
+)
+def test_a_named_pipe_in_publication_finishes_and_fails_only_its_own_file(
+    tmp_path: Path, promoted: Lab, where: Callable[[Lab], Path]
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    pipe = where(lab)
+    pipe.unlink(missing_ok=True)
+    os.mkfifo(pipe)
+    code, envelope = _check_in_a_process(lab)
+    failing = {check["name"] for check in envelope["data"]["checks"] if check["status"] == "fail"}
+    assert code != 0
+    assert f"publication/{pipe.name}" in failing
+    if where is _pipe_as_named_file:
+        assert "file_unreadable" in {error["code"] for error in envelope["errors"]}
+
+
 needs_access = pytest.mark.skipif(os.geteuid() == 0, reason="root reads a folder whatever its mode")
 
 
@@ -2015,8 +2271,8 @@ def test_a_formatter_that_refuses_exits_with_the_code_of_its_refusal(
 
 
 def test_the_package_exports_every_name_that_spec_6_lists() -> None:
-    assert len(set(SPEC_6_NAMES)) == len(SPEC_6_NAMES)
-    assert set(SPEC_6_NAMES) <= set(bettong.__all__)
+    assert len(set(PUBLIC_NAMES)) == len(PUBLIC_NAMES)
+    assert set(PUBLIC_NAMES) <= set(bettong.__all__)
     assert all(hasattr(bettong, name) for name in bettong.__all__)
 
 

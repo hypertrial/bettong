@@ -1,6 +1,6 @@
-"""Contracts and data-sources registries: cross-field rules, content hashing, drift and file loading (SPEC 7.1, 7.2).
+"""Contracts and data-sources registries: cross-field rules, content hashing, drift and file loading.
 
-Expectations come from the spec text and the interface sheet. Assertions use error codes only.
+Assertions use error codes only.
 """
 
 import copy
@@ -151,6 +151,27 @@ def test_exploratory_contract_may_be_unsealed_or_stamped() -> None:
 )
 def test_dangling_reference_is_refused(path: tuple[str | int, ...], value: Any) -> None:
     _assert_rejects(with_value(contract(), path, value), "contract_invalid")
+
+
+def _with_second_claim(document: dict[str, Any]) -> dict[str, Any]:
+    claims = [*document["claims"], {"id": "rate", "description": "Rate.", "population_id": "widgets"}]
+    return with_value(document, ("claims",), claims)
+
+
+@pytest.mark.parametrize("mode", ["frozen", "prospective"])
+def test_a_sealed_contract_must_name_every_claim_in_regression_expected(mode: str) -> None:
+    _assert_rejects(with_value(_with_second_claim(contract()), ("mode",), mode), "contract_invalid")
+
+
+def test_an_exploratory_contract_may_leave_a_claim_out_of_regression_expected() -> None:
+    validate_contract(_with_second_claim(contract()))
+
+
+def test_a_sealed_contract_that_names_every_claim_is_valid() -> None:
+    document = with_value(
+        _with_second_claim(contract()), ("regression", "expected"), {"count": "SAT", "rate": "SAT"}
+    )
+    validate_contract(stamp(with_value(document, ("mode",), "frozen")))
 
 
 @pytest.mark.parametrize("section", ["populations", "claims", "tolerances", "rules"])

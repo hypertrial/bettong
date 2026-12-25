@@ -1,0 +1,1366 @@
+# Bettong API reference
+
+This file lists every name in `bettong.__all__`, then the pipeline, testing and CLI names that a lab imports.
+Each entry gives the signature, what the name does, what it returns, the errors it raises with their codes, and
+its side effects. The docstring of each name has the full contract; this file summarises it. The signatures
+match `inspect.signature`, with module prefixes removed from the annotations.
+
+## Reading results
+
+- Errors are `BettongError` subclasses with `code`, `message`, `next_action` and `retryable`. Codes are stable
+  lower_snake_case strings. Read the code, not the message.
+- Exit codes of the CLI: `0` ok; `1` internal (an unexpected exception, or a plain `BettongError`); `2`
+  validation_failed, including usage errors; `3` blocked; `4` policy_denied; `5` precondition_failed.
+- When one command reports several errors, the exit code is the first of `2`, `5`, `3`, `4` that one of them
+  carries, otherwise `1`.
+- Gates and replays report outcomes as values, not as errors: `GateResult` (from `can_promote` and `qualify`)
+  lists each failure, and `ReplayResult` with status `inconclusive` asserts no claim.
+- The CLI prints one JSON envelope on stdout: `status` (`ok` or `error`), `command`, `bettong_version`,
+  `artifacts` (each with `name`, `path`, `sha256`), `errors` (each with `code`, `message`, `next_action`,
+  `retryable`) and `data`. It is one line, unless stdout is a terminal and `--json` is absent, which indents it.
+- Stdout holds only the envelope. Each command also writes one JSON line on stderr:
+  `{"at", "level", "event": "command_finished", "command", "exit_code", "codes"}`. With `--debug`, an
+  unexpected error adds `traceback` to that line.
+- A usage error has command `usage`, code `usage_invalid` and exit code `2`. `--help` prints argparse's help on
+  stdout and exits `0`; it is the only output that is not an envelope.
+- An unexpected exception becomes code `internal` with its type name only. Its text is never printed.
+
+## bettong
+
+### `__version__`
+
+The package version, `"1.0.0"`. It matches the version in `pyproject.toml`.
+
+## bettong.errors
+
+### `BettongError`
+
+```python
+BettongError(message: str, *, code: str | None = None, next_action: str = '', retryable: bool = False) -> None
+```
+
+Base class of every error Bettong raises. `exit_code` is the CLI exit status for the class. `to_dict()` returns
+`code`, `message`, `next_action` and `retryable`. When `code` is None the class default applies.
+
+### `ValidationError`
+
+```python
+ValidationError(message: str, *, code: str | None = None, next_action: str = '', retryable: bool = False) -> None
+```
+
+Data is malformed, inconsistent or fails an integrity check. Default code `validation_failed`, exit code `2`.
+
+### `BlockedError`
+
+```python
+BlockedError(message: str, *, code: str | None = None, next_action: str = '', retryable: bool = False) -> None
+```
+
+Work cannot proceed because of an external or concurrent condition. Default code `blocked`, exit code `3`. The
+work is resumable, so the error is not a crash.
+
+### `PolicyDeniedError`
+
+```python
+PolicyDeniedError(message: str, *, code: str | None = None, next_action: str = '', retryable: bool = False) -> None
+```
+
+The contract policy, the role or the separation of duties forbids the action. Default code `policy_denied`,
+exit code `4`.
+
+### `PreconditionError`
+
+```python
+PreconditionError(message: str, *, code: str | None = None, next_action: str = '', retryable: bool = False) -> None
+```
+
+Something the action needs is missing or has drifted: a binary, a file, a data root or a golden file. Default
+code `precondition_failed`, exit code `5`.
+
+## bettong.canonical
+
+### `canonical_json_bytes`
+
+```python
+canonical_json_bytes(payload: Any) -> bytes
+```
+
+Returns the canonical UTF-8 JSON of payload: sorted keys, compact separators, no ASCII escaping. Raises
+`ValidationError` `not_canonical` for NaN, Infinity, non-JSON types, non-string keys, lone surrogates, cycles
+and nesting too deep to encode. No side effects.
+
+### `sha256_hex`
+
+```python
+sha256_hex(data: bytes) -> str
+```
+
+Returns the lowercase hex SHA-256 of data. No errors, no side effects.
+
+### `seal_record`
+
+```python
+seal_record(record: Mapping[str, Any]) -> dict[str, Any]
+```
+
+Returns a shallow copy of record whose `digest` is the SHA-256 of the canonical JSON of every other field. An
+existing `digest` is replaced. Raises `ValidationError` `not_canonical`. The argument is not changed.
+
+### `verify_seal`
+
+```python
+verify_seal(record: Mapping[str, Any]) -> bool
+```
+
+Returns True when `digest` matches the other fields, and False when it is missing or wrong. Raises
+`ValidationError` `not_canonical` when the record has no canonical form. No side effects.
+
+## bettong.exact
+
+### `parse_rational`
+
+```python
+parse_rational(value: str | int) -> Fraction
+```
+
+Returns the exact value of an int, or of a string such as `"-3"`, `"3/4"` or `"0.25"`. Raises `ValidationError`
+`invalid_rational` for floats, booleans, exponents, whitespace, a leading `+`, a zero denominator and text over
+1000 characters. No side effects.
+
+### `scale_to_integers`
+
+```python
+scale_to_integers(values: Sequence[Fraction]) -> tuple[int, list[int]]
+```
+
+Returns the least common denominator of values, and each value multiplied by it as an integer. An empty sequence
+gives `(1, [])`. Raises `ValidationError` `invalid_rational` for an item that is not a Fraction or an int. No side
+effects.
+
+## bettong.contracts
+
+### `load_contract`
+
+```python
+load_contract(path: Path) -> dict[str, Any]
+```
+
+Reads a contract file, validates it and returns it. Raises `PreconditionError` `file_missing` or
+`file_unreadable`; `ValidationError` `invalid_json`; and the codes of `validate_contract`, such as
+`contract_invalid`, `contract_drift` and `contract_unsealed`. Unless its mode is exploratory, a contract whose
+`regression.expected` misses one of its claims is `contract_invalid`. No side effects.
+
+### `contract_content_sha256`
+
+```python
+contract_content_sha256(contract: Mapping[str, Any]) -> str
+```
+
+Returns the SHA-256 of the canonical JSON of contract without its top-level `content_sha256`. Raises
+`ValidationError` `not_canonical`. No side effects.
+
+### `load_registry`
+
+```python
+load_registry(path: Path) -> dict[str, Any]
+```
+
+Reads a data-sources registry, validates it and returns it. Raises `PreconditionError` `file_missing` or
+`file_unreadable`; `ValidationError` `invalid_json`, `schema_invalid` or `registry_invalid`. No side effects.
+
+### `validate_registry`
+
+```python
+validate_registry(registry: Mapping[str, Any]) -> None
+```
+
+Checks the registry against its schema and requires unique source ids. Raises `ValidationError` `schema_invalid`
+or `registry_invalid`. No side effects.
+
+## bettong.policy
+
+### `Policy`
+
+```python
+Policy(
+    allowed_hosts: tuple[str, ...],
+    max_total_bytes: int,
+    max_objects: int,
+    max_runtime_seconds: int,
+    max_solver_calls: int,
+    publish_enabled: bool,
+    requires_verifier_attestation: bool,
+    allowed_external_binaries: tuple[str, ...],
+) -> None
+```
+
+What an investigation may contact, spend, run and publish. A budget of `0` means none is allowed. The policy is
+frozen and comes only from a contract.
+
+```python
+Policy.from_contract(contract: Mapping[str, Any]) -> Self
+Policy.allows_host(self, host: str) -> bool
+```
+
+`from_contract` returns the policy the contract declares, with the independent command's binary as its only
+external binary. It raises whatever `validate_contract` raises. `allows_host` is True for an exact host, or a
+strict subdomain of a `*.suffix` entry. Case is ignored. IP literals, empty labels, trailing dots and non-ASCII
+names never match. No side effects.
+
+### `Usage`
+
+```python
+Usage(total_bytes: int = 0, objects: int = 0, runtime_seconds: int = 0, solver_calls: int = 0) -> None
+Usage.charge(self, policy: Policy, **amounts: int) -> None
+Usage.to_dict(self) -> dict[str, int]
+Usage.from_dict(counters: Mapping[str, int]) -> Self
+```
+
+Running totals spent against a policy's budgets. `charge` raises `PolicyDeniedError` `budget_exceeded` before it
+records anything, and `ValidationError` `invalid_usage` for unknown names or values that are not non-negative
+integers. `from_dict` raises `ValidationError` `invalid_usage` unless every counter is present and no other key
+is. `charge` changes the object. The class is not thread-safe.
+
+### `GateResult`
+
+```python
+GateResult(passed: bool, failures: tuple[dict[str, str], ...]) -> None
+```
+
+The outcome of a gate. Each failure is a dict with `code` and `next_action`.
+
+### `can_promote`
+
+```python
+can_promote(
+    contract: Mapping[str, Any],
+    audit: Mapping[str, Any],
+    regression_results: Mapping[str, Any],
+    attestation: Mapping[str, Any] | None,
+    policy: Policy,
+) -> GateResult
+```
+
+The last gate before publishing. `regression_results` is `{"golden": [...], "controls": [...]}`. It collects every
+failed gate and never raises for one. Codes include `publish_disabled`, `exploratory_not_promotable`,
+`coverage_below_minimum`, `missing_units`, `blocked_units`, `inconclusive_overrun`, `golden_regression`,
+`negative_control_failed`, `attestation_missing`, `not_verifier`, `attestation_incomplete` and `contract_mismatch`.
+Contradictory units never fail a gate. It does not check the ledger, the session separation, the budgets or that
+every claim has evidence; `promote_publication` does. No side effects.
+
+### `unexamined_claims`
+
+```python
+unexamined_claims(contract: Mapping[str, Any], evidence: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]
+```
+
+Not in `__all__`; the pipeline and the replay kit use it. Returns a gate failure `claim_not_examined` for each claim
+of the contract that no evidence record is about. A record with any verdict counts, `UNAVAILABLE` included. Pure.
+
+## bettong.store
+
+### `Store`
+
+```python
+Store(root: Path, *, max_total_bytes: int | None = None, readonly: bool = False) -> None
+```
+
+A content-addressed data root with `raw/`, `cache/`, `assets/` and two pointer files. It is a context manager. A
+writer holds an advisory lock on `root/.lock` until `close()`. A reader takes no lock and creates nothing. The
+constructor requires an absolute path that is not a symlink. Raises `PreconditionError` `data_root_not_absolute`,
+`data_root_unsafe`, `data_root_missing` (for a reader), `platform_unsupported` or `write_failed`, and
+`BlockedError` `store_locked` (retryable). A writer creates the folders, takes the lock and deletes temporary
+files that a crashed writer left. The class is not thread-safe.
+
+```python
+Store.close(self) -> None
+Store.require_writer(self) -> None
+Store.ingest_file(self, path: Path) -> str
+Store.ingest_stream(self, chunks: Iterable[bytes], *, max_bytes: int | None = None) -> tuple[str, int]
+Store.raw_path(self, sha256: str) -> Path
+Store.put_asset(self, payload: Any) -> str
+Store.get_asset(self, digest: str) -> Any
+Store.put_asset_bytes(self, data: bytes) -> str
+Store.get_asset_bytes(self, digest: str) -> bytes
+Store.parser_key(files: Sequence[Path], extra: Mapping[str, str] = {}) -> str
+Store.cache_put(self, key: str, data: bytes) -> str
+Store.cache_get(self, key: str, digest: str) -> bytes | None
+Store.set_pointer(
+    self,
+    name: Literal['latest', 'candidate'],
+    digest: str,
+    validate: Callable[[Any], bool | None],
+) -> None
+Store.get_pointer(self, name: Literal['latest', 'candidate']) -> str | None
+```
+
+- `close` releases the lock. It is safe to call twice. Reads still work afterwards.
+- `require_writer` raises `PolicyDeniedError` `store_readonly` or `PreconditionError` `store_closed`.
+- `ingest_file` copies a regular file into `raw/` and returns its SHA-256. Raises `PreconditionError`
+  `file_missing` or `file_unreadable`, and the write errors below.
+- `ingest_stream` copies the chunks into `raw/` and returns `(sha256, size)`. Both caps are checked before each
+  chunk. Raises `PolicyDeniedError` `object_too_large` or `store_cap_exceeded`. Errors raised by the chunks pass
+  through.
+- `raw_path` returns the path of a raw object after re-hashing it. Raises `PreconditionError` `object_missing` and
+  `ValidationError` `object_corrupt`.
+- `put_asset` stores a JSON payload as canonical JSON and returns its digest. Raises `ValidationError`
+  `not_canonical`.
+- `get_asset` returns the JSON asset with that digest. Raises `PreconditionError` `object_missing` and
+  `ValidationError` `object_corrupt` or `invalid_json`.
+- `put_asset_bytes` and `get_asset_bytes` do the same for zip assets, with bytes in and out.
+- `parser_key` returns the cache key of a parser: a digest of the interpreter version, the files' contents in
+  order, and the extra hashes. Raises `PreconditionError` `file_missing` or `file_unreadable`.
+- `cache_put` stores bytes under a key and returns their digest. `cache_get` returns None when the entry is
+  absent or corrupt.
+- `set_pointer` points `latest` or `candidate` at an asset after `validate` accepts it. The swap is atomic. A
+  failure leaves the old pointer in place. Raises `ValidationError` `invalid_pointer` or `pointer_refused`.
+- `get_pointer` returns the digest a pointer names, or None. Raises `ValidationError` `invalid_pointer`,
+  `pointer_corrupt` or `invalid_json`.
+
+Every write raises `PolicyDeniedError` `store_readonly` on a read-only store, `PreconditionError` `store_closed`
+after `close()`, `PreconditionError` `write_failed` when the disk refuses, and `PolicyDeniedError`
+`store_cap_exceeded` before the store would pass `max_total_bytes`.
+
+## bettong.fetch
+
+### `fetch_url`
+
+```python
+fetch_url(
+    url: str,
+    policy: Policy,
+    store: Store,
+    accept: str | None = None,
+    *,
+    usage: Usage | None = None,
+    credentials: Callable[[str], Mapping[str, str]] | None = None,
+    timeout: float = 30,
+    transport: Callable[[str, Mapping[str, str], float], Response] | None = None,
+) -> FetchResult
+```
+
+Downloads url into the store over HTTPS and returns a `FetchResult`. Each request and each redirect is checked
+against the policy before it is made. `usage` holds the running totals, and a fresh one is used when it is None.
+`credentials(host)` headers go only to the original host. `transport` replaces the built-in client.
+
+Raises `PolicyDeniedError` before a request: `url_invalid`, `url_not_https`, `url_userinfo`, `port_not_allowed`,
+`host_not_allowed` or `budget_exceeded`. It also raises these during the body: `budget_exceeded`,
+`object_too_large` or `store_cap_exceeded`. Raises `BlockedError` `redirect_limit` after five redirects, and
+`fetch_failed`, which is retryable for transport errors, short bodies, 429 and 5xx responses. Store errors pass
+through. The `final_url` keeps its query, which can hold a secret, so strip it before it is written anywhere.
+
+Side effects: network requests. One stored object on success. `usage` is charged one object per call and every
+body byte received, including by calls that then fail. The caller charges `runtime_seconds`.
+
+### `ingest_bytes`
+
+```python
+ingest_bytes(data: bytes, store: Store) -> str
+```
+
+Stores data as one raw object and returns its SHA-256. The caps and errors of `Store.ingest_stream` apply. The
+store must be open for writing. Side effect: may add one raw object.
+
+### `FetchResult`
+
+```python
+FetchResult(sha256: str, size: int, final_url: str, etag: str | None) -> None
+```
+
+A stored download, as returned by `fetch_url`.
+
+### `Response`
+
+```python
+Response.read(self, n: int, /) -> bytes
+Response.close(self) -> None
+```
+
+The protocol that a transport returns. It has `status: int` and `headers: Mapping[str, str]`, plus the two methods
+above. `read` returns up to `n` bytes, or `b""` at the end. A transport is a callable that takes
+`(url, headers, timeout)` and returns a `Response`. It must return redirects unfollowed.
+
+## bettong.solver
+
+### `Verdict`
+
+A `StrEnum` with the members `SAT`, `UNSAT`, `UNKNOWN`, `TIMEOUT`, `ERROR` and `UNAVAILABLE`. `SAT` means the
+published values are compatible with the records, and `UNSAT` means they contradict them. The other four decide
+nothing and are never merged with each other. `DECISIVE` is the set `{SAT, UNSAT}`.
+
+### `SolverResult`
+
+```python
+SolverResult(verdict: Verdict, detail: str = '', engine: str = 'unnamed') -> None
+```
+
+A verdict, the reason for it when that needs saying, and the engine that gave it. The pipeline refuses a result
+whose engine is not the contract's.
+
+### `run_solver`
+
+```python
+run_solver(smtlib: str, timeout_seconds: float, engine: str = 'z3') -> SolverResult
+```
+
+Decides the assertions of an SMT-LIB payload with Z3, in a context of its own. The payload must be in the
+accepted subset: set-logic, set-info, declarations and definitions, one optional final check-sat, Boolean,
+exact-arithmetic, array and declared functions, and `let`. Annotations, indexed names, floating point and
+`to_int` are not accepted. Returns `SAT`, `UNSAT`, `TIMEOUT` or `UNKNOWN`. Any payload outside the subset is
+`ERROR`. Raises `ValidationError` `unknown_engine` or `invalid_timeout`, and `PreconditionError` `solver_missing`
+when z3-solver is absent or cannot be loaded.
+
+Side effect: resets Z3's process-wide parameters to their defaults on each call. The function is not safe to run
+alongside other Z3 users in the same process.
+
+### `FakeSolver`
+
+```python
+FakeSolver(script: Sequence[Verdict] | Mapping[str, Verdict]) -> None
+FakeSolver.__call__(self, smtlib: str, timeout_seconds: float) -> SolverResult
+```
+
+A scripted solver for tests. The script is a sequence of verdicts in call order, or a mapping from the exact
+payload to its verdict. Each call is recorded in `calls`. A call the script does not cover, or a call after the
+script is used up, returns `ERROR`. Results carry the engine `fake`, which the pipeline refuses.
+
+## bettong.evidence
+
+### `build_evidence`
+
+```python
+build_evidence(
+    *,
+    contract: Mapping[str, Any],
+    claim: ClaimResult,
+    source: Mapping[str, Any],
+    subject: Mapping[str, Any],
+    actor: Actor,
+    git_revision: str,
+    refs: Sequence[str] = (),
+) -> dict[str, Any]
+```
+
+Returns a new sealed, schema-valid evidence record for one checked claim. `claim` is a `ClaimResult` (a TypedDict
+with `unit_ref`, `claim_id`, `verdict`, `reported`, `recomputed`, `subclaims`, `assumptions`,
+`tolerances_applied`, `derivation` and `population`). `source` holds `id`, `url`, `sha256` and `ref`. `subject`
+holds `ref`, equal to the claim's `unit_ref`, and `grain`. The query and fragment of the URL are dropped.
+
+If the population counts differ, the verdict becomes `UNKNOWN` (except `ERROR`), and a `population` subclaim
+records both counts. Raises `ValidationError` `claim_invalid`, `source_invalid`, `schema_invalid`,
+`not_canonical`, and the codes of `validate_contract`. No side effects. The arguments are not changed.
+
+### `replay_evidence`
+
+```python
+replay_evidence(
+    record: Mapping[str, Any],
+    *,
+    solver: Callable[[str, float], SolverResult] | None = None,
+    adapter: Callable[[Mapping[str, Any]], Verdict] | None = None,
+    timeout_seconds: float = 30,
+) -> ReplayResult
+```
+
+Checks the record's integrity, then derives its verdict again from its payload. `solver` re-runs `smtlib` payloads
+within `timeout_seconds`. `adapter` is the lab's re-decider for `lean-input` and `exact` payloads, and receives a
+copy of the whole record.
+
+Returns a `ReplayResult` with status `verified` only when a decisive verdict is derived again and equals the
+recorded one. Otherwise the status is `inconclusive`: the record is not decisive, the solver or adapter is absent,
+or the re-derivation is not decisive. Raises `ValidationError` `invalid_timeout`, `schema_invalid`,
+`not_canonical`, `seal_mismatch`, `payload_mismatch`, `evidence_inconsistent` or `verdict_mismatch`. A
+`BettongError` from the solver or the adapter passes through; any other exception gives `inconclusive`. No side effects of its own.
+
+### `ReplayResult`
+
+```python
+ReplayResult(status: Literal['verified', 'inconclusive'], verdict: Verdict, detail: str) -> None
+```
+
+The outcome of `replay_evidence`.
+
+## bettong.audit
+
+### `build_audit`
+
+```python
+build_audit(
+    *,
+    contract: Mapping[str, Any],
+    frame: Mapping[str, Any],
+    evidence: Sequence[Mapping[str, Any]],
+    expected_refs: Collection[str],
+    inputs: Mapping[str, str],
+    actor: Actor,
+) -> dict[str, Any]
+```
+
+Returns an audit report built from one sealed evidence record per unit. `frame` holds `kind` and `window`;
+`expected_units` is the number of `expected_refs`. Each record must pass `check_evidence`, and its contract hash
+must be this contract's. Rows are sorted by `unit_ref`. Raises `ValidationError` with the codes of
+`check_evidence`, `contract_mismatch`, `duplicate_unit`, `out_of_frame`, `invalid_verdict` or `schema_invalid`.
+No side effects.
+
+### `check_coverage`
+
+```python
+check_coverage(audit: Mapping[str, Any], contract: Mapping[str, Any], expected_refs: Collection[str]) -> None
+```
+
+Hard-fails an audit that does not cover its frame, or whose coverage is below `promotion.min_coverage`. Counts
+are recomputed from the rows, and every stored count must match them. It raises `ValidationError` with the first
+of these codes that fails, in this order: `duplicate_unit`, `out_of_frame`, `invalid_verdict`, `missing_digest`,
+`duplicate_evidence`, `count_mismatch`, `contract_mismatch` and `coverage_below_minimum`. No side effects.
+
+## bettong.publication
+
+### `FormatterAdapter`
+
+A lab's publication formatter. It must be deterministic, because its output is derived again and compared.
+
+```python
+FormatterAdapter.derive_fields(self, evidence_rows: list[dict[str, str]], /) -> dict[str, str | None]
+FormatterAdapter.regenerate_figure(self, out_path: Path, evidence_rows: list[dict[str, str]], /) -> None
+```
+
+`derive_fields` returns the manifest text for any of `FIELDS` (`subject`, `result`, `example`, `figure_alt`,
+`limitation`). A field left out is published as null. `regenerate_figure` writes the figure to `out_path`. It is
+called only when the formatter sets `figure_name` to `figure.<extension>`. Both methods receive a fresh copy of
+the evidence rows.
+
+### `build_manifest`
+
+```python
+build_manifest(
+    *,
+    contract: Mapping[str, Any],
+    status: str,
+    fields: Mapping[str, str | None],
+    sources: Sequence[Mapping[str, Any]],
+    files: Mapping[str, str],
+    attestation: str | None = None,
+    supersedes: str | None = None,
+) -> dict[str, Any]
+```
+
+Returns a manifest that `validate_manifest(manifest, contract=contract)` accepts. `fields` gives text for any of
+`FIELDS`; the rest are null. `sources` holds `id`, `url` and `sha256` for each file, stored sorted with the query
+and fragment of each URL dropped. `files` maps published names to SHA-256 digests. `attestation` is the digest of
+the attestation. `supersedes` is the claim digest of the edition it replaces. Raises `ValidationError`
+`field_unknown`, `source_invalid`, and the codes of `validate_manifest` and `validate_contract`. No side effects.
+
+### `validate_manifest`
+
+```python
+validate_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    contract: Mapping[str, Any] | None = None,
+    rows: Sequence[Mapping[str, str]] | None = None,
+    formatter: FormatterAdapter | None = None,
+    read_file: Callable[[str], bytes] | None = None,
+) -> None
+```
+
+Checks the manifest, and derives again whatever the other arguments allow. It always checks the schema, the
+draft rule, the file names, the source URLs and the claim digest. With `contract`, it checks the contract's
+validity, hash and investigation, and the status its mode allows. With `read_file`, it checks the bytes of every
+listed file. With `rows` (from `evidence_rows`, and needing `contract`), it rebuilds `evidence.csv`. With
+`formatter` (needing `rows`), it checks every field and the figure against the formatter's output.
+
+Raises `ValidationError` `schema_invalid`, `draft_has_claims`, `file_name_invalid`, `source_invalid`,
+`claim_digest_mismatch`, `contract_mismatch`, `status_not_allowed`, `file_mismatch`, `csv_mismatch`,
+`derivation_mismatch` or `figure_mismatch`, and the codes of `validate_contract`. Raises `PreconditionError`
+`validation_input_missing` when `formatter` is given without `rows`, or `rows` without `contract`. Exceptions
+from `read_file` pass through. No lasting side effects.
+
+### `claim_digest_for`
+
+```python
+claim_digest_for(manifest: Mapping[str, Any]) -> str
+```
+
+Returns the digest of everything in the manifest except `status`, `attestation` and `claim_digest`. It is the same
+for a candidate and for the promoted edition. Raises `ValidationError` `not_canonical`. No side effects.
+
+## bettong.replaykit
+
+### `build_replay_kit`
+
+```python
+build_replay_kit(
+    out_dir: Path,
+    *,
+    contract: Mapping[str, Any],
+    audit: Mapping[str, Any],
+    evidence: Sequence[Mapping[str, Any]],
+    manifest: Mapping[str, Any] | None = None,
+    attestation: Mapping[str, Any] | None = None,
+) -> dict[str, str]
+```
+
+Writes a replay kit to `out_dir` and returns `{file name: SHA-256}` for every file that `SHA256SUMS` lists. The
+kit holds `contract.json`, `audit.json`, `evidence/<digest>.json`, and `manifest.json` and `attestation.json` when
+given, with `SHA256SUMS`. Everything that `verify_replay_kit` checks, apart from the replay, is checked before the
+first write. Raises `PreconditionError` `kit_not_empty`, `write_failed` or `file_unreadable`, `ValidationError`
+`not_canonical`, and the codes of `verify_replay_kit`. Side effects: creates `out_dir` and its parents, and writes
+the files. `SHA256SUMS` is written last, so a failed build leaves a folder that does not verify. Delete it before
+building again.
+
+### `verify_replay_kit`
+
+```python
+verify_replay_kit(
+    kit_dir: Path,
+    *,
+    solver: Callable[[str, float], SolverResult] | None = None,
+    adapter: Callable[[Mapping[str, Any]], Verdict] | None = None,
+) -> KitResult
+```
+
+Checks the kit from its folder alone, then replays every evidence record. A record whose solver or adapter is
+absent is inconclusive. The checks include regular files only, `SHA256SUMS` digests, one contract throughout,
+audit rows that match the evidence one to one, the audit's counts, public source URLs, the manifest's citations
+and the attestation. With an attestation, or a manifest that is attested, promoted or retired, a failed audit gate,
+an exploratory contract or a claim without evidence is `kit_not_qualified`. Raises `ValidationError`
+`kit_path_unsafe`, `kit_sums_invalid`, `kit_missing_file`,
+`kit_unlisted_file`, `kit_digest_mismatch`, `invalid_json`, `contract_mismatch`, `kit_audit_mismatch`,
+`duplicate_unit`, `kit_not_qualified`, `kit_source_uncited`, `source_invalid` or `attestation_mismatch`, and the
+codes of the validators it calls. Raises `PreconditionError` `file_missing` or `file_unreadable`. No side effects.
+
+### `KitResult`
+
+```python
+KitResult(verified: int, inconclusive: int, records: tuple[dict[str, str], ...]) -> None
+KitResult.fully_replayed -> bool   # property
+```
+
+`records` holds one dict per evidence record, sorted by `unit_ref`, with `unit_ref`, `digest`, `recorded`
+(the verdict the record holds), `status`, `verdict` and `detail`. `fully_replayed` is True only when at least one
+record was verified, and every record that holds SAT or UNSAT was verified.
+
+## bettong.regression
+
+### `RegressionCase`
+
+```python
+RegressionCase(claim_id: str, expected: str, actual: str) -> None
+RegressionCase.passed -> bool   # property
+```
+
+One golden claim: its expected outcome and the outcome the checker gave. `passed` is True when the claim was
+reported and the two outcomes are equal.
+
+### `check_golden`
+
+```python
+check_golden(
+    contract: Mapping[str, Any],
+    golden_path: Path,
+    evaluate: Callable[[Path], Mapping[str, str]],
+) -> list[RegressionCase]
+```
+
+Returns one case per claim in `regression.expected`, sorted by claim id, after checking that the golden file is
+unchanged. The file's SHA-256 must equal `regression.golden_sha256` before `evaluate` is called. A claim that
+`evaluate` did not report gets actual `MISSING` and fails. Raises `PreconditionError` `file_missing`,
+`file_unreadable` or `golden_drift`, and `ValidationError` `unexpected_claim`. No side effects beyond reading the
+golden file.
+
+### `NegativeControl`
+
+```python
+NegativeControl(name: str, observations: list[dict[str, Any]], reported: dict[str, Any], expected: Verdict) -> None
+```
+
+One input that a checker must answer with the expected verdict. Its `observations` and `reported` must have the
+shapes that the checker receives.
+
+### `run_negative_controls`
+
+```python
+run_negative_controls(
+    checker: Callable[[list[dict[str, Any]], dict[str, Any], Mapping[str, Any]], ClaimResult],
+    controls: Sequence[NegativeControl],
+    contract: Mapping[str, Any],
+) -> list[dict[str, Any]]
+```
+
+Runs `checker` on each control and returns `{"name", "expected", "actual", "passed"}` for each. The checker gets
+deep copies, so it cannot change the controls or the contract. A checker that raises a non-Bettong exception fails
+its control with actual `ERROR`. A `BettongError` propagates. Raises `PreconditionError` `no_negative_controls`
+when no control expects UNSAT. No side effects.
+
+### `qualify`
+
+```python
+qualify(*, golden: Sequence[RegressionCase], controls: Sequence[Mapping[str, Any]]) -> GateResult
+```
+
+Returns the regression gate. Every golden case and every control must pass. Failures are collected, not raised.
+Codes: `golden_regression` (a failed case, or no golden cases) and `negative_control_failed` (a failed control, no
+control that expects UNSAT, or no case or control that expects SAT). No side effects.
+
+## bettong.leanbridge
+
+### `LeanBridge`
+
+```python
+LeanBridge(command: Sequence[str], timeout_seconds: float, adapter: LeanAdapter) -> None
+LeanBridge.decide(self, claim: Mapping[str, Any]) -> SolverResult
+```
+
+Runs a pinned re-decider, such as Lean, once per claim, without a shell. The constructor stores the settings and
+runs nothing. It raises `ValidationError` `invalid_command` or `invalid_timeout`. `decide` sends the adapter's
+serialised claim on stdin and returns a result with engine `lean`. Exit status 0 with output that the adapter
+parses gives that verdict. A run past the timeout is killed and gives `TIMEOUT`. An adapter exception, another
+exit status, output over 1 MiB, or an unparsable result gives `ERROR`. Raises `PreconditionError`
+`redecider_missing` when the binary cannot be run. Side effects: one subprocess, given only `PATH`, `HOME` and
+`LANG`, and a temporary file for its stdin.
+
+### `LeanAdapter`
+
+```python
+LeanAdapter.serialize(self, claim: Mapping[str, Any]) -> str
+LeanAdapter.parse(self, stdout: str) -> Verdict
+```
+
+Lab code that turns a claim into the re-decider's input, and its output into a `Verdict`. In the pipeline, `claim` is
+the checker's `ClaimResult` without `population`, which sealed records do not hold.
+
+### `check_agreement`
+
+```python
+check_agreement(results: Mapping[str, Verdict]) -> Verdict
+```
+
+Returns the one verdict that the results of several methods, keyed by method name, support. With no results, any
+`ERROR`, anything that is not a verdict, or both `SAT` and `UNSAT`, the result is `ERROR`. Otherwise an undecided
+method wins, in the order `TIMEOUT`, `UNKNOWN`, `UNAVAILABLE`. Otherwise every method must agree. It raises
+nothing and has no side effects.
+
+## bettong.ledger
+
+### `Actor`
+
+```python
+Actor(role: str, agent_id: str, session_id: str) -> None
+Actor.to_dict(self) -> dict[str, str]
+```
+
+An agent acting in one role during one session. The ids are self-declared, not proven. Roles are `operator`,
+`verifier`, `falsifier` and `scaffolder`, listed in `ROLES`. Raises `ValidationError` `actor_invalid` when the
+role is unknown or an id is not a non-empty string.
+
+### `Ledger`
+
+```python
+Ledger(path: Path) -> None
+Ledger.append(self, event: Mapping[str, Any], *, expected_head: Mapping[str, Any] | None = None) -> dict[str, Any]
+Ledger.verify(self, expected_head: Mapping[str, Any] | None = None) -> None
+Ledger.events(self) -> list[dict[str, Any]]
+Ledger.head(self) -> dict[str, Any] | None
+```
+
+An append-only JSONL file of hash-chained events. A missing file is an empty ledger, and its directory must exist.
+Every read verifies the whole chain. Reads share a lock on the file, and appends take it exclusively.
+
+- `append` verifies the chain, then adds `event` and returns the stored record. The caller gives `investigation`,
+  `phase`, `actor`, `action`, `status`, and optionally `inputs`, `outputs` and `error`. The ledger sets the other
+  fields. `expected_head` is what `head()` returned, and the append is refused when the ledger has moved since.
+  Raises `PreconditionError` `ledger_moved` (retryable), `ValidationError` `event_field_reserved`, `schema_invalid`
+  or `not_canonical`. Side effects: creates the file if missing, and writes and fsyncs one line. A failed write
+  is truncated away.
+- `verify` checks every line and that `expected_head` (`{seq, hash}`) is still in the chain. A hash chain
+  alone cannot show that the last events were dropped, or rewritten and hashed again, so pass the head saved in a `RunState`. Events after it are allowed.
+- `events` returns every event in order, verified. `head` returns `{seq, hash}` of the last event, or None.
+
+Every method raises `PreconditionError` `platform_unsupported`, `file_missing`, `ledger_symlinked`,
+`file_unreadable`, `write_failed` or `ledger_torn` (a last line without a newline). It raises `ValidationError`
+`ledger_tampered` when the chain does not verify. `verify`, `events` and `head` have no side effects.
+
+### `RunState`
+
+```python
+RunState(
+    investigation: str,
+    contract_content_sha256: str,
+    phase: str = '',
+    digests: dict[str, str] = <factory>,
+    counters: dict[str, int] = <factory>,
+    ledger_head: dict[str, Any] | None = None,
+) -> None
+RunState.save(self, path: Path) -> None
+RunState.load(path: Path, ledger: Ledger | None = None) -> RunState
+```
+
+The checkpoint from which a later session resumes, together with the ledger. `digests` maps names to SHA-256
+digests. `counters` holds `total_bytes`, `objects`, `runtime_seconds` and `solver_calls`. `ledger_head` is the
+ledger's `head()` at the checkpoint.
+
+`save` validates the state first, raising `ValidationError` `schema_invalid` before anything is written. It then
+replaces the file at `path` atomically, raising `PreconditionError` `write_failed` on failure. `load` reads a
+saved state. With `ledger`, it also verifies the ledger against `ledger_head`. It raises `PreconditionError`
+`file_missing` or `file_unreadable`, `ValidationError` `invalid_json` or `schema_invalid`, and the errors of
+`Ledger`. `load` has no side effects.
+
+### `build_attestation`
+
+```python
+build_attestation(
+    *,
+    subject_digest: str,
+    actor: Actor,
+    statements: Sequence[str],
+    ledger_ref: str,
+) -> dict[str, Any]
+```
+
+Returns an attestation about `subject_digest`, by `actor`, stamped with the current time. `statements` are the
+checks the verifier has passed, taken from `STATEMENTS`. `ledger_ref` names the ledger event that recorded them.
+A subset of `STATEMENTS` can be built; `verify_attestation` refuses one that lacks a statement it is asked for. Raises `PolicyDeniedError`
+`not_verifier` when the actor is not a verifier, and `ValidationError` `schema_invalid`. No side effects.
+
+### `verify_attestation`
+
+```python
+verify_attestation(
+    attestation: Mapping[str, Any],
+    *,
+    subject_digest: str,
+    operator_session_ids: Collection[str],
+    statements: Collection[str] = ('evidence_replayed', 'independent_replicated', 'regression_passed', 'coverage_met'),
+) -> None
+```
+
+Checks that a verifier, in a session that no operator used, attested the statements about `subject_digest`.
+`operator_session_ids` are the sessions that operated on the subject, taken from the ledger. `statements` are the
+ones needed, from `required_statements(contract)`. Extra statements are allowed. Raises `ValidationError`
+`schema_invalid`, `attestation_subject_mismatch` or `attestation_incomplete`. Raises `PolicyDeniedError`
+`not_verifier`, `same_session`, or `operator_unknown` when `operator_session_ids` is empty, is a bare string, or has
+an entry that is not a non-empty string, because separation then cannot be shown. No side effects.
+
+## bettong.pipeline
+
+The phase functions run the investigation in this order, with the side paths below:
+
+    freeze_contract -> register_sources -> acquire_sources -> decode_population -> validate_population ->
+    check_population -> replicate_independent -> build_audit_report -> qualify_investigation ->
+    build_publication_candidate -> attest_publication -> promote_publication
+
+Side paths: `replay_evidence_record` at any time, and `open_correction` after a promotion.
+
+Roles allowed for each phase:
+
+- `operator`: `freeze_contract`, `register_sources`, `acquire_sources`, `decode_population`,
+  `validate_population`, `check_population`, `build_audit_report`, `build_publication_candidate`, `open_correction`.
+- `operator` or `falsifier`: `replicate_independent`, `qualify_investigation`.
+- `verifier`: `attest_publication`.
+- `operator` or `verifier`: `promote_publication`.
+- Any role: `replay_evidence_record`.
+
+Every phase that takes a `Run` runs the same steps, which the `Run` entry describes. `freeze_contract` takes a
+ledger and an actor instead. A failed phase is recorded in the ledger as a failed or blocked event, and the error is
+then raised again.
+
+### `ReaderAdapter`
+
+```python
+ReaderAdapter.expected_units(self, contract: dict[str, Any]) -> list[str]
+ReaderAdapter.decode(self, raw_path: Path, contract: dict[str, Any]) -> Iterable[dict[str, Any]]
+```
+
+Lab code that knows the units of a population and reads them from a source file. `expected_units` returns each
+unit's `unit_ref` once, whether or not the unit has data. `decode` yields the observations of one file, which it
+must not change. An observation has `unit_ref`, `claim_id`, `kind` (`reported` or `record`), `source_sha256`,
+`ref` and `values`. Each value has `raw`, `value`, `status` (`ok`, `missing`, `invalid`, `clipped` or
+`qualified`) and `reason`. A value is a rational in lowest terms, such as `"5/2"` and never `"2.5"`, so use
+`format_rational(parse_rational(raw))`. A missing or invalid value is null, never zero.
+
+### `CheckerAdapter`
+
+```python
+CheckerAdapter.check(
+    self,
+    observations: list[dict[str, Any]],
+    reported: dict[str, Any],
+    contract: dict[str, Any],
+) -> ClaimResult
+```
+
+Lab code that compares one unit's published values with its records. `observations` are the unit's records, and
+`reported` is its reported observation. It returns a `ClaimResult`. The checker has no access to other units.
+
+### `IndependentAdapter`
+
+```python
+IndependentAdapter.recompute(
+    self,
+    source_refs: list[dict[str, Any]],
+    contract: dict[str, Any],
+) -> dict[str, Any]
+```
+
+A second implementation that reads the source files without the production reader. It returns counts that
+`replicate_independent` compares with the audit's totals. Each source ref has `id`, `url`, `sha256` and `path`.
+Only totals are compared, not units, so two opposite errors can cancel out.
+
+### `Adapters`
+
+```python
+Adapters(
+    reader: ReaderAdapter,
+    checker: CheckerAdapter,
+    independent: IndependentAdapter | None = None,
+    lean: LeanBridge | None = None,
+    formatter: FormatterAdapter | None = None,
+    solver: Callable[[str, float], SolverResult] = run_solver,
+    replay: Callable[[Mapping[str, Any]], Verdict] | None = None,
+    controls: Sequence[NegativeControl] = (),
+) -> None
+```
+
+The lab code, and the second methods, that a run uses. Each field is described in its docstring. A phase that
+needs a missing `lean`, `replay` or `independent` adapter is blocked, not skipped.
+
+### `PhaseResult`
+
+```python
+PhaseResult(phase: str, outputs: dict[str, str], data: dict[str, Any]) -> None
+```
+
+What a phase produced. `outputs` maps names to asset digests, and `data` holds a summary.
+
+### `Run`
+
+```python
+Run.open(
+    contract_path: Path,
+    *,
+    data_root: Path,
+    ledger_path: Path,
+    actor: Actor,
+    adapters: Adapters,
+    git_revision: str,
+) -> Self
+```
+
+One session's work under one contract. `Run.open` returns a context manager that holds the store's writer lock
+until it is closed. The state file is `data_root/state/<contract content sha256>.json`, so an edited contract
+starts clean. `data_root` must be absolute, and an investigation has one data root. `git_revision` is recorded in
+evidence. A run resumes at the phase after the one saved in the state, or starts with `register_sources`. Raises
+`ValidationError` `investigation_mismatch`, `state_mismatch`, `store_path_unsafe` or `ledger_tampered`;
+`PolicyDeniedError` `contract_version_frozen`; `PreconditionError` `write_failed` or `data_root_shared`; and the
+errors of `load_contract`, `Store`, `Ledger` and `RunState.load`. Side effects: creates the data root and its state
+folder when they are missing.
+
+Every phase that takes a `Run` first checks that the store is open, the ledger head, the role, the phase before it
+and the runtime left. It then does its work, stores its assets, appends one ledger event and saves the state. So
+every phase may raise `store_closed`, `ledger_tampered`, `role_not_allowed`, `phase_out_of_order` or
+`budget_exceeded`, besides its own errors.
+
+### `freeze_contract`
+
+```python
+freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> PhaseResult
+```
+
+Freezes a contract file in place, and pins its version and content hash in the ledger. An exploratory contract
+becomes frozen. A prospective one needs the previous version frozen first. The result's output is `contract`, the
+content hash. Raises `PolicyDeniedError` `role_not_allowed` or `contract_version_frozen`, `PreconditionError`
+`previous_version_not_frozen`, `ValidationError` `investigation_mismatch`, and the errors of `load_json`,
+`validate_contract`, `Ledger` and `write_atomic`. Side effects: appends one freeze event, also for a failure, and
+replaces the file. A draft that would not be valid once frozen is refused before either is touched.
+
+### `register_sources`
+
+```python
+register_sources(run: Run, registry_path: Path) -> PhaseResult
+```
+
+Stores the data-sources registry as the asset `registry`. A frozen or prospective contract needs its freeze event
+first. The registry may list hosts that this contract does not allow, because investigations share it. Raises
+`PreconditionError` `correction_not_opened` when another edition is current and no correction was opened, and the
+errors of `load_registry` and of every phase.
+
+### `acquire_sources`
+
+```python
+acquire_sources(
+    run: Run,
+    requests: Sequence[Mapping[str, Any]],
+    *,
+    credentials: Callable[[str], Mapping[str, str]] | None = None,
+    transport: Callable[[str, Mapping[str, str], float], Response] | None = None,
+) -> PhaseResult
+```
+
+Fetches or copies each requested file into the store, and stores the asset `sources`. Each request has `source_id`,
+which must be registered, and either `url` or `path`. The asset lists the `id`, `url` and `sha256` of each file,
+sorted. A local file is recorded as `local:<source id>`. A download, including its redirects, may contact only
+hosts that both the contract and the source's `endpoint_hosts` allow. Raises `ValidationError` `request_invalid`
+and `duplicate_source`, `PolicyDeniedError` `source_not_registered`, and the errors of `fetch_url`, `public_url`,
+`Store.ingest_file` and every phase. Side effects: network requests and stored objects.
+
+### `decode_population`
+
+```python
+decode_population(run: Run) -> PhaseResult
+```
+
+Reads every source file with the lab's reader, and stores the asset `observations`. The observations keep the
+reader's order, file by file. Raises `ValidationError` `source_mismatch` unless each observation names the file it
+was read from, and the errors of the reader, the store and every phase.
+
+### `validate_population`
+
+```python
+validate_population(run: Run) -> PhaseResult
+```
+
+Checks the observations against the expected units, and stores the asset `units`. The asset's `missing` lists the
+expected units with no reported observation. Those units get no evidence but stay in the frame. Raises
+`ValidationError` `expected_units_invalid`, `observation_invalid`, `out_of_frame`, `duplicate_unit` or
+`duplicate_record`, and the errors of the reader and every phase.
+
+### `check_population`
+
+```python
+check_population(run: Run) -> PhaseResult
+```
+
+Checks every unit that has a reported observation, and stores the asset `evidence`. Each unit gets one sealed
+evidence record, stored as an asset of its own. The asset lists `unit_ref`, `evidence_digest` and `asset`, sorted by
+`unit_ref`. A decisive checker verdict needs a second method to decide the same derivation: the solver for
+`smtlib`, the re-decider for `lean-input`, or the replay adapter for `exact`. When `solver.independent.engine` is
+`lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`. A unit without a
+usable value is `UNAVAILABLE`. Solver and re-decider calls are charged to `solver_calls` before they run. Raises
+`BlockedError` `second_method_missing`, `PolicyDeniedError` `command_not_allowed` or `budget_exceeded`,
+`ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of `build_evidence`, the adapters and every
+phase.
+
+### `replicate_independent`
+
+```python
+replicate_independent(run: Run) -> PhaseResult
+```
+
+Recounts the results with the independent adapter, and stores the asset `replication`. The asset holds `required`
+(whether the contract demands a recount) and `counts`, which are null when no recount ran. A recount runs whenever
+the adapter is supplied, and then it must agree. Raises `BlockedError` `independent_adapter_missing` when a recount
+is required and no adapter is given, `ValidationError` `replication_mismatch`, and the errors of the adapter and
+every phase.
+
+### `build_audit_report`
+
+```python
+build_audit_report(run: Run, *, window: str) -> PhaseResult
+```
+
+Audits the evidence against the units the reader expects now, and stores the asset `audit`. `window` describes the
+period covered. The frame kind follows the contract's mode. Low coverage is recorded here and stops
+`qualify_investigation`. Raises the errors of `build_audit`, the reader and every phase.
+
+### `qualify_investigation`
+
+```python
+qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult
+```
+
+Runs every gate that needs no attestation, and stores the asset `qualification`. The gates are those of
+`can_promote`, applied to an audit rebuilt from the evidence, plus a replay of every decisive record, and
+`claim_not_examined` for a claim without any evidence record. The same gates apply again in `attest_publication`
+and, except the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError` `not_qualified`, naming every failed code. The asset is
+kept, and its digest is in the blocked event. Raises `PreconditionError` `golden_drift` or `no_negative_controls`,
+`ValidationError` `audit_mismatch` or `verdict_mismatch`, and the errors of `check_population` and every phase.
+
+### `build_publication_candidate`
+
+```python
+build_publication_candidate(run: Run) -> PhaseResult
+```
+
+Builds the manifest and its files from the evidence, and stores the asset `manifest`, with the outputs `claim` (the
+claim digest) and `audit`. A frozen or prospective contract needs qualification, and gives a candidate. An
+exploratory one needs only the audit, and gives a preliminary manifest that can never be attested. Nothing is
+written outside the store. Raises `PolicyDeniedError` `preliminary_not_allowed`, `PreconditionError`
+`correction_not_opened`, and the errors of `derive_publication`, `build_manifest`, the store and every phase.
+
+### `attest_publication`
+
+```python
+attest_publication(run: Run, *, golden_path: Path) -> PhaseResult
+```
+
+Verifier only. It runs every check again in the verifier's session, using this session's adapters: the audit, the
+replay of each decisive record, the golden regression, the negative controls, the independent recount, and the
+manifest. Then it signs the candidate's claim digest. It stores the assets `verification`, `attestation` and
+`attested`. The raw files are hashed again. The observations and the checker's results are not recomputed; they
+rest on the operator. Raises `PolicyDeniedError` `same_session` and `exploratory_not_promotable`, `BlockedError`
+`not_qualified`, `independent_adapter_missing` or `formatter_missing`, `ValidationError` `candidate_mismatch` or
+`replication_mismatch`, and the errors of `qualify_investigation`, `validate_manifest` and every phase.
+
+### `promote_publication`
+
+```python
+promote_publication(run: Run, *, publication_dir: Path) -> PhaseResult
+```
+
+Records the attested candidate as the current edition in the ledger, then writes it to `publication_dir`, which
+must exist. The ledger event comes first, and it is added only if no other event was added since the gates were
+judged. The edition is `<slug>-<claim16>.json` and its files are `<slug>-<claim16>-<name>`. A superseded edition
+gets `<slug>-<old16>-retired.json`. Files already there must hold the same bytes. Running the call again finishes a
+recorded edition that was cut short. Raises `BlockedError` `not_promotable`, `attestation_outdated` or
+`formatter_missing`; `ValidationError` `attestation_not_recorded`; `PolicyDeniedError` `same_session`; and
+`PreconditionError` `ledger_moved` (retryable), `correction_not_opened`, `edition_elsewhere`, `edition_missing`,
+`superseded_edition_missing`, `publication_conflict` or `write_failed`. Side effects: appends one event, writes the
+files, and sets the store's `latest` pointer.
+
+### `replay_evidence_record`
+
+```python
+replay_evidence_record(run: Run, digest: str) -> PhaseResult
+```
+
+Replays one evidence record, at any time and in any role, and leaves the state's phase and digests alone. `digest`
+is the record's own digest, or its address in the store, which also finds records of earlier editions. The result's
+data holds `status`, `verdict` and `detail`, as in `ReplayResult`. An inconclusive replay is not an error. The
+event names the record's asset, also when the replay fails. Raises the errors of `Store.get_asset`,
+`replay_evidence`, the solver, the re-decider and the replay adapter, and every phase. When
+the re-decider decided the record, or `solver.independent.engine` is `lean` or `both`, it must derive the verdict again too: a different
+verdict is `verdict_mismatch`, a missing binary `redecider_missing`, and a missing adapter `second_method_missing`.
+
+### `open_correction`
+
+```python
+open_correction(run: Run, *, reason: str) -> PhaseResult
+```
+
+Starts a new edition that supersedes the promoted one, under this contract or a newer version of it. The new
+state keeps only `supersedes`, the asset of the edition to replace, and what was spent. Every phase must then run
+again from `register_sources`. The old edition stays as it is until `promote_publication` retires it. `reason`
+goes to the ledger as the event's action, so it must hold no data. Raises `ValidationError` `reason_missing` or
+`attestation_not_recorded`; `PreconditionError` `no_promoted_edition`, `edition_elsewhere` or
+`contract_version_older`; and the errors of `Store.get_asset`, `validate_manifest` and every phase.
+
+### `frozen_as`
+
+```python
+frozen_as(events: Iterable[Mapping[str, Any]], version: int) -> str | None
+```
+
+Not in `__all__`; the CLI uses it. Returns the content hash that the first freeze of `version` pinned, from the
+ok `freeze_contract` events, or None. Pure.
+
+## bettong.scaffold
+
+### `init_investigation`
+
+```python
+init_investigation(slug: str, into: Path, *, data_env: str | None = None) -> InitResult
+```
+
+Writes the investigation tree into the repository folder `into`, and records one scaffold event in the
+investigation's ledger. `slug` is lowercase letters, digits and hyphens. Its module name replaces hyphens with
+underscores. `data_env` names the environment variable that holds the data root, by default `<MODULE>_DATA_DIR`.
+All checks run before the first write. A failure part-way removes only what this call created. Raises
+`ValidationError` `slug_invalid` (bad pattern, Python keyword, stdlib module name, `bettong` or `tests`) or
+`data_env_invalid`; `PreconditionError` `target_missing`, `path_unsafe`, `scaffold_collision` (every colliding file
+is listed), `shared_file_invalid` or `write_failed`. Side effects: creates folders and files with `O_EXCL`. It
+never overwrites a file and never follows a symbolic link.
+
+### `InitResult`
+
+```python
+InitResult(created: tuple[Path, ...], reused: tuple[Path, ...], data_env: str, next_action: str) -> None
+```
+
+`created` lists the absolute paths this call wrote, including the ledger. `reused` lists the valid shared files it
+left untouched. `next_action` tells the agent what to do next.
+
+## bettong.cli
+
+The `bettong` command. Every command also takes `--json` and `--debug`.
+
+- `capabilities`: prints the capability manifest.
+- `doctor --data-dir PATH [--contract PATH]`: checks Python, the data directory, the store lock and a contract.
+  Changes nothing.
+- `init SLUG --into PATH [--data-env VAR_NAME]`: scaffolds an investigation into a consumer repository. Refuses to
+  overwrite files.
+- `validate {contract,registry,manifest,evidence} PATH [--formatter MODULE:ATTRIBUTE]`: validates one file.
+- `check --repo PATH --data-dir PATH`: collects every problem in a consumer repository and one data root. Changes
+  nothing.
+- `replay PATH [--solver {z3,none}]`: replays one evidence record, or a replay kit. Exit 0 only when verified.
+
+A lab's own command line, from `lab_main`, has these verbs: `doctor`, `freeze`, `fetch`, `audit --window W`,
+`qualify`, `candidate`, `attest`, `promote`, `correct --reason R`, `replay` and `demo`.
+
+### `capability_manifest`
+
+```python
+capability_manifest() -> dict[str, Any]
+```
+
+Returns the capability manifest: every command with its inputs, outputs, exit codes and side effects; the
+package's modules, schemas, verdicts and contract modes; and the limits, which are all `0`. It is built from the
+same command table as the parser. Raises `ValidationError` `schema_invalid` if the manifest breaks its schema. No
+side effects.
+
+### `main`
+
+```python
+main(argv: Sequence[str] | None = None) -> int
+```
+
+Runs the `bettong` console script. `argv` defaults to `sys.argv[1:]`. Returns the exit code. `--help` exits through
+`SystemExit(0)`. It reads no stdin and prompts for nothing. Side effects are those of the command: the envelope on
+stdout, and the log line on stderr.
+
+### `lab_main`
+
+```python
+lab_main(
+    argv: Sequence[str],
+    *,
+    slug: str,
+    data_env: str,
+    repo: Path,
+    adapters: Adapters,
+    requests: Sequence[Mapping[str, Any]] = (),
+    credentials: Callable[[str], Mapping[str, str]] | None = None,
+    synthetic: Mapping[str, SyntheticCase] = SYNTHETIC_CASES,
+) -> int
+```
+
+Runs a lab's own command line for one investigation, with one envelope for each verb. `data_env` names the variable
+for the data root, used when `--data-dir` is absent. `requests` are the sources that `fetch` acquires, and
+`synthetic` are the cases that `demo` runs. The shared flags are `--data-dir`, `--contract`, `--agent-id`,
+`--session-id`, `--role` (default `operator`; `attest` defaults to `verifier`), `--git-revision`, `--json` and
+`--debug`. Returns the exit code. It raises nothing itself, except that `--help` exits through `SystemExit(0)`.
+
+### `run_command`
+
+```python
+run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pretty: bool) -> int
+```
+
+Runs `work`, prints its envelope on stdout, writes one log line on stderr, and returns the exit code. It is the only
+place that prints an envelope. While `work` runs, stdout goes to `os.devnull`, so nothing else can break the
+document. A `BettongError` becomes an entry in `errors`. Any other exception becomes `internal`.
+
+### `CommandResult`
+
+```python
+CommandResult(data: dict[str, Any], artifacts: Sequence[Path] = (), errors: Sequence[BettongError] = ()) -> None
+```
+
+What a command produced: `data`, which must be JSON-serialisable, the paths of the files it wrote, and the errors
+that make it fail.
+
+## bettong.testing
+
+Helpers for a lab's offline tests. Each name below is in `testing.__all__`.
+
+- `FEASIBLE`, `INFEASIBLE`, `EMPTY`: the built-in unit cases, each a tuple of the published value and its readings.
+- `SYNTHETIC_CASES`: the built-in cases of `run_synthetic`, keyed by name.
+- `SYNTHETIC_EXPECTED`: the verdict each built-in case must give: `feasible` is `SAT`, `infeasible` is `UNSAT`,
+  and `empty` is `UNAVAILABLE`.
+- `FakeSolver`: the same class as `bettong.solver.FakeSolver`.
+
+### `exploratory_contract`
+
+```python
+exploratory_contract(**changes: Any) -> dict[str, Any]
+```
+
+Returns a fresh, valid, unsealed contract with one claim: a widget's published mean equals the mean of its readings.
+Each keyword replaces a whole top-level field, and the result is not validated. The golden digest is a placeholder of
+zeros, so a test that qualifies must replace `regression`. No side effects.
+
+### `frozen_contract`
+
+```python
+frozen_contract(**changes: Any) -> dict[str, Any]
+```
+
+Returns `exploratory_contract(**changes)` in frozen mode, unless `changes` sets `mode`, and sealed. No side effects.
+
+### `observations`
+
+```python
+observations(
+    published: str | None,
+    readings: Sequence[str],
+    *,
+    unit_ref: str = 'widget-1',
+    source_sha256: str = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+) -> list[dict[str, Any]]
+```
+
+Returns a reader's observations for one unit: the published mean, then one record per reading. `published` and each
+reading are exact rationals as text. A published value of None is missing. Raises `ValidationError`
+`invalid_rational` for any other text. No side effects.
+
+### `claim_result`
+
+```python
+claim_result(published: str | None, readings: Sequence[str], *, unit_ref: str = 'widget-1') -> ClaimResult
+```
+
+Returns the result that a correct checker gives for the same case, with a payload that Z3 can decide. The verdict is
+`SAT` when the published value equals the exact mean of the readings, `UNSAT` when it does not, and `UNAVAILABLE`
+when there is no published value or no reading. Raises `ValidationError` `invalid_rational`. No side effects.
+
+### `SyntheticCase`
+
+```python
+SyntheticCase(contract: dict[str, Any], reported: dict[str, Any], records: list[dict[str, Any]])
+```
+
+A named tuple: one synthetic unit for `run_synthetic`, with its contract, its reported observation and its records.
+
+### `run_synthetic`
+
+```python
+run_synthetic(
+    checker: CheckerAdapter,
+    solver: Callable[[str, float], SolverResult] = run_solver,
+    cases: Mapping[str, SyntheticCase] = SYNTHETIC_CASES,
+    replay: Callable[[Mapping[str, Any]], Verdict] | None = None,
+) -> dict[str, str]
+```
+
+Runs a lab's checker on each case, and returns each case's verdict as `{case name: verdict value}`. Each result goes
+through `build_evidence`, and each decisive verdict is derived again by `replay_evidence`. A decisive verdict that is
+not verified becomes `ERROR`. Raises the `BettongError` from the checker, the solver, the adapter or
+`build_evidence`, unchanged. Writes nothing. Side effects: whatever the checker, solver and adapter do.
+
+### `StubResponse`
+
+```python
+StubResponse(body: bytes = b'', *, status: int = 200, headers: Mapping[str, str] | None = None) -> None
+StubResponse.read(self, n: int, /) -> bytes
+StubResponse.close(self) -> None
+```
+
+A scripted HTTP response. `Content-Length` is added unless the headers give a length or an encoding already.
+
+### `StubRequest`
+
+```python
+StubRequest(url: str, headers: dict[str, str], timeout: float) -> None
+```
+
+One request that a `StubTransport` received.
+
+### `StubTransport`
+
+```python
+StubTransport(*script: StubResponse | Exception) -> None
+StubTransport.__call__(self, url: str, headers: Mapping[str, str], timeout: float) -> StubResponse
+```
+
+A transport for `fetch_url` that serves its script in order, and records each request in `requests`. An exception in
+the script is raised. A call past the end of the script raises `AssertionError`, which `fetch_url` reports as
+`fetch_failed`, so check the number of requests as well.

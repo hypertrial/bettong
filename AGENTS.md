@@ -1,0 +1,182 @@
+# AGENTS.md
+
+This is the manual for agents who change this repository. It is normative: "must" is binding. To use Bettong in
+an investigation, read `docs/ADOPTION.md`. For the design, read `docs/ARCHITECTURE.md`. For signatures and error
+codes, read `docs/API.md`.
+
+## 1. What this repository is
+
+Bettong is the shared machinery for agent-run data investigations: a library, a `bettong` command and a scaffold.
+It holds no investigation. A consumer lab pins `bettong==<version>` and supplies only domain adapters. Shared
+machinery must exist only here, and must not be copied into a lab.
+
+## 2. Principles
+
+1. Agent-only operation. No human runs Bettong. Library code must not call `input()` or read stdin. The CLI must
+   not prompt. There must be no manual approval, and no step that only a human can take.
+2. No real investigations. No real datasets, source URLs, domains, empirical claims, publications or websites.
+   The only example is synthetic.
+3. Labs consume, never duplicate.
+4. Freeze before outcomes. A confirmatory contract is hash-pinned before its outcomes are inspected. A semantic
+   change is a new contract version, never an edit to a frozen one.
+5. Exact arithmetic. Verdict-bearing values are exact rationals written as strings. No verdict may depend on a
+   float. Missing is never zero.
+6. Verdicts are never conflated. `SAT`, `UNSAT`, `UNKNOWN`, `TIMEOUT`, `ERROR` and `UNAVAILABLE` are distinct. A
+   population mismatch gives `UNKNOWN`. A contradiction is a successful audit, not a failure.
+7. Evidence replays. Every evidence record is digest-sealed and can be re-checked offline.
+8. Independence and separation of duties. A decisive claim needs agreement of independent methods. The operator,
+   verifier and falsifier roles must be enforced in code, not by trust.
+9. Fail closed. Disagreement, a missing re-decider in a verify tier, or a failed check blocks. Nothing skips
+   silently.
+10. Machine-readable everything. Records are JSON with a schema version and content hashes at each boundary.
+11. Determinism. Canonical JSON (sorted keys, compact separators, `allow_nan=False`), lowercase hex SHA-256,
+    UTC timestamps ending in `Z`, and rationals as strings. Volatile fields are excluded from claim digests.
+
+Out of scope for v1: a UI, a hosted service or server, domain parsers or statistics, PyPI publication automation,
+human-approval workflows, and migration of any lab's code.
+
+## 3. Module order
+
+A module may import only from modules in an earlier layer. Layers, from the code's own imports:
+
+| Layer | Modules | What they own |
+| --- | --- | --- |
+| 0 | `errors` | `BettongError` and its four subclasses; `call_adapter`, which turns adapter failures into codes |
+| 1 | `canonical`, `exact`, `solver` | canonical JSON, digests, seals; rationals; verdicts and `run_solver` |
+| 2 | `schemas`, `store`, `leanbridge` | the JSON Schemas and their loader; the store; the re-decider subprocess |
+| 3 | `contracts` | contract and registry validation, loading and hashing |
+| 4 | `ledger` | actors, the hash-chained ledger, `RunState`, attestations |
+| 5 | `evidence`, `scaffold` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates |
+| 6 | `audit`, `publication` | verdict tallies and coverage; manifests, evidence CSV, claim digest |
+| 7 | `policy` | `Policy`, `Usage`, `GateResult`, `can_promote` |
+| 8 | `fetch`, `regression`, `replaykit` | bounded HTTPS fetch; golden checks, negative controls, `qualify`; replay kits |
+| 9 | `pipeline` | adapter protocols, `Run`, the phase functions |
+| 10 | `testing` | synthetic cases, stub transport, `run_synthetic` |
+| 11 | `cli` | the `bettong` command and `lab_main` |
+
+`__init__.py` re-exports the public names and sets `__version__`. It is imported last. `policy` imports
+`regression` only inside a function, to break a cycle. Keep it that way.
+
+## 4. Make targets
+
+Run `make help` for the list. Every target except `help` and `clean` starts with `setup`, which runs `uv sync --locked
+--all-extras` and writes `.venv/`.
+
+| Target | What it does | Side effects |
+| --- | --- | --- |
+| `setup` | Syncs the locked environment with all extras | creates or updates `.venv/` |
+| `build` | Builds a wheel with `python -m build --wheel --no-isolation` | writes `dist/` |
+| `test` | Runs `pytest` | writes `.pytest_cache/` |
+| `lint` | Runs `ruff check` on `src`, `tests` and `examples` | none; no fixes |
+| `format` | Runs `ruff format` on the same paths | rewrites source files |
+| `format-check` | Runs `ruff format --check` | none; fails on any difference |
+| `typecheck` | Runs `mypy src` | writes `.mypy_cache/` |
+| `check` | `format-check`, `lint`, `typecheck`, `test` | as those |
+| `smoke` | Scaffolds `sample-audit` into a new temporary folder, then runs `bettong check` | leaves the folder |
+| `demo` | Runs the synthetic example into a new temporary folder | leaves the folder behind |
+| `verify` | `check`, `build`, `smoke`, `demo` | as those |
+| `ci` | The same as `verify`. CI then fails if `git status` shows any change | as `verify` |
+| `clean` | Removes `build/`, `dist/`, `*.egg-info` and the cache folders; keeps `.venv/` and source | deletes files |
+
+Run `make check` before handing a change over. Run `make verify` once, at the end, as the CI gate. It runs the
+whole test suite and writes temporary folders, so do not run it in parallel with another full test run.
+
+## 5. Targeted tests
+
+Run one file or one test while developing: `uv run --no-sync pytest -q tests/test_store.py`, or
+`uv run --no-sync pytest -q tests/test_cli.py -k envelope`.
+
+| Area | Test files |
+| --- | --- |
+| canonical JSON, digests, seals | `tests/test_canonical.py` |
+| exact rationals | `tests/test_exact.py` |
+| schemas | `tests/test_schemas.py`, with builders in `tests/instances.py` |
+| contracts and registries | `tests/test_contracts.py` |
+| store | `tests/test_store.py` |
+| policy and fetch | `tests/test_policy.py`, `tests/test_fetch.py` |
+| solver and re-decider | `tests/test_solver.py`, `tests/test_leanbridge.py` |
+| evidence | `tests/test_evidence.py` |
+| audit | `tests/test_audit.py` |
+| regression | `tests/test_regression.py` |
+| publication | `tests/test_publication.py` |
+| replay kits | `tests/test_replaykit.py` |
+| promotion gate | `tests/test_can_promote.py` |
+| ledger and attestation | `tests/test_ledger.py`, `tests/test_attestation.py` |
+| pipeline | `tests/test_pipeline_population.py`, `tests/test_pipeline_publication.py`, `tests/test_errors.py` |
+| scaffold | `tests/test_scaffold.py` |
+| CLI and lab CLI | `tests/test_cli.py`, `tests/test_lab_cli.py`, `tests/test_demo.py` |
+| testing helpers | `tests/test_testing.py`, with `tests/lab.py` and `tests/transport.py` |
+| repository hygiene | `tests/test_repo_hygiene.py` |
+
+## 6. Test rules
+
+- Synthetic data only: invented widgets, and hosts that end in `.example`, `.test` or `.invalid`.
+- No network access except localhost fixtures. Fetch tests use an injected transport or a localhost server.
+- Assert error codes, not message text.
+- A Z3 test must fail, not skip, when the solver extra is installed but broken.
+- Every refusal a change adds needs a test that asserts its code.
+
+## 7. Forbidden content
+
+Do not add any of the following, in code, tests, templates, examples or docs. `tests/test_repo_hygiene.py` checks
+most of them, and it reports a banned word only by its hash.
+
+- Real datasets, data files, or sample data taken from a real source.
+- Real source URLs or domains. The only URL hosts allowed are `localhost`, `127.0.0.1`, `json-schema.org`,
+  `www.w3.org`, placeholder hosts ending in `.example`, `.test` or `.invalid`, and paths under the project's own
+  GitHub organisation.
+- The names of real labs, agencies or projects. Use invented widgets.
+- Empirical claims, findings, or figures that look like results.
+- Secrets, tokens, keys, or credential values. A credential reference is a name only.
+- `shell=True`, `os.system`, `input()` or `sys.stdin` in `src`. A subprocess runs without a shell, and its binary
+  comes only from the policy or the contract.
+- A parent-directory step (two dots and a slash) in any file that `bettong check` scans: `src`, `tests`,
+  `contracts`, `config`, `investigations`, the Makefile, `pyproject.toml` and `*.mk`. Data roots must be absolute.
+- Human-approval steps, prompts, or instructions that wait for a person.
+- Generated outputs that are not gitignored.
+- Internal working files in docs and docstrings: describe behaviour, and do not cite planning notes.
+
+## 8. Changing a schema
+
+1. Edit `src/bettong/schemas/<kind>.schema.json`. Keep `additionalProperties: false`, except in
+   `contract.extensions` and the free maps. Keep the `"schema"` constant as `bettong.<kind>/1`.
+2. Update the minimal builder for that kind in `tests/instances.py`, so that it still validates.
+3. Add cases to `tests/test_schemas.py` for each new rule: one that passes and one that fails.
+4. Update every producer of the kind. Search `src` for the kind's name. The modules that build or read records are
+   `evidence`, `audit`, `publication`, `replaykit`, `ledger`, `contracts` and `scaffold`, and their templates.
+5. Update the producer tests that cover it, such as `tests/test_evidence.py` or `tests/test_replaykit.py`.
+6. Update `docs/API.md` if a signature or a field it names changed, and the CHANGELOG.
+7. Run the targeted tests, then `make check`.
+
+There is one schema file per kind, and no older version is kept alongside it. A change therefore changes what
+every reader accepts. A frozen contract is pinned by its content hash, so a schema change that makes it invalid
+requires a new contract version, not an edit.
+
+## 9. Changing the public API or the CLI
+
+The public API is `bettong.__all__`, plus the names of `bettong.pipeline`, `bettong.testing` and
+`bettong.cli.lab_main`. Each of them is documented in `docs/API.md`.
+
+1. Change the code and its docstring together. A docstring states parameters, returns, raised `BettongError`
+   codes and side effects.
+2. For a new export, add the import and the `__all__` entry in `src/bettong/__init__.py`. Keep `__all__` sorted in
+   ASCII order. `tests/test_cli.py` pins the names the package must export, so update its list as well.
+3. Update every direct caller in `src`, `tests`, `examples` and the scaffold templates in the same change. Search
+   for the name first.
+4. For a CLI change, edit the `COMMANDS` table or the lab verbs in `src/bettong/cli.py`. The parser and
+   `capability_manifest()` are built from that table, so flags, exit codes and side effects are declared there.
+   Keep `exit_codes` accurate, and check that the capability manifest still validates.
+5. Update `docs/API.md`. Each signature there must equal `inspect.signature` of the object. Check it with
+   `uv run --no-sync python -c "import inspect, bettong; print(inspect.signature(bettong.NAME))"`, or with a scratch
+   script outside the repository.
+6. Add a line to `CHANGELOG.md` under a version heading for the change.
+7. When the version changes, set it in `src/bettong/__init__.py`, `pyproject.toml` and the `bettong` entry of
+   `uv.lock` (run `uv lock`), so all three agree.
+8. Run the targeted tests for the module, `tests/test_cli.py` for any CLI change, then `make check`.
+
+## 10. Before you hand a change over
+
+- Targeted tests for every module you touched, passing.
+- `make check` passing. It covers format, lint, types and the whole suite.
+- Scratch files live outside the repository.
+- No tracked file changed by a run. `git status` must show only your intended changes.

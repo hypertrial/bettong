@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Run state checkpoint (SPEC 12, RunState)",
+  "title": "Run state checkpoint (RunState)",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "investigation", "contract_content_sha256", "phase", "digests", "counters", "ledger_head"],

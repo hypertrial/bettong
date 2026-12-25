@@ -1,4 +1,4 @@
-"""Content-addressed private store: originals, parser cache, assets and publication pointers (SPEC 9)."""
+"""Content-addressed private store: originals, parser cache, assets and publication pointers."""
 
 import hashlib
 import os

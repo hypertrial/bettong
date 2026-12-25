@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Ledger event (SPEC 7.6)",
+  "title": "Ledger event",
   "type": "object",
   "additionalProperties": false,
   "required": [

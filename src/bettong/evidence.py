@@ -1,4 +1,4 @@
-"""Evidence records: building sealed ones from a checker's result, and replaying them offline (SPEC 7.3)."""
+"""Evidence records: building sealed ones from a checker's result, and replaying them offline."""
 
 import re
 from collections.abc import Callable, Mapping, Sequence

@@ -10,6 +10,7 @@ import copy
 import json
 import os
 import shutil
+import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from fractions import Fraction
@@ -21,6 +22,7 @@ import pytest
 from bettong import ledger, pipeline
 from bettong.canonical import sha256_hex
 from bettong.errors import BettongError
+from bettong.leanbridge import LeanBridge
 from bettong.ledger import Actor, Ledger, RunState
 from bettong.pipeline import Adapters, PhaseResult, Run
 from bettong.regression import NegativeControl
@@ -288,6 +290,115 @@ def publishable(root: Path, **changes: Any) -> Lab:
     write_json(lab.golden_path, GOLDEN)
     reader = patched(Reader, expected_units=lambda self, contract: list(CASES))
     lab.adapters = {"reader": reader, "formatter": Formatter()}
+    return lab
+
+
+# The fake re-decider: a script that answers the unit named on its stdin, from a JSON file of answers that a test can
+# rewrite between phases. "HANG" makes it sleep past the contract's timeout. Other units get UNAVAILABLE.
+REDECIDER = """\
+import json, sys, time
+from pathlib import Path
+
+answers = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+answer = answers.get(sys.stdin.read().strip(), "UNAVAILABLE")
+if answer == "HANG":
+    time.sleep(60)
+print(answer)
+"""
+DECIDED = {
+    "widget-1": "SAT",
+    "widget-2": "UNSAT",
+    "widget-3": "UNAVAILABLE",
+    "golden-1": "SAT",
+    "golden-2": "UNSAT",
+}
+
+
+class UnitLean:
+    """The LeanAdapter of the fake re-decider. It sends the claim's unit, and records every claim it was given."""
+
+    def __init__(self) -> None:
+        self.claims: list[dict[str, Any]] = []
+
+    def serialize(self, claim: Mapping[str, Any]) -> str:
+        self.claims.append(copy.deepcopy(dict(claim)))
+        return claim["unit_ref"]
+
+    def parse(self, stdout: str) -> Verdict:
+        return Verdict(stdout.strip())
+
+
+def answer(root: Path, answers: Mapping[str, str]) -> None:
+    """Change what the fake re-decider in root answers from now on."""
+    (root / "answers.json").write_text(json.dumps(dict(answers)), encoding="utf-8")
+
+
+def write_redecider(root: Path, answers: Mapping[str, str] = DECIDED) -> list[str]:
+    """Write the fake re-decider in root, answering from answers, and return its command. The command's binary is a
+    shell wrapper, so deleting it makes the re-decider missing (redecider_missing), as a lab's binary would be.
+    """
+    body, binary = root / "redecider.py", root / "redecider"
+    body.write_text(REDECIDER, encoding="utf-8")
+    binary.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{body}" "$@"\n', encoding="utf-8")
+    binary.chmod(0o755)
+    answer(root, answers)
+    return [str(binary), str(root / "answers.json")]
+
+
+def lean_lab(root: Path, *, engine: str = "lean", timeout: float = 10, **changes: Any) -> Lab:
+    """publishable, whose contract needs the fake re-decider of write_redecider (engine lean, or both, which also
+    needs the independent recount). The lab's lean adapter is a LeanBridge for that command, with a UnitLean that
+    records what it is given.
+    """
+    command = write_redecider(root)
+    independent = {"required": True, "engine": engine, "command": command, "timeout_seconds": timeout}
+    lab = publishable(
+        root, solver={**exploratory_contract()["solver"], "independent": independent}, **changes
+    )
+    lab.adapters["lean"] = LeanBridge(command, timeout, UnitLean())
+    if engine == "both":
+        lab.adapters["independent"] = Recount()
+    return lab
+
+
+OTHER_CLAIM = "other"
+OTHER_UNIT = "widget-3"  # the only unit of OTHER_CLAIM: EMPTY, so its one record is UNAVAILABLE
+OTHER_GOLDEN = "golden-3"  # the golden file's unit of OTHER_CLAIM, so the golden file can pin it
+
+
+def two_claims(root: Path, *, examined: bool = True) -> Lab:
+    """A frozen, publishable lab with two claims: "mean" on widget-1 and widget-2, and OTHER_CLAIM on OTHER_UNIT.
+
+    With examined False, the reader never yields OTHER_UNIT, so OTHER_CLAIM has no evidence record. The golden
+    file has OTHER_GOLDEN for OTHER_CLAIM, so regression.expected can name both claims.
+    """
+    golden = {**GOLDEN, OTHER_GOLDEN: EMPTY}
+    claims = [
+        {"id": "mean", "description": "Published mean matches readings.", "population_id": "widgets"},
+        {"id": OTHER_CLAIM, "description": "The unit without readings.", "population_id": "widgets"},
+    ]
+    regression = {
+        "golden_ref": "golden.json",
+        "golden_sha256": sha256_hex(json.dumps(golden).encode()),
+        "expected": {"mean": "SAT,UNSAT", OTHER_CLAIM: "UNAVAILABLE"},
+    }
+    promotion = {"min_coverage": "2/3", "max_inconclusive": 1, "require_independent_replication": False}
+    lab = Lab(root, claims=claims, regression=regression, promotion=promotion)
+    write_json(lab.golden_path, golden)
+
+    def decode(self: Any, path: Path, contract: dict[str, Any]) -> Any:
+        for item in Reader.decode(self, path, contract):
+            if item["unit_ref"] == OTHER_UNIT and not examined:
+                continue
+            if item["unit_ref"] in (OTHER_UNIT, OTHER_GOLDEN):
+                item = {**item, "claim_id": OTHER_CLAIM}
+            yield item
+
+    def check(self: Any, records: Any, reported: dict[str, Any], contract: dict[str, Any]) -> dict[str, Any]:
+        return {**Checker.check(self, records, reported, contract), "claim_id": reported["claim_id"]}
+
+    reader = patched(Reader, decode=decode, expected_units=lambda self, contract: list(CASES))
+    lab.adapters = {"reader": reader, "checker": patched(Checker, check=check), "formatter": Formatter()}
     return lab
 
 

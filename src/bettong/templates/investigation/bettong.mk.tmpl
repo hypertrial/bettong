@@ -17,6 +17,7 @@ verify-fast:
 
 verify: verify-fast
 	@test -n "$(DATA_DIR)" || { echo "bettong: DATA_DIR is empty; set $(DATA_ENV) to the data root, or pass DATA_DIR=<absolute path>" >&2; exit 1; }
+	$(RUN) python -m $(MODULE).cli doctor --data-dir "$(DATA_DIR)" $(LAB_ARGS)
 	$(RUN) bettong check --repo . --data-dir "$(DATA_DIR)"
 
 verify-release: verify

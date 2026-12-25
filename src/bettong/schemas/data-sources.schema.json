@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Data-sources registry (SPEC 7.2)",
+  "title": "Data-sources registry",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "sources"],

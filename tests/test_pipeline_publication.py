@@ -1,6 +1,6 @@
-"""The pipeline from replicate_independent to promote_publication, replays and corrections (SPEC 2, 7, 10 to 12).
+"""The pipeline from replicate_independent to promote_publication, replays and corrections.
 
-Expectations come from the spec text and the interface sheet. The lab is publishable() in lab.py: one SAT, one
+The lab is publishable() in lab.py: one SAT, one
 UNSAT and one UNAVAILABLE unit at a minimum coverage of 2/3. forge() plays a dishonest or broken session that
 writes the ledger and the state by hand; it uses only public calls.
 """
@@ -21,10 +21,13 @@ import pytest
 from lab import (
     CASES,
     CONTROLS,
+    DECIDED,
     FEED_URL,
     GOLDEN,
+    OTHER_CLAIM,
     VERDICTS,
     VERIFIER,
+    Checker,
     Clock,
     Formatter,
     Killed,
@@ -32,6 +35,8 @@ from lab import (
     Reader,
     Recount,
     Scripted,
+    UnitLean,
+    answer,
     asset,
     budgets,
     claiming,
@@ -40,18 +45,23 @@ from lab import (
     fake_solver,
     golden_regression,
     kill_at,
+    lean_lab,
     patched,
     publishable,
     raising,
     refused,
     remembered_events,
     saved,
+    two_claims,
     write_json,
+    write_redecider,
 )
 
+from bettong import pipeline
 from bettong.canonical import digest_of, sha256_hex
 from bettong.contracts import load_contract
 from bettong.errors import NOT_JUDGED, BettongError, BlockedError, PolicyDeniedError
+from bettong.leanbridge import LeanBridge
 from bettong.ledger import ROLES, STATEMENTS, Actor, Ledger, build_attestation
 from bettong.pipeline import PHASES, SIDE_PATHS, Run
 from bettong.publication import build_manifest, validate_manifest
@@ -1441,3 +1451,269 @@ def test_records_of_an_earlier_edition_can_be_replayed(at: At) -> None:
         assert run.state.phase == "open_correction"
     lab.adapters["formatter"] = SECOND
     lab.reach(PROMOTE)
+
+
+# Every claim is examined: a claim with no evidence record stops qualify, attest and promote, and publishes nothing.
+
+
+def _gate_codes(error: BettongError) -> set[str]:
+    """The codes that a gate refusal lists in its message, as "gates failed: a, b"."""
+    return set(error.message.removeprefix("gates failed: ").split(", "))
+
+
+def test_a_claim_the_reader_never_yields_stops_qualify_and_publishes_nothing(tmp_path: Path) -> None:
+    lab = two_claims(tmp_path, examined=False)
+    error = refused("not_qualified", lab.reach, "qualify_investigation")
+    assert _gate_codes(error) == {"claim_not_examined", "missing_units"}
+    assert list(lab.publication_dir.iterdir()) == []
+
+
+def test_a_claim_whose_only_record_is_unavailable_is_examined_and_a_healthy_pair_promotes(
+    tmp_path: Path,
+) -> None:
+    lab = two_claims(tmp_path)
+    lab.reach("promote_publication")
+    assert len(list(lab.publication_dir.iterdir())) == 3  # the edition's json, evidence.csv and figure.svg
+
+
+@pytest.mark.parametrize(
+    ("stage", "target", "code"),
+    [
+        pytest.param("build_publication_candidate", "attest_publication", "not_qualified", id="attest"),
+        pytest.param("attest_publication", "promote_publication", "not_promotable", id="promote"),
+    ],
+)
+def test_attest_and_promote_refuse_a_claim_whose_record_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, target: str, code: str
+) -> None:
+    """Attest and promote do not read the reader again: they read the evidence the state holds. So the record of the
+    second claim is dropped from that evidence, and the audit rebuild is set to the stored audit (it would differ
+    first with audit_mismatch). The claim gate is the only one left to fail.
+    """
+    lab = two_claims(tmp_path)
+    lab.reach(stage)
+    records = pipeline._records
+    monkeypatch.setattr(
+        pipeline,
+        "_records",
+        lambda run: [
+            record for record in records(run) if record["subject"]["grain"]["claim_id"] != OTHER_CLAIM
+        ],
+    )
+    monkeypatch.setattr(pipeline, "_checked_audit", lambda run: pipeline._load(run, "audit"))
+    error = refused(code, lab.reach, target)
+    assert _gate_codes(error) == {"claim_not_examined"}
+    assert list(lab.publication_dir.iterdir()) == []
+
+
+# The re-decider of engine lean or both also decides every replay (acceptance finding D1). The fake re-decider answers
+# from a file that a test rewrites between phases; DECIDED is what it answers at first.
+
+KINDS = ["smtlib", "exact", "lean-input"]
+UNDECIDED = [
+    "ERROR",
+    "UNKNOWN",
+    "TIMEOUT",
+    "HANG",
+]  # HANG sleeps past the timeout, so the bridge reports TIMEOUT
+
+
+def derived_by(lab: Lab, kind: str) -> Lab:
+    """Derive every claim by kind, and make the replay adapter answer for exact and lean-input payloads."""
+    lab.adapters["checker"] = claiming(
+        lambda result: {"derivation": {"kind": kind, "payload": result["derivation"]["payload"]}}
+    )
+    lab.adapters["replay"] = lambda record: Verdict(VERDICTS[record["subject"]["ref"]])
+    return lab
+
+
+def decisive_assets(run: Run) -> dict[str, str]:
+    """The asset digest of each decisive evidence record, by unit."""
+    rows = run.store.get_asset(run.state.digests["evidence"])
+    return {row["unit_ref"]: row["asset"] for row in rows if row["unit_ref"] in ("widget-1", "widget-2")}
+
+
+def replay_status(lab: Lab, run: Run, digest: str) -> dict[str, Any]:
+    return lab.phase(run, "replay_evidence_record", digest=digest).data
+
+
+@pytest.mark.parametrize("engine", ["lean", "both"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_replay_also_runs_the_re_decider_and_each_failure_is_refused_or_inconclusive(
+    tmp_path: Path, engine: str, kind: str
+) -> None:
+    lab = derived_by(lean_lab(tmp_path, engine=engine, timeout=2), kind)
+    lab.reach("check_population")
+    with lab.open() as run:
+        sat = decisive_assets(run)["widget-1"]
+        assert replay_status(lab, run, sat)["status"] == "verified"
+    for verdict in UNDECIDED:
+        answer(tmp_path, {**DECIDED, "widget-1": verdict})
+        with lab.open() as run:
+            assert replay_status(lab, run, sat)["status"] == "inconclusive", verdict
+    answer(tmp_path, {**DECIDED, "widget-1": "UNSAT"})
+    with lab.open() as run:
+        refused("verdict_mismatch", lab.phase, run, "replay_evidence_record", digest=sat)
+    answer(tmp_path, DECIDED)
+    lean = lab.adapters["lean"]
+    lab.adapters["lean"] = None
+    with lab.open() as run:
+        refused("second_method_missing", lab.phase, run, "replay_evidence_record", digest=sat)
+    lab.adapters["lean"] = lean
+    Path(lean.command[0]).unlink()
+    with lab.open() as run:
+        refused("redecider_missing", lab.phase, run, "replay_evidence_record", digest=sat)
+
+
+def test_a_lean_input_record_under_engine_none_is_re_decided_at_replay(tmp_path: Path) -> None:
+    command = write_redecider(tmp_path)
+    solver = {
+        **exploratory_contract()["solver"],
+        "independent": {"required": False, "engine": "none", "command": command, "timeout_seconds": 10},
+    }
+    lab = derived_by(publishable(tmp_path, solver=solver), "lean-input")
+    lab.adapters["lean"] = LeanBridge(command, 10, UnitLean())
+    lab.reach("check_population")
+    with lab.open() as run:
+        sat = decisive_assets(run)["widget-1"]
+        assert replay_status(lab, run, sat)["status"] == "verified"
+    answer(tmp_path, {**DECIDED, "widget-1": "UNSAT"})
+    with lab.open() as run:
+        refused("verdict_mismatch", lab.phase, run, "replay_evidence_record", digest=sat)
+
+
+def test_a_record_made_under_the_lean_engine_is_re_decided_when_replayed_under_engine_none(
+    tmp_path: Path,
+) -> None:
+    """A record of an earlier version, with a method:lean subclaim, still needs the re-decider once the contract's
+    engine is none."""
+    command = write_redecider(tmp_path)
+    solver = {
+        **exploratory_contract()["solver"],
+        "independent": {"required": True, "engine": "lean", "command": command, "timeout_seconds": 10},
+    }
+    lab = publishable(tmp_path, freeze=False, solver=solver)
+    lab.adapters["lean"] = LeanBridge(command, 10, UnitLean())
+    lab.reach("check_population")
+    with lab.open() as run:
+        address = decisive_assets(run)["widget-1"]
+    contract = json.loads(lab.contract_path.read_text(encoding="utf-8"))
+    contract["solver"]["independent"] = {
+        "required": False,
+        "engine": "none",
+        "command": command,
+        "timeout_seconds": 10,
+    }
+    lab.contract_path.write_text(json.dumps(contract), encoding="utf-8")
+    lean = lab.adapters["lean"]
+    lab.adapters["lean"] = None
+    with lab.open() as run:
+        refused("second_method_missing", lab.phase, run, "replay_evidence_record", digest=address)
+    lab.adapters["lean"] = lean
+    with lab.open() as run:
+        assert replay_status(lab, run, address)["status"] == "verified"
+    answer(tmp_path, {**DECIDED, "widget-1": "UNSAT"})
+    with lab.open() as run:
+        refused("verdict_mismatch", lab.phase, run, "replay_evidence_record", digest=address)
+
+
+CAUSES = {
+    "different-verdict": (lambda root: answer(root, {**DECIDED, "widget-1": "UNSAT"}), "verdict_mismatch"),
+    "error": (lambda root: answer(root, {**DECIDED, "widget-1": "ERROR"}), "not_qualified"),
+    "unknown": (lambda root: answer(root, {**DECIDED, "widget-1": "UNKNOWN"}), "not_qualified"),
+    "timeout": (lambda root: answer(root, {**DECIDED, "widget-1": "TIMEOUT"}), "not_qualified"),
+    "hang": (lambda root: answer(root, {**DECIDED, "widget-1": "HANG"}), "not_qualified"),
+    "binary-missing": (lambda root: (root / "redecider").unlink(), "redecider_missing"),
+    "no-re-decider": (lambda root: None, "second_method_missing"),
+}
+
+
+@pytest.mark.parametrize("stage", ["qualify_investigation", "attest_publication"])
+@pytest.mark.parametrize("cause", list(CAUSES))
+def test_a_failed_re_decision_stops_qualify_and_attest_and_publishes_nothing(
+    tmp_path: Path, stage: str, cause: str
+) -> None:
+    change, code = CAUSES[cause]
+    lab = lean_lab(tmp_path, timeout=2)
+    lab.reach("check_population" if stage == "qualify_investigation" else "qualify_investigation")
+    change(tmp_path)
+    if cause == "no-re-decider":
+        lab.adapters["lean"] = None
+    error = refused(code, lab.reach, stage)
+    if code == "not_qualified":
+        assert "replay_inconclusive" in error.message
+    assert list(lab.publication_dir.iterdir()) == []
+
+
+def _claims_seen_by(lab: Lab) -> list[dict[str, Any]]:
+    return lab.adapters["lean"].adapter.claims
+
+
+def test_the_re_decider_gets_the_same_claim_at_the_audit_and_at_every_replay(tmp_path: Path) -> None:
+    lab = lean_lab(tmp_path)
+    checked: list[dict[str, Any]] = []
+
+    def check(self: Any, records: Any, reported: dict[str, Any], contract: dict[str, Any]) -> dict[str, Any]:
+        result = Checker.check(self, records, reported, contract)
+        checked.append(result)
+        return result
+
+    lab.adapters["checker"] = patched(Checker, check=check)
+    lab.reach("check_population")
+    audit = {claim["unit_ref"]: claim for claim in _claims_seen_by(lab)}
+    assert set(audit) == {"widget-1", "widget-2"}
+    for unit, claim in audit.items():
+        result = next(item for item in checked if item["unit_ref"] == unit)
+        assert claim == {key: value for key, value in result.items() if key != "population"}
+    replayed = len(_claims_seen_by(lab))
+    with lab.open() as run:
+        for digest in decisive_assets(run).values():
+            assert replay_status(lab, run, digest)["status"] == "verified"
+    seen = _claims_seen_by(lab)[replayed:]
+    assert [claim["unit_ref"] for claim in seen] == ["widget-1", "widget-2"]
+    for claim in seen:
+        assert claim == audit[claim["unit_ref"]]
+
+
+def _calls(lab: Lab) -> int:
+    with lab.open() as run:
+        return run.usage.solver_calls
+
+
+@pytest.mark.parametrize(
+    ("engine", "times"), [("none", 1), ("second-implementation", 1), ("lean", 2), ("both", 2)]
+)
+def test_solver_calls_double_with_lean_or_both_and_are_plain_otherwise(
+    tmp_path: Path, engine: str, times: int
+) -> None:
+    """The plain numbers for two decidable units and two golden units are audit 2, qualify 4, attest 4 and each
+    replay 2. Lean or both spends twice each, and other engines spend the plain numbers."""
+    if engine in ("lean", "both"):
+        lab = lean_lab(tmp_path, engine=engine)
+    else:
+        solver = {
+            **exploratory_contract()["solver"],
+            "independent": {"required": False, "engine": engine, "command": [], "timeout_seconds": 10},
+        }
+        lab = publishable(tmp_path, solver=solver)
+
+    def spent(stage: str) -> int:
+        before = _calls(lab)
+        lab.reach(stage)
+        return _calls(lab) - before
+
+    audit = spent("build_audit_report")
+    qualify = spent("qualify_investigation")
+    lab.reach("build_publication_candidate")
+    attest = spent("attest_publication")
+    with lab.open() as run:
+        decisive = list(decisive_assets(run).values())
+        before = run.usage.solver_calls
+        for digest in decisive:
+            replay_status(lab, run, digest)
+        replay = run.usage.solver_calls - before
+    assert (audit, qualify, attest, replay) == (2 * times, 4 * times, 4 * times, 2 * times)
+    assert audit + qualify + attest == 10 * times  # the guide's full pass, 3·D + 2·G
+    assert spent("promote_publication") == 0
+    with lab.open() as run:
+        assert run.state.phase == "promote_publication"

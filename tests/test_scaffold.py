@@ -1,8 +1,8 @@
-"""Scaffold (SPEC 14, SPEC 15 suite 12): the generated tree, refusals, reuse, rollback and bettong.mk.
+"""Scaffold: the generated tree, refusals, reuse, rollback and bettong.mk.
 
 Covers what init_investigation writes, what it refuses or undoes, how the generated Makefile include behaves
-under make, how the generated synthetic test behaves under pytest (section 9), and that BETTONG_AGENT.md names only
-what the source has (section 10). Expected file lists come from SPEC 14 and the interface sheet, written out by hand.
+under make, how the generated synthetic test behaves under pytest, and that BETTONG_AGENT.md names only
+what the source has. Expected file lists are written out by hand.
 Each test writes only into its own temp folder, and the shared module folder is only read.
 """
 
@@ -80,7 +80,7 @@ def module_of(slug: str) -> str:
 
 
 def expected_files(slug: str) -> set[str]:
-    """The SPEC 14 tree for slug, ledger included."""
+    """The expected tree for slug, ledger included."""
     module = module_of(slug)
     return {
         "BETTONG_AGENT.md",
@@ -206,7 +206,7 @@ def test_result_lists_the_files_it_wrote(scaffolded: Scaffolded) -> None:
     assert relative(scaffolded.result.created, scaffolded.repo) == expected_files(scaffolded.slug)
     assert scaffolded.result.reused == ()
     assert scaffolded.result.data_env == f"{module.upper()}_DATA_DIR"
-    assert f"bettong=={bettong.__version__}" in scaffolded.result.next_action
+    assert f"bettong[solver]=={bettong.__version__}" in scaffolded.result.next_action
 
 
 @pytest.mark.parametrize("slug", ["ab", "a" + "b" * 63])
@@ -956,3 +956,71 @@ def test_agent_doc_names_only_what_the_source_has(tmp_path: Path) -> None:
     targets = set(re.findall(r"^([a-z-]+):", (repo / "bettong.mk").read_text(encoding="utf-8"), re.MULTILINE))
     named_targets = set(re.findall(r"`make ([a-z-]+)", doc))
     assert named_targets <= targets, sorted(named_targets - targets)
+
+
+# 10. make verify and verify-release with a lab's re-decider (acceptance finding D1). These run the recipes for real:
+# the toy checker passes the synthetic test, so the recipe reaches doctor and then check.
+
+
+def _make_for_real(repo: Path, data: Path, target: str) -> subprocess.CompletedProcess[str]:
+    """Run make on the scaffolded repo with the venv's own bettong and pytest on PATH (RUN is empty, not uv run)."""
+    environment = {
+        "PATH": os.pathsep.join([str(Path(sys.executable).parent), os.environ.get("PATH", "/usr/bin:/bin")]),
+        "PYTHONPATH": os.pathsep.join([str(repo / "src"), str(ROOT / "src")]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    return subprocess.run(
+        [MAKE or "make", "--no-print-directory", "-C", str(repo), f"DATA_DIR={data}", "RUN=", target],
+        capture_output=True,
+        text=True,
+        env=environment,
+        check=False,
+        timeout=300,
+    )
+
+
+def _lean_scaffold(root: Path, *, engine: str, command: list[str]) -> tuple[Path, Path]:
+    repo = root / "repo"
+    repo.mkdir(parents=True)
+    init_investigation(HYPHEN, repo)
+    write(repo / "Makefile", MAKEFILE)
+    write(repo / f"src/{module_of(HYPHEN)}/checker.py", TOY_CHECKER)
+    (contract,) = (repo / "contracts").glob("*-contract-v1.json")
+    document = json.loads(contract.read_text(encoding="utf-8"))
+    document["solver"]["independent"] = {
+        "required": engine != "none",
+        "engine": engine,
+        "command": command,
+        "timeout_seconds": 10,
+    }
+    contract.write_text(json.dumps(document), encoding="utf-8")
+    data = root / "data"
+    data.mkdir()
+    return repo, data
+
+
+@needs_make
+@pytest.mark.parametrize("target", ["verify", "verify-release"])
+def test_make_verify_stops_when_the_lab_re_decider_is_missing(tmp_path: Path, target: str) -> None:
+    repo, data = _lean_scaffold(tmp_path, engine="lean", command=[str(tmp_path / "no-such-redecider")])
+    result = _make_for_real(repo, data, target)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "re-decider binary not found" in result.stdout  # doctor's redecider check names it
+    assert "check --repo" not in result.stdout  # the check never ran
+    assert "cli replay" not in result.stdout  # nor the release replay
+
+
+@needs_make
+def test_make_verify_passes_once_the_lab_re_decider_is_present(tmp_path: Path) -> None:
+    repo, data = _lean_scaffold(tmp_path, engine="lean", command=["/bin/echo", "UNSAT"])
+    result = _make_for_real(repo, data, "verify")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "check --repo" in result.stdout
+
+
+@needs_make
+def test_make_verify_passes_for_a_lab_without_a_re_decider(tmp_path: Path) -> None:
+    repo, data = _lean_scaffold(tmp_path, engine="none", command=[])
+    result = _make_for_real(repo, data, "verify")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "check --repo" in result.stdout

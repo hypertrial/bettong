@@ -1,4 +1,4 @@
-"""Audit reports: verdict tallies over sealed evidence, coverage gates and headline reproduction (SPEC 7.4, 10)."""
+"""Audit reports: verdict tallies over sealed evidence, coverage gates and headline reproduction."""
 
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence

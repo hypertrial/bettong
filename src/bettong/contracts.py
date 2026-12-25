@@ -1,4 +1,4 @@
-"""Investigation contracts and data-source registries: loading, validation and content hashing (SPEC 7.1, 7.2)."""
+"""Investigation contracts and data-source registries: loading, validation and content hashing."""
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -15,7 +15,8 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
 
     Checks: unique ids in populations, claims, tolerances and rules; claims cite known populations;
     tolerances cite known claims and are non-negative; 0 <= min_coverage <= 1; regression.expected keys are
-    claim ids; independent.required with engine "none" is invalid; engine lean or both needs a command.
+    claim ids, and every claim id unless the mode is exploratory; independent.required with engine "none" is
+    invalid; engine lean or both needs a command.
     A present content_sha256 must equal contract_content_sha256. Frozen and prospective contracts must carry one.
     The content hash is always computed, so a valid contract always has one.
 
@@ -43,6 +44,9 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     for claim_id in contract["regression"]["expected"]:
         if claim_id not in claim_ids:
             problems.append(f"$.regression.expected: unknown claim {claim_id!r}")
+    if contract["mode"] != "exploratory":
+        for claim_id in claim_ids - contract["regression"]["expected"].keys():
+            problems.append(f"$.regression.expected: no outcome for claim {claim_id!r}")
     independent = contract["solver"]["independent"]
     if independent["required"] and independent["engine"] == "none":
         problems.append("$.solver.independent: required but engine is none")

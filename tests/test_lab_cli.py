@@ -1,4 +1,4 @@
-"""The lab's command line, lab_main (SPEC 13 and 14; interface sheet "M5 design" and "M5 corrections").
+"""The lab's command line, lab_main.
 
 The verbs run the real pipeline on the toy lab of tests/lab.py, laid out as a consumer repository: contract,
 registry, golden file, config, publication folder and ledger folder. Sources are local files, so nothing reaches
@@ -19,10 +19,13 @@ import pytest
 from lab import (
     CASES,
     CONTROLS,
+    DECIDED,
     GOLDEN,
     Checker,
     Formatter,
     Reader,
+    UnitLean,
+    answer,
     claiming,
     fake_solver,
     golden_regression,
@@ -31,10 +34,12 @@ from lab import (
     registry,
     source_bytes,
     write_json,
+    write_redecider,
 )
 
 from bettong.cli import lab_main
 from bettong.errors import BlockedError
+from bettong.leanbridge import LeanBridge
 from bettong.ledger import Ledger
 from bettong.pipeline import Adapters
 from bettong.scaffold import init_investigation
@@ -511,3 +516,52 @@ def test_the_solver_call_rule_in_the_agent_doc_is_what_a_real_run_spends(tmp_pat
     )
     assert reproduction == 2 * decidable + golden
     assert spend("replay", *OPERATOR) == decidable
+
+
+def lean_make_lab(base: Path) -> tuple[Lab, Adapters]:
+    """make_lab whose contract needs the fake re-decider (engine lean). The adapters returned carry its LeanBridge,
+    so every verb that replays must be given them.
+    """
+    lab = make_lab(base)
+    command = write_redecider(base)
+    contract = lab.repo / f"contracts/{SLUG}-contract-v1.json"
+    document = json.loads(contract.read_text(encoding="utf-8"))
+    document["solver"]["independent"] = {
+        "required": True,
+        "engine": "lean",
+        "command": command,
+        "timeout_seconds": 10,
+    }
+    write_json(contract, document)
+    return lab, dataclasses.replace(lab.adapters, lean=LeanBridge(command, 10, UnitLean()))
+
+
+def test_a_lab_replay_with_the_re_decider_gone_exits_non_zero_and_names_it(tmp_path: Path) -> None:
+    lab, adapters = lean_make_lab(tmp_path)
+    verb(lab, "freeze", *FREEZE)
+    verb(lab, "fetch", *OPERATOR)
+    assert verb(lab, "audit", *OPERATOR, "--window", WINDOW, adapters=adapters).code == 0
+    Path(adapters.lean.command[0]).unlink()
+    replayed = verb(lab, "replay", *OPERATOR, adapters=adapters)
+    assert replayed.code == 5
+    assert codes(replayed) == ["redecider_missing"]
+
+
+@pytest.mark.parametrize(
+    "has_replay_adapter", [True, False], ids=["with-replay-adapter", "without-replay-adapter"]
+)
+def test_a_lab_replay_whose_re_decider_is_unavailable_is_not_told_it_has_no_replay_adapter(
+    tmp_path: Path, has_replay_adapter: bool
+) -> None:
+    lab, adapters = lean_make_lab(tmp_path)
+    if has_replay_adapter:
+        adapters = dataclasses.replace(adapters, replay=lambda record: Verdict(record["verdict"]))
+    verb(lab, "freeze", *FREEZE)
+    verb(lab, "fetch", *OPERATOR)
+    assert verb(lab, "audit", *OPERATOR, "--window", WINDOW, adapters=adapters).code == 0
+    answer(tmp_path, {**DECIDED, "widget-1": "UNAVAILABLE"})
+    replayed = verb(lab, "replay", *OPERATOR, adapters=adapters)
+    assert (replayed.code, codes(replayed)) == (3, ["replay_inconclusive"])
+    next_action = replayed.envelope["errors"][0]["next_action"]
+    assert "no replay adapter" not in next_action
+    assert "second method failed" in next_action

@@ -1,6 +1,6 @@
-"""Publication: evidence rows, CSV, derivation, manifests and claim digests (SPEC 2, 7.5, 11, 15.10, 17).
+"""Publication: evidence rows, CSV, derivation, manifests and claim digests.
 
-Expectations come from the spec text and the interface sheet. Assertions use error codes only. The formatter
+Assertions use error codes only. The formatter
 is synthetic, and the system temporary directory is redirected under tmp_path.
 """
 

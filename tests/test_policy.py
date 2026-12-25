@@ -1,4 +1,4 @@
-"""Policy: contract mapping, host allowlist, usage budgets (SPEC 9, 17). Assertions use error codes only."""
+"""Policy: contract mapping, host allowlist, usage budgets. Assertions use error codes only."""
 
 from dataclasses import FrozenInstanceError, replace
 from typing import Any

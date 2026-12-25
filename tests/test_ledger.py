@@ -1,4 +1,4 @@
-"""Ledger chain, tamper and crash behaviour, and resuming from a RunState (SPEC 7.6, 12, 15 suite 11).
+"""Ledger chain, tamper and crash behaviour, and resuming from a RunState.
 
 Digests are recomputed here with hashlib and json, not with the code under test. Assertions use error codes only.
 """

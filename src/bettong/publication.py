@@ -1,4 +1,4 @@
-"""Publication manifests: evidence rows and CSV, derived text, figure and claim digest (SPEC 7.5, 11)."""
+"""Publication manifests: evidence rows and CSV, derived text, figure and claim digest."""
 
 import re
 import tempfile

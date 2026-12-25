@@ -1,4 +1,4 @@
-"""Solver verdicts: the scripted fake, real Z3 answers, and refusal of payloads that Z3 could misread (SPEC 15.6).
+"""Solver verdicts: the scripted fake, real Z3 answers, and refusal of payloads that Z3 could misread.
 
 Z3 is a development requirement. These tests import it without a guard, so they fail, never skip, when it is
 missing or broken. A refused payload holds a false assertion wherever dropping text could turn it into SAT.

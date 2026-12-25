@@ -1,4 +1,4 @@
-"""Bettong's JSON Schemas (SPEC 7): loading them, and validating instances against them."""
+"""Bettong's JSON Schemas: loading them, and validating instances against them."""
 
 from collections.abc import Iterable, Iterator
 from functools import cache

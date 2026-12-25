@@ -1,4 +1,4 @@
-"""Fetch: URL refusals, redirects, budgets, body checks and secret handling (SPEC 9, 15 suite 5, 17).
+"""Fetch: URL refusals, redirects, budgets, body checks and secret handling.
 
 Everything runs on a stub transport, or on urllib with its connection step replaced by a local socket pair;
 time is a hand-moved clock. No test uses the network or sleeps. Assertions use error codes.

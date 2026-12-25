@@ -1,4 +1,4 @@
-"""Scaffold a new investigation into a consumer repo: the file tree of SPEC 14, from package templates.
+"""Scaffold a new investigation into a consumer repo: its file tree, from package templates.
 
 Templates are read from templates/investigation/ with importlib.resources. Tokens are replaced with plain
 str.replace. Nothing is overwritten: slug files must not exist, and shared files must be valid when they do.
@@ -68,7 +68,7 @@ class InitResult:
 
 
 def init_investigation(slug: str, into: Path, *, data_env: str | None = None) -> InitResult:
-    """Write the investigation tree of SPEC 14 into the repo folder into, and record one scaffold event.
+    """Write the investigation tree into the repo folder into, and record one scaffold event.
 
     Params: slug is the investigation name (lowercase letters, digits, hyphens). Its module name is the slug
     with hyphens replaced by underscores. into is an existing repo folder. data_env names the environment
@@ -139,7 +139,7 @@ def init_investigation(slug: str, into: Path, *, data_env: str | None = None) ->
         reused=tuple(root / rel for rel in reused),
         data_env=env,
         next_action=(
-            f"Add bettong=={bettong.__version__} to the repo's dependencies, include bettong.mk from the "
+            f"Add bettong[solver]=={bettong.__version__} to the repo's dependencies, include bettong.mk from the "
             f"Makefile and merge .gitignore.bettong-snippet into .gitignore. Then implement Reader and Checker "
             f"in src/{module}/, as BETTONG_AGENT.md describes."
         ),

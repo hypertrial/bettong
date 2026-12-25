@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Exceptions register (SPEC 7.6)",
+  "title": "Exceptions register",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "exceptions"],

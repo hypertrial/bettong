@@ -1,7 +1,7 @@
 # Hypertrial Make v0.1.0: https://github.com/hypertrial/standards/blob/v0.1.0/standards/make.md
 
 .DEFAULT_GOAL := help
-.PHONY: help setup build test lint format format-check typecheck check smoke verify ci clean
+.PHONY: help setup build test lint format format-check typecheck check smoke demo verify ci clean
 
 PY_SOURCES := src tests $(wildcard examples)
 RUN := uv run --no-sync
@@ -37,8 +37,10 @@ smoke: setup ## Scaffolds a repo in a new temp dir and checks it; leaves the dir
 	$(RUN) bettong init sample-audit --into "$$dir/repo" --json; \
 	$(RUN) bettong check --repo "$$dir/repo" --data-dir "$$dir/data" --json
 
-# The synthetic demo is added with the example.
-verify: check build smoke ## Runs check, build and smoke
+demo: setup ## Runs the synthetic example in a new temp dir; leaves the dir there
+	@$(RUN) python examples/synthetic-widgets/run_demo.py --out "$$(mktemp -d)" --json
+
+verify: check build smoke demo ## Runs check, build, smoke and demo
 
 ci: verify ## The CI gate; same as verify
 

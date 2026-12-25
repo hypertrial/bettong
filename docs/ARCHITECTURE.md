@@ -1,0 +1,222 @@
+# Bettong architecture
+
+Bettong is a Python library, a command line and a scaffold for data-consistency investigations. It runs the
+checks under a frozen contract, records each step in a hash-chained ledger, and blocks publication until the
+gates pass. Bettong holds no investigation. Each lab keeps its data, contracts, publications and domain code
+in its own repository.
+
+For the steps a lab follows, see [ADOPTION.md](ADOPTION.md).
+
+## The boundary with a lab
+
+Bettong supplies the machinery: contract freezing, the store, the policy-checked download, the ledger, the
+phase order and gates, sealed evidence, audit coverage, publication, replay kits, the command line and the
+scaffold.
+
+A lab supplies the domain:
+
+- A reader that turns one source file into observations, and a checker that compares one unit with its records.
+- Where needed: an independent recount, a Lean re-decider, a formatter for publication text and figure, and
+  negative controls.
+- The contract, the golden file, the source registry and the synthetic cases.
+- A thin command line that calls `lab_main`, or the pipeline functions directly.
+
+Rules at the boundary: a lab imports Bettong and never copies its source. Adapters exchange JSON-serialisable
+dicts, which Bettong passes as copies. A `BettongError` from lab code keeps its code and
+`next_action`, except the codes in `errors.NOT_JUDGED`. Any other exception becomes `adapter_failed`. The text of
+the exception is dropped, and only its type name is kept.
+
+## Modules
+
+One line each, in `src/bettong/`:
+
+- `__init__`: the public exports.
+- `errors`: `BettongError` and its four subclasses, each with a stable code, a next action and an exit code.
+- `canonical`: canonical JSON, SHA-256 digests, sealed records, strict JSON loading and atomic writes.
+- `exact`: exact rational parsing, formatting and scaling, and SMT-LIB literals.
+- `schemas`: the JSON Schema of each record kind, and validation against it.
+- `contracts`: loading, validating and hashing contracts and source registries.
+- `policy`: the policy and budgets of a contract, the usage counters and the gate result.
+- `store`: the content-addressed store: originals, parser cache, assets and the latest and candidate pointers.
+- `fetch`: HTTPS downloads into the store, through the host allowlist.
+- `ledger`: actors, the hash-chained ledger, the run state and attestations.
+- `solver`: verdicts, and the Z3 runner for SMT-LIB payloads.
+- `leanbridge`: runs a lab's external re-decider, and combines verdicts from several methods.
+- `evidence`: sealed evidence records built from a checker's result, and their offline replay.
+- `audit`: verdict tallies, coverage checks and the comparison with an independent recount.
+- `regression`: the golden-file comparison, negative controls and the qualify gate.
+- `publication`: manifests, evidence rows and CSV, derived text and figure, and the claim digest.
+- `replaykit`: replay kits, folders that anyone can check offline.
+- `pipeline`: the adapter protocols, `Run` and the twelve phase functions.
+- `testing`: synthetic cases, a fake solver and a stub transport for offline tests.
+- `scaffold`: the file tree that `bettong init` writes, built from the templates.
+- `cli`: the `bettong` command, `lab_main`, and the one place that prints the envelope.
+- `templates/investigation/`: the files `init` writes, including the agent guide.
+
+## The phases
+
+The pipeline runs twelve phases in this order. Each phase appends one ledger event.
+
+1. `freeze_contract` (operator): seals the contract in place and pins its hash in the ledger.
+2. `register_sources` (operator): reads the source registry.
+3. `acquire_sources` (operator): downloads or copies the raw files into the store.
+4. `decode_population` (operator): runs the reader over each raw file.
+5. `validate_population` (operator): checks the observations: one reported observation per unit, classified
+   values, and no units outside the frame.
+6. `check_population` (operator): runs the checker on each unit, and a second method for each decisive verdict.
+7. `replicate_independent` (operator or falsifier): runs the recount and compares its totals.
+8. `build_audit_report` (operator): tallies the verdicts, checks coverage and writes the audit.
+9. `qualify_investigation` (operator or falsifier): runs the gates that need no attestation.
+10. `build_publication_candidate` (operator): builds the candidate manifest, its CSV and its figure.
+11. `attest_publication` (verifier): runs every check again in its own session, then signs the claim digest.
+12. `promote_publication` (operator or verifier): records the edition in the ledger, then writes the files.
+
+Side paths outside the order: `replay_evidence_record` runs in any role, and `open_correction` runs as operator
+after a promotion.
+
+A decisive verdict (SAT or UNSAT) needs a second method for its derivation: `smtlib` goes to the solver,
+`lean-input` to the Lean bridge, and `exact` to the lab's replay adapter. `check_agreement` combines the results.
+An ERROR, or a SAT and an UNSAT together, gives ERROR. When `solver.independent.engine` is `lean` or `both`, the
+Lean bridge decides every decisive unit too. A record that it decided is decided by it again at each replay inside
+the pipeline.
+
+### Gates
+
+- Contract: the file validates and its hash matches. A frozen version cannot change.
+- Evidence: each record is sealed, its payload matches its digest, and its verdict derives again.
+- Audit: coverage meets `promotion.min_coverage` with no unexplained gap. Inconclusive units stay within
+  `promotion.max_inconclusive`. Missing and blocked units fail.
+- Claims: every claim in the contract has at least one evidence record (`claim_not_examined`).
+- Replication: the recount's totals equal the audit's headline counts.
+- Qualification: the golden file gives its expected outcomes, each control gives its expected verdict, and every
+  decisive record replays.
+- Attestation: the verifier's session holds no other role in the investigation, and the attestation makes every
+  statement the contract requires.
+- Budgets: the charge that would pass a cap is refused with `budget_exceeded`. Runtime, received bytes and earlier
+  charges stay spent.
+- Publication: `can_promote` collects every failed gate. A contradiction never fails a gate.
+
+## Modes
+
+- exploratory: the default. The contract may still change, and ledger events name the mode in their action. Only
+  a preliminary candidate can be built, and only when `publication.allow_preliminary` is true. A preliminary
+  manifest cannot be attested or promoted.
+- frozen: `freeze_contract` stamps `content_sha256`, sets the mode and records a freeze event. A frozen version
+  never changes. Once the ledger pins an exploratory version, that version cannot run as exploratory again
+  (`contract_version_frozen`).
+- prospective: a version fixed before its data is seen. It is frozen the same way, and version N must already be
+  frozen (`previous_version_not_frozen`).
+
+The audit's frame kind follows the mode: discovery, confirmation or prospective. A publication moves through
+`draft`, `candidate`, `attested` and `promoted`, and a superseded edition becomes `retired`.
+
+## The run state machine
+
+A `Run` holds the contract, its policy, the store, the ledger, the run state and the usage counters. Opening it
+verifies the ledger against every saved state head of the investigation, and refuses a data root that another
+investigation uses (`data_root_shared`).
+
+Each phase checks the ledger head, the role and the phase before it, then checks the remaining runtime. It does
+its work, stores its assets, and appends one ledger event with status `ok`, `blocked` or `failed`. Then it saves
+the run state. A success replaces the phase's digests and drops those of later phases. A failure keeps the last
+good digests. Re-running a completed phase clears the digests of all later phases.
+
+A `BlockedError` is a normal stop: the lab fixes the cause and runs the phase again. An unexpected exception is
+recorded as `internal`, and an interrupt as `interrupted`. The state file is
+`<data root>/state/<contract content sha256>.json`, so a changed contract starts with a clean state.
+
+## Ledger-first promotion, corrections and resume
+
+The ledger is append-only JSONL, one per investigation. Each event carries `seq`, `prev_hash` and `hash`, and
+appends are made under a file lock and fsynced.
+
+Promotion judges every gate, checks the target paths, then appends the promotion event. That event makes the
+edition current, and it is refused when the ledger head has moved (`ledger_moved`). Then the files are written:
+the evidence CSV, the figure, the edition manifest, the superseded manifest if it is missing, and the retirement
+notice. The latest pointer moves last, then the state is saved. If a promotion is cut short, running
+`promote_publication` again writes the missing files of the recorded edition, and no other edition. A file that
+exists with different bytes is refused (`publication_conflict`).
+
+A correction opens a new state that supersedes the promoted edition. Its reason becomes the event's action, so it
+holds no data. The old edition is never edited. The correction runs under the same contract or a newer version,
+because an older one cannot supersede a newer edition (`contract_version_older`).
+
+Resume needs only the ledger and the run state. A later session opens the run, verifies the ledger against the
+saved head, and continues. A phase out of order is refused (`phase_out_of_order`).
+
+## Trust model
+
+There are four roles: `operator`, `falsifier`, `verifier` and `scaffolder`. Each phase names the roles that may
+run it (`role_not_allowed` otherwise). The scaffolder role records only the `init` event.
+
+There are no human gates. The verifier's attestation is the only sign-off. It is an agent's ledger event that
+signs the claim digest and the statements the contract requires: `evidence_replayed`, `regression_passed`,
+`coverage_met`, and `independent_replicated` when replication is required.
+
+Separation of duties is enforced by the ledger. Attestation is refused (`same_session`) for any session that
+took part in another role at any time, or ran another phase in the investigation. Promotion checks the
+attestation against the ledger again, and refuses after a later doubt (`attestation_outdated`).
+
+Re-running the checks is what stops a false result from being attested. `attest_publication` does not reuse the
+operator's qualification. It recomputes the audit from the evidence, replays the decisive records, runs the golden
+file, the controls and the recount on the raw files, and rebuilds the manifest.
+
+Session ids are self-declared. Re-running the checks stops a false result from being attested, but it does not stop
+one agent from playing two roles under two session ids. That depends on the agents following their guide, and on
+the ledger record.
+
+Other points. Credentials come from a callable that the lab injects, and Bettong never logs or stores them. A
+download host must be allowed by both the contract's policy and the source's endpoint hosts, over HTTPS only.
+Forged ledgers are out of scope: a hand-written promotion event cannot publish an edition that no attestation
+covers, but a forged event can publish one that was doubted.
+
+## Known limits
+
+Ledger and state:
+
+- The hash chain alone cannot show that the last events were dropped, or rewritten and hashed again. The saved head
+  in the run state can, and `bettong check` compares it.
+- A hard kill loses the spend of that phase. Deleting a state file resets its contract's budgets.
+- An investigation has one ledger and one data root. If the root that recorded an edition is lost, no other root
+  can correct it.
+- Session ids are compared as plain text.
+- The `next_action` of a lab error goes into the ledger, so it must hold no data.
+
+Verification:
+
+- Attestation does not decode the raw files, nor recheck the observations or the checker's results. Without an
+  independent adapter, the link from raw file to evidence rests on the operator.
+- The independent recount compares totals, not units. Two opposite errors can cancel out.
+- The golden file is judged at qualification and attestation, not again at promotion.
+- Nothing checks that the checker's reported values and population counts match its observations. Only null
+  fields are checked.
+- A unit whose expected and observed counts differ becomes UNKNOWN, even if the checker said UNAVAILABLE. A unit
+  without records reports 0 and 0, and is UNAVAILABLE.
+- Promotion counts from its ledger event. A check that fails after promotion is answered by a correction.
+- Any phase event after the attestation outdates it, even a successful one, except promotion and a refusal with a
+  code in `errors.NOT_JUDGED`. A reproduction
+  (fetch through candidate again) does this too, so a new attestation is needed.
+
+Solver and concurrency:
+
+- The Z3 runner accepts a fixed subset of SMT-LIB. Checkers must multiply out variable denominators.
+- `run_solver` resets Z3's process-wide parameters on every call. That affects every Z3 user in the process.
+- `Store` and `Usage` are not thread-safe. Use one per thread, or a lock.
+
+Replay kits, publication and budgets:
+
+- A kit shows how many units are missing, not which ones.
+- `bettong replay` has no re-decider, so it verifies `smtlib` records with the solver alone, also when the contract
+  requires a re-decider. The lab's own `replay` verb runs both.
+- A kit cannot check the manifest's text or figure without the lab's formatter, nor the ledger event that the
+  attestation names.
+- `SHA256SUMS` shows integrity, not authorship.
+- A hidden file such as `.DS_Store` makes a kit fail (`kit_unlisted_file`).
+- A CSV cell that a spreadsheet could read as a formula gets one leading apostrophe. Remove it to recover the value.
+- The runtime budget is not a hard stop: a stalled download can overrun it by one read timeout.
+- The path of a source URL is published, so it must hold no secret. The query is never recorded.
+- `terms_url` and `attribution` are free text, and Bettong does not check them as URLs.
+- Two runs over the same inputs give the same claim digest, evidence CSV and figure. The edition file differs,
+  because it cites a timed attestation.
+- `max_total_bytes` and `max_objects` count the acquired source files only, not assets or publication files.
+- `check` ignores hidden `.tmp` files left by a crash. Do not treat them as results.

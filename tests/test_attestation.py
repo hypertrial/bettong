@@ -1,4 +1,4 @@
-"""Verifier attestations and separation of duties (SPEC 7.6, 12). Assertions use error codes only."""
+"""Verifier attestations and separation of duties. Assertions use error codes only."""
 
 from collections.abc import Callable
 from typing import Any

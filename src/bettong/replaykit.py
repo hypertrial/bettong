@@ -1,4 +1,4 @@
-"""Replay kits: a folder that lets anyone check an investigation's evidence offline (SPEC 7.3 to 7.6)."""
+"""Replay kits: a folder that lets anyone check an investigation's evidence offline."""
 
 import re
 import stat
@@ -20,6 +20,7 @@ from bettong.contracts import contract_content_sha256, validate_contract
 from bettong.errors import PreconditionError, ValidationError
 from bettong.evidence import ReplayAdapter, check_evidence, replay_evidence
 from bettong.ledger import required_statements, verify_attestation
+from bettong.policy import unexamined_claims
 from bettong.publication import evidence_rows, require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
 from bettong.solver import DECISIVE, Solver
@@ -115,9 +116,9 @@ def verify_replay_kit(
     Checks: only regular files, all listed in SHA256SUMS with the right digest; one contract throughout;
     audit rows and evidence match one to one in unit, source, verdict and digest; the audit's counts; public
     source urls; the manifest, which must cite the id, url and sha256 of every evidence source, with
-    evidence.csv rebuilt from the evidence; that the audit passes audit_failures when the manifest is attested,
-    promoted or retired; the attestation, which must be about that manifest and from a session that made none
-    of the evidence.
+    evidence.csv rebuilt from the evidence; when there is an attestation, or the manifest is attested, promoted
+    or retired, that the contract is not exploratory, the audit passes audit_failures and every claim has
+    evidence; the attestation, which must be about that manifest and from a session that made none of the evidence.
     Not checked, because the kit cannot show it: which units are missing (only how many), the manifest's
     text and figure (they need the lab's formatter), and the ledger event the attestation names.
 
@@ -198,6 +199,8 @@ def _check_content(files: Mapping[str, bytes]) -> tuple[dict[str, Any], list[dic
     validate_instance("audit-report", audit)
     identity = (contract["investigation"], contract_content_sha256(contract))
     failed = sorted({failure["code"] for failure in audit_failures(audit, contract)})
+    if contract["mode"] == "exploratory":
+        failed.append("exploratory_not_promotable")
     if "contract_mismatch" in failed:
         raise _refused(
             "contract_mismatch",
@@ -221,10 +224,10 @@ def _check_content(files: Mapping[str, bytes]) -> tuple[dict[str, Any], list[dic
 
     if manifest is not None:
         validate_manifest(manifest, contract=contract, rows=evidence_rows(evidence))
-        if failed and manifest["status"] in _QUALIFIED:
+        failed += sorted({failure["code"] for failure in unexamined_claims(contract, evidence)})
+        if failed and (attestation is not None or manifest["status"] in _QUALIFIED):
             raise _refused(
-                "kit_not_qualified",
-                f"the manifest is {manifest['status']}, but its audit fails: {', '.join(failed)}",
+                "kit_not_qualified", f"the publication is attested, but fails the gates: {', '.join(failed)}"
             )
         cited = {_source_key(source) for source in manifest["sources"]}
         if any(_source_key(record["source"]) not in cited for record in evidence):

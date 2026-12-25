@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Audit report (SPEC 7.4)",
+  "title": "Audit report",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "investigation", "contract_content_sha256", "frame", "counts", "rows", "inputs", "generated_by"],

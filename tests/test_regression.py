@@ -1,7 +1,7 @@
-"""Golden regression, negative controls and the qualification gate (SPEC 7.1, 10, 15 suite 9).
+"""Golden regression, negative controls and the qualification gate.
 
-Golden files live in pytest's tmp_path and their hashes come from hashlib. Expectations are derived from the
-spec and the interface sheet. Assertions use error codes only.
+Golden files live in pytest's tmp_path and their hashes come from hashlib. Assertions use error
+codes only.
 """
 
 import copy

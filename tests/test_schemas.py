@@ -1,7 +1,6 @@
-"""JSON Schemas for the ten Bettong kinds, checked against SPEC 7 (spec suite 3).
+"""JSON Schemas for the ten Bettong kinds.
 
-Expectations come from the spec text. Field lists below are copied from SPEC 7 and the interface sheet,
-not from the schema files. Assertions use error codes only.
+Field lists below are written out by hand, not taken from the schema files. Assertions use error codes only.
 """
 
 import json
@@ -26,7 +25,7 @@ from bettong.schemas import KINDS, load_schema, validate_instance
 
 SECRET = "SECRET-TOKEN-7f3a"
 
-# SPEC 7 top-level required fields, per kind (manifest keys shown with null values in SPEC 7.5).
+# Top-level required fields, per kind (manifest keys shown with null values).
 REQUIRED_TOP: dict[str, tuple[str, ...]] = {
     "contract": (
         "schema",
@@ -129,7 +128,7 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Paths to required fields inside nested closed objects (SPEC 7.1-7.6).
+# Paths to required fields inside nested closed objects.
 REQUIRED_NESTED: list[tuple[str, tuple[str | int, ...], str]] = [
     ("contract", ("budgets",), "max_objects"),
     ("contract", ("solver", "independent"), "command"),
@@ -160,7 +159,7 @@ CLOSED_NESTED: list[tuple[str, tuple[str | int, ...]]] = [
     ("capability-manifest", ("commands", 0)),
 ]
 
-# (kind, path, bad value) where the value violates an enum or const from SPEC 7.
+# (kind, path, bad value) where the value violates an enum or const.
 BAD_ENUM_OR_CONST: list[tuple[str, tuple[str | int, ...], Any]] = [
     ("contract", ("mode",), "draft"),
     ("contract", ("tolerances", 0, "kind"), "approximate"),
@@ -184,7 +183,7 @@ BAD_ENUM_OR_CONST: list[tuple[str, tuple[str | int, ...], Any]] = [
     ("capability-manifest", ("commands", 0, "budgets"), ["max_time"]),
 ]
 
-# (kind, path, value) where a number sits where SPEC 7 requires a string, an integer or a boolean.
+# (kind, path, value) where a number sits where the schema requires a string, an integer or a boolean.
 WRONG_TYPE: list[tuple[str, tuple[str | int, ...], Any]] = [
     ("contract", ("version",), True),
     ("contract", ("question",), 1),
@@ -195,7 +194,7 @@ WRONG_TYPE: list[tuple[str, tuple[str | int, ...], Any]] = [
     ("ledger-event", ("seq",), "1"),
 ]
 
-# (kind, path, value): a float where SPEC 7 requires an integer or count. 1.0 passes JSON Schema "integer",
+# (kind, path, value): a float where the schema requires an integer or count. 1.0 passes JSON Schema "integer",
 # so only the float check in validate_instance rejects it.
 FLOAT_OUTSIDE_EXTENSIONS: list[tuple[str, tuple[str | int, ...], Any]] = [
     ("contract", ("version",), 1.0),
@@ -213,7 +212,7 @@ FLOAT_OUTSIDE_EXTENSIONS: list[tuple[str, tuple[str | int, ...], Any]] = [
     ("capability-manifest", ("limits", "max_objects"), 0.0),
 ]
 
-# Slugs from SPEC 7.1: ^[a-z][a-z0-9-]{1,63}$, so 2 to 64 characters.
+# Slugs: ^[a-z][a-z0-9-]{1,63}$, so 2 to 64 characters.
 SLUG_CASES = [
     ("ab", True),
     ("a" * 64, True),
@@ -228,7 +227,7 @@ SLUG_CASES = [
 ]
 KINDS_WITH_SLUG = ("contract", "evidence", "audit-report", "manifest", "ledger-event", "run-state")
 
-# Canonical rationals from SPEC 7 and the interface: ^-?(0|[1-9][0-9]*)(/[1-9][0-9]*)?$, and "-0" rejected.
+# Canonical rationals: ^-?(0|[1-9][0-9]*)(/[1-9][0-9]*)?$, and "-0" rejected.
 RATIONAL_CASES = [
     ("0", True),
     ("1", True),

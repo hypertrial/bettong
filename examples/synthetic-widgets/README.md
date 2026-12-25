@@ -1,0 +1,90 @@
+# Synthetic widgets: a worked example
+
+This example runs one small investigation through every phase of the Bettong pipeline, from `freeze_contract`
+to `promote_publication`, then builds a replay kit and checks it with the solver. To start a new lab, run
+`bettong init <slug> --into <repo>`. Read this example for how the adapters are written.
+
+**The data is synthetic.** Every widget, reading and statistic is invented for this example. It claims nothing
+about the world: no real source, population, measurement or result is involved.
+
+## What it shows
+
+- A contract draft, which `freeze_contract` seals as frozen. It has one claim: the published count, min, mean and
+  max of a unit match its readings.
+- A reader that classifies every cell as ok, missing or invalid, so a blank is never zero.
+- A checker that compares the four statistics exactly and writes an SMT-LIB payload that Z3 re-decides.
+- An independent recount, which reads the raw file without the reader or the checker.
+- Negative controls (one must expect UNSAT) and a golden file that pins the checker's behaviour.
+- Three units with three verdicts: a multi-record unit that is SAT, a single-record unit that is UNSAT, and a unit
+  with no readings that is UNAVAILABLE. The coverage of 2/3 is met by the two decided units.
+- Operator and verifier sessions: the verifier attests the candidate in its own session, then the operator promotes.
+- A replay kit that anyone can check offline.
+
+## Files
+
+| File | What it is |
+| --- | --- |
+| `widgets.csv` | The invented population: a published row per unit, then a row per reading. |
+| `golden.csv` | Invented golden units for the regression check. |
+| `lab.py` | Reader, Checker, Recount, Formatter, negative controls, registry and contract. |
+| `run_demo.py` | Runs all twelve phases into a folder you choose and prints one JSON envelope. |
+
+## How to run
+
+From the repository root, with the project's environment (`uv sync --locked --all-extras` once):
+
+```sh
+uv run --no-sync python examples/synthetic-widgets/run_demo.py --out demo-out/run-1 --json
+```
+
+Git ignores `demo-out/` at the repository root.
+
+`--out` must name a folder that does not exist yet, or an empty one. Otherwise the run stops with
+`out_not_empty` and exit code 5. A relative path is resolved against the working directory. The envelope is
+indented when printed to a terminal, and on one line with `--json`. `--debug` adds the traceback of an internal
+fault to the log line on stderr. The run needs no network, and everything it writes goes under `--out`.
+
+The envelope is the one `bettong` commands print. It has `status`, `artifacts` (the publication files and the
+kit's `manifest.json`, each with its SHA-256), `errors` and `data`:
+
+- `data.verdicts`: the verdict of each unit.
+- `data.audit`: the audit counts.
+- `data.edition`: the promoted edition file and its status.
+- `data.kit`: how many records the replay kit verified, how many were inconclusive, and whether every decided
+  record was verified. A kit that is not fully replayed adds a `replay_inconclusive` error and exit code 3.
+
+## What to look at in the folder
+
+- `contract.json`: the sealed contract. `content_sha256` is its hash, and the ledger pins it at freeze.
+- `ledger.jsonl`: one hash-chained event per phase. The `attest_publication` event is the verifier's, and it is
+  the only one written by the verifier's session.
+- `data/`: the content store. `assets/` holds the sealed evidence records, the audit and the manifests,
+  addressed by digest. `state/` holds the run state that lets a later session resume.
+- `publication/`: the promoted edition. Its file names are the slug, then the start of the claim digest. `*.json` is the manifest,
+  `*-evidence.csv` holds one row per unit, and `*-figure.svg` is the figure.
+- `kit/`: the replay kit. `evidence/` holds one record per unit, next to `audit.json`, `manifest.json`,
+  `attestation.json` and `SHA256SUMS`. Anyone can check it offline with
+  `uv run --no-sync bettong replay <kit folder>`.
+
+## Determinism
+
+Two runs into two folders give the same claim digest, the same `*-evidence.csv` and the same `*-figure.svg`.
+These depend only on the claim, so their bytes are fixed.
+
+Everything that records the attestation differs between runs, by design:
+
+- The attestation records the time the verifier signed it. The edition's `.json` cites its digest, and so do the
+  attested and promoted manifests in `data/assets/`, `data/latest.json`, the state file, and
+  `kit/attestation.json`, `kit/manifest.json` and `kit/SHA256SUMS`.
+- The ledger records the time of every event, and each event's hash covers that time, so `ledger.jsonl` differs
+  line by line. Events 11 and 12 also carry the digests of the timed attestation.
+
+The kit's evidence records, audit and contract are the same in every run. The claim digest excludes the
+attestation, which is why it stays the same. Two runs in the same second can match by chance, so compare runs
+made a second or more apart.
+
+## Two sessions in one process
+
+The operator and the verifier run here as two sessions of one Python process, which only this demo does. The
+verifier's session is a separate `Actor` with its own session id, and it runs no other phase. A real verifier is a
+separate agent session, started fresh, that only attests. It is not a function call in the operator's process.

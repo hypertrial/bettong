@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Capability manifest (SPEC 7.6, bettong capabilities)",
+  "title": "Capability manifest (bettong capabilities)",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "bettong_version", "commands", "modules", "schemas", "verdicts", "modes", "limits"],

@@ -1,4 +1,4 @@
-"""Exact rational parsing, formatting, scaling, intervals and SMT-LIB literals (spec suite 2)."""
+"""Exact rational parsing, formatting, scaling, intervals and SMT-LIB literals."""
 
 from fractions import Fraction
 from typing import Any

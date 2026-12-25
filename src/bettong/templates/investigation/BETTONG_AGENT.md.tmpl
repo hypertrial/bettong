@@ -82,7 +82,8 @@ new version. Before you freeze, set and check:
 - `budgets` (below), and `policy.allowed_hosts`. A local file needs no host.
 - `regression`. `golden_ref` is normally `investigations/<slug>/golden.json`, written in the reader's format.
   `golden_sha256` is its SHA-256; the zero placeholder blocks. `expected` maps each claim id to its outcome, for example
-  `{"main": "SAT"}`. With several units, the outcome is their verdicts in unit_ref order, joined by commas.
+  `{"main": "SAT"}`. Every claim needs one, or `freeze` refuses. With several units, the outcome is their verdicts
+  in unit_ref order, joined by commas.
 - `solver.engine` is `z3`. A solver result must name that engine (`engine_mismatch`). `testing.FakeSolver` reports
   `fake`, so it cannot serve a pipeline run.
 
@@ -118,8 +119,8 @@ contract must be written without.
   - one full pass (`audit`, `qualify`, `attest`): 3·D + 2·G
   - a reproduction (`fetch`, `audit`, `qualify`, `candidate`): 2·D + G. It also outdates the attestation (see below).
   - each `replay`: D
-  - when `solver.independent.engine` is `lean` or `both`: D more for each `audit`, and G more for each `qualify` or
-    `attest`
+  - when `solver.independent.engine` is `lean` or `both`: twice each of these, because the re-decider decides every
+    unit again too, replays included
 
 Add up the passes, reproductions and replays you plan, and allow for one failed attempt of each. What was spent is in
 `counters` in `<data root>/state/<content_sha256>.json`. Spend belongs to a contract hash, so a new version starts at
@@ -134,13 +135,15 @@ zero.
   required. Any other count the audit has (`processed`, `inconclusive`, `unavailable`, `missing`, `blocked`) may be
   added. Each must be an int equal to the audit's count, or the phase fails (`replication_mismatch`). Only totals
   are compared, not units.
-- `lean`: a `LeanBridge`, the external re-decider. Its command must be the contract's `solver.independent.command`.
-  It decides `lean-input` derivations, and every decisive unit when the engine is `lean` or `both`.
+- `lean`: a `LeanBridge`, the external re-decider. Its command and timeout must equal the contract's
+  `solver.independent.command` and `timeout_seconds` (`command_not_allowed` otherwise). It decides `lean-input`
+  derivations, and every decisive unit when the engine is `lean` or `both`.
 - `replay`: a callable that takes an evidence record and returns a `Verdict`. It decides `exact` derivations and
   replays `lean-input` records. Without it those replays are inconclusive, and qualify blocks.
 - `controls`: `NegativeControl(name, observations, reported, expected)`. Each is a deliberately wrong input, shaped
-  like real input, with the verdict a correct checker must give. At least one must expect UNSAT
-  (`no_negative_controls` otherwise).
+  like real input, with the verdict a correct checker must give. At least one must expect UNSAT,
+  and one must expect SAT unless a golden claim's whole outcome is `SAT`. Otherwise `qualify` fails
+  (`negative_control_failed`).
 - `formatter`: a `FormatterAdapter` for the publication text. `derive_fields(evidence_rows)` returns any of `subject`,
   `result`, `example`, `figure_alt` and `limitation`; a missing one is published as null. If it sets `figure_name` to
   `figure.<extension>`, `regenerate_figure(out_path, evidence_rows)` writes the figure. Both must be deterministic,
@@ -176,7 +179,8 @@ zero.
 
 ## Qualify, attest and promote
 - `qualify` runs every gate that needs no attestation: the golden file, the controls, a replay of every decisive
-  record, coverage, the inconclusive count, and missing or blocked units. On failure it stops with
+  record, coverage, the inconclusive count, missing or blocked units, and evidence for every claim. On failure it
+  stops with
   `not_qualified`, naming each failed code.
 - `attest` runs in a fresh verifier session. It runs the checks again with its own adapters: the audit from the
   evidence and the units the reader expects now, the replays, the golden file, the controls, the recount, and the
@@ -184,7 +188,8 @@ zero.
   the checker's results, which rest on the operator.
 - An attestation is outdated when a later event shows trouble. Any later phase event under this contract stops
   promotion, except promotion itself, even one that succeeded. So does a failed phase, or a replay whose verdict
-  contradicts its record. Then a fresh verifier session runs `attest` again.
+  contradicts its record. A refusal that judged nothing does not: `role_not_allowed`, `same_session`,
+  `phase_out_of_order`, `budget_exceeded` and `interrupted`. Then a fresh verifier session runs `attest` again.
 - Reproduction is such an event: running fetch, audit, qualify and candidate again outdates the attestation. Plan a
   new attestation after every reproduction, and budget for its solver calls.
 - Promotion counts from its ledger event. The event is written first, and that makes the edition current. Then come
@@ -194,6 +199,8 @@ zero.
 - A later doubt about a promoted edition is answered with `correct --reason R`, under a new contract version (above).
   It opens a new state that supersedes the edition. Run every phase again, then attest and promote the new edition.
   Promoting it retires the old one, and the old edition stays as it is until then.
+- No verb writes a replay kit. In lab code, call `build_replay_kit` from `bettong.replaykit` with the stored contract,
+  audit, evidence, edition and attestation, then check the folder with `bettong replay <kit folder> --solver z3`.
 
 ## Commands
 Run the lab CLI from the repo root: `uv run --no-sync python -m <module>.cli <verb> [flags]`.
@@ -212,10 +219,12 @@ Run the lab CLI from the repo root: `uv run --no-sync python -m <module>.cli <ve
 Run them from the repo root with `make`. With one investigation, `SLUG` is found on its own. With several, add
 `SLUG=<slug>`.
 - `make verify-fast`: the synthetic test. Needs no data. Run it after every change to the checker.
-- `make verify`: also `bettong check` on the repo, which covers contracts, ledgers, publication, hosts and relative
+- `make verify`: also `doctor`, which fails when the solver or the re-decider that the contract needs is missing, and
+  `bettong check` on the repo, which covers contracts, ledgers, publication, hosts and relative
   data paths. Needs the data root: set the investigation's `DATA_ENV` variable, or pass `DATA_DIR=<absolute path>`.
 - `make verify-release LAB_ARGS="--agent-id ... --session-id ... --git-revision ..."`: also the lab's replay of every
-  evidence record. Each decided `smtlib` record costs a solver call, so repeated runs spend the frozen budget.
+  evidence record, with the re-decider too when it decided the record or the contract's engine is `lean` or `both`.
+  Each decided record costs the solver calls of a `replay`, so repeated runs spend the frozen budget.
 
 ## Setup
 - The lab package must be installed, or `python -m <module>.cli` fails. In `pyproject.toml`, add a build backend and
@@ -234,6 +243,7 @@ Run them from the repo root with `make`. With one investigation, `SLUG` is found
 - A data root belongs to one investigation. If it is lost, no other root can correct the edition.
 - `next_action` text from lab errors is written to the ledger, so it must hold no data.
 - A hard kill loses that phase's spend. Deleting a state file resets the budgets.
-- Ledger verification cannot see a dropped last event. Check against the saved ledger head as well.
+- Ledger verification alone cannot see that the last events were dropped, or rewritten and hashed again. Check
+  against the saved ledger head as well.
 - Session ids are compared as plain text.
 - `check` ignores hidden `.tmp` files left by a crash. Do not treat them as results.

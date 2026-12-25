@@ -145,6 +145,10 @@ def load_json(path: Path) -> Any:
 
 
 def read_failure(path: Path, error: OSError) -> PreconditionError:
+    """Return the PreconditionError for an OSError raised while reading path, for the caller to raise.
+
+    The code is file_missing for a missing file and file_unreadable otherwise. No side effects.
+    """
     if isinstance(error, FileNotFoundError):
         return PreconditionError(
             f"file not found: {path}", code="file_missing", next_action="Create the file or correct the path."

@@ -1,4 +1,4 @@
-"""The investigation pipeline: lab adapters, resumable runs and the phase functions (SPEC 10, 11, 12).
+"""The investigation pipeline: lab adapters, resumable runs and the phase functions.
 
 A phase stores its assets, appends one ledger event, then saves the run state. The state decides what counts:
 a result whose state was never saved is not used, and running the phase again replaces it.
@@ -66,7 +66,7 @@ from bettong.ledger import (
     required_statements,
     verify_attestation,
 )
-from bettong.policy import Policy, Usage, can_promote
+from bettong.policy import Policy, Usage, can_promote, unexamined_claims
 from bettong.publication import (
     FIELDS,
     FormatterAdapter,
@@ -119,7 +119,8 @@ class ReaderAdapter(Protocol):
 
         An observation has unit_ref, claim_id, kind ("reported" or "record"), source_sha256, ref and values.
         ref locates it in the file, and differs between the records of one unit. values maps each field to
-        raw, value, status ("ok", "missing", "invalid", "clipped" or "qualified") and reason. A missing or
+        raw, value, status ("ok", "missing", "invalid", "clipped" or "qualified") and reason. A value is a
+        rational in lowest terms ("5/2", never "2.5"): use format_rational(parse_rational(raw)). A missing or
         invalid value is null, never zero, and so is one whose raw text is blank.
         """
         ...
@@ -150,6 +151,12 @@ class IndependentAdapter(Protocol):
 class Adapters:
     """The lab code, and the second methods, that a run uses.
 
+    reader decodes source files. checker checks each unit. independent recounts the totals; it is needed when
+    the contract requires replication. lean is the LeanBridge for lean-input payloads, and for engine lean or
+    both. formatter derives publication text and the figure. solver decides smtlib payloads, by run_solver
+    unless replaced. replay re-derives lean-input and exact payloads. controls are the negative controls of
+    qualification.
+
     The solver's results must name the contract's solver.engine. A control holds what the checker is given for
     one unit: observations are its records, and reported is a whole reported observation, not only its values.
     """
@@ -175,7 +182,15 @@ class PhaseResult:
 
 @dataclass
 class Run:
-    """One session's work under one contract. Open it with Run.open, and use it as a context manager."""
+    """One session's work under one contract. Open it with Run.open, and use it as a context manager.
+
+    Every phase that takes a Run runs the same steps. First, the store must be open for writing, the
+    ledger must still hold the head saved in the state, the session's role must allow the phase, the phase
+    before it must have produced its digests (phase_out_of_order), and runtime must be left in the budget.
+    Then it does its work, and appends one ledger event: ok, blocked or failed. Last, it saves the state with
+    the new ledger head and the spend. A failure is recorded the same way and raised again. The state then
+    keeps its phase and digests, so a retry starts from the same point. Runtime spent is charged either way.
+    """
 
     contract: dict[str, Any]
     policy: Policy
@@ -399,7 +414,7 @@ def _phase[**P](
     def run_phase(run: Run, *args: P.args, **kwargs: P.kwargs) -> PhaseResult:
         run.store.require_writer()  # a closed run has no lock, so it must not touch the state file
         run.ledger.verify(run.state.ledger_head)
-        run._action = f"run {run.contract['mode']}"  # SPEC 10: exploratory findings are tagged in the ledger
+        run._action = f"run {run.contract['mode']}"  # exploratory findings are tagged in the ledger
         run._kept, run._judged_on, run._then, run._aside = {}, None, None, False
         inputs = {"contract": run.state.contract_content_sha256}
         run._started = time.monotonic()
@@ -532,8 +547,8 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     Raises PolicyDeniedError: role_not_allowed, and contract_version_frozen when the ledger pins other content
     for this version. Raises PreconditionError (previous_version_not_frozen), ValidationError
     (investigation_mismatch), and the errors of load_json, validate_contract, Ledger and write_atomic.
-    Side effects: appends one event, also for a failure once the investigation is known and the ledger is its
-    own, and replaces the file.
+    Side effects: appends one event, also for a failure, and replaces the file. A draft that would not be a
+    valid contract once frozen, or a ledger of another investigation, is refused before either is touched.
     """
     draft = load_json(contract_path)
     validate_instance("contract", draft)
@@ -541,14 +556,14 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     version = draft["version"]
     action = _freeze_action(version)
     inputs = {"draft": contract_content_sha256(draft)}
+    sealed = {**draft, "mode": "frozen" if draft["mode"] == "exploratory" else draft["mode"]}
+    sealed["content_sha256"] = sha256 = contract_content_sha256(sealed)
+    validate_contract(sealed)
 
     def freeze() -> PhaseResult:
         _require_role("freeze_contract", actor)
         if "content_sha256" in draft:
             validate_contract(draft)
-        sealed = {**draft, "mode": "frozen" if draft["mode"] == "exploratory" else draft["mode"]}
-        sealed["content_sha256"] = sha256 = contract_content_sha256(sealed)
-        validate_contract(sealed)
         if sealed["mode"] == "prospective":
             before = frozen_as(events, version - 1)
             if before is None:
@@ -583,7 +598,11 @@ def _freeze_action(version: int) -> str:
 
 
 def frozen_as(events: Iterable[Mapping[str, Any]], version: int) -> str | None:
-    """Return the content hash that the first freeze of version pinned, or None."""
+    """Return the content hash that the first freeze of version pinned, or None when none was recorded.
+
+    events are ledger events of one investigation, in order, as Ledger.events returns them. Only an ok
+    freeze_contract event for this version counts. Pure: it reads its arguments and changes nothing.
+    """
     wanted = ("freeze_contract", _freeze_action(version), "ok")
     return next(
         (
@@ -1026,11 +1045,7 @@ def _second_methods(run: Run, claim: ClaimResult, draft: Mapping[str, Any]) -> d
         needed.append("lean")
     lacking = [name for name in needed if getattr(adapters, name) is None]
     if lacking:
-        raise BlockedError(
-            f"a decisive verdict needs a second method that is not supplied: {', '.join(lacking)}",
-            code="second_method_missing",
-            next_action="Supply it in Adapters, then run check_population again.",
-        )
+        raise _second_method_missing(lacking)
     results: dict[str, Any] = {}
     for name in needed:
         if name == "solver":
@@ -1038,19 +1053,47 @@ def _second_methods(run: Run, claim: ClaimResult, draft: Mapping[str, Any]) -> d
             results[name] = _solve(run, claim["derivation"]["payload"], timeout)
             continue
         if name == "lean" and adapters.lean is not None:
-            _require_contract_command(run, adapters.lean)
-            run.usage.charge(run.policy, solver_calls=1)
-            call: Callable[[], Any] = partial(adapters.lean.decide, deepcopy(claim))
+            results[name] = _redecide(run, adapters.lean, draft)
         elif adapters.replay is not None:
-            call = partial(adapters.replay, deepcopy(draft))
-        found = call_adapter(name, call)
-        results[name] = SolverResult(found, engine=name) if name == "replay" else found
-    return {
-        name: found
-        if isinstance(found, SolverResult) and isinstance(found.verdict, Verdict)
-        else SolverResult(Verdict.ERROR, "the method did not return a verdict", name)
-        for name, found in results.items()
+            found = call_adapter(name, partial(adapters.replay, deepcopy(draft)))
+            results[name] = SolverResult(found, engine=name)
+    return {name: _with_verdict(name, found) for name, found in results.items()}
+
+
+def _second_method_missing(lacking: Sequence[str]) -> BlockedError:
+    return BlockedError(
+        f"a decisive verdict needs a second method that is not supplied: {', '.join(lacking)}",
+        code="second_method_missing",
+        next_action="Supply it in Adapters, then run the phase again.",
+    )
+
+
+def _with_verdict(name: str, found: Any) -> SolverResult:
+    if isinstance(found, SolverResult) and isinstance(found.verdict, Verdict):
+        return found
+    return SolverResult(Verdict.ERROR, "the method did not return a verdict", name)
+
+
+def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
+    """Charge and make one call of the contract's re-decider. Raises command_not_allowed for any other command.
+
+    The audit and every replay give it the same claim, rebuilt from the sealed record: the checker's ClaimResult
+    without population, which a record does not hold.
+    """
+    _require_contract_command(run, lean)
+    run.usage.charge(run.policy, solver_calls=1)
+    claim = {
+        "unit_ref": record["subject"]["ref"],
+        "claim_id": record["subject"]["grain"]["claim_id"],
+        "verdict": record["verdict"],
+        "reported": record["reported"],
+        "recomputed": record["recomputed"],
+        "subclaims": [item for item in record["subclaims"] if not item["id"].startswith("method:")],
+        "assumptions": record["assumptions"],
+        "tolerances_applied": record["tolerances_applied"],
+        "derivation": {key: record["derivation"][key] for key in ("kind", "payload")},
     }
+    return call_adapter("lean", partial(lean.decide, deepcopy(claim)))
 
 
 def _solve(run: Run, payload: str, timeout_seconds: float) -> SolverResult:
@@ -1181,8 +1224,9 @@ def _checked_audit(run: Run) -> dict[str, Any]:
 def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     """Run every gate that needs no attestation, and store the asset "qualification".
 
-    The gates are those of can_promote, on an audit rebuilt from the evidence, and a replay of every decisive
-    record. The asset holds golden, controls, replay (the number of records replayed) and failures.
+    The gates are those of can_promote, on an audit rebuilt from the evidence, evidence for every claim of the
+    contract (claim_not_examined), and a replay of every decisive record. The asset holds golden, controls, replay
+    (the number of records replayed) and failures.
 
     The golden file must be one the reader can decode. Its units are checked like any other, second methods
     included. The outcome of a claim in regression.expected is the verdict of its unit; for several units,
@@ -1220,12 +1264,20 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
         for record in decisive
         if (found := _replay(run, record)).status != "verified"
     ]
-    gate = can_promote(run.contract, audit, results, None, run.policy)
-    failures += [failure for failure in gate.failures if failure["code"] != "attestation_missing"]
+    gate = _gate_failures(run, audit, results, None)
+    failures += [failure for failure in gate if failure["code"] != "attestation_missing"]
     results |= {"replay": len(decisive), "failures": failures}
     run._kept = {name: run.store.put_asset(results)}
     _stop_on(failures, "not_qualified", f"The asset {run._kept[name]} lists what to do for each.")
     return results
+
+
+def _gate_failures(
+    run: Run, audit: Mapping[str, Any], results: Mapping[str, Any], attestation: Mapping[str, Any] | None
+) -> list[dict[str, str]]:
+    """Return the failures of the gates that qualify, attest and promote share. audit must match the evidence."""
+    gate = can_promote(run.contract, audit, results, attestation, run.policy)
+    return [*gate.failures, *unexamined_claims(run.contract, _records(run))]
 
 
 def _stop_on(failures: Sequence[Mapping[str, str]], code: str, next_action: str) -> None:
@@ -1247,14 +1299,38 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, str]:
 
 
 def _replay(run: Run, record: Mapping[str, Any]) -> ReplayResult:
-    replay = run.adapters.replay
+    """Replay a record with replay_evidence, and with the re-decider too when it decided the record or the
+    contract's engine is lean or both.
+
+    The record is verified only when both derive its verdict again. Raises BlockedError (second_method_missing)
+    without a re-decider in Adapters, PreconditionError (redecider_missing) without its binary, ValidationError
+    (verdict_mismatch) when it decides otherwise, and the errors of replay_evidence and the adapters.
+    """
+    replay, lean = run.adapters.replay, run.adapters.lean
     timeout = min(run.contract["solver"]["timeout_seconds"], _time_left(run))
-    return replay_evidence(
+    result = replay_evidence(
         record,
         solver=partial(_solve, run),
         adapter=replay and (lambda copy: call_adapter("replay", partial(replay, copy))),
         timeout_seconds=timeout,
     )
+    needs_lean = run.contract["solver"]["independent"]["engine"] in ("lean", "both") or any(
+        item["id"] == "method:lean" for item in record["subclaims"]
+    )
+    if result.status != "verified" or not needs_lean:
+        return result
+    if lean is None:
+        raise _second_method_missing(["lean"])
+    found = _with_verdict("lean", _redecide(run, lean, record))
+    if found.verdict not in DECISIVE:
+        return ReplayResult("inconclusive", found.verdict, f"re-decider: {found.detail or 'no verdict'}")
+    if found.verdict != result.verdict:
+        raise ValidationError(
+            f"record says {result.verdict}, but the re-decider derived {found.verdict}",
+            code="verdict_mismatch",
+            next_action="Do not use this record. Rebuild the evidence from its source.",
+        )
+    return result
 
 
 @_phase
@@ -1489,8 +1565,8 @@ def promote_publication(run: Run, *, publication_dir: Path) -> PhaseResult:
 
     Gates: the attestation must be the one its verifier's ledger event recorded, be about this claim, name the
     candidate's event and come from a session of its own, with no doubtful event after it; can_promote must
-    pass with the regression results that the verifier computed; the audit and the manifest are built again;
-    the edition must supersede the current one, if any; and a file already there must hold the same bytes.
+    pass with the regression results that the verifier computed; every claim must have evidence; the audit and
+    the manifest are built again; the edition must supersede the current one, if any; and a file already there must hold the same bytes.
 
     Raises BlockedError: not_promotable (naming every failed gate), attestation_outdated (since the attestation,
     a phase ran again, or a check or replay failed), formatter_missing. Raises ValidationError
@@ -1560,8 +1636,8 @@ def _judged_edition(run: Run) -> dict[str, Any]:
             "else. This session took part in another role, so its attestation no longer counts.",
         )
     _require_no_doubt(run, event["seq"])
-    gate = can_promote(run.contract, _checked_audit(run), _load(run, "verification"), attestation, run.policy)
-    _stop_on(gate.failures, "not_promotable", "Fix the failed gates, then qualify and attest again.")
+    failures = _gate_failures(run, _checked_audit(run), _load(run, "verification"), attestation)
+    _stop_on(failures, "not_promotable", "Fix the failed gates, then qualify and attest again.")
     _check_manifest(run, manifest)
     edition = {**attested, "status": "promoted"}
     validate_manifest(edition, contract=run.contract)
@@ -1658,8 +1734,10 @@ def replay_evidence_record(run: Run, digest: str) -> PhaseResult:
     digest is the record's own digest, or its address in the store, which also finds records of earlier
     editions. data holds status, verdict and detail as in ReplayResult; an inconclusive replay is not an
     error, and the action of the event names the status. The event names the record's asset, also when the
-    replay fails. Raises the errors of Store.get_asset, replay_evidence,
-    the solver and replay adapters, and every phase.
+    replay fails. When the re-decider decided the record, or the contract's engine is lean or both, it must derive
+    the verdict again too.
+    Raises BlockedError (second_method_missing), and the errors of Store.get_asset, replay_evidence, the solver,
+    the re-decider, the replay adapter and every phase.
     """
     rows = _load(run, "evidence") if "evidence" in run.state.digests else []
     asset = next((row["asset"] for row in rows if row["evidence_digest"] == digest), digest)

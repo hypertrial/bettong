@@ -1,0 +1,230 @@
+# Adopting Bettong in a lab
+
+This guide is for the agent that runs one investigation in a lab repository. It gives the steps in order. The phase
+details, role rules and budget formulas are in `BETTONG_AGENT.md`, which `bettong init` writes into the repo. Read
+it before step 3, and follow it.
+
+Names in this guide: `<slug>` is the investigation, for example `widgets-check`. `<module>` is the slug with `_` in
+place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WIDGETS_CHECK_DATA_DIR`.
+
+## Steps
+
+1. Pin Bettong. Use one exact version, not a range, from the first of these that is available:
+   - a package index entry, once that version is published: `"bettong[solver]==<version>"` in `[project]`
+     dependencies;
+   - a git tag: `bettong = { git = "<repository URL>", tag = "<tag>" }` under `[tool.uv.sources]`, with
+     `"bettong[solver]"` in the dependencies.
+
+   If neither is available, stop and report it. Do not copy Bettong's source into the lab.
+
+2. Scaffold. Run `bettong init <slug> --into <repo>`, adding `--data-env <VAR>` to change the default variable.
+   It writes the tree, `BETTONG_AGENT.md`, the stubs, `bettong.mk` and the synthetic test. It never overwrites a
+   file. A second investigation reuses the shared files; any other collision is exit 5, `scaffold_collision`, with
+   the list. Run it once per slug. Then follow the Setup section of
+   `BETTONG_AGENT.md`.
+
+3. Write the reader and the checker in `src/<module>/reader.py` and `checker.py`. Until then the stubs block with
+   `domain_adapter_missing`.
+   - `expected_units` lists every unit once, whether or not it has data.
+   - `decode` yields one reported observation per unit and one record per reading. A missing or invalid value is
+     null, with its status and a reason. It is never zero. A blank cell is missing.
+   - An ok value is a rational in lowest terms: `format_rational(parse_rational(raw))`, so `"5/2"`, never `"2.5"`.
+   - Give each record a `ref` that is unique within its unit, such as its line number. A repeat is refused
+     (`duplicate_record`).
+   - `check` returns a ClaimResult per unit: verdict, reported, recomputed, subclaims, a derivation, and the
+     population counts `expected` and `observed`. Use `bettong.exact` for every number, never floats.
+   - Multiply out variable denominators before you write SMT-LIB. The solver refuses division by a non-constant,
+     even a guarded one.
+   - A unit without records reports 0 and 0, with verdict UNAVAILABLE. A decisive verdict on an empty population is
+     refused (`claim_invalid`).
+   - The subclaim ids `population` and `method:<name>` are reserved.
+
+4. Add the adapters that the contract needs. Put them in `ADAPTERS` in `cli.py`.
+   - `independent`: the scaffold's contract requires a second implementation. Read the raw files without the reader
+     or the checker. Return `expected`, `compatible` and `contradictory`, and any other count the audit has, each
+     equal to the audit's count. Only totals are compared.
+   - `lean`: a `LeanBridge`, needed for `lean-input` derivations under any engine, and when the engine is `lean` or
+     `both`. Its command and timeout must equal `solver.independent.command` and `timeout_seconds` in the contract.
+   - `replay`: decides `exact` and `lean-input` records. Without it, qualify blocks.
+   - `formatter`: only when the publication has text or a figure. Its methods must be deterministic. Set
+     `figure_name` to `figure.<extension>` if it writes a figure.
+   - `controls`: `NegativeControl` items with input shaped like real input. At least one must expect UNSAT,
+     and one must expect SAT, unless a golden claim's whole outcome is `SAT`. Otherwise qualify fails.
+
+5. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the
+   reader, the checker and the second methods, so they spend solver calls. Set `regression.golden_sha256` to its
+   SHA-256, and `regression.expected` to each claim id's outcome. The zero placeholder blocks. `freeze` refuses a contract
+   whose `expected` leaves out a claim (`contract_invalid`).
+
+6. Fill the contract, `contracts/<slug>-contract-v1.json`. Replace every TODO, and replace the `4/5` placeholder in
+   `promotion`. Keep `policy.allowed_hosts` empty for local files. Put the units under `extensions` as `x_...` keys,
+   because the reader gets only the contract. Validate it with `bettong validate contract <file>`.
+   Register each source in `contracts/data-sources.json`, and add one request per file to `REQUESTS` in
+   `src/<module>/cli.py`. `fetch` refuses an empty `REQUESTS` (`request_invalid`).
+
+7. Set the budgets in the contract. Size them from the expected unit count and the golden unit count, with the
+   formulas in `BETTONG_AGENT.md`. Size them from invented data only. A budget of 0 allows nothing, so `fetch`
+   stops with `budget_exceeded`.
+
+8. Freeze, before any real data is read: `python -m <module>.cli freeze --agent-id <id> --session-id <id>`. This
+   stamps the contract and pins its hash in the ledger. A frozen version never changes. A change is a new version
+   (step 15).
+
+9. Check the repo. Unless the claim is a mean, first replace `SYNTHETIC` in `src/<module>/cli.py` with cases of your
+   own claim. Then run `make verify-fast`, which runs the synthetic test. It needs no data and must pass. Create an
+   empty data root outside the repo, set `<VAR>` to its absolute path, and run
+   `bettong doctor --data-dir <absolute path> --contract <file>` to check the data root and the store lock.
+
+10. Run the operator phases. Each verb needs `--agent-id`, `--session-id` and `--git-revision`:
+    `fetch` (registers the sources and acquires `REQUESTS`), then `audit --window <W>` (phases 4 to 8), `qualify`
+    and `candidate`. A blocked result (exit 3) names its next action. Fix the cause, then run the verb again.
+    The wiring below runs the same phases in Python.
+
+11. Run the verify tiers from the repo root. `make verify-fast` runs the synthetic test. `make verify` also runs
+    `doctor`, which fails when the solver or the re-decider is missing, and `bettong check` on the repo and the data
+    root, and needs `<VAR>` set or `DATA_DIR=<absolute path>`.
+    `make verify-release LAB_ARGS="..."` also replays every evidence record with the lab's adapters,
+    the re-decider included.
+
+12. Attest in a separate verifier session: `python -m <module>.cli attest --agent-id <id> --session-id <new id>
+    --git-revision <rev>`. The role defaults to verifier. Use a new session id that does nothing else. The verifier
+    reruns every check and signs the candidate. A session that took part in another role or ran another phase is
+    refused (`same_session`).
+
+13. Promote in a new operator session: `python -m <module>.cli promote --agent-id <id> --session-id <new id>
+    --git-revision <rev>`. It writes `publication/<slug>-<claim16>.json`, the evidence CSV and the figure. Running it
+    again finishes a promotion that was cut short. If it stops with `attestation_outdated`, a later event doubts the
+    attestation. Fix the cause, run steps 10 and 11 again, then attest again in step 12.
+
+14. Build the replay kit. No lab verb writes one. In lab code, call `build_replay_kit(out_dir, contract=...,
+    audit=..., evidence=..., manifest=..., attestation=...)` from `bettong.replaykit`, with the stored assets.
+    `out_dir` must be absent or empty. The bettong repository's `examples/synthetic-widgets/run_demo.py` shows the
+    call in `_build_kit`.
+    Then run `bettong replay <kit folder> --solver z3`. It exits 0 only when every decisive record is verified.
+    It never runs the re-decider: an `smtlib` record is verified by the solver alone.
+    `bettong replay` has no lab adapter, so records that need one are inconclusive (exit 3). Replay those with the
+    lab's own `replay` verb.
+
+15. Correct a doubt. Never edit a promoted edition. Copy the contract to version N+1 with mode `exploratory` and no
+    `content_sha256`, make the change, set the golden hash again if the golden file changed, and freeze it. Then run
+    `correct --reason <text> --contract <new file>` before `fetch`. Run every phase from `fetch` again, then attest
+    and promote, each in a new session. The reason goes into the ledger, so it holds no data.
+
+## Wiring the pipeline in Python
+
+The lab's verbs are a thin layer over the functions in `bettong.pipeline`. This file calls them directly. Save it as
+`src/<module>/wiring.py`, and change the adapter import, the slug, the source id, the environment variables and the
+golden file's path to the lab's own. Run one step per session, with a
+new session id each time: `python -m <module>.wiring <step> <session-id> <git-revision>`, with `<step>` one of
+`freeze`, `operator`, `attest` or `promote`.
+
+```python
+"""Wiring for the widgets-check investigation: the phases in order, each run in the session its role needs.
+
+Run each step in a new session, with a new session id: freeze, operator, attest, promote.
+    python -m widgets_check.wiring <step> <session-id> <git-revision>
+"""
+
+import os
+import sys
+from pathlib import Path
+
+from bettong.ledger import Actor, Ledger
+from bettong.pipeline import (
+    Adapters,
+    Run,
+    acquire_sources,
+    attest_publication,
+    build_audit_report,
+    build_publication_candidate,
+    check_population,
+    decode_population,
+    freeze_contract,
+    promote_publication,
+    qualify_investigation,
+    register_sources,
+    replicate_independent,
+    validate_population,
+)
+
+from widgets_check.adapters import CONTROLS, Checker, Formatter, Reader, Recount
+
+REPO = Path(__file__).resolve().parents[2]
+CONTRACT = REPO / "contracts" / "widgets-check-contract-v1.json"
+REGISTRY = REPO / "contracts" / "data-sources.json"
+LEDGER = REPO / "investigations" / "widgets-check" / "ledger.jsonl"
+GOLDEN = REPO / "investigations" / "widgets-check" / "golden.csv"
+PUBLICATION = REPO / "publication"
+DATA_ROOT = Path(os.environ["WIDGETS_CHECK_DATA_DIR"])  # absolute, and not shared with another investigation
+SOURCE = Path(os.environ["WIDGETS_CHECK_SOURCE"])  # the raw file, absolute, kept outside the repo
+ADAPTERS = Adapters(
+    reader=Reader(), checker=Checker(), independent=Recount(), formatter=Formatter(), controls=CONTROLS
+)
+
+
+def open_run(actor: Actor, revision: str) -> Run:
+    """Open the run for one session. Its state and budgets are those of the frozen contract."""
+    return Run.open(
+        CONTRACT,
+        data_root=DATA_ROOT,
+        ledger_path=LEDGER,
+        actor=actor,
+        adapters=ADAPTERS,
+        git_revision=revision,
+    )
+
+
+def main(step: str, session: str, revision: str) -> None:
+    """Run one step. Raises the BettongError of a blocked or failed phase, which names its next action."""
+    if step == "freeze":
+        freeze_contract(CONTRACT, ledger=Ledger(LEDGER), actor=Actor("operator", "widgets-operator", session))
+    elif step == "operator":
+        with open_run(Actor("operator", "widgets-operator", session), revision) as run:
+            register_sources(run, REGISTRY)
+            acquire_sources(run, [{"source_id": "widgets", "path": str(SOURCE)}])
+            decode_population(run)
+            validate_population(run)
+            check_population(run)
+            replicate_independent(run)
+            build_audit_report(run, window="invented window")
+            qualify_investigation(run, golden_path=GOLDEN)
+            build_publication_candidate(run)
+    elif step == "attest":
+        with open_run(Actor("verifier", "widgets-verifier", session), revision) as run:
+            attest_publication(run, golden_path=GOLDEN)
+    elif step == "promote":
+        with open_run(Actor("operator", "widgets-operator", session), revision) as run:
+            promote_publication(run, publication_dir=PUBLICATION)
+    else:
+        raise SystemExit(f"unknown step: {step}")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:4])
+```
+
+## Refusals and rules
+
+- Freeze before outcomes. Never run real data before the freeze. Size budgets from the unit count and invented data.
+- One ledger and one data root per investigation. Never share a data root (`data_root_shared`). Give an absolute
+  path for the data root.
+- Keep data out of `next_action`, error text and correction reasons. They go into the ledger.
+- A hard kill loses that phase's spend. Never delete the state file, `state/<hash>.json`: deleting it resets the
+  budgets it holds.
+- Nothing checks that the checker's reported values and population counts match its observations. Test that
+  yourself.
+- A golden file is refused when it changes (`golden_drift`). Its units go through the checker and the second
+  methods. A claim's outcome is its units' verdicts in `unit_ref` order, joined by commas.
+- Use a fresh session for every attestation. A verifier session attests and does nothing else. Never reuse an
+  operator's session for attestation.
+- Evidence with `lean-input` or `exact` derivations needs `Adapters.replay`.
+- A hidden `.tmp` file left by a crash is not a result. Do not use it.
+- Solver: `run_solver` resets Z3's process-wide parameters on every call, so keep other Z3 use out of the process.
+  It refuses one-item sums such as `(+ 1.0)`, annotations and quantifier patterns (`!`), logics outside the allowed
+  list (for example `QF_ALIA`, `QF_RDL`, `QF_IDL`), and names that Z3 predefines, including `fp`.
+- Adapter stdout is discarded while a command runs. Write debug output to stderr.
+- Formatter methods must be deterministic: the output is derived again and compared.
+- A decisive verdict without a second method is refused (`second_method_missing`).
+- Do not edit the ledger, the state, the evidence, or anything under `publication/` by hand.
+
+Known limits are in [ARCHITECTURE.md](ARCHITECTURE.md#known-limits).

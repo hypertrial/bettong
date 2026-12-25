@@ -1,4 +1,4 @@
-"""Policy-checked HTTPS downloads into the content-addressed store (SPEC 9, 17)."""
+"""Policy-checked HTTPS downloads into the content-addressed store."""
 
 import contextlib
 import re
@@ -40,9 +40,13 @@ class Response(Protocol):
     status: int
     headers: Mapping[str, str]
 
-    def read(self, n: int, /) -> bytes: ...
+    def read(self, n: int, /) -> bytes:
+        """Return up to n bytes of the body, as soon as any arrive, or b"" at its end."""
+        ...
 
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """Release the connection."""
+        ...
 
 
 # Called with (url, headers, timeout). Must return redirects as they are, never follow them.
@@ -127,7 +131,11 @@ def fetch_url(
 
 
 def ingest_bytes(data: bytes, store: "Store") -> str:
-    """Store data and return its SHA-256. Raises store errors. Side effect: may add one raw object."""
+    """Store data as one raw object and return its SHA-256.
+
+    store must be open for writing. The caps and errors of Store.ingest_stream apply. Side effect: may add one
+    raw object.
+    """
     return store.ingest_stream([data])[0]
 
 

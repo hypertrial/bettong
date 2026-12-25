@@ -20,3 +20,4 @@ dist/
 
 # Generated example output
 examples/**/out/
+/demo-out/

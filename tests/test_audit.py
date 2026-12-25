@@ -1,6 +1,6 @@
-"""Audit reports: verdict tallies, build_audit, the coverage gate and headline replication (SPEC 7.4, 10, 15 suite 8).
+"""Audit reports: verdict tallies, build_audit, the coverage gate and headline replication.
 
-Expectations come from the spec's count table, the coverage rule and the interface sheet, not from audit.py.
+Expected values are written out by hand, not taken from audit.py.
 Evidence records are the synthetic instance builder, sealed with seal_record. Assertions use error codes only.
 """
 
