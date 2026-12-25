@@ -151,9 +151,19 @@ COMPATIBLE = control("compatible", "good", Verdict.SAT)
 CONTRADICTION = control("contradiction", "bad", Verdict.UNSAT)
 
 
-def answer(verdict: str) -> dict[str, Any]:
-    """The parts of a ClaimResult that the rules read."""
-    return {"verdict": verdict, "recomputed": {"count": "1"}, "population": {"expected": 1, "observed": 1}}
+def answer(verdict: str, **changes: Any) -> dict[str, Any]:
+    """A ClaimResult of claim "count" of unit "g"."""
+    return {
+        "unit_ref": "g",
+        "claim_id": "count",
+        "verdict": verdict,
+        "recomputed": {"count": "1"},
+        "subclaims": [],
+        "assumptions": [],
+        "derivation": {"kind": "smtlib", "payload": "(assert true)"},
+        "population": {"expected": 1, "observed": 1},
+        **changes,
+    }
 
 
 def checker_by_observation(claim_id: str, unit_ref: str, rows: Any, doc: Any) -> dict[str, Any]:
@@ -315,11 +325,28 @@ def test_a_control_is_judged_after_the_rules(
 ) -> None:
     rows = {**control_rows("bad"), "published": [{"ref": "row 1", "values": {"count": published}}]}
     probe = dataclasses.replace(CONTRADICTION, rows=rows)
-    said = {**answer(verdict), "population": {"expected": 1, "observed": observed}}
+    said = answer(verdict, population={"expected": 1, "observed": observed})
     (result,) = run_negative_controls(lambda *_: said, [probe], contract())
     assert (result["actual"], result["passed"]) == (actual, False)
     gate = qualify(golden=[case("count", "SAT", "SAT")], controls=[result])
     assert "negative_control_failed" in {failure["code"] for failure in gate.failures}
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        {"verdict": "UNSAT", "recomputed": {"count": "1"}, "population": {"expected": 1, "observed": 1}},
+        answer("UNSAT", unit_ref="h"),
+        answer("UNSAT", claim_id="other"),
+        answer("UNSAT", population={"expected": 1}),
+        answer("UNSAT", population={"expected": 0, "observed": 0}),
+        answer("UNSAT", derivation={"kind": "smtlib", "payload": " "}),
+    ],
+    ids=["parts only", "unit", "claim", "population", "empty population", "payload"],
+)
+def test_a_control_takes_only_what_the_pipeline_would_take(said: dict[str, Any]) -> None:
+    (result,) = run_negative_controls(lambda *_: said, [CONTRADICTION], contract())
+    assert (result["actual"], result["passed"]) == ("ERROR", False)
 
 
 def test_qualify_collects_every_failure_at_once() -> None:

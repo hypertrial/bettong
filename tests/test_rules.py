@@ -2364,3 +2364,24 @@ def test_the_limits_of_a_listed_number_hold_for_lab_claims(total: str, x: str, r
         "x",
         "y",
     }
+
+
+@pytest.mark.parametrize(
+    ("key", "reason"), [("1", ""), ("3/2", "not_whole"), ("11", "outside_range"), ("x", "not_a_number")]
+)
+def test_a_number_key_is_held_to_its_limits_on_both_paths(key: str, reason: str) -> None:
+    logs = record(num("x"), id="logs") | {"fields": [num("n", whole=True, max="10"), num("x")]}
+    tables = [reported(num("total")), logs]
+    linear = claim(
+        reading(
+            {"tank.total": const("0"), "logs.x": const("0")},
+            eq(f("tank.total"), over("sum")),
+        ),
+        expect={"logs": {"unstated": "not said"}},
+    )
+    lab = {"id": "by-lab", "description": "d", "population_id": "p", "check": "lab"}
+    rules = compile_rules(tables, [linear, {**lab, "fields": ["tank.total", "logs.x"]}])
+    values = {"tank": [{"total": "1"}], "logs": [{"n": key, "x": "1"}]}
+    assert outcome(rules, values) == (unknown(reason) if reason else ("SAT", ""))
+    rows = {table: [{"ref": "1", "values": row} for row in found] for table, found in values.items()}
+    assert read_unit(rules, "by-lab", rows).reason == reason

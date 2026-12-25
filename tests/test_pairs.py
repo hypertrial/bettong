@@ -1178,15 +1178,12 @@ def test_a_tampered_kit_is_refused(
 )
 def test_an_attested_kit_needs_every_claim_covered(tmp_path: Path, data: Any, pairs: Any) -> None:
     """The publication is made with the public builders, past the gates that the pipeline would apply."""
-    columns = COLUMNS[:3]  # without a record of a claim, no row has its "reported.published" column
-    lab = two(
-        tmp_path / "lab", data=data, columns=columns, reader=Reader(pairs), independent=Recount(pairs=pairs)
-    )
+    lab = two(tmp_path / "lab", data=data, reader=Reader(pairs), independent=Recount(pairs=pairs))
     with lab.open() as run:
         lab.advance(run, "build_audit_report")
     made = stored(lab)
     contract, records, audit = made["contract"], made["records"], made["audit"]
-    _, files = derive_publication(evidence_rows(records), columns)
+    _, files = derive_publication(evidence_rows(records), COLUMNS)
     manifest = build_manifest(
         contract=contract,
         status="candidate",

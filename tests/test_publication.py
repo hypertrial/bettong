@@ -557,6 +557,8 @@ def test_plain_numbers_and_text_are_left_alone(value: str) -> None:
 def test_only_the_given_columns_appear_and_unknown_ones_are_refused() -> None:
     assert build_evidence_csv(ROWS[:1], ["verdict", "unit_ref"]) == b"verdict,unit_ref\nSAT,widget-1\n"
     assert build_evidence_csv([], ["verdict", "unit_ref"]) == b"verdict,unit_ref\n"
+    # every pair that would use the reported field is missing
+    assert build_evidence_csv(ROWS[:1], ["unit_ref", "reported.days.mean"]).endswith(b"\nwidget-1,not used\n")
     for call in (build_evidence_csv, derive_publication):
         refusal(lambda call=call: call(ROWS, ["unit_ref", "reported.median"]), "csv_column_unknown")
 

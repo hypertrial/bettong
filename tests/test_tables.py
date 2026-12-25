@@ -956,6 +956,9 @@ LEAKS = {
     "subclaim no object": {"subclaims": ["MARKcell"]},
     "payload no text": {"derivation": {**EXACT, "payload": ["MARKcell"]}},
     "key of the result": {"MARKkey": "MARKcell"},
+    "float in an assumption": {"assumptions": [{"MARKkey": 0.5}]},
+    "float in a subclaim": {"subclaims": [{**NOTE, "detail": {"MARKkey": 0.5}}]},
+    "float in the derivation": {"derivation": {**EXACT, "kind": {"MARKkey": 0.5}}},
 }
 
 
@@ -1071,8 +1074,14 @@ def test_a_tiny_number_does_not_stop_the_phase(tmp_path: Path, cell: str) -> Non
     rows[0 if cell in ("mean", "n") else 2]["values"][cell] = "1e-999"
     study = Study(tmp_path, rows, tables=[LIMITED[0], hours], claims=LIMITED_CLAIMS).go()
     assert study.records()["mean", V]["verdict"] == "SAT"
-    if cell in ("mean", "n"):
-        assert study.records()["mean", U]["verdict"] == "UNAVAILABLE"
+    record = study.records()["mean", U]
+    left = {
+        "mean": ("UNAVAILABLE", []),
+        "n": ("UNAVAILABLE", []),
+        "hour": ("UNKNOWN", ["data:not_a_number"]),
+        "ozone": ("SAT", []),  # one unreadable reading of two, and this checker reports equal counts
+    }
+    assert (record["verdict"], data_reasons(record)) == left[cell]
 
 
 # The order of the rules: data state x checker verdict x equal or differing counts.

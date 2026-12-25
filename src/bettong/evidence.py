@@ -144,17 +144,13 @@ def build_evidence(
     claim, reported, source, subject, refs = loads_strict(
         canonical_json_bytes([claim, reported, source, subject, list(refs)])
     )
-    _check_claim(claim, contract, subject)
+    check_claim(claim, contract, subject)
     verdict, subclaims, population = claim["verdict"], claim["subclaims"], claim["population"]
     if population["expected"] != population["observed"]:
         detail = f"expected {population['expected']}, observed {population['observed']}"
         subclaims = [*subclaims, {"id": "population", "verdict": Verdict.UNKNOWN.value, "detail": detail}]
         verdict = _after_counts(Verdict(verdict), population).value
     payload = claim["derivation"]["payload"]
-    if verdict in DECISIVE and not payload.strip():
-        raise _claim_invalid("a decisive verdict needs a derivation payload")
-    if verdict in DECISIVE and population["expected"] == 0:
-        raise _claim_invalid("an empty population cannot decide a claim: use UNAVAILABLE")
     record = seal_record(
         {
             "schema": "bettong.evidence/3",
@@ -263,7 +259,11 @@ def replay_evidence(
     return ReplayResult("verified", verdict, detail)
 
 
-def _check_claim(claim: Any, contract: Mapping[str, Any], subject: Any) -> None:
+def check_claim(claim: Any, contract: Mapping[str, Any], subject: Any) -> None:
+    """Refuse a checker's result that is not a ClaimResult of the subject, a claim of the contract.
+
+    Raises ValidationError (claim_invalid), naming fields and positions only. No side effects.
+    """
     fields = claim if isinstance(claim, dict) else {}
     wrong = [name for name, kind in _CLAIM_TYPES.items() if not isinstance(fields.get(name), kind)]
     if wrong:
@@ -286,6 +286,19 @@ def _check_claim(claim: Any, contract: Mapping[str, Any], subject: Any) -> None:
         isinstance(item, dict) and item.keys() - {"id", "verdict", "detail"} for item in claim["subclaims"]
     ):
         problems.append("$.subclaims: has a field other than id, verdict and detail")
+    # By position: the schema would name the keys inside such a value, and a name could be data.
+    if not isinstance(claim["derivation"].get("kind", ""), str):
+        problems.append("$.derivation.kind: must be a string")
+    problems.extend(
+        f"$.subclaims[{at}]: has a value that is not text"
+        for at, item in enumerate(claim["subclaims"])
+        if isinstance(item, dict) and not all(isinstance(value, str) for value in item.values())
+    )
+    problems.extend(
+        f"$.assumptions[{at}]: not text"
+        for at, item in enumerate(claim["assumptions"])
+        if not isinstance(item, str)
+    )
     if claim["claim_id"] not in [item["id"] for item in contract["claims"]]:
         problems.append("$.claim_id: not a claim of the contract")
     if any(isinstance(item, dict) and item.get("id") == "population" for item in claim["subclaims"]):
@@ -296,6 +309,11 @@ def _check_claim(claim: Any, contract: Mapping[str, Any], subject: Any) -> None:
     if not isinstance(grain, dict) or grain.get("claim_id", claim["claim_id"]) != claim["claim_id"]:
         problems.append("$.claim_id: the subject grain is not an object, or names another claim")
     raise_problems("claim result", problems, code="claim_invalid", next_action=_FIX_CHECKER)
+    decisive = _after_counts(Verdict(claim["verdict"]), population) in DECISIVE
+    if decisive and not claim["derivation"]["payload"].strip():
+        raise _claim_invalid("a decisive verdict needs a derivation payload")
+    if decisive and population["expected"] == 0:
+        raise _claim_invalid("an empty population cannot decide a claim: use UNAVAILABLE")
 
 
 def _claim_invalid(problem: str) -> ValidationError:

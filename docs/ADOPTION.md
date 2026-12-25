@@ -43,7 +43,9 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
      refused (`claim_invalid`).
    - Bettong writes the published values into the evidence itself, for the fields the claim lists in `fields`. List
      every field the claim depends on: a blank or unreadable reported one makes the unit UNAVAILABLE, as does a
-     record table without rows. A listed number that breaks the field's `whole`, `min` or `max` makes it UNKNOWN.
+     record table without rows. A listed number or number key that breaks the field's `whole`, `min` or `max` in any row
+     makes it UNKNOWN. Bettong does not notice when a lab checker skips unreadable record rows and still reports equal
+     counts.
    - Give no `recomputed` value under the name of a record field that is null in every row (`claim_invalid`).
    - The subclaim ids `population`, `data:<reason>` and `method:<name>` are reserved.
 

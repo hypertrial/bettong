@@ -636,7 +636,7 @@ def _record_keys(rules: Rules, tables: tuple[str, ...], data: _Data) -> dict[str
 
 
 def _key_reason(rules: Rules, keys: dict[str, list[tuple[str, ...]]]) -> str:
-    """Return why the keys cannot tell the rows of their tables apart, or ""."""
+    """Return why the keys cannot tell the rows of their tables apart, or break their limits, or ""."""
     columns = [
         (rules.tables[table].fields[name], [key[at] for key in found])
         for table, found in keys.items()
@@ -644,8 +644,12 @@ def _key_reason(rules: Rules, keys: dict[str, list[tuple[str, ...]]]) -> str:
     ]
     if any(not field.missing.isdisjoint(parts) for field, parts in columns):
         return "missing_key"
-    if any(field.number and any(_parse(part) is None for part in parts) for field, parts in columns):
+    numbers = [(field, _parse(part)) for field, parts in columns if field.number for part in parts]
+    if any(number is None for _, number in numbers):
         return "not_a_number"
+    broken = {_limit_reason(field, number, Fraction()) for field, number in numbers if number is not None}
+    if broken - {""}:
+        return min(broken - {""}, key=_VALUE_REASONS.index)
     if any(_repeated(rules.tables[table], found) for table, found in keys.items()):
         return "repeated_key"
     return ""

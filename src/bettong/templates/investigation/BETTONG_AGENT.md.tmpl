@@ -176,8 +176,8 @@ zero.
   count mismatch turns SAT, UNSAT and TIMEOUT into UNKNOWN.
 - Bettong writes the published values into the evidence. Then the rules apply, in this order, to real data, golden
   units, controls and synthetic cases alike: ERROR stays; UNAVAILABLE when a number the claim lists is not there or a
-  record table has no row; UNKNOWN when a reported row or a key is missing or repeated, or a listed number breaks its
-  field's `whole`, `min` or `max`; then the count mismatch; and a SAT or UNSAT needs a `recomputed` value. A
+  record table has no row; UNKNOWN when a reported row is repeated, a key is missing or repeated, or a listed number or
+  number key breaks its field's `whole`, `min` or `max` in any row; then the count mismatch; and a SAT or UNSAT needs a `recomputed` value. A
   `recomputed` value under the name of a record field that is null in every row is `claim_invalid`.
 - A SAT or UNSAT verdict needs a second method, named by its derivation: `smtlib` goes to the solver, `lean-input` to
   `lean`, and `exact` to `replay`. A missing one blocks (`second_method_missing`). The subclaim ids `population` and

@@ -156,8 +156,9 @@ An unknown field, a repeated claim id and a table that no claim uses are `rules_
 `{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names. `publication.csv_columns` without
 `unit_ref`, or without `claim_id` when there are several claims, or with a `reported.` column that is not
 `reported.<table>.<field>` of a reported field that some claim uses, is `contract_invalid`. In the published CSV, a
-`reported.` or `recomputed.` column that the row's claim does not use holds `not used`; `unavailable` means that the
-value is missing. No side effects.
+`reported.` or `recomputed.` column that the row's claim does not use holds `not used`, as does a `reported.` column that
+no record has. `unavailable` means that there is no value: the source's text is missing or unreadable, or the published
+row is missing or repeated. No side effects.
 
 ### `contract_content_sha256`
 
@@ -1122,7 +1123,7 @@ cases go through them too.
    record number field that it lists is `ok` in no row; or one of its record tables has no row for the unit.
 3. Otherwise it is `UNKNOWN`, with a subclaim `data:<reason>`, when the rows cannot be relied on: `no_row` or
    `repeated_row` (a reported table), `missing_key`, `not_a_number` (a key of kind number), `repeated_key`, or a listed
-   number that breaks its field's `whole` (`not_whole`) or lies outside its `min` and `max` (`outside_range`). The
+   number or number key that breaks its field's `whole` (`not_whole`) or lies outside its `min` and `max` (`outside_range`). The
    value stays visible in the evidence.
 4. Otherwise, differing expected and observed counts make `SAT`, `UNSAT` and `TIMEOUT` `UNKNOWN`.
 5. A `SAT` or `UNSAT` without any `recomputed` value is `UNAVAILABLE`.
