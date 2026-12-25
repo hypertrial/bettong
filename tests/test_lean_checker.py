@@ -1,0 +1,467 @@
+"""The proven Lean checker and linear.check_answer give the same answer, on good and altered certificates.
+
+Skipped when the Lean program is not built (`make lean`); BETTONG_LEAN_REQUIRED=1 makes that a failure.
+The problems are random but seeded, and every certificate comes from solve_problem before it is altered.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import random
+import subprocess
+from collections import Counter
+from collections.abc import Callable
+from fractions import Fraction as F
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bettong.errors import ValidationError
+from bettong.linear import Equation, Extreme, Problem, Value, check_answer, solve_problem
+
+PROGRAM = Path(__file__).resolve().parents[1] / "lean" / ".lake" / "build" / "bin" / "bettong-check"
+
+Question = dict[str, Any]
+Lean = Callable[[list[bytes]], list[bool]]
+
+
+@pytest.fixture
+def lean() -> Lean:
+    if not PROGRAM.is_file():
+        reason = f"the Lean checker is not built at {PROGRAM}; run `make lean`"
+        if os.environ.get("BETTONG_LEAN_REQUIRED") == "1":
+            pytest.fail(reason)
+        pytest.skip(reason)
+
+    def run(lines: list[bytes]) -> list[bool]:
+        """One process for all lines: one answer for each, in order."""
+        data = b"".join(line + b"\n" for line in lines)
+        done = subprocess.run([PROGRAM], input=data, capture_output=True, timeout=120, check=True)
+        answers = done.stdout.split()
+        assert len(answers) == len(lines) and set(answers) <= {b"true", b"false"}
+        return [answer == b"true" for answer in answers]
+
+    return run
+
+
+def question(
+    values: list[Any], extremes: list[Any], equations: list[Any], verdict: str, certificate: Any
+) -> Question:
+    problem = {"values": values, "extremes": extremes, "equations": equations}
+    head = {"problem": problem, "verdict": verdict, "certificate": certificate}
+    return {**head, "max_cases": 1000, "max_splits": 1000}
+
+
+def problem_of(data: Question) -> Problem:
+    """The Problem a line states. Every number in it is canonical text here; indices are passed on as they are."""
+
+    def limit(text: str | None) -> F | None:
+        return None if text is None else F(text)
+
+    def terms(pairs: list[Any]) -> tuple[tuple[int, F], ...]:
+        return tuple((number, F(factor)) for number, factor in pairs)
+
+    return Problem(
+        tuple(Value(limit(low), limit(high), whole) for low, high, whole in data["values"]),
+        tuple(Extreme(kind, tuple(members)) for kind, members in data["extremes"]),
+        tuple(Equation(r, terms(v), terms(e), F(c)) for r, v, e, c in data["equations"]),
+    )
+
+
+def python_answer(asked: Question) -> bool:
+    try:
+        problem = problem_of(asked["problem"])
+    except ValidationError:
+        return False
+    limits = {key: asked[key] for key in ("max_cases", "max_splits")}
+    return check_answer(problem, asked["verdict"], asked["certificate"], **limits)
+
+
+def both(lean: Lean, questions: list[Question]) -> list[bool]:
+    """Return the answers of the questions, after requiring that the two checkers agree on every one."""
+    lines = [json.dumps(asked) for asked in questions]
+    theirs = lean([line.encode() for line in lines])
+    ours = [python_answer(asked) for asked in questions]
+    differ = [(line, py, ln) for line, py, ln in zip(lines, ours, theirs, strict=True) if py != ln]
+    assert not differ, f"{len(differ)} differ; shortest (line, python, lean): {min(differ, key=str)}"
+    return ours
+
+
+# --- random problems ---------------------------------------------------------------------------------
+
+
+def number(rng: random.Random) -> F:
+    return F(rng.randint(-6, 6), rng.choice([1, 1, 2, 3]))
+
+
+def random_problem(rng: random.Random) -> Question:
+    """Small: up to 4 values (real or whole, limits on both sides, one or none), 3 extremes, 2 equations."""
+    size = rng.randint(1, 4)
+    values = []
+    for _ in range(size):
+        low, high = number(rng), number(rng)
+        if rng.random() < 0.95:
+            low, high = min(low, high), max(low, high)
+        limits = [None if rng.random() < 0.12 else str(x) for x in (low, high)]
+        values.append([*limits, rng.random() < 0.4])
+    count = rng.choice([0, 0, 1, 1, 2, 3])
+    extremes = [
+        [rng.choice(["max", "min"]), rng.sample(range(size), rng.randint(1, size))] for _ in range(count)
+    ]
+    equations = [
+        [
+            rng.choice(["=", "=", "<=", ">="]),
+            [[i, str(number(rng))] for i in rng.choices(range(size), k=rng.randint(0, size))],
+            [[j, str(rng.choice([F(1), F(-1), number(rng)]))] for j in range(count)],
+            str(number(rng)),
+        ]
+        for _ in range(rng.randint(1, 2))
+    ]
+    return {"values": values, "extremes": extremes, "equations": equations}
+
+
+def parity_problem(rng: random.Random) -> Question:
+    """Whole values and one equation with whole factors: often only splits can decide it."""
+    size = rng.randint(2, 3)
+    values = [["0", str(rng.randint(2, 6)), True] for _ in range(size)]
+    extremes = [["max", list(range(size))]] if rng.random() < 0.4 else []
+    factors = [[i, str(rng.choice([2, 3, 4, 6, -2]))] for i in range(size)]
+    of_extreme = [[0, rng.choice(["2", "-2"])]] if extremes else []
+    equation = ["=", factors, of_extreme, str(F(-rng.randint(1, 15), rng.choice([1, 1, 2])))]
+    return {"values": values, "extremes": extremes, "equations": [equation]}
+
+
+def certified(rng: random.Random, count: int) -> list[Question]:
+    """Return count questions whose certificate the solver found, so that the answer is true."""
+    found: list[Question] = []
+    while len(found) < count:
+        data = (parity_problem if rng.random() < 0.15 else random_problem)(rng)
+        answer = solve_problem(problem_of(data), timeout_seconds=30, max_splits=30)
+        if answer.certificate is None:
+            assert answer.detail == "too_many_splits", answer  # a timeout would change the sample
+            continue
+        verdict = str(answer.verdict.value)
+        found.append(question(**data, verdict=verdict, certificate=answer.certificate))
+    return found
+
+
+# --- alterations -------------------------------------------------------------------------------------
+
+# Not canonical rational text, or not text at all.
+BAD = ["1.0", "2/8", "+1", "-0", "5/1", "01", "1_0", " 1", "", "1/0", "1/-2", "--1", "\u0661", 1, None, True]
+
+
+def nudge(rng: random.Random, text: str) -> str:
+    return str(F(text) + rng.choice([1, -1, F(1, 2), F(-1, 7), F(1, 1000)]))
+
+
+def nodes(tree: Any) -> list[dict[str, Any]]:
+    """Every node of a tree as solve_problem returns it, the root first."""
+    return [tree] + (nodes(tree["low"]) + nodes(tree["high"]) if "split" in tree else [])
+
+
+def alter_problem(rng: random.Random, asked: Question) -> None:
+    problem = asked["problem"]
+    values, extremes = problem["values"], problem["extremes"]
+    equation = rng.choice(problem["equations"])
+    value = rng.choice(values)
+    kinds = ["constant", "relation", "limit", "whole", "factor", "index", "repeat term"]
+    kind = rng.choice(kinds + (["kind", "members"] if extremes else []))
+    terms = equation[1] + equation[2]
+    if kind == "constant":
+        equation[3] = nudge(rng, equation[3])
+    elif kind == "relation":
+        equation[0] = rng.choice(["=", "<=", ">=", "<"])
+    elif kind == "limit":
+        side = rng.randint(0, 1)
+        if value[side] is None:
+            value[side] = str(number(rng))
+        else:
+            value[side] = None if rng.random() < 0.3 else nudge(rng, value[side])
+    elif kind == "whole":
+        value[2] = not value[2]
+    elif kind == "factor" and terms:
+        term = rng.choice(terms)
+        term[1] = nudge(rng, term[1])
+    elif kind == "index" and terms:
+        rng.choice(terms)[0] = rng.choice([-1, 0, 1, len(values), 10**30, True])
+    elif kind == "repeat term" and equation[1]:  # the same sum, written as two like terms
+        term = rng.choice(equation[1])
+        equation[1].append([term[0], str(F(term[1]) - 1)])
+        term[1] = "1"
+    elif kind == "kind":
+        extreme = rng.choice(extremes)
+        extreme[0] = "min" if extreme[0] == "max" else "max"
+    elif kind == "members":
+        members = rng.choice(extremes)[1]
+        change = rng.choice(["order", "add", "drop"])
+        if change == "order":
+            rng.shuffle(members)
+        elif change == "add":
+            members.append(rng.randint(-1, len(values)))  # often a repeated or unknown member
+        else:
+            members.pop()
+
+
+def alter_point(rng: random.Random, asked: Question) -> None:
+    point = asked["certificate"]["point"]
+    change = rng.choice(["nudge", "nudge", "nudge", "bad", "longer", "shorter"])
+    if change == "longer" or not point:
+        point.append("0")
+    elif change == "shorter":
+        point.pop()
+    else:
+        i = rng.randrange(len(point))
+        point[i] = nudge(rng, point[i]) if change == "nudge" else rng.choice(BAD)
+
+
+def alter_multiplier(rng: random.Random, asked: Question) -> None:
+    leaves = [n for tree in asked["certificate"]["cases"] for n in nodes(tree) if "combine" in n]
+    terms = rng.choice(leaves)["combine"]
+    term = rng.choice(terms)
+    change = rng.choice(
+        ["scale all", "value", "bad", "row", "bad row", "reverse", "repeat", "drop", "long", "idle row"]
+    )
+    if change == "scale all":  # still a proof
+        factor = F(rng.randint(1, 9), rng.randint(1, 9))
+        for each in terms:
+            each[1] = str(F(each[1]) * factor)
+    elif change == "value":
+        term[1] = rng.choice(["0", "-1", nudge(rng, term[1]), str(-F(term[1]))])
+    elif change == "bad":
+        term[1] = rng.choice(BAD)
+    elif change == "row":
+        term[0] += rng.choice([-1, 1])
+    elif change == "bad row":
+        term[0] = rng.choice([True, float(term[0]), None, "0", -1, 10**30])
+    elif change == "reverse":
+        terms.reverse()
+    elif change == "repeat":
+        terms.append(list(term))
+    elif change == "drop":
+        terms.remove(term)
+    elif change == "idle row":  # a row added with multiplier 0: the sum is the same, but 0 is not positive
+        unused = sorted(set(range(terms[-1][0] + 2)) - {each[0] for each in terms})
+        terms.append([rng.choice(unused), "0"])
+        terms.sort(key=lambda each: each[0])
+    else:
+        term.append("1")
+
+
+def alter_tree(rng: random.Random, asked: Question) -> None:
+    cases = asked["certificate"]["cases"]
+    every = [n for tree in cases for n in nodes(tree)]
+    splits = [n for n in every if "split" in n]
+    if not splits or rng.random() < 0.15:
+        node = rng.choice(every)
+        if rng.random() < 0.5:
+            node["x"] = 1
+        else:
+            child = copy.deepcopy(node)  # a split at a value that may not be whole, both sides as before
+            node.clear()
+            node.update(
+                split=[rng.randrange(4), str(rng.randint(-2, 2))], low=child, high=copy.deepcopy(child)
+            )
+        return
+    node = rng.choice(splits)
+    change = rng.choice(["cut", "part", "bad cut", "variable", "swap", "copy", "drop", "child"])
+    if change == "cut":
+        node["split"][1] = str(int(node["split"][1]) + rng.choice([1, -1]))
+    elif change == "part":  # often still refutes both sides, but the cut is not a whole number
+        node["split"][1] = str(F(node["split"][1]) + rng.choice([F(1, 1000), F(-1, 1000)]))
+    elif change == "bad cut":
+        node["split"][1] = rng.choice(["1/2", *BAD])
+    elif change == "variable":
+        node["split"][0] = rng.choice([0, 1, 2, 3, -1, 9, True, 0.0])
+    elif change == "swap":
+        node["low"], node["high"] = node["high"], node["low"]
+    elif change == "copy":
+        node["low"] = copy.deepcopy(node["high"])
+    elif change == "drop":
+        del node[rng.choice(["low", "high", "split"])]
+    else:
+        child = node[rng.choice(["low", "high"])]
+        node.clear()
+        node.update(child)
+
+
+def alter_cases(rng: random.Random, asked: Question) -> None:
+    cases = asked["certificate"]["cases"]
+    change = rng.choice(["shuffle", "reverse", "drop", "repeat", "replace"])
+    if change == "shuffle":
+        rng.shuffle(cases)
+    elif change == "reverse":
+        cases.reverse()
+    elif change == "drop":
+        cases.pop()
+    elif change == "repeat":
+        cases.append(copy.deepcopy(rng.choice(cases)))
+    else:
+        cases[rng.randrange(len(cases))] = copy.deepcopy(rng.choice(cases))
+
+
+def alter_limits(rng: random.Random, asked: Question) -> None:
+    """Set a limit at what the certificate needs, or just below, or below 0."""
+    cases = asked["certificate"]["cases"]
+    used = sum("split" in n for tree in cases for n in nodes(tree))
+    key, need = rng.choice([("max_cases", len(cases)), ("max_splits", used)])
+    asked[key] = rng.choice([need, need - 1, need - 1, -5, 0])
+
+
+def alter_verdict(rng: random.Random, asked: Question) -> None:
+    other = "UNSAT" if asked["verdict"] == "SAT" else "SAT"
+    change = rng.choice(["other", "word", "empty", "extra key"])
+    if change == "other":
+        asked["verdict"] = other
+    elif change == "word":
+        asked["verdict"] = rng.choice(["UNKNOWN", asked["verdict"].lower(), ""])
+    elif change == "empty":
+        asked["verdict"] = other
+        asked["certificate"] = {"point": []} if other == "SAT" else {"cases": []}
+    else:
+        asked["certificate"]["x"] = []
+
+
+def altered(rng: random.Random, asked: Question) -> Question:
+    changed = copy.deepcopy(asked)
+    if asked["verdict"] == "SAT":
+        ways = [alter_point] * 4 + [alter_problem] * 5 + [alter_verdict]
+    else:
+        ways = [alter_multiplier] * 4 + [alter_tree] * 2 + [alter_cases] * 2 + [alter_problem] * 5
+        ways += [alter_limits, alter_verdict]
+    rng.choice(ways)(rng, changed)
+    return changed
+
+
+# --- the comparison ----------------------------------------------------------------------------------
+
+
+def test_good_and_altered_certificates_agree(lean: Lean) -> None:
+    rng = random.Random(20261225)
+    originals = certified(rng, 1500)
+    questions = [q for asked in originals for q in (asked, *(altered(rng, asked) for _ in range(8)))]
+    answers = both(lean, questions)
+
+    assert all(answers[::9]), "an unaltered certificate is refused"
+    # The sample means nothing if one side of a comparison hardly occurs.
+    seen = Counter((asked["verdict"], answer) for asked, answer in zip(questions, answers, strict=True))
+    assert all(seen[verdict, answer] >= 500 for verdict in ("SAT", "UNSAT") for answer in (True, False)), seen
+    proofs = [asked["certificate"]["cases"] for asked in originals if asked["verdict"] == "UNSAT"]
+    assert sum(any("split" in tree for tree in cases) for cases in proofs) >= 40
+    assert sum(len(cases) > 1 for cases in proofs) >= 150
+    assert sum(math.prod(len(e[1]) for e in q["problem"]["extremes"]) > 4 for q in originals) >= 30
+    whole = Counter(any(v[2] for v in asked["problem"]["values"]) for asked in originals)
+    assert min(whole[True], whole[False]) >= 300
+
+
+def long_numbers(length: int) -> list[Question]:
+    """Questions that are true but for the limit on text: each holds a number of exactly length characters."""
+    big, fraction = "1" * length, "1" * (length - 2) + "/2"
+    four = int("1" * (length - 4) + "01")  # the numerator of N + 1/4 and, plus 2, of N + 3/4
+    one_combine = {"cases": [{"combine": [[0, "1"]]}]}
+    crossed = {"cases": [{"combine": [[0, "1"], [1, "1"]]}]}
+
+    def halves(cut: str, first: int) -> dict[str, Any]:
+        """Split at cut, the added row numbered first, of a value between cut + 1/4 and cut + 3/4."""
+        low, high = ({"combine": [[side, "1"], [first, "1"]]} for side in (0, 1))
+        return {"split": [0, cut], "low": low, "high": high}
+
+    free, above_one = [[None, None, False]], [["1", None, False]]
+    questions = []
+    for text in (big, fraction, "-" + big[1:]):
+        questions.append(question(free, [], [], "SAT", {"point": [text]}))
+    for text in (big, fraction):
+        factor = {"cases": [{"combine": [[0, text], [1, "1"]]}]}
+        multiplier = {"cases": [{"combine": [[0, text], [1, text]]}]}
+        questions += [
+            question([[text, "0", False]], [], [], "UNSAT", crossed),
+            question([], [], [["<=", [], [], text]], "UNSAT", one_combine),
+            question(above_one, [], [["<=", [[0, text]], [], "0"]], "UNSAT", factor),
+            question([["1", "0", False]], [], [], "UNSAT", multiplier),
+        ]
+    numerators = [f"{four}/4", f"{four + 2}/4"]
+    questions.append(question([[*numerators, True]], [], [], "UNSAT", {"cases": [halves(str(four // 4), 2)]}))
+    # Only the cut is long: the low side splits again at 0, the high side is past the upper limit.
+    tree = {"split": [0, big], "low": halves("0", 3), "high": {"combine": [[1, "1"], [2, "1"]]}}
+    questions.append(question([["1/4", "3/4", True]], [], [], "UNSAT", {"cases": [tree]}))
+    return questions
+
+
+def test_numbers_of_1000_characters_are_taken_and_longer_ones_refused(lean: Lean) -> None:
+    lengths = (999, 1000, 1001)
+    questions = [asked for length in lengths for asked in long_numbers(length)]
+    expected = [length <= 1000 for length in lengths for _ in long_numbers(length)]
+    assert both(lean, questions) == expected
+
+
+def test_max_splits_is_over_all_cases_together(lean: Lean) -> None:
+    half = ["1/4", "3/4", True]
+    low, high = ({"combine": [[side, "1"], [5, "1"]]} for side in (0, 1))
+    tree = {"split": [0, "0"], "low": low, "high": high}  # one split, and one tree for each of the two cases
+    asked = question([half, half], [["max", [0, 1]]], [], "UNSAT", {"cases": [tree, tree]})
+    assert both(lean, [{**asked, "max_splits": limit} for limit in (1, 2)]) == [False, True]
+
+
+# --- hostile lines -----------------------------------------------------------------------------------
+
+GOOD = json.dumps(question([["1", "2", False], ["3", "4", False]], [], [], "SAT", {"point": ["1", "3"]}))
+MAXED = GOOD.replace('"extremes": []', '"extremes": [["max", [0, 1]]]')
+
+
+def swap(old: str, new: str, line: str = GOOD) -> str:
+    assert old in line
+    return line.replace(old, new, 1)
+
+
+# name: (line, what Lean answers)
+HOSTILE: dict[str, tuple[str | bytes, bool]] = {
+    "the good line": (GOOD, True),
+    "with an extreme": (MAXED, True),
+    "carriage return": (GOOD + "\r", True),
+    "escaped text": (swap('"SAT"', '"\\u0053AT"'), True),
+    "repeated key, last counts": (swap('"verdict": "SAT"', '"verdict": "no", "verdict": "SAT"'), True),
+    "empty line": ("", False),
+    "half an object": (GOOD[:-1], False),
+    "not JSON": ("true false", False),
+    "null": ("null", False),
+    "list": ("[]", False),
+    "empty object": ("{}", False),
+    "single quotes": (GOOD.replace('"', "'"), False),
+    "trailing comma": (GOOD[:-1] + ",}", False),
+    "trailing text": (GOOD + " x", False),
+    "two objects": (GOOD + GOOD, False),
+    "extra key": (GOOD[:-1] + ', "x": 1}', False),
+    "extra problem key": (swap('"values"', '"x": 1, "values"'), False),
+    "extra certificate key": (swap('"point"', '"x": 1, "point"'), False),
+    "missing max_cases": (swap('"max_cases": 1000, ', ""), False),
+    "missing extremes": (swap('"extremes": [], ', ""), False),
+    "exponent limit": (swap('"max_cases": 1000', '"max_cases": 1e3'), False),
+    "exponent index": (swap("[0, 1]", "[0e0, 1]", MAXED), False),
+    "enormous exponent": (swap('"max_splits": 1000', '"max_splits": 1e999999999999'), False),
+    "1.0 as a limit on work": (swap('"max_cases": 1000', '"max_cases": 1000.0'), False),
+    "1.0 as an index": (swap("[0, 1]", "[0, 1.0]", MAXED), False),
+    "1.0 as text": (swap('["1", "3"]', '["1.0", "3"]'), False),
+    "2/8": (swap('["1", "3"]', '["2/8", "3"]'), False),
+    "2/8 as a limit": (swap('["1", "2", false]', '["2/8", "2", false]'), False),
+    "number, not text": (swap('["1", "3"]', '[1, "3"]'), False),
+    "boolean in the point": (swap('["1", "3"]', '[true, "3"]'), False),
+    "boolean index": (swap("[0, 1]", "[false, true]", MAXED), False),
+    "boolean max_cases": (swap('"max_cases": 1000', '"max_cases": true'), False),
+    "number for whole": (swap("false]", "0]"), False),
+    "huge index": (swap("[0, 1]", f"[0, {10**100}]", MAXED), False),
+    "negative index": (swap("[0, 1]", "[-1, 1]", MAXED), False),
+    "bad UTF-8": (swap('"SAT"', '"SAT?"').encode().replace(b"?", b"\xff"), False),
+    "NUL": (b"\x00" + GOOD.encode(), False),
+    "a million brackets": ("[" * 10**6, False),
+}
+
+
+def test_hostile_lines_are_refused_and_the_next_line_is_still_answered(lean: Lean) -> None:
+    lines = [line.encode() if isinstance(line, str) else line for line, _ in HOSTILE.values()]
+    answers = lean([each for line in lines for each in (line, GOOD.encode())])
+    expected = {name: (answer, True) for name, (_, answer) in HOSTILE.items()}
+    assert dict(zip(HOSTILE, zip(answers[::2], answers[1::2], strict=True), strict=True)) == expected
