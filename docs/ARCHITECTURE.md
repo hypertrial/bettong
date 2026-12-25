@@ -39,7 +39,8 @@ One line each, in `src/bettong/`:
 - `rules`: the tables and claims of a contract, and the one place that reads a unit's text into numbers.
 - `contracts`: loading, validating and hashing contracts and source registries.
 - `policy`: the policy and budgets of a contract, the usage counters and the gate result.
-- `store`: the content-addressed store: originals, parser cache, assets and the latest and candidate pointers.
+- `store`: the content-addressed store: originals, parser cache, assets (JSON, zip and packs of JSON lines), the latest
+  and candidate pointers, and an external merge sort in a scratch folder.
 - `fetch`: HTTPS downloads into the store, through the host allowlist.
 - `ledger`: actors, the hash-chained ledger, the run state and attestations.
 - `solver`: verdicts, and the Z3 runner for SMT-LIB payloads.
@@ -64,9 +65,10 @@ The pipeline runs twelve phases in this order. Each phase appends one ledger eve
 1. `freeze_contract` (operator): seals the contract in place and pins its hash in the ledger.
 2. `register_sources` (operator): reads the source registry.
 3. `acquire_sources` (operator): downloads or copies the raw files into the store.
-4. `decode_population` (operator): runs the reader over each raw file.
-5. `validate_population` (operator): checks the rows against the expected pairs: no row twice, and none outside
-   the frame.
+4. `decode_population` (operator): runs the reader over each raw file, sorts the rows on disk and stores them in
+   packs of whole units, so that they are never all in memory. It refuses a row that is there twice.
+5. `validate_population` (operator): checks the units of the packs against the expected pairs: no row outside the
+   frame.
 6. `check_population` (operator): runs the checker on each pair of claim and unit, and a second method for each
    decisive verdict.
 7. `replicate_independent` (operator or falsifier): runs the recount and compares its totals.

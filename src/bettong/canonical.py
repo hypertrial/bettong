@@ -13,6 +13,9 @@ from typing import Any
 
 from bettong.errors import PreconditionError, ValidationError
 
+# Made once: json.dumps and json.loads with options build a new codec on every call.
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
 
 def canonical_json_bytes(payload: Any) -> bytes:
     """Return the canonical UTF-8 JSON of payload: sorted keys, compact separators, no ASCII escaping.
@@ -21,7 +24,7 @@ def canonical_json_bytes(payload: Any) -> bytes:
     types, non-string keys, lone surrogates, circular references and nesting too deep to encode.
     """
     try:
-        text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        text = _ENCODER.encode(payload)
         _reject_non_string_keys(payload)
         return text.encode("utf-8")
     except (TypeError, ValueError, RecursionError) as error:
@@ -34,7 +37,7 @@ def canonical_json_bytes(payload: Any) -> bytes:
 
 
 def _reject_non_string_keys(payload: Any) -> None:
-    # json.dumps silently coerces int, float, bool and None keys. It has already ruled out cycles.
+    # The encoder silently coerces int, float, bool and None keys. It has already ruled out cycles.
     pending = [payload]
     while pending:
         node = pending.pop()
@@ -42,9 +45,12 @@ def _reject_non_string_keys(payload: Any) -> None:
             for key in node:
                 if not isinstance(key, str):
                     raise TypeError(f"object key of type {type(key).__name__} is not a string")
-            pending.extend(node.values())
+            children: Any = node.values()
         elif isinstance(node, list | tuple):
-            pending.extend(node)
+            children = node
+        else:
+            continue
+        pending += [child for child in children if isinstance(child, dict | list | tuple)]
 
 
 def sha256_hex(data: bytes) -> str:
@@ -98,12 +104,7 @@ def loads_strict(data: bytes | str) -> Any:
     integers too long for Python to convert and nesting too deep to parse.
     """
     try:
-        return json.loads(
-            data.decode("utf-8") if isinstance(data, bytes) else data,
-            object_pairs_hook=_unique_object,
-            parse_float=_exact_float,
-            parse_constant=_exact_float,
-        )
+        return _DECODER.decode(data.decode("utf-8") if isinstance(data, bytes) else data)
     except (ValueError, RecursionError, InvalidOperation) as error:
         raise ValidationError(
             f"invalid JSON: {error}",
@@ -129,6 +130,11 @@ def _exact_float(text: str) -> float:
     if Decimal(text) != Decimal(repr(value)):
         raise ValueError("number would be rounded to fit a float")
     return value
+
+
+_DECODER = json.JSONDecoder(
+    object_pairs_hook=_unique_object, parse_float=_exact_float, parse_constant=_exact_float
+)
 
 
 def load_json(path: Path) -> Any:

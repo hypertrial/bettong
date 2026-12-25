@@ -436,6 +436,28 @@ def asset(run: Run, name: str) -> Any:
     return run.store.get_asset(run.state.digests[name])
 
 
+def stored_rows(run: Run) -> Rows:
+    """The rows in the packs of the asset observations, with their values by field."""
+    fields = {table["id"]: [item["id"] for item in table["fields"]] for table in run.contract["tables"]}
+    return [
+        {
+            "unit_ref": unit,
+            "table": table,
+            "source_sha256": source,
+            "ref": ref,
+            "values": dict(zip(fields[table], values, strict=True)),
+        }
+        for pack in asset(run, "observations")["packs"]
+        for unit, table, source, ref, values in run.store.get_pack(pack["sha256"])
+    ]
+
+
+def missing_pairs(run: Run) -> list[list[str]]:
+    """The pairs that the asset units says have no data."""
+    lines = (line for digest in asset(run, "units")["packs"] for line in run.store.get_pack(digest))
+    return [[claim_id, unit] for claim_id, unit, present in lines if not present]
+
+
 def evidence(run: Run) -> dict[str, dict[str, Any]]:
     """The evidence records in the state, by unit."""
     return {row["unit_ref"]: run.store.get_asset(row["asset"]) for row in asset(run, "evidence")}

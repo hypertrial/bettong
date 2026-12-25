@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Breaking, with no conversion: the rows of a population are kept on disk. The asset `observations` lists packs of
+  rows, sorted by unit, and `units` lists packs of `[claim_id, unit_ref, present]`; every other record is as before.
+  `decode_population`, not `validate_population`, now raises `duplicate_record`, and it refuses a unit with more than
+  1,000,000 rows (`unit_too_large`). `check_population` refuses packs that do not give each pair of the frame once
+  (`frame_mismatch`). A run validates its contract once, not for each record.
 - Breaking, with no conversion: a reader hands over text and Bettong reads it. `bettong.contract/2` declares the
   `tables` of a source and gives each claim a `check` and, for `lab`, its `fields`; `tolerances` and `rules` are gone.
   `decode` yields rows `{unit_ref, table, ref, values}` of text, and `check(claim_id, unit_ref, rows, contract)` gets

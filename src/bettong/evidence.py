@@ -137,6 +137,36 @@ def build_evidence(
     or shared with the record.
     """
     validate_contract(contract)
+    return build_checked_evidence(
+        contract=contract,
+        content_sha256=contract_content_sha256(contract),
+        claim=claim,
+        reported=reported,
+        source=source,
+        subject=subject,
+        actor=actor,
+        git_revision=git_revision,
+        refs=refs,
+    )
+
+
+def build_checked_evidence(
+    *,
+    contract: Mapping[str, Any],
+    content_sha256: str,
+    claim: ClaimResult,
+    reported: Mapping[str, str | None],
+    source: Mapping[str, Any],
+    subject: Mapping[str, Any],
+    actor: Actor,
+    git_revision: str,
+    refs: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Return what build_evidence returns, for a contract that has passed validate_contract and has
+    content_sha256 as its contract_content_sha256. Both are taken as given, so that a run validates once.
+
+    Raises the errors of build_evidence, without those of validate_contract. No side effects.
+    """
     if not isinstance(source, Mapping):
         raise _source_invalid("source is not a mapping")
     if isinstance(refs, str) or not isinstance(refs, Sequence) or not all(isinstance(r, str) for r in refs):
@@ -157,7 +187,7 @@ def build_evidence(
             "investigation": contract["investigation"],
             "contract": {
                 "version": contract["version"],
-                "content_sha256": contract_content_sha256(contract),
+                "content_sha256": content_sha256,
             },
             "validator": {
                 "package": "bettong",

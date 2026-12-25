@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lab import refused, registry
+from lab import missing_pairs, refused, registry, stored_rows
 
 from bettong import pipeline
 from bettong.canonical import sha256_hex
@@ -434,7 +434,7 @@ def test_a_pair_without_a_row_of_its_reported_tables_is_missing(tmp_path: Path) 
     study.go()
     assert sorted(study.records()) == [("mean", U), ("peak", U), ("peak", V)]
     missing = [["mean", "MARKunit-none"], ["mean", V], ["peak", "MARKunit-none"]]
-    assert study.asset("units")["missing"] == missing
+    assert missing_pairs(study.run) == missing
     assert_clean(study.ledger.read_text())
 
 
@@ -544,11 +544,12 @@ def test_checker_gets_listed_fields_and_keys_of_its_tables_in_key_order(tmp_path
         assert [item["ref"] for item in seen["hours"]] == ["MARKref-h0", "MARKref-h1", "MARKref-h2"]
 
 
-def test_observations_hold_the_text_and_its_source_in_reader_order(tmp_path: Path) -> None:
+def test_observations_hold_the_text_and_its_source_in_a_fixed_order(tmp_path: Path) -> None:
     rows = [hour(at="1", ozone="<5"), day(mean=" 5"), hour()]
     study = Study(tmp_path, rows, expected=pairs(U, claims=("mean",))).go()
     sha256 = sha256_hex((tmp_path / "source-0.json").read_bytes())
-    assert study.asset("observations") == [{**item, "source_sha256": sha256} for item in rows]
+    in_order = [rows[1], rows[2], rows[0]]  # by table, then by key
+    assert stored_rows(study.run) == [{**item, "source_sha256": sha256} for item in in_order]
 
 
 # What the checker cannot do.
@@ -823,7 +824,7 @@ def test_order_of_rows_never_changes_an_evidence_digest(tmp_path: Path, turn: An
     other = Study(tmp_path / "b", first, second, turn=turn)
     other.requests.reverse()
     other.go()
-    assert plain.asset("observations") != other.asset("observations")  # the reader's order did differ
+    assert plain.asset("observations") == other.asset("observations")  # sorted, whatever the reader's order
     digests = [{pair: r["digest"] for pair, r in s.records().items()} for s in (plain, other)]
     assert digests[0] == digests[1]
     assert sorted(plain.checker.calls, key=str) == sorted(other.checker.calls, key=str)

@@ -71,18 +71,21 @@ def validate_instance(kind: str, instance: Any) -> None:
     )
 
 
-def raise_problems(subject: str, problems: Iterable[str], *, code: str, next_action: str) -> None:
+def raise_problems(
+    subject: str, problems: Iterable[str], *, code: str, next_action: str, more: int = 0
+) -> None:
     """Raise ValidationError listing problems when there are any: sorted, at most 20, then a count of the rest.
 
-    The message reads "<subject> is invalid: ...". Returns without effect when problems is empty.
+    The message reads "<subject> is invalid: ...". more counts problems that sort after those given and were not
+    kept. Returns without effect when problems is empty.
     Raises ValidationError with the given code. No side effects.
     """
     listed = sorted(set(problems))
     if not listed:
         return
     message = "; ".join(listed[:_MAX_PROBLEMS])
-    if len(listed) > _MAX_PROBLEMS:
-        message += f"; and {len(listed) - _MAX_PROBLEMS} more"
+    if len(listed) + more > _MAX_PROBLEMS:
+        message += f"; and {len(listed) + more - _MAX_PROBLEMS} more"
     raise ValidationError(f"{subject} is invalid: {message}", code=code, next_action=next_action)
 
 

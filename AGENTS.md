@@ -94,7 +94,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | exact rationals | `tests/test_exact.py` |
 | schemas | `tests/test_schemas.py`, with builders in `tests/instances.py` |
 | contracts and registries | `tests/test_contracts.py` |
-| store | `tests/test_store.py` |
+| store | `tests/test_store.py`, `tests/test_packs.py` |
 | policy and fetch | `tests/test_policy.py`, `tests/test_fetch.py` |
 | solver and re-decider | `tests/test_solver.py`, `tests/test_leanbridge.py` |
 | linear systems and certificates | `tests/test_linear.py`, `tests/test_problems.py` |
@@ -108,7 +108,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | replay kits | `tests/test_replaykit.py` |
 | promotion gate | `tests/test_can_promote.py` |
 | ledger and attestation | `tests/test_ledger.py`, `tests/test_attestation.py` |
-| pipeline | `tests/test_pairs.py`, `tests/test_pipeline_population.py`, `tests/test_pipeline_publication.py`, `tests/test_errors.py` |
+| pipeline | `tests/test_pairs.py`, `tests/test_pipeline_population.py`, `tests/test_streaming.py`, `tests/test_pipeline_publication.py`, `tests/test_errors.py` |
 | scaffold | `tests/test_scaffold.py` |
 | CLI and lab CLI | `tests/test_cli.py`, `tests/test_lab_cli.py`, `tests/test_demo.py` |
 | testing helpers | `tests/test_testing.py`, with `tests/lab.py` and `tests/transport.py` |

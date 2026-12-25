@@ -32,6 +32,7 @@ from lab import (
     evidence,
     fake_solver,
     kill_at,
+    missing_pairs,
     pairs,
     patched,
     raising,
@@ -41,6 +42,7 @@ from lab import (
     remembered_events,
     saved,
     source_bytes,
+    stored_rows,
     write_json,
 )
 
@@ -53,6 +55,7 @@ from bettong.leanbridge import LeanBridge
 from bettong.ledger import ROLES, Actor, Ledger, RunState
 from bettong.pipeline import PHASES, Run
 from bettong.solver import SolverResult, Verdict, run_solver
+from bettong.store import Store
 from bettong.testing import (
     StubResponse,
     StubTransport,
@@ -127,7 +130,8 @@ def test_clean_run_with_the_real_solver(lab: Lab) -> None:
         events = lab.ledger.events()
         records = evidence(run)
         assert verdicts(run) == VERDICTS
-        assert asset(run, "units") == {"missing": [["mean", "widget-4"]]}
+        assert asset(run, "units")["expected"] == {"mean": len(UNITS)}
+        assert missing_pairs(run) == [["mean", "widget-4"]]
         assert asset(run, "frame") == [["mean", unit] for unit in UNITS]
         assert [(s["id"], s["url"]) for s in asset(run, "sources")] == [
             ("archive", "local:archive"),
@@ -909,7 +913,7 @@ def test_statuses_stay_distinct_and_keep_the_raw_text(lab: Lab) -> None:
 
     with lab.open(reader=reading(change), checker=patched(Checker, check=check)) as run:
         lab.advance(run, "check_population")
-        kept = [row["values"] for row in asset(run, "observations") if row["ref"].startswith("odd")]
+        kept = [row["values"] for row in stored_rows(run) if row["ref"].startswith("odd")]
     assert [values["reading"] for values in kept] == list(odd.values())
     assert got == [
         {"raw": "", "value": None, "status": "missing", "reason": "missing_value"},
@@ -949,10 +953,10 @@ def test_a_reader_that_does_not_give_the_tables_text_is_refused(lab: Lab, values
         (with_first(lambda row: {"unit_ref": ""}), "decode_population", "observation_invalid"),
         (with_first(lambda row: {"ref": ""}), "decode_population", "observation_invalid"),
         (with_first(lambda row: {"unit_ref": row["unit_ref"] + "x"}), "validate_population", "out_of_frame"),
-        (reading(lambda rows: [*rows, rows[0]]), "validate_population", "duplicate_record"),
+        (reading(lambda rows: [*rows, rows[0]]), "decode_population", "duplicate_record"),
         (
             reading(lambda rows: [*rows, *[row for row in rows if row["table"] == "readings"][:1]]),
-            "validate_population",
+            "decode_population",
             "duplicate_record",
         ),
         (
@@ -1002,6 +1006,24 @@ def test_a_reader_may_reuse_one_dict(lab: Lab) -> None:
             yield shared
 
     assert checked(lab, reader=patched(Reader, decode=decode)) == VERDICTS
+
+
+def test_a_row_that_is_sound_once_copied_is_not_lost(lab: Lab) -> None:
+    class Shy(dict[str, str]):
+        """Says it has no text when asked, and is written with all of it."""
+
+        def get(self, key: str, default: Any = None) -> Any:
+            return None
+
+    assert checked(lab, reader=with_first(lambda row: {"values": Shy(row["values"])})) == VERDICTS
+
+
+@pytest.mark.parametrize("phase", ["decode_population", "validate_population", "check_population"])
+def test_a_contract_changed_after_open_is_refused(lab: Lab, phase: str) -> None:
+    with lab.open() as run:
+        lab.advance(run, HERE[HERE.index(phase) - 1])
+        run.contract["question"] = "A changed question?"
+        refused("contract_drift", lab.phase, run, phase)
 
 
 def test_a_reader_that_changes_the_file_is_refused(lab: Lab) -> None:
@@ -1088,11 +1110,24 @@ def test_a_unit_with_records_only_is_missing_and_gets_no_evidence(lab: Lab) -> N
     )
     with lab.open(reader=reader) as run:
         lab.advance(run, "check_population")
-        assert asset(run, "units")["missing"] == [["mean", "widget-1"], ["mean", "widget-4"]]
+        assert missing_pairs(run) == [["mean", "widget-1"], ["mean", "widget-4"]]
         assert verdicts(run) == {unit: VERDICTS[unit] for unit in ("widget-2", "widget-3")}
 
 
 # Checking
+
+
+def test_an_index_that_lost_a_pack_is_refused(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
+    with lab.open() as run:
+        lab.advance(run, "validate_population")
+        target, get_asset = run.state.digests["observations"], Store.get_asset
+
+        def lost(self: Store, digest: str) -> Any:
+            return {"packs": []} if digest == target else get_asset(self, digest)
+
+        monkeypatch.setattr(Store, "get_asset", lost)
+        refused("frame_mismatch", lab.phase, run, "check_population")
+        assert "evidence" not in run.state.digests
 
 
 def answering(verdict: Any) -> Callable[..., Any]:
@@ -1296,7 +1331,7 @@ def test_a_checker_sees_one_unit_and_cannot_change_anything(tmp_path: Path) -> N
         with lab.open(checker=checker) as run:
             lab.advance(run, "check_population")
             records.append(evidence(run))
-            rows = asset(run, "observations")
+            rows = stored_rows(run)
             assert run.contract == load_contract(lab.contract_path)
     assert records[0] == records[1]
     for unit in CASES:
