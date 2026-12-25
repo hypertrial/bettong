@@ -40,7 +40,8 @@ def parse_rational(value: str | int) -> Fraction:
     """Return the exact value of an integer, or of a string such as "-3", "3/4" or "0.25".
 
     Raises ValidationError (invalid_rational) on floats, booleans and other types, exponents,
-    whitespace, a leading "+", non-ASCII digits, a zero denominator and more than 1000 characters.
+    whitespace, a leading "+", non-ASCII digits, a zero denominator, more than 1000 characters and more
+    digits than the interpreter's limit on reading integers.
     """
     if isinstance(value, bool) or not isinstance(value, str | int):
         raise _invalid(f"a rational cannot be given as {type(value).__name__}")
@@ -53,6 +54,8 @@ def parse_rational(value: str | int) -> Fraction:
         return Fraction(text)
     except ZeroDivisionError as error:
         raise _invalid("rational has a zero denominator") from error
+    except ValueError as error:  # Python caps string-to-int conversion length, and the cap can be lowered
+        raise _invalid("rational has too many digits to read") from error
 
 
 def format_rational(value: Fraction) -> str:

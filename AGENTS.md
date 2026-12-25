@@ -43,7 +43,7 @@ A module may import only from modules in an earlier layer. Layers, from the code
 | --- | --- | --- |
 | 0 | `errors` | `BettongError` and its four subclasses; `call_adapter`, which turns adapter failures into codes |
 | 1 | `canonical`, `exact`, `solver` | canonical JSON, digests, seals; rationals; verdicts and `run_solver` |
-| 2 | `schemas`, `store`, `leanbridge` | the JSON Schemas and their loader; the store; the re-decider subprocess |
+| 2 | `schemas`, `store`, `leanbridge`, `linear` | the JSON Schemas and their loader; the store; the re-decider subprocess; linear systems and their certificates |
 | 3 | `contracts` | contract and registry validation, loading and hashing |
 | 4 | `ledger` | actors, the hash-chained ledger, `RunState`, attestations |
 | 5 | `evidence`, `scaffold` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates |
@@ -95,6 +95,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | store | `tests/test_store.py` |
 | policy and fetch | `tests/test_policy.py`, `tests/test_fetch.py` |
 | solver and re-decider | `tests/test_solver.py`, `tests/test_leanbridge.py` |
+| linear systems and certificates | `tests/test_linear.py` |
 | evidence | `tests/test_evidence.py` |
 | audit | `tests/test_audit.py` |
 | regression | `tests/test_regression.py` |
@@ -186,8 +187,10 @@ The public API is `bettong.__all__`, plus the names of `bettong.pipeline`, `bett
 
 1. In one pull request, set the version in `pyproject.toml`, `src/bettong/__init__.py` and `docs/API.md`, run
    `uv lock`, and add the version to `CHANGELOG.md`.
-2. CI runs on pull requests only, so merge once it passes. Then tag the merged commit on `main` and push the tag:
-   `git tag -a v<version> -m "Bettong <version>"`, then `git push origin v<version>`.
+2. CI runs on pull requests only, and once: when one is opened ready for review, or marked ready. A later push starts
+   nothing, so start it by hand: `gh workflow run ci.yml --ref <branch>`. Merge once it passes. Then tag the merged
+   commit on `main` and push the tag: `git tag -a v<version> -m "Bettong <version>"`, then
+   `git push origin v<version>`.
 3. `.github/workflows/release.yml` checks the tag against the version, runs `make verify`, builds, and publishes to
    PyPI. It uses Trusted Publishing, so there is no token to store. PyPI never accepts the same version twice: fix a
    bad release with a new version.

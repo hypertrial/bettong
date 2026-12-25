@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `bettong.linear` decides linear systems over exact rationals, some unknowns whole, and returns a solution or a
+  refutation that `check_point` and `check_refutation` verify without Z3. Nothing in the pipeline uses it yet, and it is not
+  part of the public API.
+- `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.
+- CI runs when a pull request is opened ready for review or marked ready, not on each push.
+
 ## 1.1.1
 
 - First release for PyPI. The README's install steps and links work there. No code changed.
