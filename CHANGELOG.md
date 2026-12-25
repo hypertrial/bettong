@@ -8,6 +8,8 @@
 - `bettong.rules` turns declared tables and claims, with one unit's raw text, into a decision that `check_decision`
   rebuilds and re-checks. It adds the schema kind `rules`. Nothing in the pipeline uses it yet, and it is not part of the
   public API.
+- `lean/` holds a second checker of `bettong.linear` answers, with a proof that it accepts no wrong one. `make lean` builds it and
+  compares the two checkers. CI runs that only when one of them changed, and a release needs it.
 - `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.
 - CI runs when a pull request is opened ready for review or marked ready, not on each push.
 
