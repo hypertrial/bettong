@@ -5,8 +5,11 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Self
 
+from bettong.audit import audit_failures, failure_from
 from bettong.contracts import validate_contract
-from bettong.errors import PolicyDeniedError, ValidationError
+from bettong.errors import BettongError, PolicyDeniedError, ValidationError
+from bettong.ledger import STATEMENTS, required_statements
+from bettong.schemas import validate_instance
 
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 # A last label that is a decimal or hex number makes the whole host an IPv4 literal to many resolvers.
@@ -109,6 +112,128 @@ class GateResult:
 
     passed: bool
     failures: tuple[dict[str, str], ...]
+
+
+def can_promote(
+    contract: Mapping[str, Any],
+    audit: Mapping[str, Any],
+    regression_results: Mapping[str, Any],
+    attestation: Mapping[str, Any] | None,
+    policy: Policy,
+) -> GateResult:
+    """Return the last gate before publishing: everything not proven by the arguments is a failure.
+
+    Params: regression_results is {"golden": [{claim_id, expected, actual}], "controls": [{name, expected,
+    actual, passed}]}. Failures are collected, never raised, malformed arguments included. Codes:
+    - those of Policy.from_contract, when the contract is invalid; the audit gates are then skipped
+    - contract_mismatch: policy is not the contract's
+    - publish_disabled, exploratory_not_promotable
+    - schema_invalid (audit or attestation) and those of audit_failures
+    - golden_regression, negative_control_failed: from qualify, malformed results, or golden cases that are
+      not exactly regression.expected
+    - attestation_missing, not_verifier, attestation_incomplete (lacks one of required_statements, or of all
+      STATEMENTS when the contract is invalid). An attestation is needed even when
+      requires_verifier_attestation is false, because SPEC 7.5 lets nothing be promoted without one.
+    Contradictory units never fail a gate. No side effects.
+
+    Not checked here, because the arguments cannot show it: that the attestation is recorded in the ledger,
+    comes from a separate session and matches the claim digest (promote_publication checks this), that the
+    audit's frame is the real unit list, and that budgets were kept.
+    """
+    failures: list[dict[str, str]] = []
+    declared = None
+    try:
+        declared = Policy.from_contract(contract)
+    except BettongError as error:
+        failures.append(failure_from(error))
+    if declared is not None and policy != declared:
+        failures.append(
+            _failure("contract_mismatch", "Use Policy.from_contract on the contract being promoted.")
+        )
+    if getattr(policy, "publish_enabled", False) is not True or (declared and not declared.publish_enabled):
+        failures.append(
+            _failure("publish_disabled", "Set policy.publish to true in a new contract version, or stop.")
+        )
+    if declared is not None and contract["mode"] == "exploratory":
+        failures.append(
+            _failure("exploratory_not_promotable", "Freeze the contract and run the investigation under it.")
+        )
+    valid_contract = None if declared is None else contract
+    try:
+        validate_instance("audit-report", audit)
+        failures += [] if declared is None else audit_failures(audit, contract)
+    except BettongError as error:
+        failures.append(failure_from(error))
+    failures += _regression_failures(regression_results, valid_contract)
+    failures += _attestation_failures(attestation, required_statements(contract) if declared else STATEMENTS)
+    return GateResult(passed=not failures, failures=tuple(failures))
+
+
+def _regression_failures(results: object, contract: Mapping[str, Any] | None) -> list[dict[str, str]]:
+    from bettong.regression import RegressionCase, qualify  # regression imports GateResult from here
+
+    golden, golden_ok = _entries(results, "golden", ("claim_id", "expected", "actual"))
+    controls, controls_ok = _entries(results, "controls", ("name", "expected", "actual", "passed"))
+    cases = [RegressionCase(case["claim_id"], case["expected"], case["actual"]) for case in golden]
+    failures = []
+    claims = sorted((case.claim_id, case.expected) for case in cases)
+    if not golden_ok or (
+        contract is not None and claims != sorted(contract["regression"]["expected"].items())
+    ):
+        failures.append(
+            _failure(
+                "golden_regression",
+                "Re-run check_golden: give one well-formed case for each claim in regression.expected.",
+            )
+        )
+    if not controls_ok:
+        failures.append(
+            _failure(
+                "negative_control_failed", "Re-run run_negative_controls and pass on its results as they are."
+            )
+        )
+    return [*failures, *qualify(golden=cases, controls=controls).failures]
+
+
+def _entries(results: object, name: str, required: tuple[str, ...]) -> tuple[list[dict[str, Any]], bool]:
+    """Return the well-formed entries of one list of regression results, and whether all of them were."""
+    found = results.get(name) if isinstance(results, dict) else None
+    if not isinstance(found, list):
+        return [], False
+    kept = [
+        entry
+        for entry in found
+        if isinstance(entry, dict)
+        and all(isinstance(entry.get(key), bool if key == "passed" else str) for key in required)
+    ]
+    return kept, len(kept) == len(found)
+
+
+def _attestation_failures(attestation: object, needed: tuple[str, ...]) -> list[dict[str, str]]:
+    if attestation is None:
+        return [_failure("attestation_missing", "Have a verifier run attest_publication in its own session.")]
+    failures = []
+    record = attestation if isinstance(attestation, dict) else {}
+    actor, stated = record.get("actor"), record.get("statements")
+    if not isinstance(actor, dict) or actor.get("role") != "verifier":
+        failures.append(
+            _failure("not_verifier", "Have an agent in the verifier role, in its own session, attest.")
+        )
+    lacking = [name for name in needed if not isinstance(stated, list) or name not in stated]
+    if lacking:
+        failures.append(
+            _failure("attestation_incomplete", f"Have a verifier check and attest: {', '.join(lacking)}.")
+        )
+    if not failures:  # the schema would only repeat the two failures above under a vaguer code
+        try:
+            validate_instance("attestation", attestation)
+        except BettongError as error:
+            failures.append(failure_from(error))
+    return failures
+
+
+def _failure(code: str, next_action: str) -> dict[str, str]:
+    return {"code": code, "next_action": next_action}
 
 
 _COUNTERS = tuple(field.name for field in fields(Usage))

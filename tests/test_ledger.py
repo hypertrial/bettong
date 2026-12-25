@@ -202,6 +202,27 @@ def test_expected_head_must_match_seq_and_hash(ledger: Ledger, change: Event) ->
     assert_code("ledger_tampered", ValidationError, ledger.verify, head)
 
 
+def test_append_only_on_the_expected_head(ledger: Ledger) -> None:
+    old, *_, last = ledger.events()
+    first = ledger.append(event(), expected_head=head_of(last))
+    before = ledger.path.read_bytes()
+    stale = [head_of(last), head_of(old), {**head_of(first), "hash": DIGEST_A}, {**head_of(first), "seq": 1}]
+    for head in stale:
+        with pytest.raises(PreconditionError) as info:
+            ledger.append(event(), expected_head=head)
+        assert (info.value.code, info.value.retryable) == ("ledger_moved", True)
+    assert ledger.path.read_bytes() == before
+    ledger.append(event(), expected_head=ledger.head())
+
+
+def test_an_expected_head_is_not_found_in_an_empty_ledger(ledger: Ledger, tmp_path: Path) -> None:
+    empty = Ledger(tmp_path / "other.jsonl")
+    with pytest.raises(PreconditionError) as info:
+        empty.append(event(), expected_head=ledger.head())
+    assert info.value.code == "ledger_moved"
+    assert empty.events() == []
+
+
 # Interrupted and failed writes
 
 

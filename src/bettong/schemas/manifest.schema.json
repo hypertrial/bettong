@@ -47,7 +47,7 @@
       }
     },
     {
-      "if": {"properties": {"status": {"enum": ["attested", "promoted"]}}, "required": ["status"]},
+      "if": {"properties": {"status": {"enum": ["attested", "promoted", "retired"]}}, "required": ["status"]},
       "then": {"properties": {"attestation": {"$ref": "#/$defs/sha256"}}}
     }
   ],

@@ -1,5 +1,14 @@
 """Exceptions raised by Bettong, each with a stable code, a next action and a CLI exit code."""
 
+import re
+from collections.abc import Callable
+
+# Refusals before a phase judged anything: they cast no doubt on an attestation.
+NOT_JUDGED = frozenset(
+    {"role_not_allowed", "same_session", "phase_out_of_order", "budget_exceeded", "interrupted"}
+)
+_CODE = re.compile(r"[a-z][a-z0-9_]*")
+
 
 class BettongError(Exception):
     """Base of every error Bettong raises. ``exit_code`` is the CLI exit status for the class."""
@@ -58,3 +67,31 @@ class PreconditionError(BettongError):
 
     default_code = "precondition_failed"
     exit_code = 5
+
+
+def call_adapter[T](name: str, call: Callable[[], T]) -> T:
+    """Return call(), which runs lab code, or raise an error without the text of the lab's exception.
+
+    That text can hold data. A Bettong error keeps its kind, code, next_action and retryable, unless its code
+    is in NOT_JUDGED, which would make a failure of the lab look harmless. That one and anything else, SystemExit
+    included, becomes BettongError (adapter_failed). The message gives name and the exception's type.
+    KeyboardInterrupt passes through. No side effects.
+    """
+    try:
+        return call()
+    except KeyboardInterrupt:
+        raise
+    except BaseException as error:
+        caught = error
+    # Raised outside the handler, so the lab's exception is not chained to this one.
+    message = f"the {name} raised {type(caught).__name__}"
+    known = isinstance(caught, BettongError) and _CODE.fullmatch(str(caught.code))
+    if isinstance(caught, BettongError) and known and caught.code not in NOT_JUDGED:
+        kinds = (ValidationError, BlockedError, PolicyDeniedError, PreconditionError, BettongError)
+        raise next(kind for kind in kinds if isinstance(caught, kind))(
+            f"{message} ({caught.code})",
+            code=caught.code,
+            next_action=str(caught.next_action),
+            retryable=bool(caught.retryable),
+        )
+    raise BettongError(message, code="adapter_failed", next_action=f"Correct the {name}, then run again.")

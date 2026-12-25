@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from typing import Any
 
 from bettong.errors import PreconditionError, ValidationError
@@ -28,11 +29,14 @@ DECISIVE = frozenset({Verdict.SAT, Verdict.UNSAT})
 
 @dataclass(frozen=True)
 class SolverResult:
-    """A verdict, why it was reached when that needs saying, and the engine that gave it."""
+    """A verdict, why it was reached when that needs saying, and the engine that gave it.
+
+    The pipeline refuses a solver that does not name its engine.
+    """
 
     verdict: Verdict
     detail: str = ""
-    engine: str = "z3"
+    engine: str = "unnamed"
 
 
 Solver = Callable[[str, float], SolverResult]
@@ -241,6 +245,7 @@ def run_solver(smtlib: str, timeout_seconds: float, engine: str = "z3") -> Solve
             next_action='Use engine "z3".',
         )
     check_timeout(timeout_seconds)
+    result = partial(SolverResult, engine=engine)
     try:
         import z3
 
@@ -255,30 +260,30 @@ def run_solver(smtlib: str, timeout_seconds: float, engine: str = "z3") -> Solve
     try:
         names, declared = _commands(smtlib)
     except ValueError as error:
-        return SolverResult(Verdict.ERROR, f"payload refused: {error}")
+        return result(Verdict.ERROR, f"payload refused: {error}")
     try:
         for name in sorted(declared):
             if _predefined(z3, name):
-                return SolverResult(Verdict.ERROR, f"payload refused: it redefines the built-in {name[:80]}")
+                return result(Verdict.ERROR, f"payload refused: it redefines the built-in {name[:80]}")
         assertions = z3.parse_smt2_string(smtlib, ctx=context)
         if len(assertions) != names.count("assert"):
-            return SolverResult(Verdict.ERROR, "Z3 did not keep every assertion")
+            return result(Verdict.ERROR, "Z3 did not keep every assertion")
         if problem := _inexact(z3, assertions):
-            return SolverResult(Verdict.ERROR, f"payload refused: {problem}")
+            return result(Verdict.ERROR, f"payload refused: {problem}")
         solver = z3.Solver(ctx=context)
         solver.set("timeout", math.ceil(min(timeout_seconds, _MAX_TIMEOUT_SECONDS) * 1000))
         solver.add(assertions)
         answer = solver.check()
         reason = "" if answer != z3.unknown else solver.reason_unknown()
     except z3.Z3Exception as error:
-        return SolverResult(Verdict.ERROR, f"Z3 failed: {error}"[:500])
+        return result(Verdict.ERROR, f"Z3 failed: {error}"[:500])
     if answer == z3.sat:
-        return SolverResult(Verdict.SAT)
+        return result(Verdict.SAT)
     if answer == z3.unsat:
-        return SolverResult(Verdict.UNSAT)
+        return result(Verdict.UNSAT)
     # A keyboard interrupt is reported in other words, so "canceled" is the timeout too.
     timed_out = "timeout" in reason or "canceled" in reason
-    return SolverResult(Verdict.TIMEOUT if timed_out else Verdict.UNKNOWN, reason)
+    return result(Verdict.TIMEOUT if timed_out else Verdict.UNKNOWN, reason)
 
 
 class FakeSolver:
