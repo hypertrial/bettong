@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bettong"
-version = "1.1.0"
+version = "1.1.1"
 description = "Agent-operated harness for frozen, exact, replayable data investigations."
 readme = "README.md"
 license = "MIT"

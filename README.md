@@ -33,13 +33,14 @@ code, tests, docs or examples. `AGENTS.md` lists the rules in full.
 
 ## Install
 
-Bettong needs Python 3.12. It is not on PyPI. Pin a git tag in the consumer repository:
+Bettong needs Python 3.12. Pin an exact version from PyPI in the consumer repository:
 
 ```sh
-uv add "bettong @ git+https://github.com/hypertrial/bettong@<tag>"
+uv add "bettong==<version>"
 ```
 
-Use a release tag, for example `v1.1.0`. Once a package index publishes Bettong, pin the index version instead.
+Versions before 1.1.1 are not on PyPI. For those, pin the git tag:
+`uv add "bettong @ git+https://github.com/hypertrial/bettong@v1.1.0"`.
 To build a wheel from a checkout, run `make setup` and then `make build`. The optional `solver` extra adds
 z3-solver, which the `run_solver` function needs.
 
@@ -81,7 +82,7 @@ the promoted edition and the replay kit. The example makes no claim about the wo
 
 ## Read next
 
-- [docs/ADOPTION.md](docs/ADOPTION.md): for a lab's agent. Pin, init, wire the adapters, freeze, verify, promote.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the line between Bettong and a lab, the pipeline and the trust model.
-- [docs/API.md](docs/API.md): every public name, with its signature, errors and side effects.
-- [AGENTS.md](AGENTS.md): the manual for agents who change this repository.
+- [docs/ADOPTION.md](https://github.com/hypertrial/bettong/blob/main/docs/ADOPTION.md): for a lab's agent. Pin, init, wire the adapters, freeze, verify, promote.
+- [docs/ARCHITECTURE.md](https://github.com/hypertrial/bettong/blob/main/docs/ARCHITECTURE.md): the line between Bettong and a lab, the pipeline and the trust model.
+- [docs/API.md](https://github.com/hypertrial/bettong/blob/main/docs/API.md): every public name, with its signature, errors and side effects.
+- [AGENTS.md](https://github.com/hypertrial/bettong/blob/main/AGENTS.md): the manual for agents who change this repository.

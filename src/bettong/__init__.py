@@ -1,6 +1,6 @@
 """Bettong: agent-operated harness for frozen, exact, replayable data investigations."""
 
-__version__ = "1.1.0"  # first: the modules below read it
+__version__ = "1.1.1"  # first: the modules below read it
 
 from bettong.audit import build_audit, check_coverage
 from bettong.canonical import canonical_json_bytes, seal_record, sha256_hex, verify_seal

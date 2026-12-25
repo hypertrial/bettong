@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- First release for PyPI. The README's install steps and links work there. No code changed.
+
 ## 1.1.0
 
 - The claim digest covers the evidence and the audit. Manifests have the schema `bettong.manifest/2`, with
