@@ -5,7 +5,7 @@
   "additionalProperties": false,
   "required": ["schema", "tables", "claims"],
   "properties": {
-    "schema": {"const": "bettong.rules/1"},
+    "schema": {"const": "bettong.rules/2"},
     "tables": {"type": "array", "items": {"$ref": "#/$defs/table"}},
     "claims": {"type": "array", "items": {"$ref": "#/$defs/claim"}}
   },
@@ -63,6 +63,7 @@
         "description": {"$ref": "#/$defs/text"},
         "population_id": {"$ref": "#/$defs/text"},
         "check": {"enum": ["linear", "lab"]},
+        "fields": {"type": "array", "items": {"$ref": "#/$defs/ref"}},
         "expect": {
           "type": "object",
           "propertyNames": {"$ref": "#/$defs/id"},
@@ -71,8 +72,8 @@
         "readings": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/reading"}}
       },
       "if": {"required": ["check"], "properties": {"check": {"const": "linear"}}},
-      "then": {"required": ["expect", "readings"]},
-      "else": {"not": {"anyOf": [{"required": ["expect"]}, {"required": ["readings"]}]}}
+      "then": {"required": ["expect", "readings"], "not": {"required": ["fields"]}},
+      "else": {"required": ["fields"], "not": {"anyOf": [{"required": ["expect"]}, {"required": ["readings"]}]}}
     },
     "expectation": {
       "type": "object",

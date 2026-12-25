@@ -18,7 +18,8 @@ from bettong.solver import DECISIVE, Solver, Verdict, check_timeout
 class ClaimResult(TypedDict):
     """What a lab's checker returns for one claim about one unit.
 
-    reported and recomputed map field names to strings, or to None when the value is unavailable.
+    recomputed maps field names to strings, or to None when the value is unavailable. The published values are
+    not the checker's to state: Bettong reads them.
     subclaims hold id, verdict and detail; the id "population" is reserved. derivation holds kind
     ("smtlib", "lean-input" or "exact") and payload. population holds the counts expected and observed.
     """
@@ -26,11 +27,9 @@ class ClaimResult(TypedDict):
     unit_ref: str
     claim_id: str
     verdict: str
-    reported: dict[str, str | None]
     recomputed: dict[str, str | None]
     subclaims: list[dict[str, str]]
     assumptions: list[str]
-    tolerances_applied: list[str]
     derivation: dict[str, str]
     population: dict[str, int]
 
@@ -85,6 +84,7 @@ def build_evidence(
     *,
     contract: Mapping[str, Any],
     claim: ClaimResult,
+    reported: Mapping[str, str | None],
     source: Mapping[str, Any],
     subject: Mapping[str, Any],
     actor: Actor,
@@ -93,15 +93,15 @@ def build_evidence(
 ) -> dict[str, Any]:
     """Return a new sealed, schema-valid evidence record for one checked claim.
 
-    Params: contract supplies the version, content hash, claims and tolerances; claim is the checker's
-    result; source holds id, url, sha256 and ref; subject holds ref (equal to claim's unit_ref) and grain;
+    Params: contract supplies the version, content hash and claims; claim is the checker's result; reported
+    holds the published values as Bettong read them, "table.field" to value or None; source holds id, url, sha256 and ref; subject holds ref (equal to claim's unit_ref) and grain;
     git_revision is the consumer's revision; refs are digests of related evidence or assets.
 
     The query and fragment of source's url are dropped, because they may carry secrets. When the population
     counts differ, a "population" subclaim records both counts and any verdict but ERROR becomes UNKNOWN.
     The claim is recorded as "claim_id" in the subject's grain.
 
-    Raises ValidationError: claim_invalid (malformed result, unknown claim, tolerance of no or another claim,
+    Raises ValidationError: claim_invalid (malformed result, a field ClaimResult does not have, unknown claim,
     bad counts, reserved subclaim, a grain that is no object or names another claim, decisive verdict on an
     empty population or without a payload, refs that are no sequence of strings),
     source_invalid (source is no mapping, or its url is refused by public_url), schema_invalid,
@@ -113,7 +113,9 @@ def build_evidence(
         raise _source_invalid("source is not a mapping")
     if isinstance(refs, str) or not isinstance(refs, Sequence) or not all(isinstance(r, str) for r in refs):
         raise _claim_invalid("refs is not a sequence of strings")
-    claim, source, subject, refs = loads_strict(canonical_json_bytes([claim, source, subject, list(refs)]))
+    claim, reported, source, subject, refs = loads_strict(
+        canonical_json_bytes([claim, reported, source, subject, list(refs)])
+    )
     _check_claim(claim, contract, subject)
     verdict, subclaims, population = claim["verdict"], claim["subclaims"], claim["population"]
     if population["expected"] != population["observed"]:
@@ -129,7 +131,7 @@ def build_evidence(
         raise _claim_invalid("an empty population cannot decide a claim: use UNAVAILABLE")
     record = seal_record(
         {
-            "schema": "bettong.evidence/2",
+            "schema": "bettong.evidence/3",
             "investigation": contract["investigation"],
             "contract": {
                 "version": contract["version"],
@@ -143,12 +145,11 @@ def build_evidence(
             },
             "source": {**source, "url": public_url(source.get("url", ""))},
             "subject": {**subject, "grain": {**subject["grain"], "claim_id": claim["claim_id"]}},
-            "reported": claim["reported"],
+            "reported": reported,
             "recomputed": claim["recomputed"],
             "verdict": verdict,
             "subclaims": subclaims,
             "assumptions": claim["assumptions"],
-            "tolerances_applied": claim["tolerances_applied"],
             "derivation": {**claim["derivation"], "payload_ref": sha256_hex(payload.encode("utf-8"))},
             "refs": refs,
         }
@@ -242,6 +243,8 @@ def _check_claim(claim: Any, contract: Mapping[str, Any], subject: Any) -> None:
     if wrong:
         raise _claim_invalid(f"missing or wrongly typed fields: {', '.join(wrong)}")
     problems = []
+    if claim.keys() - _CLAIM_TYPES.keys():  # not named: a checker could put data in a name
+        raise _claim_invalid("it has fields that a ClaimResult does not have")
     if claim["verdict"] not in Verdict:
         problems.append("$.verdict: unknown verdict")
     population = claim["population"]
@@ -253,10 +256,6 @@ def _check_claim(claim: Any, contract: Mapping[str, Any], subject: Any) -> None:
         problems.append("$.derivation.payload: must be a string")
     if claim["claim_id"] not in [item["id"] for item in contract["claims"]]:
         problems.append("$.claim_id: not a claim of the contract")
-    allowed = [item["id"] for item in contract["tolerances"] if item["claim_id"] == claim["claim_id"]]
-    for index, tolerance_id in enumerate(claim["tolerances_applied"]):
-        if tolerance_id not in allowed:
-            problems.append(f"$.tolerances_applied[{index}]: not a tolerance of this claim")
     if any(isinstance(item, dict) and item.get("id") == "population" for item in claim["subclaims"]):
         problems.append('$.subclaims: the id "population" is reserved')
     if not isinstance(subject, dict) or subject.get("ref") != claim["unit_ref"]:

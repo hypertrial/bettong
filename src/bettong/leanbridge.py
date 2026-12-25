@@ -22,7 +22,8 @@ class LeanAdapter(Protocol):
     def serialize(self, claim: Mapping[str, Any]) -> str:
         """Return the text to give the re-decider on stdin.
 
-        In the pipeline, claim is the checker's ClaimResult without population, which sealed records do not hold.
+        In the pipeline, claim is the checker's ClaimResult without population, which sealed records do not hold,
+        and with "reported", the published values as Bettong read them.
         """
         ...
 

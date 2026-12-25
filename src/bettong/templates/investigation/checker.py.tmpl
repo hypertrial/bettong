@@ -1,4 +1,4 @@
-"""Checker for the __SLUG__ investigation: compares one unit's published values with its records.
+"""Checker for the __SLUG__ investigation: decides one claim for one unit from the values Bettong read.
 
 Use bettong.exact for every number: exact rationals, never floats. Implements CheckerAdapter.
 """
@@ -16,13 +16,14 @@ class Checker:
     def check(
         self,
         claim_id: str,
-        observations: list[dict[str, Any]],
-        reported: dict[str, Any],
+        unit_ref: str,
+        rows: dict[str, list[dict[str, Any]]],
         contract: dict[str, Any],
     ) -> ClaimResult:
         """Return the ClaimResult of one claim for one unit.
 
-        observations are the unit's records. reported is the unit's reported observation, whole.
+        rows maps each table of the claim to its rows, as {"ref", "values"}; each value has raw, value (null
+        unless status is "ok"), status and reason.
         Raises BlockedError (domain_adapter_missing) until implemented. No side effects.
         """
         raise BlockedError(

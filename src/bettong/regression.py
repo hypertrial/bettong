@@ -10,6 +10,7 @@ from bettong.canonical import file_sha256
 from bettong.errors import BettongError, PreconditionError, ValidationError
 from bettong.evidence import ClaimResult
 from bettong.policy import GateResult
+from bettong.rules import compile_rules, read_unit
 from bettong.solver import Verdict
 
 _MISSING = "MISSING"  # a pair the golden evaluation did not report; it never passes, whatever was expected
@@ -34,14 +35,14 @@ class RegressionCase:
 class NegativeControl:
     """A deliberately wrong input and the verdict a correct checker must return for it.
 
-    claim_id, observations and reported are what the checker receives for one unit: the claim, the unit's
-    records, and its whole reported observation, not only the values.
+    rows are one unit's rows in the reader's shape without unit_ref and table: {table: [{"ref", "values"}]},
+    every value the text of the source. They are read like real data before the checker gets them.
     """
 
     name: str
     claim_id: str
-    observations: list[dict[str, Any]]
-    reported: dict[str, Any]
+    unit_ref: str
+    rows: dict[str, list[dict[str, Any]]]
     expected: Verdict
 
 
@@ -84,17 +85,19 @@ def check_golden(
 
 
 def run_negative_controls(
-    checker: Callable[[str, list[dict[str, Any]], dict[str, Any], Mapping[str, Any]], ClaimResult],
+    checker: Callable[[str, str, dict[str, list[dict[str, Any]]], Mapping[str, Any]], ClaimResult],
     controls: Sequence[NegativeControl],
     contract: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
     """Run checker on each control and return {"name", "claim_id", "expected", "actual", "passed"} for each.
 
-    The checker receives deep copies, so it cannot alter the controls or the contract. A control passes only
+    checker has the parameters of CheckerAdapter.check. It receives what read_unit makes of the control's rows,
+    and a copy of the contract, so it cannot alter the controls or the contract. A control passes only
     when the checker's verdict equals its expected verdict. A checker that raises a
     non-Bettong exception fails its control with actual "ERROR"; a BettongError propagates. Raises
     PreconditionError (no_negative_controls) when no control expects UNSAT, since then the harness cannot show
-    that it catches a contradiction. No side effects.
+    that it catches a contradiction, and the errors of read_unit (claim_unknown, rows_invalid,
+    linear_not_wired) and compile_rules. No side effects.
     """
     if not any(control.expected == Verdict.UNSAT for control in controls):
         raise PreconditionError(
@@ -102,17 +105,12 @@ def run_negative_controls(
             code="no_negative_controls",
             next_action="Add a control with a contradictory input whose expected verdict is UNSAT.",
         )
+    rules = compile_rules(contract["tables"], contract["claims"])
     results = []
     for control in controls:
+        rows = read_unit(rules, control.claim_id, control.rows).rows
         try:
-            actual = str(
-                checker(
-                    control.claim_id,
-                    deepcopy(control.observations),
-                    deepcopy(control.reported),
-                    deepcopy(contract),
-                )["verdict"]
-            )
+            actual = str(checker(control.claim_id, control.unit_ref, rows, deepcopy(contract))["verdict"])
             passed = actual == control.expected
         except BettongError:
             raise

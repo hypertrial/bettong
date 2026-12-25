@@ -5,6 +5,7 @@ codes only.
 """
 
 import copy
+import dataclasses
 import hashlib
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -133,19 +134,31 @@ def test_unit_the_claim_does_not_list_is_refused(golden: Path) -> None:
 
 # run_negative_controls
 
-COMPATIBLE = NegativeControl("compatible", "count", [{"bad": False}], {}, Verdict.SAT)
-CONTRADICTION = NegativeControl("contradiction", "count", [{"bad": True}], {}, Verdict.UNSAT)
+
+def control_rows(kind: str) -> dict[str, list[dict[str, Any]]]:
+    """The rows of one unit for contract(): a published count of one, and one widget of that kind."""
+    return {
+        "published": [{"ref": "row 1", "values": {"count": "1"}}],
+        "records": [{"ref": "row 2", "values": {"n": "1", "kind": kind}}],
+    }
 
 
-def checker_by_observation(
-    claim_id: str, observations: list[dict[str, Any]], reported: dict[str, Any], doc: Any
-) -> dict[str, str]:
-    """A correct checker for the two controls above: any bad observation is a contradiction."""
-    return {"verdict": "UNSAT" if any(item.get("bad") for item in observations) else "SAT"}
+def control(name: str, kind: str, expected: Verdict) -> NegativeControl:
+    return NegativeControl(name, "count", "g", control_rows(kind), expected)
+
+
+COMPATIBLE = control("compatible", "good", Verdict.SAT)
+CONTRADICTION = control("contradiction", "bad", Verdict.UNSAT)
+
+
+def checker_by_observation(claim_id: str, unit_ref: str, rows: Any, doc: Any) -> dict[str, str]:
+    """A correct checker for the two controls above: any bad widget is a contradiction."""
+    bad = any(row["values"]["kind"]["value"] == "bad" for row in rows["records"])
+    return {"verdict": "UNSAT" if bad else "SAT"}
 
 
 def test_correct_checker_passes_every_control() -> None:
-    results = run_negative_controls(checker_by_observation, [CONTRADICTION, COMPATIBLE], {})
+    results = run_negative_controls(checker_by_observation, [CONTRADICTION, COMPATIBLE], contract())
     assert results == [
         {
             "name": "contradiction",
@@ -160,7 +173,7 @@ def test_correct_checker_passes_every_control() -> None:
 
 def test_checker_that_always_says_sat_fails_the_contradiction_control() -> None:
     results = run_negative_controls(
-        lambda claim, obs, rep, doc: {"verdict": "SAT"}, [CONTRADICTION, COMPATIBLE], {}
+        lambda claim, unit, rows, doc: {"verdict": "SAT"}, [CONTRADICTION, COMPATIBLE], contract()
     )
     by_name = {item["name"]: item for item in results}
     assert by_name["contradiction"]["passed"] is False
@@ -171,9 +184,7 @@ def test_checker_that_always_says_sat_fails_the_contradiction_control() -> None:
     assert [failure["code"] for failure in gate.failures] == ["negative_control_failed"]
 
 
-def boom(
-    claim_id: str, observations: list[dict[str, Any]], reported: dict[str, Any], doc: Any
-) -> dict[str, str]:
+def boom(claim_id: str, unit_ref: str, rows: Any, doc: Any) -> dict[str, str]:
     raise ValueError("checker crashed")
 
 
@@ -181,15 +192,14 @@ def boom(
     "crashing",
     [
         pytest.param(boom, id="raises"),
-        pytest.param(lambda claim, obs, rep, doc: {}, id="no-verdict-key"),
-        pytest.param(lambda claim, obs, rep, doc: None, id="returns-none"),
+        pytest.param(lambda claim, unit, rows, doc: {}, id="no-verdict-key"),
+        pytest.param(lambda claim, unit, rows, doc: None, id="returns-none"),
     ],
 )
 @pytest.mark.parametrize("expected", [Verdict.UNSAT, Verdict.ERROR], ids=["expects-unsat", "expects-error"])
 def test_crashing_checker_fails_its_control(crashing: Callable[..., Any], expected: Verdict) -> None:
-    control = NegativeControl("probe", "count", [], {}, expected)
-    anchor = NegativeControl("contradiction", "count", [], {}, Verdict.UNSAT)
-    results = run_negative_controls(crashing, [control, anchor], {})
+    probe = control("probe", "good", expected)
+    results = run_negative_controls(crashing, [probe, CONTRADICTION], contract())
     assert results[0] == {
         "name": "probe",
         "claim_id": "count",
@@ -208,10 +218,10 @@ def test_crashing_checker_fails_its_control(crashing: Callable[..., Any], expect
     ],
 )
 def test_bettong_error_from_checker_propagates(error: BettongError) -> None:
-    def raising(claim: str, obs: list[dict[str, Any]], rep: dict[str, Any], doc: Any) -> dict[str, str]:
+    def raising(claim: str, unit: str, rows: Any, doc: Any) -> dict[str, str]:
         raise error
 
-    refused(error.code, lambda: run_negative_controls(raising, [CONTRADICTION], {}))
+    refused(error.code, lambda: run_negative_controls(raising, [CONTRADICTION], contract()))
 
 
 @pytest.mark.parametrize(
@@ -224,11 +234,11 @@ def test_bettong_error_from_checker_propagates(error: BettongError) -> None:
 def test_controls_without_an_unsat_case_are_refused(controls: list[NegativeControl]) -> None:
     spy = Spy()
 
-    def checker(claim: str, obs: list[dict[str, Any]], rep: dict[str, Any], doc: Any) -> dict[str, str]:
+    def checker(claim: str, unit: str, rows: Any, doc: Any) -> dict[str, str]:
         spy.calls += 1
         return {"verdict": "SAT"}
 
-    refused("no_negative_controls", lambda: run_negative_controls(checker, controls, {}))
+    refused("no_negative_controls", lambda: run_negative_controls(checker, controls, contract()))
     assert spy.calls == 0
 
 
@@ -236,14 +246,16 @@ def test_controls_without_an_unsat_case_are_refused(controls: list[NegativeContr
 
 
 def test_qualify_passes_when_every_case_and_control_passes() -> None:
-    controls = run_negative_controls(checker_by_observation, [CONTRADICTION, COMPATIBLE], {})
+    controls = run_negative_controls(checker_by_observation, [CONTRADICTION, COMPATIBLE], contract())
     gate = qualify(golden=[case("count", "SAT", "SAT")], controls=controls)
     assert gate.passed is True
     assert gate.failures == ()
 
 
 def test_checker_that_always_says_unsat_cannot_qualify() -> None:
-    results = run_negative_controls(lambda claim, obs, rep, doc: {"verdict": "UNSAT"}, [CONTRADICTION], {})
+    results = run_negative_controls(
+        lambda claim, unit, rows, doc: {"verdict": "UNSAT"}, [CONTRADICTION], contract()
+    )
     assert results[0]["passed"] is True
     gate = qualify(golden=[case("count", "UNSAT", "UNSAT")], controls=results)
     assert gate.passed is False
@@ -252,19 +264,35 @@ def test_checker_that_always_says_unsat_cannot_qualify() -> None:
 
 
 def test_checker_gets_copies_of_the_controls_and_contract() -> None:
-    control = NegativeControl("contradiction", "count", [{"bad": True}], {"count": "3"}, Verdict.UNSAT)
-    doc: dict[str, Any] = {"investigation": "widgets-demo"}
-    before = copy.deepcopy((control.observations, control.reported, doc))
+    probe = control("contradiction", "bad", Verdict.UNSAT)
+    doc = contract()
+    before = copy.deepcopy((probe.rows, doc))
 
-    def meddle(claim_id: str, observations: Any, reported: Any, contract: Any) -> dict[str, str]:
-        observations[0]["bad"] = False
-        reported["count"] = "9"
-        contract["investigation"] = "other"
+    def meddle(claim_id: str, unit_ref: str, rows: Any, received: Any) -> dict[str, str]:
+        rows["records"][0]["values"]["kind"]["value"] = "good"
+        rows["records"][0]["ref"] = "changed"
+        rows["published"].clear()
+        received["investigation"] = "other"
         return {"verdict": "UNSAT"}
 
-    results = run_negative_controls(meddle, [control], doc)
+    results = run_negative_controls(meddle, [probe], doc)
     assert results[0]["passed"] is True
-    assert (control.observations, control.reported, doc) == before
+    assert (probe.rows, doc) == before
+
+
+@pytest.mark.parametrize(
+    ("changes", "code"),
+    [
+        ({"claim_id": "no-such-claim"}, "claim_unknown"),
+        ({"rows": {"elsewhere": []}}, "rows_invalid"),
+        ({"rows": {"published": [{"ref": "row 1", "values": {"count": 1}}]}}, "rows_invalid"),
+        ({"rows": {"published": [{"ref": "", "values": {"count": "1"}}]}}, "rows_invalid"),
+    ],
+    ids=["claim", "table", "not-text", "empty-ref"],
+)
+def test_a_control_of_the_wrong_shape_is_refused(changes: dict[str, Any], code: str) -> None:
+    wrong = dataclasses.replace(CONTRADICTION, **changes)
+    refused(code, lambda: run_negative_controls(checker_by_observation, [wrong], contract()))
 
 
 def test_qualify_collects_every_failure_at_once() -> None:

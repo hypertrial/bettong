@@ -31,8 +31,9 @@ CONTROLS = ("regression_results", "controls")
 
 def contract(**changes: Any) -> dict[str, Any]:
     """Return a sealed frozen contract with two golden claims; dict changes are merged one level deep."""
+    (mean,) = exploratory_contract()["claims"]
     base = exploratory_contract(
-        claims=[{"id": name, "description": name, "population_id": "widgets"} for name in ("mean", "count")]
+        claims=[{**mean, "id": name, "description": name} for name in ("mean", "count")]
     )
     base["regression"]["expected"] = {"mean": {"g": "SAT"}, "count": {"g": "UNSAT"}}
     merged = {key: {**base[key], **new} if isinstance(new, dict) else new for key, new in changes.items()}

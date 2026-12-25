@@ -30,10 +30,9 @@ ADAPTER_KINDS = ["exact", "lean-input"]
 
 
 def two_claims() -> dict[str, Any]:
-    """Contract with a second claim, "mean", that has a tolerance of its own."""
+    """Contract with a second claim, "mean"."""
     document = contract()
     document["claims"].append({**document["claims"][0], "id": "mean"})
-    document["tolerances"].append({**document["tolerances"][0], "id": "mean-exact", "claim_id": "mean"})
     return document
 
 
@@ -42,11 +41,9 @@ def claim(**changes: Any) -> dict[str, Any]:
         "unit_ref": "widgets-day-1",
         "claim_id": "count",
         "verdict": "SAT",
-        "reported": {"count": "2"},
         "recomputed": {"count": "2"},
         "subclaims": [{"id": "count", "verdict": "SAT", "detail": "two records"}],
         "assumptions": ["synthetic records"],
-        "tolerances_applied": ["exact"],
         "derivation": {"kind": "smtlib", "payload": COMPATIBLE},
         "population": {"expected": 2, "observed": 2},
         **changes,
@@ -57,6 +54,7 @@ def arguments(**changes: Any) -> dict[str, Any]:
     return {
         "contract": two_claims(),
         "claim": claim(),
+        "reported": {"count": "2"},
         "source": {"id": "feed", "url": FEED_URL, "sha256": DIGEST_B, "ref": "row 1"},
         "subject": {"ref": "widgets-day-1", "grain": {"day": "2026-01-01"}},
         "actor": ACTOR,
@@ -92,7 +90,7 @@ def test_record_carries_the_claim_and_is_stamped_from_the_contract() -> None:
     record = build_evidence(**arguments(contract=document))
     assert verify_seal(record)
     assert record == {
-        "schema": "bettong.evidence/2",
+        "schema": "bettong.evidence/3",
         "digest": record["digest"],
         "investigation": document["investigation"],
         "contract": {"version": 3, "content_sha256": document["content_sha256"]},
@@ -105,6 +103,7 @@ def test_record_carries_the_claim_and_is_stamped_from_the_contract() -> None:
         "source": arguments()["source"],
         "subject": {"ref": "widgets-day-1", "grain": {"day": "2026-01-01", "claim_id": "count"}},
         **{key: value for key, value in claim().items() if key in evidence()},
+        "reported": {"count": "2"},
         "derivation": {
             "kind": "smtlib",
             "payload": COMPATIBLE,
@@ -207,7 +206,6 @@ ALTERATIONS: list[tuple[tuple[str | int, ...], Any]] = [
     (("verdict",), "UNSAT"),
     (("subclaims", 0, "verdict"), "UNSAT"),
     (("assumptions",), []),
-    (("tolerances_applied",), []),
     (("derivation", "payload"), CONTRADICTORY),
     (("refs",), []),
 ]
@@ -299,10 +297,10 @@ def test_an_empty_unit_can_be_recorded_as_unavailable() -> None:
     "changes",
     [
         {"verdict": "MAYBE"},
-        {"claim_id": "median", "tolerances_applied": []},
+        {"claim_id": "median"},
         {"unit_ref": "widgets-day-2"},
-        {"tolerances_applied": ["mean-exact"]},
-        {"tolerances_applied": ["exact", "invented"]},
+        {"reported": {"count": "3"}},  # the published values are not the checker's to state
+        {"tolerances_applied": ["exact"]},
         {"subclaims": [_population_row("SAT")]},
         {"derivation": {"kind": "smtlib", "payload": ""}},
         {"derivation": {"kind": "smtlib", "payload": " \n"}},
@@ -452,9 +450,9 @@ def test_refs_must_be_a_sequence_of_strings(refs: Any) -> None:
 
 def test_missing_values_stay_null_and_numbers_are_refused() -> None:
     values = {"count": None, "mean": "0"}
-    record = build(reported=values, recomputed=values)
+    record = build_evidence(**arguments(reported=values, claim=claim(recomputed=values)))
     assert record["reported"] == record["recomputed"] == values
-    refusal(lambda: build(reported={"count": 0}), "schema_invalid")
+    refusal(lambda: build_evidence(**arguments(reported={"count": 0})), "schema_invalid")
     refusal(lambda: build(recomputed={"count": 0.5}), "schema_invalid")
 
 
@@ -463,7 +461,7 @@ def test_arguments_are_neither_changed_nor_shared() -> None:
     before = copy.deepcopy(given)
     record = build_evidence(**given)
     assert given == before
-    given["claim"]["reported"]["count"] = "9"
+    given["reported"]["count"] = "9"
     given["claim"]["subclaims"][0]["verdict"] = "UNSAT"
     given["subject"]["grain"]["day"] = "2026-01-02"
     given["refs"].clear()

@@ -15,7 +15,8 @@ scaffold.
 
 A lab supplies the domain:
 
-- A reader that turns one source file into observations, and a checker that decides one claim for one unit from its records.
+- A reader that turns one source file into rows of text, and a checker that decides one claim for one unit from the values
+  Bettong read from them.
 - Where needed: an independent recount, a Lean re-decider, a formatter for publication text and figure, and
   negative controls.
 - The contract, the golden file, the source registry and the synthetic cases.
@@ -35,6 +36,7 @@ One line each, in `src/bettong/`:
 - `canonical`: canonical JSON, SHA-256 digests, sealed records, strict JSON loading and atomic writes.
 - `exact`: exact rational parsing, formatting and scaling, and SMT-LIB literals.
 - `schemas`: the JSON Schema of each record kind, and validation against it.
+- `rules`: the tables and claims of a contract, and the one place that reads a unit's text into numbers.
 - `contracts`: loading, validating and hashing contracts and source registries.
 - `policy`: the policy and budgets of a contract, the usage counters and the gate result.
 - `store`: the content-addressed store: originals, parser cache, assets and the latest and candidate pointers.
@@ -63,8 +65,8 @@ The pipeline runs twelve phases in this order. Each phase appends one ledger eve
 2. `register_sources` (operator): reads the source registry.
 3. `acquire_sources` (operator): downloads or copies the raw files into the store.
 4. `decode_population` (operator): runs the reader over each raw file.
-5. `validate_population` (operator): checks the observations: one reported observation per unit, classified
-   values, and no units outside the frame.
+5. `validate_population` (operator): checks the rows against the expected pairs: no row twice, and none outside
+   the frame.
 6. `check_population` (operator): runs the checker on each pair of claim and unit, and a second method for each
    decisive verdict.
 7. `replicate_independent` (operator or falsifier): runs the recount and compares its totals.
@@ -188,12 +190,12 @@ Ledger and state:
 
 Verification:
 
-- Attestation does not decode the raw files, nor recheck the observations or the checker's results. Without an
+- Attestation does not decode the raw files, nor recheck the rows or the checker's results. Without an
   independent adapter, the link from raw file to evidence rests on the operator.
 - The independent recount compares each claim's totals, not units. Two opposite errors can cancel out.
 - The golden file is judged at qualification and attestation, not again at promotion.
-- Nothing checks that the checker's reported values and population counts match its observations. Only null
-  fields are checked.
+- Published values are read by Bettong from the reader's text, so they are only as true as the reader. Nothing
+  checks that the checker's recomputed values and population counts match its rows. Only null fields are checked.
 - A unit whose expected and observed counts differ becomes UNKNOWN, even if the checker said UNAVAILABLE. A unit
   without records reports 0 and 0, and is UNAVAILABLE.
 - Promotion counts from its ledger event. A check that fails after promotion is answered by a correction.

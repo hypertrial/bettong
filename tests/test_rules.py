@@ -527,7 +527,8 @@ def test_every_problem_is_listed_up_to_twenty() -> None:
 def test_lab_claims_and_hyphen_ids_load_and_rules_are_frozen_and_picklable() -> None:
     document = base()
     plain(document)["id"] = "all-hours"
-    document["claims"].append({"id": "by-lab", "description": "d", "population_id": "p", "check": "lab"})
+    lab = {"id": "by-lab", "description": "d", "population_id": "p", "check": "lab", "fields": ["tank.total"]}
+    document["claims"].append(lab)
     rules = compile_rules(**document)
     rows = {"tank": [TANK_ROW], "logs": logs("4", "6", w=["1", "1"], err=["0", "0"], flag=["ok", "ok"])}
     decision = run(rules, rows)

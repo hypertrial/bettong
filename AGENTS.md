@@ -44,15 +44,16 @@ A module may import only from modules in an earlier layer. Layers, from the code
 | 0 | `errors` | `BettongError` and its four subclasses; `call_adapter`, which turns adapter failures into codes |
 | 1 | `canonical`, `exact`, `solver` | canonical JSON, digests, seals; rationals; verdicts and `run_solver` |
 | 2 | `schemas`, `store`, `leanbridge`, `linear` | the JSON Schemas and their loader; the store; the re-decider subprocess; linear systems and their certificates |
-| 3 | `contracts`, `rules` | contract and registry validation, loading and hashing; declared rules applied to one unit's text |
-| 4 | `ledger` | actors, the hash-chained ledger, `RunState`, attestations |
-| 5 | `evidence`, `scaffold` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates |
-| 6 | `audit`, `publication` | verdict tallies and coverage; manifests, evidence CSV, claim digest |
-| 7 | `policy` | `Policy`, `Usage`, `GateResult`, `can_promote` |
-| 8 | `fetch`, `regression`, `replaykit` | bounded HTTPS fetch; golden checks, negative controls, `qualify`; replay kits |
-| 9 | `pipeline` | adapter protocols, `Run`, the phase functions |
-| 10 | `testing` | synthetic cases, stub transport, `run_synthetic` |
-| 11 | `cli` | the `bettong` command and `lab_main` |
+| 3 | `rules` | declared tables and claims; the one place that reads a unit's text into numbers |
+| 4 | `contracts` | contract and registry validation, loading and hashing |
+| 5 | `ledger` | actors, the hash-chained ledger, `RunState`, attestations |
+| 6 | `evidence`, `scaffold` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates |
+| 7 | `audit`, `publication` | verdict tallies and coverage; manifests, evidence CSV, claim digest |
+| 8 | `policy` | `Policy`, `Usage`, `GateResult`, `can_promote` |
+| 9 | `fetch`, `regression`, `replaykit` | bounded HTTPS fetch; golden checks, negative controls, `qualify`; replay kits |
+| 10 | `pipeline` | adapter protocols, `Run`, the phase functions |
+| 11 | `testing` | synthetic cases, stub transport, `run_synthetic` |
+| 12 | `cli` | the `bettong` command and `lab_main` |
 
 `__init__.py` re-exports the public names and sets `__version__`. It is imported last. `policy` imports
 `regression` only inside a function, to break a cycle. Keep it that way.
@@ -98,6 +99,8 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | solver and re-decider | `tests/test_solver.py`, `tests/test_leanbridge.py` |
 | linear systems and certificates | `tests/test_linear.py`, `tests/test_problems.py` |
 | declared rules | `tests/test_rules.py` |
+| text tables, from the reader to the evidence | `tests/test_tables.py` |
+| claims that share units | `tests/test_pairs.py` |
 | evidence | `tests/test_evidence.py` |
 | audit | `tests/test_audit.py` |
 | regression | `tests/test_regression.py` |

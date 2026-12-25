@@ -36,8 +36,7 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "mode",
         "populations",
         "claims",
-        "tolerances",
-        "rules",
+        "tables",
         "solver",
         "regression",
         "budgets",
@@ -60,7 +59,6 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "verdict",
         "subclaims",
         "assumptions",
-        "tolerances_applied",
         "derivation",
         "refs",
     ),
@@ -166,7 +164,6 @@ CLOSED_NESTED: list[tuple[str, tuple[str | int, ...]]] = [
 # (kind, path, bad value) where the value violates an enum or const.
 BAD_ENUM_OR_CONST: list[tuple[str, tuple[str | int, ...], Any]] = [
     ("contract", ("mode",), "draft"),
-    ("contract", ("tolerances", 0, "kind"), "approximate"),
     ("contract", ("solver", "engine"), "lean"),
     ("contract", ("solver", "independent", "engine"), "z3"),
     ("data-sources", ("sources", 0, "credentials", "type"), "password"),
@@ -254,16 +251,6 @@ RATIONAL_CASES = [
     ("", False),
 ]
 
-RULE_ID_CASES = [
-    ("WIDGETS-DEMO-VAL-001", True),
-    ("WIDGETS-DEMO-VAL-010", True),
-    ("WIDGETS-VAL-1", False),
-    ("WIDGETS-VAL-0001", False),
-    ("WIDGETS-VAL-00a", False),
-    ("WIDGETS-001", False),
-    ("WIDGETS-DEMO-VAL-001\n", False),
-]
-
 TIMESTAMP_CASES = [
     ("2026-12-25T10:00:00Z", True),
     ("2026-12-25T10:00:00.000Z", False),
@@ -287,9 +274,7 @@ BAD_DIGESTS = ["a" * 63, "a" * 65, "A" * 64, "g" * 64, "", DIGEST_A + "\n"]
 # Every kind whose instance sits under the schemas, paired with a path to one string field.
 TRAILING_NEWLINE: list[tuple[str, tuple[str | int, ...], str]] = [
     ("contract", ("investigation",), INVESTIGATION + "\n"),
-    ("contract", ("tolerances", 0, "value"), "1/2\n"),
     ("contract", ("promotion", "min_coverage"), "2/3\n"),
-    ("contract", ("rules", 0, "id"), "WIDGETS-DEMO-VAL-001\n"),
     ("contract", ("regression", "golden_sha256"), DIGEST_A + "\n"),
     ("evidence", ("digest",), DIGEST_A + "\n"),
     ("audit-report", ("investigation",), INVESTIGATION + "\n"),
@@ -312,7 +297,7 @@ def _assert_code(document: dict[str, Any], kind: str, code: str = "schema_invali
 def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
     schema = load_schema(kind)
     Draft202012Validator.check_schema(schema)
-    version = {"manifest": 3, "audit-report": 2, "evidence": 2}.get(kind, 1)
+    version = {"manifest": 3, "audit-report": 2, "evidence": 3, "contract": 2, "rules": 2}.get(kind, 1)
     assert schema["properties"]["schema"]["const"] == f"bettong.{kind}/{version}"
 
 
@@ -518,17 +503,8 @@ def test_investigation_slug_pattern(kind: str, value: str, valid: bool) -> None:
 
 
 @pytest.mark.parametrize(("value", "valid"), RATIONAL_CASES, ids=lambda value: repr(value)[:30])
-def test_rational_pattern_on_tolerance_value(value: str, valid: bool) -> None:
-    document = with_value(BUILDERS["contract"](), ("tolerances", 0, "value"), value)
-    if valid:
-        validate_instance("contract", document)
-    else:
-        _assert_code(document, "contract")
-
-
-@pytest.mark.parametrize(("value", "valid"), RULE_ID_CASES, ids=lambda value: repr(value)[:30])
-def test_rule_id_pattern(value: str, valid: bool) -> None:
-    document = with_value(BUILDERS["contract"](), ("rules", 0, "id"), value)
+def test_rational_pattern_on_min_coverage(value: str, valid: bool) -> None:
+    document = with_value(BUILDERS["contract"](), ("promotion", "min_coverage"), value)
     if valid:
         validate_instance("contract", document)
     else:
@@ -574,16 +550,7 @@ def test_error_messages_do_not_echo_values(kind: str, path: tuple[str | int, ...
 def test_error_messages_stay_bounded_for_many_problems() -> None:
     document = BUILDERS["contract"]()
     for index in range(30):
-        document["tolerances"].append(
-            {
-                "id": f"t{index}",
-                "claim_id": "count",
-                "kind": "absolute",
-                "value": 0.5,
-                "unit": "u",
-                "basis": "b",
-            }
-        )
+        document["populations"].append({"id": index, "description": 0.5, "predicate": "p"})
     with pytest.raises(BettongError) as info:
         validate_instance("contract", document)
     assert info.value.code == "schema_invalid"
@@ -616,7 +583,7 @@ def test_exception_text_must_be_non_empty(field: str) -> None:
 @pytest.mark.parametrize(("length", "valid"), [(1000, True), (1001, False)], ids=["at-limit", "over-limit"])
 def test_rational_length_is_capped_at_1000_characters(length: int, valid: bool) -> None:
     value = "1" * length
-    document = with_value(BUILDERS["contract"](), ("tolerances", 0, "value"), value)
+    document = with_value(BUILDERS["contract"](), ("promotion", "min_coverage"), value)
     if valid:
         validate_instance("contract", document)
     else:
@@ -717,7 +684,8 @@ def _rules_document() -> dict[str, Any]:
     reading["equations"] = [equation]
     claim = {"id": "c", "description": "d", "population_id": "p", "check": "linear", "readings": [reading]}
     claim["expect"] = {"bins": {"count": 1}}
-    return {"schema": "bettong.rules/1", "tables": [total, bins], "claims": [claim]}
+    lab = {"id": "l", "description": "d", "population_id": "p", "check": "lab", "fields": ["totals.n"]}
+    return {"schema": "bettong.rules/2", "tables": [total, bins], "claims": [claim, lab]}
 
 
 _READING = ("claims", 0, "readings", 0)
@@ -732,6 +700,9 @@ BAD_RULES: dict[str, tuple[tuple[str | int, ...], Any]] = {
     "text-field-with-unit": (("tables", 1, "fields", 0, "unit"), "widgets"),
     "linear-claim-without-expect": (("claims", 0, "expect"), None),
     "lab-claim-with-readings": (("claims", 0, "check"), "lab"),
+    "lab-claim-without-fields": (("claims", 1, "fields"), None),
+    "linear-claim-with-fields": (("claims", 0, "fields"), ["totals.n"]),
+    "field-without-a-table": (("claims", 1, "fields"), ["n"]),
     "two-expectations": (("claims", 0, "expect", "bins", "unstated"), "why"),
     "negative-radius": ((*_READING, "uses", "totals.n", "radius", "constant"), "-1"),
     "count-with-unit": ((*_LEFT, "times", 0, "unit"), "bins"),

@@ -37,6 +37,7 @@ from bettong.testing import (
     claim_result,
     exploratory_contract,
     observations,
+    unit_rows,
 )
 
 CASES = {"widget-1": FEASIBLE, "widget-2": INFEASIBLE, "widget-3": EMPTY}
@@ -61,24 +62,17 @@ class Reader:
 
     def decode(self, raw_path: Path, contract: dict[str, Any]) -> Any:
         for unit, case in json.loads(raw_path.read_text(encoding="utf-8")).items():
-            yield from observations(*case, unit_ref=unit, source_sha256=raw_path.name)
+            yield from observations(*case, unit_ref=unit)
 
 
 class Checker:
-    """A correct checker for the observations of Reader. It skips readings without a value."""
+    """A correct checker for the rows of Reader. It skips readings without a value."""
 
-    def check(
-        self, claim_id: str, records: list[dict[str, Any]], reported: dict[str, Any], contract: dict[str, Any]
-    ) -> dict[str, Any]:
-        readings = [item["values"]["reading"]["value"] for item in records]
-        return dict(
-            claim_result(
-                reported["values"]["mean"]["value"],
-                [value for value in readings if value is not None],
-                unit_ref=reported["unit_ref"],
-                claim_id=claim_id,
-            )
-        )
+    def check(self, claim_id: str, unit_ref: str, rows: Any, contract: dict[str, Any]) -> dict[str, Any]:
+        readings = [row["values"]["reading"]["value"] for row in rows["readings"]]
+        published = rows["published"][0]["values"]["mean"]["value"]
+        values = [value for value in readings if value is not None]
+        return dict(claim_result(published, values, unit_ref=unit_ref, claim_id=claim_id))
 
 
 class Recount:
@@ -145,9 +139,8 @@ def fake_solver() -> Scripted:
 
 
 def control(name: str, case: tuple[str | None, Sequence[str]], expected: Verdict) -> NegativeControl:
-    """A control whose inputs have the shapes that check_population gives the checker."""
-    reported, *records = observations(*case)
-    return NegativeControl(name, "mean", records, reported, expected)
+    """A control whose rows have the shape of Reader's."""
+    return NegativeControl(name, "mean", "widget-1", unit_rows(observations(*case)), expected)
 
 
 CONTROLS = (
@@ -378,10 +371,8 @@ def two_claims(root: Path, *, other_unit: str = "widget-2", examined: bool = Tru
     With examined False, the reader never yields other_unit, so OTHER_CLAIM has no evidence record. With other_unit
     "widget-3", which has no readings, OTHER_CLAIM has one record and it is UNAVAILABLE.
     """
-    claims = [
-        {"id": "mean", "description": "Published mean matches readings.", "population_id": "widgets"},
-        {"id": OTHER_CLAIM, "description": "The same check, of one unit.", "population_id": "widgets"},
-    ]
+    (mean,) = exploratory_contract()["claims"]
+    claims = [mean, {**mean, "id": OTHER_CLAIM, "description": "The same check, of one unit."}]
     regression = golden_regression()
     regression["expected"] = {name: regression["expected"]["mean"] for name in ("mean", OTHER_CLAIM)}
     promotion = {"min_coverage": "1/2", "max_inconclusive": 1, "require_independent_replication": False}

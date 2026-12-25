@@ -182,6 +182,7 @@ def _evidence(unit: str, contract: dict[str, Any] | None = None) -> dict[str, An
     return build_evidence(
         contract=contract or frozen_contract(),
         claim=claim_result(*UNITS[unit], unit_ref=unit),
+        reported={"published.mean": UNITS[unit][0]},
         source={"id": unit, "url": f"https://widgets.example/{unit}", "sha256": "a" * 64, "ref": "row 1"},
         subject={"ref": unit, "grain": {}},
         actor=Actor("operator", "agent-operator", f"session-{unit}"),
@@ -1543,6 +1544,7 @@ def _record_file(base: Path, record: dict[str, Any]) -> str:
                         **claim_result(*UNITS["widget-1"], unit_ref="widget-1"),
                         "derivation": {"kind": "lean-input", "payload": "(lean)"},
                     },
+                    reported={"published.mean": "2"},
                     source={
                         "id": "w",
                         "url": "https://widgets.example/w",

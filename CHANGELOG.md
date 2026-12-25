@@ -2,12 +2,23 @@
 
 ## Unreleased
 
+- Breaking, with no conversion: a reader hands over text and Bettong reads it. `bettong.contract/2` declares the
+  `tables` of a source and gives each claim a `check` and, for `lab`, its `fields`; `tolerances` and `rules` are gone.
+  `decode` yields rows `{unit_ref, table, ref, values}` of text, and `check(claim_id, unit_ref, rows, contract)` gets
+  the values read from them. `ClaimResult` loses `reported` and `tolerances_applied`: Bettong writes the published
+  values into the evidence, as `reported.<table>.<field>`, so `publication.csv_columns` change with them.
+  `NegativeControl`, `SyntheticCase` and `testing.observations` take text rows, `testing.unit_rows` is new, and
+  `build_evidence` takes `reported`. A published number that is not there makes a unit `UNAVAILABLE`, and missing or
+  repeated rows and keys make it `UNKNOWN`, whatever the checker says. `source_mismatch` is gone,
+  `observation_invalid` is raised by `decode_population`, `duplicate_unit` means only a pair listed twice, and
+  `rules_invalid` also covers a repeated claim id. A `linear` claim is refused at `check_population`
+  (`linear_not_wired`). New schema numbers: `bettong.contract/2`, `bettong.evidence/3` and `bettong.rules/2`.
 - `bettong.linear` decides linear systems over exact rationals, some unknowns whole, and problems whose equations
   hold maxima and minima, and returns a solution or a refutation that `check_point`, `check_refutation` and
   `check_answer` verify without Z3. Nothing in the pipeline uses it yet, and it is not part of the public API.
 - `bettong.rules` turns declared tables and claims, with one unit's raw text, into a decision that `check_decision`
-  rebuilds and re-checks. It adds the schema kind `rules`. Nothing in the pipeline uses it yet, and it is not part of the
-  public API.
+  rebuilds and re-checks. It adds the schema kind `rules`. The pipeline reads text with it, and does not yet decide
+  `linear` claims. It is not part of the public API.
 - `lean/` holds a second checker of `bettong.linear` answers, with a proof that it accepts no wrong one. `make lean` builds it and
   compares the two checkers. CI runs that only when one of them changed, and a release needs it.
 - `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.

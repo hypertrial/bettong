@@ -45,7 +45,7 @@ from lab import (
 )
 
 from bettong import pipeline
-from bettong.canonical import digest_of, sha256_hex
+from bettong.canonical import sha256_hex
 from bettong.contracts import contract_content_sha256, load_contract
 from bettong.errors import BettongError, BlockedError, PolicyDeniedError, PreconditionError, ValidationError
 from bettong.evidence import check_evidence
@@ -168,7 +168,7 @@ def test_clean_run_with_the_real_solver(lab: Lab) -> None:
         assert record["validator"]["git_revision"] == "synthetic-revision"
     assert methods(records["widget-1"]) == {"checker": "SAT", "solver": "SAT"}
     assert methods(records["widget-2"]) == {"checker": "UNSAT", "solver": "UNSAT"}
-    assert records["widget-3"]["reported"] == {"mean": None}  # unavailable, never zero
+    assert records["widget-3"]["reported"] == {"published.mean": None}  # unavailable, never zero
 
 
 def test_exploratory_run_needs_no_freeze_and_is_tagged(tmp_path: Path) -> None:
@@ -228,11 +228,9 @@ def test_a_freeze_that_another_event_overtakes_is_refused_and_freezes_nothing(
     refused("contract_version_frozen", lab.freeze)
 
 
-def _claims_with_a_second() -> list[dict[str, str]]:
-    return [
-        {"id": "mean", "description": "Published mean matches readings.", "population_id": "widgets"},
-        {"id": "other", "description": "The unit without readings.", "population_id": "widgets"},
-    ]
+def _claims_with_a_second() -> list[dict[str, Any]]:
+    (mean,) = exploratory_contract()["claims"]
+    return [mean, {**mean, "id": "other", "description": "The unit without readings."}]
 
 
 @pytest.mark.parametrize("mode", ["exploratory", "prospective"])
@@ -535,7 +533,7 @@ def test_a_failed_rerun_keeps_the_last_good_digests(lab: Lab) -> None:
         lab.advance(run, "check_population")
         good = saved(run)
     with lab.open("session-2", reader=reading(lambda rows: [{}])) as run:
-        refused("source_mismatch", lab.phase, run, "decode_population")
+        refused("observation_invalid", lab.phase, run, "decode_population")
         kept = saved(run)
         assert (kept["phase"], kept["digests"]) == (good["phase"], good["digests"])
         assert kept["ledger_head"] == lab.ledger.head()
@@ -879,66 +877,81 @@ def test_an_overrun_fails_the_phase_and_is_never_refunded(lab: Lab, clock: Clock
 # Observations
 
 
-def value(raw: str | None, value: str | None, status: str, reason: str = "synthetic reason") -> Any:
-    return {"raw": raw, "value": value, "status": status, "reason": reason}
-
-
 def with_first(change: Callable[[dict[str, Any]], dict[str, Any]]) -> Any:
-    """A reader whose first observation of each file is merged with change(observation)."""
+    """A reader whose first row of each file is merged with change(row)."""
     return reading(lambda rows: [{**rows[0], **change(rows[0])}, *rows[1:]])
 
 
+def texts(table: str, **values: str) -> Any:
+    """A reader that gives every row of table these texts."""
+    return reading(
+        lambda rows: [
+            {**row, "values": {**row["values"], **values}} if row["table"] == table else row for row in rows
+        ]
+    )
+
+
 def test_statuses_stay_distinct_and_keep_the_raw_text(lab: Lab) -> None:
-    odd = {
-        "gone": value(None, None, "missing"),
-        "broken": value("n/a", None, "invalid"),
-        "capped": value(">9", "9", "clipped"),
-        "marked": value("7*", "7", "qualified"),
-    }
-    with lab.open(reader=with_first(lambda row: {"values": {**row["values"], **odd}})) as run:
-        lab.advance(run, "validate_population")
-        assert asset(run, "units").keys() == {"missing"}
-        first = next(row for row in asset(run, "observations") if row["unit_ref"] == "widget-1")
-        assert {name: first["values"][name] for name in odd} == odd
+    odd = {"1": "", "2": "n/a", "3": "2.50"}
+    got: list[Any] = []
+
+    def check(self: Any, claim_id: str, unit_ref: str, rows: Any, contract: Any) -> dict[str, Any]:
+        if unit_ref == "widget-1":
+            got.extend(row["values"]["reading"] for row in rows["readings"])
+        return Checker.check(self, claim_id, unit_ref, rows, contract)
+
+    def change(rows: Rows) -> Rows:
+        if rows[0]["unit_ref"] != "widget-1":
+            return rows
+        kept = [row for row in rows if (row["unit_ref"], row["table"]) != ("widget-1", "readings")]
+        odds = [{**rows[1], "ref": f"odd {n}", "values": {"n": n, "reading": t}} for n, t in odd.items()]
+        return kept + odds
+
+    with lab.open(reader=reading(change), checker=patched(Checker, check=check)) as run:
+        lab.advance(run, "check_population")
+        kept = [row["values"] for row in asset(run, "observations") if row["ref"].startswith("odd")]
+    assert [values["reading"] for values in kept] == list(odd.values())
+    assert got == [
+        {"raw": "", "value": None, "status": "missing", "reason": "missing_value"},
+        {"raw": "n/a", "value": None, "status": "invalid", "reason": "not_a_number"},
+        {"raw": "2.50", "value": "5/2", "status": "ok", "reason": ""},
+    ]
 
 
 @pytest.mark.parametrize(
-    "entry",
+    "values",
     [
-        value(None, "0", "missing"),
-        value("n/a", "0", "invalid"),
-        value("2", None, "ok", ""),
-        value(None, "2", "ok", ""),
-        value("2", "2", "guessed"),
-        value("2", "4/2", "ok", ""),
-        value("2", 2, "ok", ""),
-        value("0.5", "0.5", "ok", ""),
-        value("n/a", None, "invalid", ""),
-        value("", "0", "ok", ""),
-        value("  ", "0", "qualified"),
-        {"raw": "2", "value": "2"},
+        {"mean": {"raw": "2", "value": "2", "status": "ok", "reason": ""}},
+        {"mean": 2},
+        {"mean": None},
+        {"mean": ["2"]},
+        {},
+        {"mean": "2", "odd": "2"},
         "2",
+        None,
     ],
     ids=str,
 )
-def test_a_misclassified_value_is_refused(lab: Lab, entry: Any) -> None:
-    with lab.open(reader=with_first(lambda row: {"values": {**row["values"], "odd": entry}})) as run:
-        lab.advance(run, "decode_population")
-        refused("observation_invalid", lab.phase, run, "validate_population")
-        assert "units" not in run.state.digests
+def test_a_reader_that_does_not_give_the_tables_text_is_refused(lab: Lab, values: Any) -> None:
+    with lab.open(reader=with_first(lambda row: {"values": values})) as run:
+        lab.advance(run, "acquire_sources")
+        refused("observation_invalid", lab.phase, run, "decode_population")
+        assert "observations" not in run.state.digests
 
 
 @pytest.mark.parametrize(
     ("reader", "phase", "code"),
     [
-        (with_first(lambda row: {"source_sha256": "b" * 64}), "decode_population", "source_mismatch"),
-        (with_first(lambda row: {"claim_id": "mean"}), "validate_population", "observation_invalid"),
-        (with_first(lambda row: {"kind": "guess"}), "validate_population", "observation_invalid"),
-        (with_first(lambda row: {"note": "extra"}), "validate_population", "observation_invalid"),
+        (with_first(lambda row: {"source_sha256": "b" * 64}), "decode_population", "observation_invalid"),
+        (with_first(lambda row: {"claim_id": "mean"}), "decode_population", "observation_invalid"),
+        (with_first(lambda row: {"table": "guess"}), "decode_population", "observation_invalid"),
+        (with_first(lambda row: {"note": "extra"}), "decode_population", "observation_invalid"),
+        (with_first(lambda row: {"unit_ref": ""}), "decode_population", "observation_invalid"),
+        (with_first(lambda row: {"ref": ""}), "decode_population", "observation_invalid"),
         (with_first(lambda row: {"unit_ref": row["unit_ref"] + "x"}), "validate_population", "out_of_frame"),
-        (reading(lambda rows: [*rows, rows[0]]), "validate_population", "duplicate_unit"),
+        (reading(lambda rows: [*rows, rows[0]]), "validate_population", "duplicate_record"),
         (
-            reading(lambda rows: [*rows, *[row for row in rows if row["kind"] == "record"][:1]]),
+            reading(lambda rows: [*rows, *[row for row in rows if row["table"] == "readings"][:1]]),
             "validate_population",
             "duplicate_record",
         ),
@@ -957,10 +970,12 @@ def test_a_misclassified_value_is_refused(lab: Lab, entry: Any) -> None:
         ),
     ],
     ids=[
-        "wrong source",
+        "source named",
         "claim named",
-        "unknown kind",
+        "unknown table",
         "extra key",
+        "empty unit ref",
+        "empty ref",
         "out of frame",
         "reported twice",
         "record twice",
@@ -1014,16 +1029,18 @@ def hunted(**fields: Any) -> dict[str, Any]:
     [
         {"reader": reading(lambda rows: [{**row, "unit_ref": CELL + row["unit_ref"]} for row in rows])},
         hunted(claim_id=CELL),
-        hunted(kind=CELL),
+        hunted(table=CELL),
         hunted(source_sha256=CELL),
         hunted(**{CELL: 1}),
         hunted(**{CELL: object()}),
-        hunted(values={CELL: value("1", CELL, "ok")}),
-        hunted(values={"mean": value(CELL, "1", CELL)}),
-        {"reader": reading(lambda rows: [{**rows[0], "ref": CELL, "kind": "record"}] * 2)},
+        hunted(values={CELL: CELL}),
+        hunted(values={"mean": {CELL: CELL}}),
+        {"reader": reading(lambda rows: [{**rows[0], "ref": CELL}] * 2)},
         {"reader": patched(Reader, expected_units=lambda self, contract: pairs([CELL, CELL]))},
         {"reader": patched(Reader, expected_units=lambda self, contract: [(CELL, "widget-1")])},
         {"checker": claiming(lambda _: {"reported": {CELL: CELL}})},
+        {"checker": claiming(lambda _: {CELL: CELL})},
+        {"checker": claiming(lambda _: {"recomputed": {CELL: " "}})},
         {"checker": claiming(lambda _: {"recomputed": {CELL: 1}})},
         {"checker": claiming(lambda _: {"recomputed": {CELL: object()}})},
         {"checker": claiming(lambda _: {"unit_ref": CELL})},
@@ -1035,16 +1052,18 @@ def hunted(**fields: Any) -> dict[str, Any]:
     ids=[
         "unit",
         "claim",
-        "kind",
+        "table",
         "source",
         "key",
         "no JSON",
         "field",
-        "status",
+        "value not text",
         "ref",
         "expected unit",
         "expected claim",
         "reported",
+        "extra field",
+        "blank recomputed",
         "recomputed",
         "claim no JSON",
         "claimed unit",
@@ -1065,7 +1084,7 @@ def test_refusals_never_quote_data(lab: Lab, changes: dict[str, Any]) -> None:
 
 def test_a_unit_with_records_only_is_missing_and_gets_no_evidence(lab: Lab) -> None:
     reader = reading(
-        lambda rows: [row for row in rows if (row["unit_ref"], row["kind"]) != ("widget-1", "reported")]
+        lambda rows: [row for row in rows if (row["unit_ref"], row["table"]) != ("widget-1", "published")]
     )
     with lab.open(reader=reader) as run:
         lab.advance(run, "check_population")
@@ -1198,61 +1217,44 @@ def test_solver_calls_have_a_budget_across_sessions(tmp_path: Path, cap: int) ->
         assert len(solver.calls) == calls
 
 
-@pytest.mark.parametrize("kind", ["reported", "record"])
-def test_a_unit_without_values_is_unavailable_whatever_the_methods_say(lab: Lab, kind: str) -> None:
-    def blank(rows: Rows) -> Rows:
-        return [
-            {**row, "values": {name: value(None, None, "missing") for name in row["values"]}}
-            if row["kind"] == kind
-            else row
-            for row in rows
-        ]
-
-    # The checker says what was reported, and recomputes a value anyway, under a name that is no field of a record:
-    # only the observations can tell.
+@pytest.mark.parametrize(
+    ("table", "blank"),
+    [("published", {"mean": ""}), ("readings", {"reading": ""})],
+    ids=["reported", "record"],
+)
+def test_a_unit_without_values_is_unavailable_whatever_the_methods_say(
+    lab: Lab, table: str, blank: dict[str, str]
+) -> None:
     sure = {**claim_result("2", ("1", "3")), "recomputed": {"mean": "2"}}
-    checker = claiming(
-        lambda result: {**sure, "unit_ref": result["unit_ref"], "reported": result["reported"]}
-    )
-    result = checked(lab, reader=reading(blank), checker=checker, solver=answering(Verdict.SAT))
+    checker = claiming(lambda result: {**sure, "unit_ref": result["unit_ref"]})
+    result = checked(lab, reader=texts(table, **blank), checker=checker, solver=answering(Verdict.SAT))
     assert result == dict.fromkeys(CASES, "UNAVAILABLE")
 
 
-GONE = value(None, None, "missing")
-
-
 @pytest.mark.parametrize(
-    ("kind", "values", "claimed"),
-    [
-        ("reported", {"mean": GONE, "other": value("1", "1", "ok", "")}, {"reported": {"mean": "2"}}),
-        ("reported", {"mean": GONE}, {"reported": {"mean": "0"}}),
-        ("reported", {"mean": GONE}, {"reported": {"renamed": "2"}}),
-        ("reported", {"mean": value("n/a", None, "invalid")}, {"reported": {"mean": "0"}}),
-        ("record", {"reading": GONE}, {"recomputed": {"reading": "0"}}),
-    ],
-    ids=["beside another", "as zero", "renamed", "invalid", "recomputed"],
+    ("reading_text", "recomputed"),
+    [("", {"reading": "0"}), ("n/a", {"reading": "0"}), ("2", {"mean": ""}), ("2", {"mean": " \t"})],
+    ids=["missing", "invalid", "blank", "white space"],
 )
-def test_a_null_field_cannot_become_a_number(
-    lab: Lab, kind: str, values: dict[str, Any], claimed: dict[str, Any]
-) -> None:
-    reader = reading(lambda rows: [{**row, "values": values} if row["kind"] == kind else row for row in rows])
-    checker = patched(
-        Checker,
-        check=lambda self, claim_id, records, reported, contract: {
-            **claim_result("2", ("1", "3"), unit_ref=reported["unit_ref"]),
-            "reported": {"mean": None},
-            **claimed,
-        },
-    )
-    with lab.open(reader=reader, checker=checker, solver=answering(Verdict.SAT)) as run:
+def test_a_null_field_cannot_become_a_number(lab: Lab, reading_text: str, recomputed: dict[str, str]) -> None:
+    checker = claiming(lambda _: {"recomputed": recomputed})
+    with lab.open(reader=texts("readings", reading=reading_text), checker=checker) as run:
         lab.advance(run, "validate_population")
         refused("claim_invalid", lab.phase, run, "check_population")
 
 
-@pytest.mark.parametrize("side", ["reported", "recomputed"])
+@pytest.mark.parametrize("stated", ["2", "0", None])
+def test_a_checker_cannot_state_a_published_value(lab: Lab, stated: str | None) -> None:
+    with lab.open(
+        reader=texts("published", mean=""), checker=claiming(lambda _: {"reported": {"mean": stated}})
+    ) as run:
+        refused("claim_invalid", lab.advance, run, "check_population")
+        assert "evidence" not in run.state.digests
+
+
 @pytest.mark.parametrize("blank", ["", " "])
-def test_a_blank_text_is_not_a_value(lab: Lab, side: str, blank: str) -> None:
-    checker = claiming(lambda _: {side: {"mean": blank}})
+def test_a_blank_text_is_not_a_value(lab: Lab, blank: str) -> None:
+    checker = claiming(lambda _: {"recomputed": {"mean": blank}})
     with lab.open(checker=checker, solver=answering(Verdict.SAT)) as run:
         lab.advance(run, "validate_population")
         refused("claim_invalid", lab.phase, run, "check_population")
@@ -1267,12 +1269,17 @@ def test_a_population_mismatch_is_unknown_never_a_contradiction(lab: Lab) -> Non
 def test_a_checker_sees_one_unit_and_cannot_change_anything(tmp_path: Path) -> None:
     seen: dict[str, Any] = {}
 
-    def check(self: Any, claim_id: str, records: Rows, reported: Any, contract: Any) -> dict[str, Any]:
-        result = Checker.check(self, claim_id, records, reported, contract)
-        seen[reported["unit_ref"]] = (digest_of(records), digest_of(reported))
-        records.clear()
-        reported["values"].clear()
-        reported["ref"] = "changed"
+    def check(self: Any, claim_id: str, unit_ref: str, rows: Any, contract: dict[str, Any]) -> dict[str, Any]:
+        result = Checker.check(self, claim_id, unit_ref, rows, contract)
+        seen[unit_ref] = {
+            table: [
+                (row["ref"], {name: entry["raw"] for name, entry in row["values"].items()}) for row in found
+            ]
+            for table, found in rows.items()
+        }
+        rows["readings"].clear()
+        rows["published"][0]["values"].clear()
+        rows["published"][0]["ref"] = "changed"
         contract.clear()
         return result
 
@@ -1287,8 +1294,14 @@ def test_a_checker_sees_one_unit_and_cannot_change_anything(tmp_path: Path) -> N
             assert run.contract == load_contract(lab.contract_path)
     assert records[0] == records[1]
     for unit in CASES:
-        reported, *rest = [row for row in rows if row["unit_ref"] == unit]
-        assert seen[unit] == (digest_of(rest), digest_of(reported))
+        assert seen[unit] == {
+            table: [
+                (row["ref"], row["values"])
+                for row in rows
+                if (row["unit_ref"], row["table"]) == (unit, table)
+            ]
+            for table in ("published", "readings")
+        }
 
 
 @pytest.mark.parametrize(

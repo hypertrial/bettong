@@ -61,6 +61,7 @@ from bettong import pipeline
 from bettong.canonical import digest_of, sha256_hex
 from bettong.contracts import load_contract
 from bettong.errors import NOT_JUDGED, BettongError, BlockedError, PolicyDeniedError
+from bettong.exact import format_rational, parse_rational
 from bettong.leanbridge import LeanBridge
 from bettong.ledger import ROLES, STATEMENTS, Actor, Ledger, build_attestation
 from bettong.pipeline import PHASES, SIDE_PATHS, Run
@@ -1700,10 +1701,8 @@ def test_the_re_decider_gets_the_same_claim_at_the_audit_and_at_every_replay(tmp
     lab = lean_lab(tmp_path)
     checked: list[dict[str, Any]] = []
 
-    def check(
-        self: Any, claim_id: str, records: Any, reported: dict[str, Any], contract: dict[str, Any]
-    ) -> dict[str, Any]:
-        result = Checker.check(self, claim_id, records, reported, contract)
+    def check(self: Any, claim_id: str, unit_ref: str, rows: Any, contract: dict[str, Any]) -> dict[str, Any]:
+        result = Checker.check(self, claim_id, unit_ref, rows, contract)
         checked.append(result)
         return result
 
@@ -1713,7 +1712,9 @@ def test_the_re_decider_gets_the_same_claim_at_the_audit_and_at_every_replay(tmp
     assert set(audit) == {"widget-1", "widget-2"}
     for unit, claim in audit.items():
         result = next(item for item in checked if item["unit_ref"] == unit)
-        assert claim == {key: value for key, value in result.items() if key != "population"}
+        # The published value is the one Bettong read from the source, not one the checker states.
+        said = {"reported": {"published.mean": format_rational(parse_rational(CASES[unit][0]))}}
+        assert claim == {key: value for key, value in result.items() if key != "population"} | said
     replayed = len(_claims_seen_by(lab))
     with lab.open() as run:
         for digest in decisive_assets(run).values():

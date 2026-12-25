@@ -4,11 +4,11 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schema", "investigation", "version", "question", "mode", "populations", "claims", "tolerances", "rules",
+    "schema", "investigation", "version", "question", "mode", "populations", "claims", "tables",
     "solver", "regression", "budgets", "policy", "promotion", "publication", "extensions"
   ],
   "properties": {
-    "schema": {"const": "bettong.contract/1"},
+    "schema": {"const": "bettong.contract/2"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "version": {"type": "integer", "minimum": 1},
     "question": {"$ref": "#/$defs/text"},
@@ -26,47 +26,8 @@
         }
       }
     },
-    "claims": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "description", "population_id"],
-        "properties": {
-          "id": {"$ref": "#/$defs/text"},
-          "description": {"$ref": "#/$defs/text"},
-          "population_id": {"$ref": "#/$defs/text"}
-        }
-      }
-    },
-    "tolerances": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "claim_id", "kind", "value", "unit", "basis"],
-        "properties": {
-          "id": {"$ref": "#/$defs/text"},
-          "claim_id": {"$ref": "#/$defs/text"},
-          "kind": {"enum": ["half-step", "half-ulp", "absolute", "relative", "doc-derived"]},
-          "value": {"$ref": "#/$defs/rational"},
-          "unit": {"$ref": "#/$defs/text"},
-          "basis": {"$ref": "#/$defs/text"}
-        }
-      }
-    },
-    "rules": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "description"],
-        "properties": {
-          "id": {"type": "string", "pattern": "^[A-Z][A-Z0-9-]*-VAL-[0-9]{3}(?!\\n)$"},
-          "description": {"$ref": "#/$defs/text"}
-        }
-      }
-    },
+    "claims": {"type": "array"},
+    "tables": {"type": "array"},
     "solver": {
       "type": "object",
       "additionalProperties": false,

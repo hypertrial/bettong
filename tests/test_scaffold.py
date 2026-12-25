@@ -799,10 +799,10 @@ from bettong.testing import claim_result
 class Checker:
     \"\"\"Implements CheckerAdapter.check for the synthetic cases.\"\"\"
 
-    def check(self, claim_id, observations, reported, contract):
-        readings = [item["values"]["reading"]["value"] for item in observations]
+    def check(self, claim_id, unit_ref, rows, contract):
+        readings = [row["values"]["reading"]["value"] for row in rows["readings"]]
         values = [value for value in readings if value is not None]
-        return claim_result(reported["values"]["mean"]["value"], values, unit_ref=reported["unit_ref"])
+        return claim_result(rows["published"][0]["values"]["mean"]["value"], values, unit_ref=unit_ref)
 """
 
 
@@ -849,13 +849,13 @@ def test_the_generated_synthetic_test_fails_on_the_stub_and_is_not_skipped(tmp_p
 
 
 OWN_CASES = """\
-from bettong.testing import SyntheticCase, exploratory_contract, observations
+from bettong.testing import SyntheticCase, exploratory_contract, observations, unit_rows
 
 
 def _own(published, readings):
-    rows = observations(published, readings)
+    rows = unit_rows(observations(published, readings))
     contract = exploratory_contract(question="another question")
-    return SyntheticCase(contract, rows[0], rows[1:], "mean")
+    return SyntheticCase(contract, "mean", "widget-1", rows)
 
 
 SYNTHETIC = {"feasible": _own("7/2", ("3", "4")), "infeasible": _own("1", ("2",)), "empty": _own(None, ())}
