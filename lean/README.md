@@ -1,0 +1,53 @@
+# The second checker
+
+A problem asks whether true values exist, each inside its limits and whole where required, such that every equation
+holds with each maximum and minimum replaced by the actual one. This program checks an answer to such a problem. It is
+written in Lean 4, shares no code with the Python checker, and needs nothing but Lean itself.
+
+## What is proven
+
+`Bettong/Problem.lean` says what a problem is and what `Fits` means. Read that file to judge what the proofs are worth:
+it uses nothing from the checker. `Bettong/Sound.lean` proves two theorems about the functions in `Bettong/Check.lean`:
+
+- `refuted_sound`: if `checkRefuted` accepts a refutation, the problem does not fit. This holds over every linearly
+  ordered field, so for rational and for real numbers.
+- `point_sound`: if `checkPoint` accepts a point, the problem fits, with rational numbers.
+
+The proofs use no axioms beyond Lean's usual three: `propext`, `Classical.choice` and `Quot.sound`.
+`Bettong/Axioms.lean` makes the build fail if that ever changes, or if a proof is left unfinished.
+
+## What is not proven
+
+- That the program reads a line correctly. `Bettong/Read.lean` and `Main.lean` turn text into a problem and are not
+  covered; nor are Lean's JSON reader, its compiler and its arithmetic on large numbers.
+- That a right answer is always accepted. `false` means "not shown", never "the opposite is true".
+- That the problem is the right one for the data. That is the work of whatever wrote the problem.
+
+## How to run it
+
+In this folder, `lake build` builds the program and checks every proof. Then:
+
+```
+.lake/build/bin/bettong-check < questions.jsonl
+```
+
+Each line of input gives one line of output, `true` or `false`, in the same order. One line of input, shown here on
+several:
+
+```
+{"problem": {"values": [["1/4", "3/4", true]], "extremes": [], "equations": []},
+ "verdict": "UNSAT",
+ "certificate": {"cases": [{"split": [0, "0"],
+                            "low": {"combine": [[0, "1"], [2, "1"]]},
+                            "high": {"combine": [[1, "1"], [2, "1"]]}}]},
+ "max_cases": 1000, "max_splits": 1000}
+```
+
+- A value is `[low, high, whole]`, with `null` for no limit. An extreme is `["max", [value numbers]]` or `"min"`.
+- An equation is `[relation, [[value, factor], ...], [[extreme, factor], ...], constant]`: the sum compared with 0 by
+  `=`, `<=` or `>=`. Everything is numbered from 0.
+- A certificate is `{"point": [...]}` for `SAT` and `{"cases": [...]}` for `UNSAT`.
+- An answer that needs more than `max_cases` cases, or more than `max_splits` splits in all, gives `false`.
+- All five keys are required and no others are allowed. Numbers are text in lowest terms, at most 1,000 characters.
+- Anything malformed gives `false`. So does JSON nested more than 10,000 deep, whatever
+  `max_splits` allows. If a key is repeated, the last one counts, as in Python.

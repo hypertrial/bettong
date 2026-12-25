@@ -1,0 +1,9 @@
+name = "bettong"
+defaultTargets = ["Bettong", "bettong-check"]
+
+[[lean_lib]]
+name = "Bettong"
+
+[[lean_exe]]
+name = "bettong-check"
+root = "Main"
