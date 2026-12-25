@@ -634,7 +634,7 @@ def test_file_appearing_after_the_check_is_never_overwritten(
 
 def _make(repo: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [MAKE or "make", "-C", str(repo), *args],
+        [MAKE or "make", "--no-print-directory", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         env=env or MAKE_ENV,
