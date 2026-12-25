@@ -4,12 +4,11 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any
+from typing import Any, NamedTuple
 
 from bettong.contracts import contract_content_sha256
-from bettong.evidence import ClaimResult, build_evidence
+from bettong.evidence import ClaimResult, ReplayAdapter, build_evidence, replay_evidence
 from bettong.exact import format_rational, parse_rational, smt_real
-from bettong.leanbridge import check_agreement
 from bettong.ledger import Actor
 from bettong.pipeline import CheckerAdapter
 from bettong.solver import DECISIVE, FakeSolver, Solver, Verdict, run_solver
@@ -18,7 +17,9 @@ __all__ = [
     "EMPTY",
     "FEASIBLE",
     "INFEASIBLE",
+    "SYNTHETIC_CASES",
     "SYNTHETIC_EXPECTED",
+    "SyntheticCase",
     "FakeSolver",
     "StubRequest",
     "StubResponse",
@@ -36,7 +37,6 @@ INFEASIBLE: tuple[str | None, tuple[str, ...]] = ("5/2", ("2",))
 EMPTY: tuple[str | None, tuple[str, ...]] = (None, ())
 # The verdict a correct checker gives each case through run_synthetic.
 SYNTHETIC_EXPECTED: dict[str, str] = {"feasible": "SAT", "infeasible": "UNSAT", "empty": "UNAVAILABLE"}
-_SYNTHETIC_CASES = {"feasible": FEASIBLE, "infeasible": INFEASIBLE, "empty": EMPTY}
 
 
 def exploratory_contract(**changes: Any) -> dict[str, Any]:
@@ -212,29 +212,56 @@ class StubTransport:
         return item
 
 
-def run_synthetic(checker: CheckerAdapter, solver: Solver = run_solver) -> dict[str, str]:
-    """Run a lab's checker on the synthetic cases and return each case's verdict.
+class SyntheticCase(NamedTuple):
+    """One synthetic unit for run_synthetic: the contract, the reported observation and the unit's records."""
 
-    Params: checker is the lab's CheckerAdapter; solver re-decides the SMT-LIB payload of a decisive verdict
-    (run_solver by default). The cases are the feasible, infeasible and empty fixtures; SYNTHETIC_EXPECTED
-    holds the verdicts a correct checker gives.
+    contract: dict[str, Any]
+    reported: dict[str, Any]
+    records: list[dict[str, Any]]
 
-    As in the pipeline, each result goes through build_evidence, which refuses a malformed result and applies
-    the population rule. A decisive verdict stands only when the solver agrees (check_agreement), so a
-    disagreement gives ERROR. The contract is an exploratory_contract(); nothing is written.
 
-    Returns {case name: verdict value}. A BettongError from the checker, the solver or build_evidence passes
-    through unchanged. Side effects: whatever the checker and solver do.
+def _synthetic(published: str | None, readings: Sequence[str]) -> SyntheticCase:
+    rows = observations(published, readings)
+    return SyntheticCase(exploratory_contract(), rows[0], rows[1:])
+
+
+# The built-in cases, by name; their names are the keys of SYNTHETIC_EXPECTED.
+SYNTHETIC_CASES: dict[str, SyntheticCase] = {
+    "feasible": _synthetic(*FEASIBLE),
+    "infeasible": _synthetic(*INFEASIBLE),
+    "empty": _synthetic(*EMPTY),
+}
+
+
+def run_synthetic(
+    checker: CheckerAdapter,
+    solver: Solver = run_solver,
+    cases: Mapping[str, SyntheticCase] = SYNTHETIC_CASES,
+    replay: ReplayAdapter | None = None,
+) -> dict[str, str]:
+    """Run a lab's checker on each synthetic case and return each case's verdict.
+
+    Params: checker is the lab's CheckerAdapter; solver re-derives "smtlib" derivations (run_solver by default);
+    replay is the lab's adapter for "lean-input" and "exact" derivations, as Adapters.replay; cases maps a name to
+    its SyntheticCase, and the names are those of SYNTHETIC_EXPECTED, so a lab gives its own claim's shape under the
+    same names. SYNTHETIC_CASES holds the built-in mean cases.
+
+    As in the pipeline, each result goes through build_evidence, which refuses a malformed result and applies the
+    population rule. Each decisive verdict is then derived again by replay_evidence, with the solver and the replay
+    adapter. A decisive verdict that is not verified gives ERROR, so it is never reported as the expected verdict.
+    A verdict that replay_evidence refuses (verdict_mismatch, for example) is raised as the BettongError it is.
+    Nothing is written.
+
+    Returns {case name: verdict value}. A BettongError from the checker, the solver, the adapter or build_evidence
+    passes through unchanged. Side effects: whatever the checker, solver and adapter do.
     """
-    contract = exploratory_contract()
-    timeout = contract["solver"]["timeout_seconds"]
     actor = Actor("operator", "synthetic-operator", "synthetic-session")
     verdicts: dict[str, str] = {}
-    for name, case in _SYNTHETIC_CASES.items():
-        rows = observations(*case)
-        claim = checker.check(rows[1:], rows[0], deepcopy(contract))
+    for name, case in cases.items():
+        checked = deepcopy(case)  # the checker may change what it is given
+        claim = checker.check(checked.records, checked.reported, checked.contract)
         record = build_evidence(
-            contract=contract,
+            contract=case.contract,
             claim=claim,
             source={
                 "id": "synthetic-readings",
@@ -246,9 +273,14 @@ def run_synthetic(checker: CheckerAdapter, solver: Solver = run_solver) -> dict[
             actor=actor,
             git_revision="synthetic",
         )
+        outcome = replay_evidence(
+            record,
+            solver=solver,
+            adapter=replay,
+            timeout_seconds=case.contract["solver"]["timeout_seconds"],
+        )
         verdict = Verdict(record["verdict"])
-        if verdict in DECISIVE:
-            found = solver(record["derivation"]["payload"], timeout)
-            verdict = check_agreement({"checker": verdict, "solver": found.verdict})
+        if verdict in DECISIVE and outcome.status != "verified":
+            verdict = Verdict.ERROR
         verdicts[name] = verdict.value
     return verdicts

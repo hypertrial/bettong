@@ -25,7 +25,9 @@ class Reader:
         """Yield the observations of one source file. The file must not be changed.
 
         Each observation has unit_ref, claim_id, kind ("reported" or "record"), source_sha256, ref and values.
-        A missing or invalid value is null with a status and a reason, never zero.
+        A missing or invalid value is null with a status and a reason, never zero. An ok value is a canonical
+        rational in lowest terms: format_rational(parse_rational(raw)), so "5/2" and never "2.5".
+        A unit with no records yields only its reported observation; the checker then reports 0 and 0.
         Raises BlockedError (domain_adapter_missing) until implemented.
         """
         raise BlockedError(

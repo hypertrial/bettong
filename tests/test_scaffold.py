@@ -1,13 +1,15 @@
 """Scaffold (SPEC 14, SPEC 15 suite 12): the generated tree, refusals, reuse, rollback and bettong.mk.
 
 Covers what init_investigation writes, what it refuses or undoes, how the generated Makefile include behaves
-under make, and how the generated synthetic test behaves under pytest (section 9). Expected file lists come from
-SPEC 14 and the interface sheet, written out by hand. Each test writes only into its own temp folder, and the shared
-module folder is only read.
+under make, how the generated synthetic test behaves under pytest (section 9), and that BETTONG_AGENT.md names only
+what the source has (section 10). Expected file lists come from SPEC 14 and the interface sheet, written out by hand.
+Each test writes only into its own temp folder, and the shared module folder is only read.
 """
 
+import contextlib
 import errno
 import importlib.util
+import io
 import json
 import os
 import re
@@ -25,9 +27,17 @@ from instances import data_sources
 import bettong
 from bettong import scaffold
 from bettong.canonical import load_json
+from bettong.cli import COMMANDS, lab_main, main
 from bettong.contracts import load_contract, validate_registry
-from bettong.errors import BettongError, BlockedError, PreconditionError
+from bettong.errors import (
+    BettongError,
+    BlockedError,
+    PolicyDeniedError,
+    PreconditionError,
+    ValidationError,
+)
 from bettong.ledger import Ledger
+from bettong.pipeline import PHASES, Adapters
 from bettong.scaffold import InitResult, init_investigation
 from bettong.schemas import validate_instance
 
@@ -705,6 +715,36 @@ def test_make_takes_data_dir_from_the_named_variable(tmp_path: Path) -> None:
 
 
 @needs_make
+def test_an_exported_data_dir_is_ignored_and_the_named_variable_is_used(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, HYPHEN, data_env="WIDGET_ROOT")
+    env = {**MAKE_ENV, "DATA_DIR": "/abs/exported", "WIDGET_ROOT": "/abs/root"}
+    result = _make(repo, "-n", "verify", "RUN=echo", env=env)
+    assert result.returncode == 0, result.stderr
+    assert '--data-dir "/abs/root"' in result.stdout
+    assert "/abs/exported" not in result.stdout
+
+
+@needs_make
+def test_an_exported_data_dir_alone_is_not_a_data_root(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, HYPHEN)
+    result = _make(repo, "verify", "RUN=echo", env={**MAKE_ENV, "DATA_DIR": "/abs/exported"})
+    assert result.returncode != 0
+    assert "DATA_DIR is empty" in result.stderr
+    assert "/abs/exported" not in result.stdout + result.stderr
+
+
+@needs_make
+def test_a_data_dir_on_the_command_line_wins_over_the_variable(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, HYPHEN, data_env="WIDGET_ROOT")
+    result = _make(
+        repo, "-n", "verify", "RUN=echo", "DATA_DIR=/abs/cmd", env={**MAKE_ENV, "WIDGET_ROOT": "/abs/root"}
+    )
+    assert result.returncode == 0, result.stderr
+    assert '--data-dir "/abs/cmd"' in result.stdout
+    assert "/abs/root" not in result.stdout
+
+
+@needs_make
 def test_make_handles_a_folder_and_data_dir_with_spaces(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path / "my repo", HYPHEN)
     result = _make(repo, "-n", "verify", "RUN=echo", "DATA_DIR=/abs/my data")
@@ -806,3 +846,112 @@ def test_the_generated_synthetic_test_fails_on_the_stub_and_is_not_skipped(tmp_p
     assert "1 failed" in done.stdout
     assert "skipped" not in done.stdout
     assert "Checker.check is not implemented yet" in done.stdout
+
+
+OWN_CASES = """\
+from bettong.testing import SyntheticCase, exploratory_contract, observations
+
+
+def _own(published, readings):
+    rows = observations(published, readings)
+    return SyntheticCase(exploratory_contract(question="another question"), rows[0], rows[1:])
+
+
+SYNTHETIC = {"feasible": _own("7/2", ("3", "4")), "infeasible": _own("1", ("2",)), "empty": _own(None, ())}
+"""
+
+
+def test_the_generated_synthetic_test_runs_a_labs_own_cases(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_investigation(PLAIN, repo)
+    write(repo / f"src/{module_of(PLAIN)}/checker.py", TOY_CHECKER)
+    cli = repo / f"src/{module_of(PLAIN)}/cli.py"
+    text = cli.read_text(encoding="utf-8")
+    assert text.count("SYNTHETIC = SYNTHETIC_CASES\n") == 1  # the line the lab replaces
+    text = text.replace("from bettong.testing import SYNTHETIC_CASES\n", "").replace(
+        "SYNTHETIC = SYNTHETIC_CASES\n", OWN_CASES
+    )
+    cli.write_text(text, encoding="utf-8")
+    done = _run_generated_test(repo)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "1 passed" in done.stdout
+
+
+# 10. BETTONG_AGENT.md names only what the source has: its verbs, flags, phase order, exit codes, error codes and
+# make targets. The verbs and flags come from the lab CLI's own help, the phases from PHASES, and the exit codes from
+# the error classes.
+
+DOC_NAMES_NOT_CODES = {"my_audit"}  # an example module name in the doc, which is no code, field or verb
+
+
+def _lab_help(*argv: str) -> str:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), pytest.raises(SystemExit):
+        lab_main(
+            list(argv),
+            slug=PLAIN,
+            data_env="WIDGETS_DATA_DIR",
+            repo=ROOT,
+            adapters=Adapters(reader=None, checker=None),
+            requests=[],
+            synthetic={},
+        )
+    return out.getvalue()
+
+
+def _top_help(*argv: str) -> str:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), pytest.raises(SystemExit):
+        main(list(argv))
+    return out.getvalue()
+
+
+def test_agent_doc_names_only_what_the_source_has(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_investigation(PLAIN, repo)
+    doc = (repo / "BETTONG_AGENT.md").read_text(encoding="utf-8")
+    spans = re.findall(r"`([^`\n]+)`", doc)
+
+    verbs = set(re.findall(r"^    ([a-z]+)\s{2,}", _lab_help("--help"), re.MULTILINE))
+    named = [
+        span.split()[0]
+        for span in re.findall(r"`([^`]+)`", doc[doc.index("- Verbs:") : doc.index("- `fetch` registers")])
+    ]
+    assert set(named) == verbs
+
+    flags = set()
+    for verb_name in verbs:
+        flags |= set(re.findall(r"--[a-z][a-z-]*", _lab_help(verb_name, "--help")))
+    for command in COMMANDS:  # init and the other top-level commands are named too
+        flags |= set(re.findall(r"--[a-z][a-z-]*", _top_help(command, "--help")))
+    named_flags = {flag for span in spans for flag in re.findall(r"--[a-z][a-z-]*", span)} - {"--no-sync"}
+    assert named_flags <= flags, sorted(named_flags - flags)
+
+    order = re.findall(r"`([a-z_]+)`", doc[doc.index("Order:") : doc.index("`fetch` runs")])
+    assert order == list(PHASES)
+
+    exit_text = doc[doc.index("- Exit codes:") : doc.index("Every", doc.index("- Exit codes:"))]
+    stated = {int(code): phrase for code, phrase in re.findall(r"(\d) ([a-z][a-z ]*?)[;.]", exit_text)}
+    assert stated == {
+        0: "ok",
+        ValidationError.exit_code: "validation failed",
+        BlockedError.exit_code: "blocked",
+        PolicyDeniedError.exit_code: "policy denied",
+        PreconditionError.exit_code: "precondition failed",
+        BettongError.exit_code: "anything else",
+    }
+
+    sources = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (ROOT / "src" / "bettong").rglob("*")
+        if path.is_file() and path.suffix in {".py", ".json", ".tmpl"}
+    )
+    snake = {span for span in spans if re.fullmatch(r"[a-z]+(?:_[a-z0-9]+)+", span)} - DOC_NAMES_NOT_CODES
+    missing = sorted(name for name in snake if f'"{name}"' not in sources)
+    assert missing == [], missing
+
+    targets = set(re.findall(r"^([a-z-]+):", (repo / "bettong.mk").read_text(encoding="utf-8"), re.MULTILINE))
+    named_targets = set(re.findall(r"`make ([a-z-]+)", doc))
+    assert named_targets <= targets, sorted(named_targets - targets)

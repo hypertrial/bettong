@@ -37,6 +37,7 @@ from bettong.cli import lab_main
 from bettong.errors import BlockedError
 from bettong.ledger import Ledger
 from bettong.pipeline import Adapters
+from bettong.solver import Verdict
 from bettong.testing import SYNTHETIC_EXPECTED, exploratory_contract
 
 SLUG = "widgets"
@@ -357,6 +358,7 @@ def test_the_default_contract_is_the_highest_numbered_version(tmp_path: Path) ->
     ("checker", "exit_code", "errors", "verdicts"),
     [
         pytest.param(Checker(), 0, [], SYNTHETIC_EXPECTED, id="right"),
+        # A claim the solver contradicts is refused by run_synthetic as verdict_mismatch, before the verdict map exists.
         pytest.param(
             claiming(
                 lambda result: (
@@ -366,8 +368,25 @@ def test_the_default_contract_is_the_highest_numbered_version(tmp_path: Path) ->
                 )
             ),
             2,
+            ["verdict_mismatch"],
+            None,
+            id="contradicted",
+        ),
+        # A checker that gives no decisive verdict for the infeasible case is named in the verdict map.
+        pytest.param(
+            claiming(
+                lambda result: (
+                    {
+                        "verdict": "UNAVAILABLE",
+                        "subclaims": [{"id": "mean", "verdict": "UNAVAILABLE", "detail": "x"}],
+                    }
+                    if result["verdict"] == "UNSAT"
+                    else {}
+                )
+            ),
+            2,
             ["synthetic_mismatch"],
-            {"feasible": "SAT", "infeasible": "ERROR", "empty": "UNAVAILABLE"},
+            {"feasible": "SAT", "infeasible": "UNAVAILABLE", "empty": "UNAVAILABLE"},
             id="wrong",
         ),
         pytest.param(
@@ -418,3 +437,32 @@ def test_the_log_line_names_the_verb_and_the_ledger_holds_its_event(tmp_path: Pa
     assert (log["command"], log["exit_code"], log["codes"]) == (f"{SLUG} freeze", 0, [])
     (event,) = Ledger(lab.repo / f"investigations/{SLUG}/ledger.jsonl").events()
     assert (event["phase"], event["status"], event["actor"]["role"]) == ("freeze_contract", "ok", "operator")
+
+
+def test_a_lab_replay_without_a_replay_adapter_says_to_give_one(tmp_path: Path) -> None:
+    """An exact derivation is audited with the lab's replay adapter. Replayed without one, it cannot be verified."""
+    lab = make_lab(tmp_path)
+    exact = dataclasses.replace(
+        lab.adapters,
+        checker=claiming(lambda result: {"derivation": {"kind": "exact", "payload": "(exact)"}}),
+        replay=lambda record: Verdict(record["verdict"]),
+    )
+    verb(lab, "freeze", *FREEZE)
+    verb(lab, "fetch", *OPERATOR)
+    assert verb(lab, "audit", *OPERATOR, "--window", WINDOW, adapters=exact).code == 0
+    replayed = verb(lab, "replay", *OPERATOR)
+    assert (replayed.code, codes(replayed)) == (3, ["replay_inconclusive"])
+    assert "adapters have no replay adapter" in replayed.envelope["errors"][0]["next_action"]
+
+
+@pytest.mark.parametrize("variable_set", [False, True], ids=["variable-unset", "variable-set"])
+def test_an_empty_data_dir_is_a_missing_data_root_and_never_falls_back_to_the_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable_set: bool
+) -> None:
+    lab = make_lab(tmp_path)
+    if variable_set:
+        monkeypatch.setenv(DATA_ENV, str(lab.data))
+    else:
+        monkeypatch.delenv(DATA_ENV, raising=False)
+    result = run(lab, ["fetch", "--data-dir", "", *OPERATOR])
+    assert (result.code, codes(result)) == (5, ["data_root_missing"])

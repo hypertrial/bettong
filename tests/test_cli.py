@@ -4,9 +4,8 @@ Covers the one-envelope contract, the exit codes, and each command: capabilities
 replay. Everything runs in process with capsys, on a tmp_path, except four subprocess cases at the end: the installed
 console script (help and capabilities), the generated lab CLI, and a fresh interpreter that imports bettong.
 
-Three expectations fail on purpose today, marked xfail (strict) with the defect: NaN data, an adapter's print on stderr,
-and the exit code 4 of a replay that the capability manifest does not declare. Each marker must be removed when the
-defect is fixed.
+The one known gap is marked xfail (strict): the RuntimeWarning that python -m bettong.cli writes to stderr. The marker
+must be removed when that is fixed.
 """
 
 import contextlib
@@ -55,6 +54,7 @@ from bettong.testing import (
 
 ROOT = Path(__file__).resolve().parents[1]
 PLAIN = "widgets"
+HYPHEN = "widget-audit"
 REVISION = "synthetic-revision"
 TIMESTAMP = "2026-01-01T00:00:00Z"
 UNITS = {"widget-1": FEASIBLE, "widget-2": INFEASIBLE, "widget-3": EMPTY}
@@ -125,15 +125,7 @@ SPEC_6_NAMES = (
     "capability_manifest",
     "__version__",
 )
-DEFECT_NAN = (
-    "defect: the envelope writes NaN, which is not JSON (run_command calls json.dumps without allow_nan)"
-)
-DEFECT_STDERR = (
-    "defect: an adapter's print goes to stderr, so stderr is not only JSONL (redirect_stdout(sys.stderr))"
-)
-DEFECT_EXIT = (
-    "defect: replay can exit 4 (same_session from verify_attestation), but COMMANDS['replay'] declares no 4"
-)
+DEFECT_RUNPY = "python -m bettong.cli writes a runpy RuntimeWarning to stderr, so stderr is not only JSONL"
 
 
 class Run(NamedTuple):
@@ -593,7 +585,6 @@ def test_an_adapter_print_leaves_one_envelope_on_stdout(capsys: pytest.CaptureFi
     assert json.loads(out)["data"] == {"done": True}
 
 
-@pytest.mark.xfail(strict=True, reason=DEFECT_STDERR)
 def test_stderr_holds_only_jsonl_when_an_adapter_prints(capsys: pytest.CaptureFixture[str]) -> None:
     def chatty() -> CommandResult:
         print("adapter chatter")
@@ -604,7 +595,6 @@ def test_stderr_holds_only_jsonl_when_an_adapter_prints(capsys: pytest.CaptureFi
         json.loads(line)
 
 
-@pytest.mark.xfail(strict=True, reason=DEFECT_NAN)
 def test_data_with_nan_still_gives_strict_json_and_internal_error(capsys: pytest.CaptureFixture[str]) -> None:
     code = run_command("probe", _work({"value": math.nan}), debug=False, pretty=False)
     env = strict_json(capsys.readouterr().out)
@@ -664,20 +654,7 @@ def test_each_command_help_shows_exactly_the_flags_in_its_manifest_entry(
     assert flags == {item for item in entry["inputs"] if item.startswith("--")}
 
 
-def _declared_params() -> list[Any]:
-    """The scenarios, with the replay that exits 4 marked as the known defect."""
-    params = []
-    for scenario in SCENARIOS:
-        marks = (
-            [pytest.mark.xfail(strict=True, reason=DEFECT_EXIT)]
-            if scenario.id == "replay-policy-denied"
-            else []
-        )
-        params.append(pytest.param(*scenario.values, id=scenario.id, marks=marks))
-    return params
-
-
-@pytest.mark.parametrize(("setup", "code", "codes", "command"), _declared_params())
+@pytest.mark.parametrize(("setup", "code", "codes", "command"), SCENARIOS)
 def test_every_exit_code_seen_for_a_command_is_one_it_declares(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1306,22 +1283,59 @@ def _no_data_dir(repo: Path, data: Path) -> None:
     shutil.rmtree(data)
 
 
+# Each damage with the exit code and the exact set of codes it must give. A contract that cannot be read, or that
+# no longer matches its pin, also leaves its frozen hash and its edition with no contract file, so those codes come too.
 DAMAGE = [
-    pytest.param(_contract_not_json, 2, {"invalid_json"}, id="contract-not-json"),
-    pytest.param(_contract_schema, 2, {"schema_invalid"}, id="contract-schema"),
-    pytest.param(_contract_edited_after_freeze, 2, {"contract_drift"}, id="contract-edited-after-freeze"),
+    pytest.param(
+        _contract_not_json,
+        2,
+        {"invalid_json", "frozen_contract_missing", "edition_contract_missing"},
+        id="contract-not-json",
+    ),
+    pytest.param(
+        _contract_schema,
+        2,
+        {"schema_invalid", "frozen_contract_missing", "edition_contract_missing"},
+        id="contract-schema",
+    ),
+    pytest.param(
+        _contract_edited_after_freeze,
+        2,
+        {"contract_drift", "frozen_contract_missing", "edition_contract_missing"},
+        id="contract-edited-after-freeze",
+    ),
     pytest.param(_registry_not_json, 2, {"invalid_json"}, id="registry-not-json"),
     pytest.param(_exceptions_wrong_schema, 2, {"schema_invalid"}, id="exceptions-wrong-schema"),
-    pytest.param(_host_not_registered, 2, {"host_not_registered"}, id="host-not-registered"),
+    # The restamped contract has a new hash, so the pin of version 1 no longer matches its ledger.
+    pytest.param(
+        _host_not_registered,
+        2,
+        {
+            "contract_pin_mismatch",
+            "frozen_contract_missing",
+            "host_not_registered",
+            "edition_contract_missing",
+        },
+        id="host-not-registered",
+    ),
     pytest.param(_parent_step_in_source, 2, {"relative_data_path"}, id="relative-data-path"),
     pytest.param(_tamper_ledger, 2, {"ledger_tampered"}, id="ledger-tampered"),
-    pytest.param(_drop_last_event, 2, {"ledger_tampered"}, id="saved-head-not-in-ledger"),
+    # The dropped event is the promotion: the saved head no longer verifies, and the edition is not promoted any more.
+    pytest.param(
+        _drop_last_event, 2, {"ledger_tampered", "edition_not_in_ledger"}, id="saved-head-not-in-ledger"
+    ),
     pytest.param(_tear_ledger, 5, {"ledger_torn"}, id="ledger-torn"),
     pytest.param(_state_not_json, 2, {"invalid_json"}, id="state-not-json"),
-    pytest.param(_no_investigations, 5, {"ledger_missing"}, id="ledger-missing-for-state"),
+    # Without its ledger, version 1 is not frozen in any ledger the repo holds.
+    pytest.param(
+        _no_investigations, 5, {"ledger_missing", "contract_not_frozen"}, id="ledger-missing-for-state"
+    ),
     pytest.param(_no_manifest, 5, {"edition_unpublished"}, id="edition-not-in-publication"),
     pytest.param(
-        _manifest_tampered, 2, {"claim_digest_mismatch", "edition_unpublished"}, id="manifest-tampered"
+        _manifest_tampered,
+        2,
+        {"claim_digest_mismatch", "edition_not_in_ledger", "edition_unpublished"},
+        id="manifest-tampered",
     ),
     pytest.param(_no_evidence_csv, 5, {"file_missing"}, id="publication-file-missing"),
     pytest.param(_no_data_dir, 5, {"data_root_missing"}, id="data-dir-missing"),
@@ -1361,7 +1375,13 @@ def test_several_problems_are_reported_together_with_the_first_exit_code(
     run = _check(capsys, lab)
     assert run.code == 2  # priority: validation before precondition
     codes = {error["code"] for error in run.envelope["errors"]}
-    assert codes == {"invalid_json", "relative_data_path", "data_root_missing"}
+    assert codes == {
+        "invalid_json",
+        "relative_data_path",
+        "data_root_missing",
+        "frozen_contract_missing",
+        "edition_contract_missing",
+    }
     assert sum(status == "fail" for status in _checks(run).values()) >= 3
 
 
@@ -1579,6 +1599,295 @@ def test_a_kit_attested_by_a_session_that_made_its_evidence_is_refused(
 ) -> None:
     run = invoke(capsys, ["replay", str(_attested_kit(tmp_path))])
     assert (run.code, [error["code"] for error in run.envelope["errors"]]) == (4, ["same_session"])
+
+
+# check: the contract, edition and host rules beyond the damage table. Each expected code was read from the check's
+# own output for that damage, and each is the code the rule names.
+
+
+def _codes(run: Run) -> set[str]:
+    return {error["code"] for error in run.envelope["errors"]}
+
+
+def test_an_edited_and_restamped_frozen_contract_is_a_pin_mismatch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    _edit_contract(lab.repo, lambda contract: contract.update(question="restamped question"), restamp=True)
+    run = _check(capsys, lab)
+    assert (run.code, _codes(run)) == (
+        5,
+        {"contract_pin_mismatch", "frozen_contract_missing", "edition_contract_missing"},
+    )
+
+
+def test_a_frozen_version_made_exploratory_again_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    _edit_contract(lab.repo, lambda contract: contract.update(mode="exploratory"), restamp=True)
+    run = _check(capsys, lab)
+    assert (run.code, _codes(run)) == (
+        5,
+        {"contract_version_frozen", "frozen_contract_missing", "edition_contract_missing"},
+    )
+
+
+def test_a_frozen_contract_file_that_is_deleted_is_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    (lab.repo / f"contracts/{SLUG}-contract-v1.json").unlink()
+    run = _check(capsys, lab)
+    assert (run.code, _codes(run)) == (5, {"frozen_contract_missing", "edition_contract_missing"})
+
+
+def _untouched(lab: Lab) -> None:
+    return None
+
+
+def _draft_v2(lab: Lab) -> None:
+    """An exploratory version 2 beside the frozen version 1: a draft, which no ledger pins."""
+    contract = json.loads((lab.repo / f"contracts/{SLUG}-contract-v1.json").read_text(encoding="utf-8"))
+    contract.update(version=2, mode="exploratory")
+    contract.pop("content_sha256")
+    contract["content_sha256"] = contract_content_sha256(contract)
+    (lab.repo / f"contracts/{SLUG}-contract-v2.json").write_text(json.dumps(contract), encoding="utf-8")
+
+
+def _correction_open(lab: Lab) -> None:
+    assert verb(lab, "correct", *OPERATOR, "--reason", "synthetic reason").code == 0
+
+
+def _second_edition(lab: Lab) -> None:
+    _correction_open(lab)
+    publish(lab, session="session-verifier-2")
+
+
+def _second_investigation(lab: Lab) -> None:
+    init_investigation(HYPHEN, lab.repo)
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        pytest.param(_untouched, id="promoted-lab"),
+        pytest.param(_draft_v2, id="draft-v2-beside-frozen-v1"),
+        pytest.param(_correction_open, id="correction-in-progress"),
+        pytest.param(_second_edition, id="second-edition-published"),
+        pytest.param(_second_investigation, id="second-investigation-without-state"),
+    ],
+)
+def test_a_healthy_repo_passes_with_a_draft_a_correction_or_a_second_investigation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab, setup: Callable[[Lab], None]
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    setup(lab)
+    run = _check(capsys, lab)
+    assert (run.code, run.envelope["errors"]) == (0, [])
+
+
+def _hand_made(lab: Lab, status: str) -> None:
+    """A manifest that no ledger promoted: its own result, a valid digest, and the promoted edition's sources."""
+    promoted_manifest = json.loads(_manifest_file(lab.repo).read_text(encoding="utf-8"))
+    contract = json.loads((lab.repo / f"contracts/{SLUG}-contract-v1.json").read_text(encoding="utf-8"))
+    fields = {key: promoted_manifest[key] for key in ("limitation", "figure_alt", "example")}
+    fields["result"] = "1 of 3 published means disagree (hand made)"
+    document = build_manifest(
+        contract=contract,
+        status=status,
+        fields=fields,
+        sources=promoted_manifest["sources"],
+        files={},
+        attestation=promoted_manifest["attestation"] if status == "promoted" else None,
+    )
+    name = f"{SLUG}-{document['claim_digest'][:16]}.json"
+    (lab.repo / "publication" / name).write_bytes(canonical_json_bytes(document))
+
+
+@pytest.mark.parametrize("status", ["promoted", "candidate"])
+def test_a_manifest_that_no_ledger_promoted_is_not_an_edition(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab, status: str
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    _hand_made(lab, status)
+    run = _check(capsys, lab)
+    assert (run.code, _codes(run)) == (2, {"edition_not_in_ledger"})
+
+
+def test_a_copy_of_a_promoted_edition_with_candidate_status_passes_as_that_edition(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+) -> None:
+    """Recorded as it is: membership compares the digest with status promoted (_publication_problems), so status is
+    not part of an edition's identity and this copy passes. A change to that rule must show up here."""
+    lab = _copy(promoted, tmp_path)
+    document = json.loads(_manifest_file(lab.repo).read_text(encoding="utf-8"))
+    document["status"] = "candidate"
+    (lab.repo / "publication" / "widgets-copy.json").write_text(json.dumps(document), encoding="utf-8")
+    run = _check(capsys, lab)
+    assert (run.code, _codes(run)) == (0, set())
+
+
+def test_a_superseded_edition_without_its_retired_notice_is_unpublished(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    _second_edition(lab)
+    next((lab.repo / "publication").glob("*-retired.json")).unlink()
+    run = _check(capsys, lab)
+    assert (run.code, _codes(run)) == (5, {"edition_unpublished"})
+
+
+needs_access = pytest.mark.skipif(os.geteuid() == 0, reason="root reads a folder whatever its mode")
+
+
+@needs_access
+def test_an_unreadable_state_folder_is_a_failed_check_not_an_empty_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    (lab.data / "state").chmod(0)
+    try:
+        run = _check(capsys, lab)
+    finally:
+        (lab.data / "state").chmod(0o755)
+    assert (run.code, _codes(run)) == (5, {"file_unreadable"})
+
+
+@needs_access
+def test_an_unreadable_publication_folder_fails_and_its_editions_are_then_unpublished(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+) -> None:
+    """The promoted edition cannot be found in a folder that cannot be listed, so edition_unpublished follows the
+    failed listing. Both are reported; the listing failure is the cause."""
+    lab = _copy(promoted, tmp_path)
+    (lab.repo / "publication").chmod(0)
+    try:
+        run = _check(capsys, lab)
+    finally:
+        (lab.repo / "publication").chmod(0o755)
+    assert (run.code, _codes(run)) == (5, {"file_unreadable", "edition_unpublished"})
+
+
+HOST_RULES = [
+    pytest.param("data.widgets.example", ["*.widgets.example"], True, id="entry-under-endpoint-wildcard"),
+    pytest.param("*.widgets.example", ["data.widgets.example"], True, id="wildcard-entry-covers-endpoint"),
+    pytest.param("*.widgets.example", ["*.widgets.example"], True, id="same-wildcard"),
+    pytest.param("DATA.Widgets.EXAMPLE", ["data.widgets.example"], True, id="case-insensitive"),
+    pytest.param("widgets.example", ["*.widgets.example"], False, id="apex-not-under-endpoint-wildcard"),
+    pytest.param("*.widgets.example", ["widgets.example"], False, id="wildcard-does-not-cover-apex"),
+    pytest.param("unrelated.example", ["data.widgets.example"], False, id="unrelated-host"),
+]
+
+
+@pytest.mark.parametrize(("allowed", "endpoints", "covered"), HOST_RULES)
+def test_an_allowed_host_is_covered_by_an_endpoint_either_way_round_and_without_case(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], allowed: str, endpoints: list[str], covered: bool
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_investigation(PLAIN, repo)
+    contract_path = repo / f"contracts/{PLAIN}-contract-v1.json"
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    contract["policy"]["allowed_hosts"] = [allowed]
+    contract.pop("content_sha256", None)  # a scaffolded contract is not stamped until it is written
+    contract["content_sha256"] = contract_content_sha256(contract)
+    contract_path.write_text(json.dumps(contract), encoding="utf-8")
+    registry = data_sources()
+    registry["sources"][0]["endpoint_hosts"] = endpoints
+    (repo / "contracts/data-sources.json").write_text(json.dumps(registry), encoding="utf-8")
+    run = invoke(capsys, ["check", "--repo", str(repo), "--data-dir", str(_data(tmp_path))])
+    assert (run.code, _codes(run)) == ((0, set()) if covered else (2, {"host_not_registered"}))
+
+
+# Empty values: an empty --data-dir never becomes the current folder, and an empty --contract is a path.
+
+
+def test_an_empty_data_dir_is_refused_and_is_not_the_current_folder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+) -> None:
+    run = invoke(capsys, ["doctor", "--data-dir", ""])
+    assert (run.code, _codes(run)) == (5, {"data_root_not_absolute"})
+    run = invoke(capsys, ["check", "--repo", str(promoted.repo), "--data-dir", ""])
+    assert run.code == 5
+    assert "data_root_not_absolute" in _codes(run)
+
+
+def test_an_empty_contract_path_is_a_path_and_is_not_the_default(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = invoke(capsys, ["doctor", "--data-dir", str(_data(tmp_path)), "--contract", ""])
+    assert (run.code, _codes(run)) == (5, {"file_unreadable"})
+
+
+# Output at the file descriptor: an adapter's child process, and the restore of stdout after a command.
+
+
+def test_a_child_process_of_an_adapter_cannot_write_into_the_document(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    def work() -> CommandResult:
+        subprocess.run([sys.executable, "-c", "print('child says hello')"], check=True, timeout=60)
+        return CommandResult({"done": True})
+
+    assert run_command("probe", work, debug=False, pretty=False) == 0
+    captured = capfd.readouterr()
+    assert "child says hello" not in captured.out + captured.err
+    assert json.loads(captured.out)["data"] == {"done": True}
+
+
+@pytest.mark.parametrize(
+    "work",
+    [
+        pytest.param(lambda: CommandResult({}), id="success"),
+        pytest.param(_raising(RuntimeError("boom")), id="failure"),
+    ],
+)
+def test_stdout_is_restored_after_the_command_ends(
+    capfd: pytest.CaptureFixture[str], work: Callable[[], CommandResult]
+) -> None:
+    run_command("probe", work, debug=False, pretty=False)
+    print("python level after")
+    os.write(1, b"descriptor level after\n")
+    assert capfd.readouterr().out.splitlines()[-2:] == ["python level after", "descriptor level after"]
+
+
+def test_a_formatter_attribute_that_is_none_is_invalid(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lab, "FORMATTER", None, raising=False)
+    kit = _formatted_kit(tmp_path)
+    run = invoke(capsys, ["validate", "manifest", str(kit / "manifest.json"), "--formatter", "lab:FORMATTER"])
+    assert (run.code, _codes(run)) == (2, {"formatter_invalid"})
+    assert run.envelope["errors"][0]["message"] == "the formatter attribute is None"
+
+
+def test_python_dash_m_runs_the_command_line_and_prints_one_envelope() -> None:
+    done = subprocess.run(
+        [sys.executable, "-m", "bettong.cli", "capabilities"],
+        capture_output=True,
+        text=True,
+        env=_script_env(),
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0
+    assert done.stdout.count("\n") == 1
+    assert json.loads(done.stdout)["command"] == "capabilities"
+
+
+@pytest.mark.xfail(strict=True, reason=DEFECT_RUNPY)
+def test_python_dash_m_writes_only_jsonl_to_stderr() -> None:
+    done = subprocess.run(
+        [sys.executable, "-m", "bettong.cli", "capabilities"],
+        capture_output=True,
+        text=True,
+        env=_script_env(),
+        timeout=60,
+        check=False,
+    )
+    for line in done.stderr.splitlines():
+        json.loads(line)
 
 
 # The package surface and the import rule.

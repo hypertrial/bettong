@@ -34,6 +34,12 @@ Run these in order, against the same contract version, with the data root in `__
 
 Then compare the verdicts and digests with the promoted manifest in `publication/` and with `REPORT.md`.
 
+Two effects to plan for before you run it:
+- It spends the same solver calls and runtime as a pass of the audit, qualify and candidate phases. See the budget
+  sizing rule in `BETTONG_AGENT.md`. Once a budget is spent, the run is refused (`budget_exceeded`) until a
+  new version starts with zero spend.
+- It outdates the promoted attestation. A fresh verifier session must run `attest` again before promotion.
+
 ## Inputs manifest
 
 - Register each source in `contracts/data-sources.json` before you acquire it: its id, owner, endpoint hosts, terms,

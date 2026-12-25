@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import fnmatch
 import importlib
 import inspect
 import json
@@ -9,8 +10,8 @@ import os
 import shutil
 import sys
 import traceback
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from functools import partial
 from importlib.resources import files
 from pathlib import Path
@@ -33,6 +34,7 @@ from bettong.pipeline import (
     check_population,
     decode_population,
     freeze_contract,
+    frozen_as,
     open_correction,
     promote_publication,
     qualify_investigation,
@@ -41,12 +43,14 @@ from bettong.pipeline import (
     replicate_independent,
     validate_population,
 )
+from bettong.policy import Policy
 from bettong.publication import FormatterAdapter, evidence_rows, validate_manifest
 from bettong.replaykit import verify_replay_kit
 from bettong.scaffold import init_investigation
 from bettong.schemas import KINDS, load_schema, validate_instance
 from bettong.solver import DECISIVE, Verdict, run_solver
-from bettong.testing import SYNTHETIC_EXPECTED, run_synthetic
+from bettong.store import Store
+from bettong.testing import SYNTHETIC_CASES, SYNTHETIC_EXPECTED, SyntheticCase, run_synthetic
 
 _BUDGETS = ("max_total_bytes", "max_objects", "max_runtime_seconds", "max_solver_calls")
 _UNDECIDED = (
@@ -55,6 +59,10 @@ _UNDECIDED = (
 )
 _NOTHING_DECIDED = (
     "No record here is SAT or UNSAT, so nothing was verified. Check the audit, then run replay again."
+)
+_NO_REPLAY_ADAPTER = (
+    "The lab's adapters have no replay adapter, so this record cannot be replayed. Give Adapters a replay adapter, "
+    "then run replay again."
 )
 _REPLAY_NEXT = {
     Verdict.UNAVAILABLE: (
@@ -84,20 +92,20 @@ class CommandResult:
 
 @dataclass(frozen=True)
 class _Command:
-    """One CLI command: its purpose, its flags and what it does, which the parser and the manifest both read."""
+    """One CLI command: its purpose, its flags and what it does. The manifest reads outputs, exit_codes and
+    side_effects of the top-level commands; the lab's verbs leave them empty."""
 
     purpose: str
     run: Callable[[argparse.Namespace], CommandResult]
-    arguments: tuple[tuple[tuple[str, ...], dict[str, Any]], ...]
-    outputs: tuple[str, ...]
-    exit_codes: tuple[int, ...]
+    arguments: tuple[tuple[tuple[str, ...], dict[str, Any]], ...] = ()
+    outputs: tuple[str, ...] = ()
+    exit_codes: tuple[int, ...] = ()
     side_effects: tuple[str, ...] = ()
-    budgets: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class _Lab:
-    """What a lab CLI is built from: its slug, data variable, repo, adapters and source requests."""
+    """What a lab CLI is built from: its slug, data variable, repo, adapters, source requests and synthetic cases."""
 
     slug: str
     data_env: str
@@ -105,6 +113,7 @@ class _Lab:
     adapters: Adapters
     requests: Sequence[Mapping[str, Any]]
     credentials: Callable[[str], Mapping[str, str]] | None
+    synthetic: Mapping[str, SyntheticCase]
 
 
 class _Parser(argparse.ArgumentParser):
@@ -119,11 +128,29 @@ class _Parser(argparse.ArgumentParser):
         )
 
 
+@contextlib.contextmanager
+def _stdout_discarded() -> Iterator[None]:
+    """Send stdout, Python's and file descriptor 1, to os.devnull while the block runs, then restore both.
+
+    The file descriptor is redirected too, so a child process an adapter starts cannot write into the document.
+    """
+    sys.stdout.flush()
+    saved = os.dup(1)
+    with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
+        os.dup2(sink.fileno(), 1)
+        try:
+            yield
+        finally:
+            sys.stdout.flush()  # whatever the adapter buffered goes to os.devnull, not after the document
+            os.dup2(saved, 1)
+            os.close(saved)
+
+
 def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pretty: bool) -> int:
     """Run work, print its envelope on stdout, log one line on stderr, and return the exit code.
 
-    This is the only place either CLI prints the envelope. While work runs, stdout is redirected to stderr, so an
-    adapter that prints cannot break the one JSON document.
+    This is the only place either CLI prints the envelope. While work runs, stdout (sys.stdout and file descriptor 1)
+    goes to os.devnull, so neither an adapter's prints nor a child process it starts can break the one JSON document.
 
     Params: name is the command name in the envelope; work returns the CommandResult, or raises; debug puts the
     traceback of an unexpected error into the log line; pretty indents the envelope (a terminal), otherwise it is
@@ -131,8 +158,8 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
 
     The envelope has status, command, bettong_version, artifacts (name, path, sha256), errors and data. A
     BettongError becomes its entry in errors. Any other exception becomes code "internal" with the type name only,
-    and its text never leaves the process. KeyboardInterrupt becomes "interrupted". Data that cannot be serialised
-    becomes "internal" with empty data, so stdout still holds one document. Exit code: 0 with no errors; otherwise
+    and its text never leaves the process. KeyboardInterrupt becomes "interrupted". Data that is not strict JSON
+    (unserialisable values, NaN or infinity) becomes "internal" with empty data, so stdout still holds one document. Exit code: 0 with no errors; otherwise
     the first of 2, 5, 3, 4 that an error carries, else 1.
 
     Side effects: prints the envelope on stdout; writes one JSON line on stderr, the event command_finished, with
@@ -142,7 +169,7 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
     artifacts: list[dict[str, str]] = []
     errors: list[BettongError] = []
     trace: str | None = None
-    with contextlib.redirect_stdout(sys.stderr):
+    with _stdout_discarded():
         try:
             result = work()
             data, errors = result.data, list(result.errors)
@@ -178,7 +205,7 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
         errors = [
             *errors,
             BettongError(
-                "the command's data is not JSON-serialisable",
+                "the command's data is not strict JSON",
                 code="internal",
                 next_action="Report the command: a value in its data cannot be written as JSON.",
             ),
@@ -217,12 +244,12 @@ def _envelope(
         "errors": [error.to_dict() for error in errors],
         "data": data,
     }
-    return json.dumps(envelope, indent=2 if pretty else None)
+    return json.dumps(envelope, indent=2 if pretty else None, allow_nan=False)
 
 
 def capability_manifest() -> dict[str, Any]:
-    """Return the capability manifest (SPEC 7.6): every command with its flags, exit codes, side effects and
-    budgets, and the package's modules, schemas, verdicts, contract modes and limits.
+    """Return the capability manifest (SPEC 7.6): every command with its flags, outputs, exit codes and side effects,
+    and the package's modules, schemas, verdicts, contract modes and limits.
 
     Commands come from COMMANDS, the table the parser is built from, so the two cannot drift. limits are all 0:
     nothing is allowed until a contract sets a budget. Raises ValidationError (schema_invalid) if the manifest
@@ -239,7 +266,7 @@ def capability_manifest() -> dict[str, Any]:
                 "outputs": list(command.outputs),
                 "exit_codes": list(command.exit_codes),
                 "side_effects": list(command.side_effects),
-                "budgets": list(command.budgets),
+                "budgets": [],
             }
             for name, command in COMMANDS.items()
         ],
@@ -352,63 +379,35 @@ def _doctor(args: argparse.Namespace) -> CommandResult:
     )
     root = Path(args.data_dir)
     try:
-        if not root.is_absolute():
-            check(
-                "data_dir",
-                "not an absolute path",
-                PreconditionError(
-                    "the data dir is not an absolute path",
-                    code="data_root_not_absolute",
-                    next_action="Pass the data dir as an absolute path.",
-                ),
-            )
-        elif not root.exists() and not root.is_symlink():
-            check(
-                "data_dir",
-                "does not exist",
-                PreconditionError(
-                    f"the data dir does not exist: {root}",
-                    code="data_root_missing",
-                    next_action="Create the data dir outside the repository, then run doctor again.",
-                ),
-            )
-        elif root.is_symlink() or not root.is_dir():
-            check(
-                "data_dir",
-                "a symlink or not a directory",
-                PreconditionError(
-                    "the data dir is a symlink or not a directory",
-                    code="data_root_unsafe",
-                    next_action="Pass the real directory that holds the store.",
-                ),
-            )
-        else:
-            check("data_dir", "exists")
-            writable = os.access(root, os.W_OK | os.X_OK)
-            check(
-                "writable",
-                "writable" if writable else "not writable",
-                None
-                if writable
-                else PreconditionError(
-                    "the data dir is not writable",
-                    code="data_root_not_writable",
-                    next_action="Give the current user write access to the data dir.",
-                ),
-            )
-            in_git = any((folder / ".git").exists() for folder in (root, *root.parents))
-            check(
-                "git_tree",
-                "inside a git repository: keep the data dir outside it"
-                if in_git
-                else "not inside a git repository",
-                warn=in_git,
-            )
-            lock = _lock_problem(root / ".lock")
-            check("store_lock", "free" if lock is None else lock.message, lock)
+        Store(root, readonly=True)  # the store's own checks: absolute, exists, a real directory, readable
+        check("data_dir", "exists")
+        writable = os.access(root, os.W_OK | os.X_OK)
+        check(
+            "writable",
+            "writable" if writable else "not writable",
+            None
+            if writable
+            else PreconditionError(
+                "the data dir is not writable",
+                code="data_root_not_writable",
+                next_action="Give the current user write access to the data dir.",
+            ),
+        )
+        in_git = any((folder / ".git").exists() for folder in (root, *root.parents))
+        check(
+            "git_tree",
+            "inside a git repository: keep the data dir outside it"
+            if in_git
+            else "not inside a git repository",
+            warn=in_git,
+        )
+        lock = _lock_problem(root / ".lock")
+        check("store_lock", "free" if lock is None else lock.message, lock)
+    except BettongError as error:  # the store's codes: not absolute, missing, unsafe or unreadable
+        check("data_dir", error.code, error)
     except OSError as error:  # a folder on the way cannot be searched
         check("data_dir", "cannot be inspected", read_failure(root, error))
-    if args.contract:
+    if args.contract is not None:
         try:
             contract = load_contract(Path(args.contract))
         except BettongError as error:
@@ -532,7 +531,7 @@ def _validate_kit_manifest(path: Path, formatter: str) -> None:
 def _formatter(spec: str) -> FormatterAdapter:
     """Import module:attribute without changing sys.path, and return the attribute, instantiating a class.
 
-    Raises ValidationError (formatter_invalid) when spec has no module or no attribute, and PreconditionError
+    Raises ValidationError (formatter_invalid) when spec has no module or no attribute, or the attribute is None, and PreconditionError
     (formatter_unavailable) when the import or the instantiation fails. The message names only the type of the
     failure, because the lab's code may print data.
     """
@@ -545,13 +544,20 @@ def _formatter(spec: str) -> FormatterAdapter:
         )
     try:
         target = getattr(importlib.import_module(module), attribute)
-        return target() if inspect.isclass(target) else target
+        formatter = target() if inspect.isclass(target) else target
     except (Exception, SystemExit) as error:
         raise PreconditionError(
             f"the formatter could not be loaded ({type(error).__name__})",
             code="formatter_unavailable",
             next_action="Make the module importable, for example through PYTHONPATH, and check module:attribute.",
         ) from None
+    if formatter is None:
+        raise ValidationError(
+            "the formatter attribute is None",
+            code="formatter_invalid",
+            next_action="Name the lab's formatter class or instance in module:attribute.",
+        )
+    return formatter
 
 
 def _replay(args: argparse.Namespace) -> CommandResult:
@@ -632,36 +638,45 @@ def _init(args: argparse.Namespace) -> CommandResult:
 def _check(args: argparse.Namespace) -> CommandResult:
     """Check a consumer repo and one investigation's data root, collecting every problem. Changes nothing.
 
-    Checks: contracts/*.json are valid and their hashes recompute; contracts/data-sources.json is a valid registry;
-    config/exceptions.json is valid; every allowed host of a contract is covered by a registered endpoint host;
-    no parent-directory step in the text files of src, contracts, config, investigations, tests and the top-level
-    build files (relative_data_path); investigations/*/ledger.jsonl chains verify; the data dir exists, and each
-    saved state's ledger head is in its ledger (an investigation without state there is chain-only, and says so);
-    a data dir holds one investigation's state; every promoted edition of a ledger is in publication/ with its digest (edition_unpublished);
-    each publication manifest is valid with its files beside it. Hidden files and *.tmp leftovers are ignored.
+    Checks, each named by a path relative to the repo. contracts/*.json are valid and pinned as their version
+    requires, by the first ok freeze event of that version in the ledger of their investigation: an exploratory
+    version is not pinned, a frozen or prospective one is pinned at its hash (contract_not_frozen,
+    contract_pin_mismatch, contract_version_frozen), and every pinned hash has its file (frozen_contract_missing).
+    contracts/data-sources.json and config/exceptions.json are valid. Each allowed host of a contract is covered by
+    a registered endpoint host, either way round and case-insensitively (host_not_registered). No parent-directory
+    step is in the text files of src, contracts, config, investigations and tests, or in the top-level build files
+    (relative_data_path). investigations/*/ledger.jsonl chains verify; in the data dir, each saved state's ledger head
+    is in its ledger (an investigation without state there is chain-only, and says so), and the data dir holds one
+    investigation's state (data_root_shared). Each file of publication/ is an edition the ledgers promoted, or the
+    retired notice of one (edition_not_in_ledger); each promoted edition is there with its digest, and the retired
+    notice of each edition it supersedes is there too (edition_unpublished). Hidden files and *.tmp leftovers are
+    ignored. A folder that cannot be listed is a failed check, not an empty one.
 
-    Returns data.checks [{name, status: ok|fail, detail}], named by path relative to the repo, and one error per
-    failed check, with the code and next_action. No file contents appear in an error or a check.
-    Raises nothing itself. Side effects: none.
+    Returns data.checks [{name, status: ok|fail, detail}], and one error per failed check, with its code and
+    next_action. No file contents appear in an error or a check. Raises nothing itself. Side effects: none.
     """
     repo = Path(args.repo).resolve()
     data_dir = Path(args.data_dir)
     checks: list[dict[str, str]] = []
     errors: list[BettongError] = []
 
-    def record(name: str, problem: BettongError | None, detail: str = "ok") -> None:
-        if problem is None:
+    def record_many(name: str, problems: Sequence[BettongError], detail: str = "ok") -> None:
+        if not problems:
             checks.append({"name": name, "status": "ok", "detail": detail})
             return
-        checks.append({"name": name, "status": "fail", "detail": problem.code})
-        errors.append(
+        checks.append({"name": name, "status": "fail", "detail": ", ".join(p.code for p in problems)})
+        errors.extend(
             type(problem)(
                 f"{name}: {problem.message}",
                 code=problem.code,
                 next_action=problem.next_action,
                 retryable=problem.retryable,
             )
+            for problem in problems
         )
+
+    def record(name: str, problem: BettongError | None, detail: str = "ok") -> None:
+        record_many(name, [] if problem is None else [problem], detail)
 
     def step(name: str, work: Callable[[], Any], detail: str = "ok") -> Any:
         try:
@@ -672,24 +687,113 @@ def _check(args: argparse.Namespace) -> CommandResult:
         record(name, None, detail)
         return value
 
+    def listed(name: str, folder: Path, pattern: str, *, dirs: bool = False) -> list[Path]:
+        try:
+            return _listed(folder, pattern, dirs=dirs)
+        except BettongError as error:
+            record(name, error)
+            return []
+
+    states: list[tuple[Path, RunState]] = []
+    try:
+        Store(data_dir, readonly=True)
+    except (
+        BettongError
+    ) as error:  # not absolute, missing, unsafe or unreadable: nothing to compare the ledgers with
+        record("data dir", error)
+    else:
+        for path in listed("state", data_dir / "state", "*.json"):
+            if (state := step(f"state/{path.name}", partial(RunState.load, path))) is not None:
+                states.append((path, state))
+        if len({state.investigation for _, state in states}) > 1:
+            record(
+                "data dir",
+                ValidationError(
+                    "the data dir holds state of more than one investigation",
+                    code="data_root_shared",
+                    next_action="Use a data root of its own for each investigation.",
+                ),
+            )
+
+    ledgers: dict[str, Path] = {}
+    for folder in listed("investigations", repo / "investigations", "*", dirs=True):
+        for ledger in listed(f"investigations/{folder.name}", folder, "ledger.jsonl"):
+            ledgers[folder.name] = ledger
+    saved = {state.investigation for _, state in states}
+    events: dict[str, list[dict[str, Any]]] = {}
+    for slug, ledger_path in ledgers.items():
+        detail = (
+            "chain verifies; saved heads compared"
+            if slug in saved
+            else "chain verifies; chain only, this data dir holds no state for it"
+        )
+        found = step(f"investigations/{slug}/ledger.jsonl", partial(Ledger(ledger_path).events), detail)
+        if found is not None:
+            events[slug] = found
+    for path, state in states:
+        if state.investigation not in ledgers:
+            record(
+                f"state/{path.name}",
+                PreconditionError(
+                    "the ledger of this state is missing from the repo",
+                    code="ledger_missing",
+                    next_action="Restore investigations/<slug>/ledger.jsonl, or use the data dir of its repo.",
+                ),
+            )
+            continue
+        chain = Ledger(ledgers[state.investigation])
+        step(
+            f"state/{path.name} head", partial(chain.verify, state.ledger_head), "saved head is in the chain"
+        )
+
     contracts: dict[str, dict[str, Any]] = {}
-    for path in _listed(repo / "contracts", "*.json"):
+    for path in listed("contracts", repo / "contracts", "*.json"):
         if path.name == "data-sources.json":
             continue
         name = _rel(repo, path)
         if (contract := step(name, partial(load_contract, path))) is not None:
             contracts[name] = contract
+            step(
+                f"{name}: pin", partial(_pinned, contract, events, ledgers), "pinned as its version requires"
+            )
     registry_path = repo / "contracts" / "data-sources.json"
     registry = step(_rel(repo, registry_path), partial(load_registry, registry_path))
     exceptions = repo / "config" / "exceptions.json"
     step(_rel(repo, exceptions), partial(_check_exceptions, exceptions))
+    for slug, found in events.items():
+        hashes = {contract_content_sha256(c) for c in contracts.values() if c["investigation"] == slug}
+        pins = {
+            event["outputs"]["contract"]
+            for event in found
+            if event["phase"] == "freeze_contract" and event["status"] == "ok"
+        }
+        for pin in sorted(pins - hashes):
+            record(
+                f"investigations/{slug}/ledger.jsonl: pinned contract {pin[:16]}",
+                PreconditionError(
+                    "a frozen version in the ledger has no contract file with its hash",
+                    code="frozen_contract_missing",
+                    next_action="Restore the frozen contract file, from version control or the data root.",
+                ),
+            )
     if registry is not None:
-        hosts = {host.lower() for source in registry["sources"] for host in source["endpoint_hosts"]}
+        endpoints = [host for source in registry["sources"] for host in source["endpoint_hosts"]]
         for name, contract in contracts.items():
             for entry in contract["policy"]["allowed_hosts"]:
-                step(f"{name}: allowed host {entry}", partial(_require_registered, entry, hosts))
+                step(
+                    f"{name}: allowed host {entry}", partial(_require_registered, contract, entry, endpoints)
+                )
+
+    scanned: list[Path] = []
+    for directory in ("src", "contracts", "config", "investigations", "tests"):
+        try:
+            scanned += _text_files(repo / directory)
+        except BettongError as error:
+            record(f"{directory}/", error)
+    scanned += listed(".", repo, "*.mk")
+    scanned += [repo / name for name in ("Makefile", "pyproject.toml") if (repo / name).is_file()]
     references = 0
-    for path in _scanned(repo):
+    for path in scanned:
         name = _rel(repo, path)
         try:
             lines = _parent_lines(path)
@@ -709,81 +813,31 @@ def _check(args: argparse.Namespace) -> CommandResult:
     if not references:
         record("relative data paths", None)
 
-    ledgers: dict[str, Path] = {
-        path.parent.name: path for path in _listed(repo / "investigations", "*/ledger.jsonl")
-    }
-    states: list[tuple[Path, RunState]] = []
-    if not data_dir.is_absolute():
-        record(
-            "data dir",
-            PreconditionError(
-                "the data dir is not an absolute path",
-                code="data_root_not_absolute",
-                next_action="Pass the data dir as an absolute path.",
-            ),
-        )
-    elif not data_dir.is_dir():
-        record(
-            "data dir",
-            PreconditionError(
-                "the data dir does not exist, so no ledger can be compared with its saved head",
-                code="data_root_missing",
-                next_action="Pass the investigation's data root, or create it if no phase has run yet.",
-            ),
-        )
-    else:
-        for path in _listed(data_dir / "state", "*.json"):
-            if (state := step(f"state/{path.name}", partial(RunState.load, path))) is not None:
-                states.append((path, state))
-        if len({state.investigation for _, state in states}) > 1:
-            record(
-                "data dir",
-                ValidationError(
-                    "the data dir holds state of more than one investigation",
-                    code="data_root_shared",
-                    next_action="Use a data root of its own for each investigation.",
-                ),
-            )
-    saved = {state.investigation for _, state in states}
-    events: dict[str, list[dict[str, Any]]] = {}
-    for slug, ledger_path in ledgers.items():
-        detail = (
-            "chain verifies; saved heads compared"
-            if slug in saved
-            else "chain verifies; chain only, this data dir holds no state for it"
-        )
-        if (
-            found := step(f"investigations/{slug}/ledger.jsonl", partial(_events, ledger_path), detail)
-        ) is not None:
-            events[slug] = found
-    for path, state in states:
-        if state.investigation not in ledgers:
-            record(
-                f"state/{path.name}",
-                PreconditionError(
-                    "the ledger of this state is missing from the repo",
-                    code="ledger_missing",
-                    next_action="Restore investigations/<slug>/ledger.jsonl, or use the data dir of its repo.",
-                ),
-            )
-            continue
-        ledger = Ledger(ledgers[state.investigation])
-        step(
-            f"state/{path.name} head", partial(ledger.verify, state.ledger_head), "saved head is in the chain"
-        )
-
     publication = repo / "publication"
+    promoted: dict[str, dict[str, Any]] = {}
     for found in events.values():
-        for edition in _promoted_editions(found):
-            step(
-                f"{_rel(repo, publication)}/{edition['investigation']}-{edition['claim'][:16]}.json",
-                partial(_published, publication, edition),
-            )
-    for path in _listed(publication, "*.json"):
-        step(
-            _rel(repo, path),
-            partial(_check_manifest, path, list(contracts.values())),
+        promoted.update({edition["edition"]: edition for edition in _promoted_editions(found)})
+    expected = {
+        f"{item['investigation']}-{item['claim'][:16]}.json": item["edition"] for item in promoted.values()
+    }
+    present = {path.name: path for path in listed("publication", publication, "*.json")}
+    notices: set[str] = set()  # the retired notices that the promoted editions require
+    for name in expected:
+        try:
+            manifest = load_json(present[name]) if name in present else None
+        except BettongError:
+            continue  # its own check reports the file
+        if isinstance(manifest, dict) and isinstance(manifest.get("supersedes"), str):
+            notices.add(f"{manifest.get('investigation')}-{manifest['supersedes'][:16]}-retired.json")
+    by_hash = {contract_content_sha256(c): c for c in contracts.values()}
+    # Which editions were promoted is unknown while a ledger cannot be read or is missing: membership is not judged.
+    unknown = len(events) < len(ledgers) or any(state.investigation not in ledgers for _, state in states)
+    known = None if unknown else set(promoted)
+    for name in sorted({*present, *expected, *notices}):
+        problems = _publication_problems(
+            publication / name, name in present, expected.get(name), known, by_hash
         )
+        record_many(_rel(repo, publication / name), problems)
     return CommandResult({"checks": checks}, errors=errors)
 
 
@@ -791,50 +845,125 @@ def _rel(repo: Path, path: Path) -> str:
     return path.relative_to(repo).as_posix()
 
 
-def _listed(folder: Path, pattern: str) -> list[Path]:
-    """Return the regular files of folder that match pattern, sorted, without hidden names or .tmp leftovers."""
-    if not folder.is_dir():
+def _skipped(relative: Path) -> bool:
+    return any(part.startswith(".") or part.endswith(".tmp") for part in relative.parts)
+
+
+def _listed(folder: Path, pattern: str, *, dirs: bool = False) -> list[Path]:
+    """Return the regular files (or, with dirs, the folders) of folder whose names match pattern, sorted.
+
+    Hidden names and .tmp leftovers are left out. A missing folder is empty. A folder that cannot be listed raises
+    read_failure: Path.glob would hide it, and an unreadable state or publication folder must not look empty.
+    """
+    try:
+        entries = list(os.scandir(folder))
+    except FileNotFoundError:
         return []
+    except OSError as error:
+        raise read_failure(folder, error) from None
     return sorted(
-        path
-        for path in folder.glob(pattern)
-        if path.is_file()
-        and not any(part.startswith(".") or part.endswith(".tmp") for part in path.relative_to(folder).parts)
+        Path(entry.path)
+        for entry in entries
+        if fnmatch.fnmatchcase(entry.name, pattern)
+        and not _skipped(Path(entry.name))
+        and (entry.is_dir() if dirs else entry.is_file())
     )
+
+
+def _text_files(folder: Path) -> list[Path]:
+    """Return the text files under folder that must not hold a parent-directory step (SPEC 17), sorted.
+
+    A missing folder has none. One that cannot be walked raises read_failure, so it is not taken for empty.
+    """
+    failures: list[OSError] = []
+    found = [
+        Path(root, name)
+        for root, _, names in os.walk(folder, onerror=failures.append)
+        for name in names
+        if Path(name).suffix in _SCANNED_SUFFIXES and not _skipped(Path(root, name).relative_to(folder))
+    ]
+    failures = [error for error in failures if not isinstance(error, FileNotFoundError)]
+    if failures:
+        raise read_failure(Path(failures[0].filename), failures[0])
+    return sorted(found)
 
 
 def _check_exceptions(path: Path) -> None:
     validate_instance("exceptions", load_json(path))
 
 
-def _require_registered(entry: str, hosts: set[str]) -> None:
-    """Raise ValidationError (host_not_registered) unless an allowed host entry is covered by a registered host.
+def _pinned(
+    contract: Mapping[str, Any], events: Mapping[str, list[dict[str, Any]]], ledgers: Mapping[str, Path]
+) -> None:
+    """Compare a loaded contract with the ledger's pin for its version. Raises the problem, or returns.
 
-    An exact entry needs that host. A "*.suffix" entry needs a registered host under the suffix.
+    A frozen or prospective version must be pinned at the contract's own hash, and an exploratory version must not
+    be pinned at all. Raises PreconditionError (contract_not_frozen, contract_pin_mismatch, contract_version_frozen).
+    An investigation whose ledger cannot be read is not compared, because that failed read is already a failed check.
     """
-    if entry.startswith("*."):
-        covered = any(host.endswith(entry[1:]) for host in hosts)
-    else:
-        covered = entry.lower() in hosts
-    if not covered:
-        raise ValidationError(
-            "an allowed host has no registered endpoint host",
-            code="host_not_registered",
-            next_action="Register the host as an endpoint of a source in contracts/data-sources.json, or remove it.",
+    slug, version = contract["investigation"], contract["version"]
+    if slug in ledgers and slug not in events:
+        return
+    pinned = frozen_as(events.get(slug, []), version)
+    if contract["mode"] == "exploratory":
+        if pinned is not None:
+            raise PreconditionError(
+                f"version {version} of this contract is frozen in the ledger",
+                code="contract_version_frozen",
+                next_action="Restore the frozen text, or raise the version to make a new contract.",
+            )
+    elif pinned is None:
+        raise PreconditionError(
+            f"version {version} of this contract is not frozen in the ledger",
+            code="contract_not_frozen",
+            next_action="Freeze this contract, or restore the ledger that pinned it.",
+        )
+    elif pinned != contract_content_sha256(contract):
+        raise PreconditionError(
+            f"version {version} of this contract differs from the content its ledger pinned",
+            code="contract_pin_mismatch",
+            next_action="Restore the frozen text of this version; its hash is pinned in the ledger.",
         )
 
 
-def _scanned(repo: Path) -> list[Path]:
-    """Return the text files that must not hold a parent-directory reference (SPEC 17)."""
-    found = [
-        path
-        for folder in ("src", "contracts", "config", "investigations", "tests")
-        for path in _listed(repo / folder, "**/*")
-        if path.suffix in _SCANNED_SUFFIXES
-    ]
-    found += _listed(repo, "*.mk")
-    found += [repo / name for name in ("Makefile", "pyproject.toml") if (repo / name).is_file()]
-    return found
+def _require_registered(contract: Mapping[str, Any], entry: str, endpoints: Sequence[str]) -> None:
+    """Raise ValidationError (host_not_registered) unless an allowed host entry is covered by a registered endpoint.
+
+    Coverage is decided by Policy.allows_host, the matching that fetch uses (see _covers). For a frozen contract the
+    advice is to keep the source registered, because the contract names it.
+    """
+    policy = Policy.from_contract(contract)
+    if any(_covers(policy, entry, host) for host in endpoints):
+        return
+    if contract["mode"] == "exploratory":
+        advice = "Register the host as an endpoint of a source in contracts/data-sources.json, or remove it."
+    else:
+        advice = (
+            "Keep the source that serves this host registered in contracts/data-sources.json: "
+            "the frozen contract names it."
+        )
+    raise ValidationError(
+        "an allowed host has no registered endpoint host",
+        code="host_not_registered",
+        next_action=advice,
+    )
+
+
+def _covers(policy: Policy, allowed: str, endpoint: str) -> bool:
+    """Return whether an allowed host and a registered endpoint cover each other, either way round.
+
+    Each direction is tested with Policy.allows_host, so a "*.suffix" covers a strict subdomain, case-insensitively.
+    A wildcard is probed with a name under it, because a wildcard is not a host.
+    """
+    return _allows(policy, allowed, _probe(endpoint)) or _allows(policy, endpoint, _probe(allowed))
+
+
+def _allows(policy: Policy, entry: str, host: str) -> bool:
+    return replace(policy, allowed_hosts=(entry,)).allows_host(host)
+
+
+def _probe(entry: str) -> str:
+    return "probe" + entry[1:] if entry.startswith("*.") else entry
 
 
 def _parent_lines(path: Path) -> list[int]:
@@ -845,10 +974,6 @@ def _parent_lines(path: Path) -> list[int]:
     except OSError as error:
         raise read_failure(path, error) from None
     return [number for number, line in enumerate(text.splitlines(), 1) if _PARENT_STEP in line]
-
-
-def _events(path: Path) -> list[dict[str, Any]]:
-    return Ledger(path).events()
 
 
 def _promoted_editions(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -868,42 +993,72 @@ def _promoted_editions(events: Sequence[Mapping[str, Any]]) -> list[dict[str, An
     return list(seen.values())
 
 
-def _published(folder: Path, edition: Mapping[str, Any]) -> None:
-    """Raise PreconditionError (edition_unpublished) unless folder holds the edition's manifest with its digest."""
-    path = folder / f"{edition['investigation']}-{edition['claim'][:16]}.json"
+def _publication_problems(
+    path: Path,
+    present: bool,
+    edition: str | None,
+    promoted: set[str] | None,
+    by_hash: Mapping[str, Mapping[str, Any]],
+) -> list[BettongError]:
+    """Return every problem of one file of publication/, checked against the ledgers' promotions. Empty when none.
+
+    A required file that is not there (a promoted edition, or the retired notice of one it supersedes) is
+    edition_unpublished. The file must be valid under the contract its hash names, which must be among by_hash
+    (edition_contract_missing otherwise). It must be an edition the ledgers promoted: its digest with status promoted
+    is among promoted, so a retired notice passes too (edition_not_in_ledger). promoted is None when a ledger cannot
+    be read, and then membership is not judged. At the path of a promoted edition, the file must be that edition
+    (edition_unpublished). No side effects.
+    """
+    if not present:
+        return [_unpublished()]
     try:
-        found = digest_of(load_json(path))
-    except BettongError:
-        found = None
-    if found != edition["edition"]:
-        raise PreconditionError(
-            "a promoted edition is not in publication/ with its digest",
-            code="edition_unpublished",
-            next_action="Run the promote verb again, or restore the file from the data root, where the edition "
-            "is kept as assets/<digest>.json.",
+        manifest = load_json(path)
+    except BettongError as error:
+        return [error]
+    problems: list[BettongError] = []
+    key = manifest.get("contract_content_sha256") if isinstance(manifest, dict) else None
+    contract = by_hash.get(key) if isinstance(key, str) else None
+    if contract is None:
+        problems.append(
+            PreconditionError(
+                "this publication file was made under a contract that is not in contracts/",
+                code="edition_contract_missing",
+                next_action="Restore into contracts/ the contract this edition was made under.",
+            )
         )
+    else:
 
+        def read(name: str) -> bytes:
+            return _read_bytes(
+                path.parent / f"{manifest['investigation']}-{manifest['claim_digest'][:16]}-{name}"
+            )
 
-def _check_manifest(path: Path, contracts: Sequence[Mapping[str, Any]]) -> None:
-    """Check a publication manifest and the files beside it. Raises the codes of validate_manifest."""
-    manifest = load_json(path)
-    contract = None
+        try:
+            validate_manifest(manifest, contract=contract, read_file=read)
+        except BettongError as error:
+            problems.append(error)
     if isinstance(manifest, dict):
-        contract = next(
-            (
-                item
-                for item in contracts
-                if contract_content_sha256(item) == manifest.get("contract_content_sha256")
-            ),
-            None,
-        )
+        if promoted is not None and digest_of({**manifest, "status": "promoted"}) not in promoted:
+            problems.append(
+                ValidationError(
+                    "this publication file is not an edition the ledgers promoted",
+                    code="edition_not_in_ledger",
+                    next_action="Remove the file from publication/, or promote its edition so that the ledger "
+                    "records it.",
+                )
+            )
+        if edition is not None and digest_of(manifest) != edition:
+            problems.append(_unpublished())
+    return problems
 
-    def read(name: str) -> bytes:
-        return _read_bytes(
-            path.parent / f"{manifest['investigation']}-{manifest['claim_digest'][:16]}-{name}"
-        )
 
-    validate_manifest(manifest, contract=contract, read_file=read)
+def _unpublished() -> PreconditionError:
+    return PreconditionError(
+        "a promoted edition, or the retired notice of one it supersedes, is not in publication/ with its digest",
+        code="edition_unpublished",
+        next_action="Run the promote verb again, or restore the file from the data root, where the edition is kept "
+        "as assets/<digest>.json.",
+    )
 
 
 def _read_bytes(path: Path) -> bytes:
@@ -918,7 +1073,7 @@ def _lab_contract(lab: _Lab, args: argparse.Namespace) -> Path:
 
     Raises PreconditionError (contract_missing) when there is none. No side effects.
     """
-    if args.contract:
+    if args.contract is not None:
         return Path(args.contract)
     prefix, suffix = f"{lab.slug}-contract-v", ".json"
     numbered = [
@@ -936,8 +1091,9 @@ def _lab_contract(lab: _Lab, args: argparse.Namespace) -> Path:
 
 
 def _lab_data_dir(lab: _Lab, args: argparse.Namespace) -> Path:
-    """Return --data-dir, or the value of the lab's data variable. Raises PreconditionError (data_root_missing)."""
-    value = args.data_dir or os.environ.get(lab.data_env, "")
+    """Return --data-dir when it is given, even empty, else the lab's data variable. Raises PreconditionError
+    (data_root_missing) when the value is empty. Never falls back to the variable when --data-dir is given."""
+    value = os.environ.get(lab.data_env, "") if args.data_dir is None else args.data_dir
     if not value:
         raise PreconditionError(
             f"no data root: pass --data-dir, or set {lab.data_env}",
@@ -1092,7 +1248,12 @@ def _lab_replay(lab: _Lab, args: argparse.Namespace) -> CommandResult:
     failed = [
         data for data, needed in zip(phases, decisive, strict=True) if needed and data["status"] != "verified"
     ]
-    action = _REPLAY_NEXT[Verdict(failed[0]["verdict"])] if failed else _NOTHING_DECIDED
+    if not failed:
+        action = _NOTHING_DECIDED
+    elif Verdict(failed[0]["verdict"]) is Verdict.UNAVAILABLE:
+        action = _NO_REPLAY_ADAPTER
+    else:
+        action = _REPLAY_NEXT[Verdict(failed[0]["verdict"])]
     blocked = BlockedError(
         "the investigation could not be fully replayed", code="replay_inconclusive", next_action=action
     )
@@ -1100,14 +1261,19 @@ def _lab_replay(lab: _Lab, args: argparse.Namespace) -> CommandResult:
 
 
 def _lab_demo(lab: _Lab, args: argparse.Namespace) -> CommandResult:
-    """Run the lab's checker and solver on the synthetic cases. Needs no data root and writes nothing."""
-    verdicts = run_synthetic(lab.adapters.checker, lab.adapters.solver)
+    """Run the lab's checker and solver on its synthetic cases. Needs no data root and writes nothing.
+
+    A verdict map other than SYNTHETIC_EXPECTED is synthetic_mismatch (ValidationError, exit 2); the data still holds
+    both maps.
+    """
+    verdicts = run_synthetic(lab.adapters.checker, lab.adapters.solver, lab.synthetic, lab.adapters.replay)
     data = {"verdicts": verdicts, "expected": SYNTHETIC_EXPECTED}
     if verdicts != SYNTHETIC_EXPECTED:
         mismatch = ValidationError(
             "the checker's verdicts on the synthetic cases differ from the expected ones",
             code="synthetic_mismatch",
-            next_action="Compare data.verdicts with data.expected, and fix the checker.",
+            next_action="Compare data.verdicts with data.expected. Fix the checker, or give the cases in the shape "
+            "of the lab's own claim under the same names.",
         )
         return CommandResult(data, errors=[mismatch])
     return CommandResult(data)
@@ -1115,64 +1281,39 @@ def _lab_demo(lab: _Lab, args: argparse.Namespace) -> CommandResult:
 
 def _lab_commands(lab: _Lab) -> dict[str, _Command]:
     """Return the verbs of a lab CLI, bound to the lab."""
-
-    def verb(purpose: str, run: Callable[[argparse.Namespace], CommandResult], **changes: Any) -> _Command:
-        fields: dict[str, Any] = {
-            "purpose": purpose,
-            "run": run,
-            "arguments": (),
-            "outputs": ("phases",),
-            "exit_codes": (0, 1, 2, 3, 4, 5),
-            "side_effects": ("appends ledger events and writes the data root",),
-            **changes,
-        }
-        return _Command(**fields)
-
     window = (("--window",), {"required": True, "metavar": "W", "help": "the period the audit covers"})
     reason = (
         ("--reason",),
         {"required": True, "metavar": "R", "help": "why; it goes to the ledger, so no data"},
     )
     return {
-        "doctor": verb(
+        "doctor": _Command(
             "Check the data root, the store lock and the contract, as bettong doctor does. Changes nothing.",
             partial(_lab_doctor, lab),
-            outputs=("checks",),
-            exit_codes=(0, 1, 2, 3, 5),
-            side_effects=(),
         ),
-        "freeze": verb(
-            "Freeze the contract in place and pin its hash in the ledger.",
-            partial(_lab_freeze, lab),
-            side_effects=("rewrites the contract file, and appends a ledger event",),
+        "freeze": _Command(
+            "Freeze the contract in place and pin its hash in the ledger.", partial(_lab_freeze, lab)
         ),
-        "fetch": verb("Register the sources and acquire the requests.", partial(_lab_fetch, lab)),
-        "audit": verb(
-            "Decode, validate, check and audit the population.", partial(_lab_audit, lab), arguments=(window,)
+        "fetch": _Command("Register the sources and acquire the requests.", partial(_lab_fetch, lab)),
+        "audit": _Command(
+            "Decode, validate, check and audit the population.", partial(_lab_audit, lab), (window,)
         ),
-        "qualify": verb("Run the gates that need no attestation.", partial(_lab_qualify, lab)),
-        "candidate": verb("Build the candidate manifest from the evidence.", partial(_lab_candidate, lab)),
-        "attest": verb(
+        "qualify": _Command("Run the gates that need no attestation.", partial(_lab_qualify, lab)),
+        "candidate": _Command(
+            "Build the candidate manifest from the evidence.", partial(_lab_candidate, lab)
+        ),
+        "attest": _Command(
             "Run every check in the verifier's session and sign the candidate.", partial(_lab_attest, lab)
         ),
-        "promote": verb(
+        "promote": _Command(
             "Record the attested candidate as the current edition and write it to publication/.",
             partial(_lab_promote, lab),
-            side_effects=("appends a ledger event and writes publication/ and the latest pointer",),
         ),
-        "correct": verb(
-            "Open a correction that supersedes the promoted edition.",
-            partial(_lab_correct, lab),
-            arguments=(reason,),
+        "correct": _Command(
+            "Open a correction that supersedes the promoted edition.", partial(_lab_correct, lab), (reason,)
         ),
-        "replay": verb("Replay every evidence record of the current state.", partial(_lab_replay, lab)),
-        "demo": verb(
-            "Run the checker and solver on the synthetic cases.",
-            partial(_lab_demo, lab),
-            outputs=("verdicts", "expected"),
-            exit_codes=(0, 1, 2, 3, 5),
-            side_effects=(),
-        ),
+        "replay": _Command("Replay every evidence record of the current state.", partial(_lab_replay, lab)),
+        "demo": _Command("Run the checker and solver on the synthetic cases.", partial(_lab_demo, lab)),
     }
 
 
@@ -1185,12 +1326,14 @@ def lab_main(
     adapters: Adapters,
     requests: Sequence[Mapping[str, Any]] = (),
     credentials: Callable[[str], Mapping[str, str]] | None = None,
+    synthetic: Mapping[str, SyntheticCase] = SYNTHETIC_CASES,
 ) -> int:
     """Run a lab's own command line: the verbs of SPEC 13 and 14 for one investigation, with one envelope each.
 
     Params: argv is the command line without the program name; slug names the investigation; data_env names the
     environment variable for its data root (used when --data-dir is absent); repo is the consumer repo; adapters
-    are the lab's; requests are the source requests of fetch; credentials is passed to acquire_sources.
+    are the lab's; requests are the source requests of fetch; credentials is passed to acquire_sources; synthetic
+    are the cases of demo, under SYNTHETIC_EXPECTED's names.
     Shared flags: --data-dir, --contract (default: the highest contracts/<slug>-contract-vN.json), --agent-id,
     --session-id (required by verbs that record), --role (default operator, attest: verifier), --git-revision
     (required by verbs that open a run), --json, --debug. The verbs are those of _lab_commands.
@@ -1198,7 +1341,7 @@ def lab_main(
     Returns the exit code of run_command. Raises nothing itself. Side effects: as the verb's, and the envelope on
     stdout and the log line on stderr.
     """
-    lab = _Lab(slug, data_env, Path(repo), adapters, tuple(requests), credentials)
+    lab = _Lab(slug, data_env, Path(repo), adapters, tuple(requests), credentials, synthetic)
     return _dispatch(argv, _lab_commands(lab), prog=slug, shared=(*_LAB_FLAGS, *_SHARED), prefix=f"{slug} ")
 
 
@@ -1305,7 +1448,11 @@ COMMANDS: dict[str, _Command] = {
             ),
         ),
         outputs=("kind", "status", "verdict", "fully_replayed", "records"),
-        exit_codes=(0, 1, 2, 3, 5),
+        exit_codes=(0, 1, 2, 3, 4, 5),
         side_effects=("resets Z3's process-wide parameters while it solves",),
     ),
 }
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

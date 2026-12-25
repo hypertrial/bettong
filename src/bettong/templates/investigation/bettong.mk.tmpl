@@ -7,7 +7,7 @@ BETTONG_INVESTIGATIONS = $(notdir $(patsubst %/,%,$(dir $(wildcard investigation
 SLUG ?= $(if $(filter 1,$(words $(BETTONG_INVESTIGATIONS))),$(BETTONG_INVESTIGATIONS),$(error bettong: set SLUG=<slug>; investigations found: $(or $(BETTONG_INVESTIGATIONS),none)))
 MODULE = $(subst -,_,$(SLUG))
 DATA_ENV = $(shell sed -n 's/^DATA_ENV = "\([A-Z0-9_]*\)"$$/\1/p' src/$(MODULE)/cli.py 2>/dev/null)
-DATA_DIR ?= $($(DATA_ENV))
+DATA_DIR = $($(DATA_ENV))
 LAB_ARGS ?=
 
 .PHONY: verify-fast verify verify-release

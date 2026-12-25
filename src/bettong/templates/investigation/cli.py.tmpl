@@ -5,6 +5,7 @@ from pathlib import Path
 
 from bettong.cli import lab_main
 from bettong.pipeline import Adapters
+from bettong.testing import SYNTHETIC_CASES
 
 from __MODULE__.checker import Checker
 from __MODULE__.reader import Reader
@@ -15,6 +16,9 @@ REPO = Path(__file__).resolve().parents[2]
 ADAPTERS = Adapters(reader=Reader(), checker=Checker())
 # Source requests for `fetch`, each {"source_id": ..., "url": ...} or {"source_id": ..., "path": ...}.
 REQUESTS: list[dict[str, str]] = []
+# Synthetic cases named feasible, infeasible and empty, with verdicts SAT, UNSAT and UNAVAILABLE. Replace the
+# built-in cases with cases of your claim, in the shape of testing.SyntheticCase(contract, reported, records).
+SYNTHETIC = SYNTHETIC_CASES
 
 if __name__ == "__main__":
     raise SystemExit(
@@ -25,5 +29,6 @@ if __name__ == "__main__":
             repo=REPO,
             adapters=ADAPTERS,
             requests=REQUESTS,
+            synthetic=SYNTHETIC,
         )
     )
