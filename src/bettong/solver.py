@@ -91,6 +91,24 @@ def check_timeout(timeout_seconds: float) -> None:
         )
 
 
+def _z3() -> tuple[Any, Any]:
+    """Return the z3 module and a new context, having reset Z3's global parameters to their defaults.
+
+    Raises PreconditionError (solver_missing) when z3-solver is absent or cannot be loaded.
+    """
+    try:
+        import z3
+
+        z3.reset_params()  # a global setting can change a verdict: unsat_core drops named assertions
+        return z3, z3.Context()
+    except Exception as error:  # a broken install fails in many ways, and none may pass as a skip
+        raise PreconditionError(
+            f"z3-solver is not usable ({type(error).__name__})",
+            code="solver_missing",
+            next_action="Install bettong with the solver extra: bettong[solver].",
+        ) from error
+
+
 def _names(items: list[Any]) -> list[str]:
     """Return the names a list declares or binds. items are its tokens and, as lists, its sublists.
 
@@ -246,17 +264,7 @@ def run_solver(smtlib: str, timeout_seconds: float, engine: str = "z3") -> Solve
         )
     check_timeout(timeout_seconds)
     result = partial(SolverResult, engine=engine)
-    try:
-        import z3
-
-        z3.reset_params()  # a global setting can change a verdict: unsat_core drops named assertions
-        context = z3.Context()
-    except Exception as error:  # a broken install fails in many ways, and none may pass as a skip
-        raise PreconditionError(
-            f"z3-solver is not usable ({type(error).__name__})",
-            code="solver_missing",
-            next_action="Install bettong with the solver extra: bettong[solver].",
-        ) from error
+    z3, context = _z3()
     try:
         names, declared = _commands(smtlib)
     except (ValueError, RecursionError) as error:  # str() of a deeply nested name recurses

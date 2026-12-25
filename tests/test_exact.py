@@ -1,5 +1,6 @@
 """Exact rational parsing, formatting, scaling, intervals and SMT-LIB literals."""
 
+import sys
 from fractions import Fraction
 from typing import Any
 
@@ -86,6 +87,18 @@ def test_parse_rejects_integers_too_long_to_write_out(value: int) -> None:
     with pytest.raises(ValidationError) as info:
         parse_rational(value)
     assert info.value.code == "invalid_rational"
+
+
+def test_parse_under_a_lowered_digit_limit_raises_a_bettong_error() -> None:
+    old = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    try:
+        for value in ("1" * 700, "1/" + "1" * 700, "0." + "1" * 700, 10**700):
+            with pytest.raises(ValidationError) as info:
+                parse_rational(value)
+            assert info.value.code == "invalid_rational"
+    finally:
+        sys.set_int_max_str_digits(old)
 
 
 def test_parse_accepts_integer_with_exactly_1000_digits() -> None:
