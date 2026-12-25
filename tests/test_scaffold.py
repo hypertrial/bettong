@@ -282,7 +282,7 @@ def test_loading_the_stubs_leaves_sys_path_and_sys_modules_alone(stubs: Stubs) -
 STUB_CALLS: dict[str, Callable[[Stubs], object]] = {
     "Reader.expected_units": lambda stub: stub.reader().expected_units({}),
     "Reader.decode": lambda stub: list(stub.reader().decode(Path("raw.csv"), {})),
-    "Checker.check": lambda stub: stub.checker().check([], {}, {}),
+    "Checker.check": lambda stub: stub.checker().check("mean", [], {}, {}),
 }
 
 
@@ -799,7 +799,7 @@ from bettong.testing import claim_result
 class Checker:
     \"\"\"Implements CheckerAdapter.check for the synthetic cases.\"\"\"
 
-    def check(self, observations, reported, contract):
+    def check(self, claim_id, observations, reported, contract):
         readings = [item["values"]["reading"]["value"] for item in observations]
         values = [value for value in readings if value is not None]
         return claim_result(reported["values"]["mean"]["value"], values, unit_ref=reported["unit_ref"])
@@ -854,7 +854,8 @@ from bettong.testing import SyntheticCase, exploratory_contract, observations
 
 def _own(published, readings):
     rows = observations(published, readings)
-    return SyntheticCase(exploratory_contract(question="another question"), rows[0], rows[1:])
+    contract = exploratory_contract(question="another question")
+    return SyntheticCase(contract, rows[0], rows[1:], "mean")
 
 
 SYNTHETIC = {"feasible": _own("7/2", ("3", "4")), "infeasible": _own("1", ("2",)), "empty": _own(None, ())}

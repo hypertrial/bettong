@@ -75,15 +75,16 @@ Freezing is permanent. `freeze` locks the file, its budgets, thresholds and gold
 new version. Before you freeze, set and check:
 - `question`, `populations` and `claims`. The reader gets only the contract, so list the units under an `extensions`
   key named `x_...`, for example `"x_stations": ["A", "B", "C"]`. A claim's `id` is the id the checker and the
-  synthetic cases use.
-- `promotion`. `min_coverage` is the share of units decided (SAT or UNSAT) that publication needs, and
-  `max_inconclusive` the most inconclusive units allowed. A unit without records is UNAVAILABLE and lowers coverage.
-  The scaffold's `4/5` is a placeholder.
+  synthetic cases use. A unit may have several claims.
+- `promotion`. `min_coverage` is the share of units decided (SAT or UNSAT) that publication needs of each claim on its
+  own, and each claim needs at least one decided unit. `max_inconclusive` is the most inconclusive results allowed,
+  over all claims. A unit without records is UNAVAILABLE and lowers coverage. The scaffold's `4/5` is a placeholder.
 - `budgets` (below), and `policy.allowed_hosts`. A local file needs no host.
 - `regression`. `golden_ref` is normally `investigations/<slug>/golden.json`, written in the reader's format.
-  `golden_sha256` is its SHA-256; the zero placeholder blocks. `expected` maps each claim id to its outcome, for example
-  `{"main": "SAT"}`. Every claim needs one, or `freeze` refuses. With several units, the outcome is their verdicts
-  in unit_ref order, joined by commas.
+  `golden_sha256` is its SHA-256; the zero placeholder blocks. `expected` maps each claim id to the verdicts of its
+  golden units, for example `{"main": {"golden-1": "SAT", "golden-2": "UNSAT"}}`. Every claim needs at least one unit,
+  or `freeze` refuses. Only the listed pairs are checked, and every unit in the golden file must be listed
+  (`unexpected_unit`).
 - `solver.engine` is `z3`. A solver result must name that engine (`engine_mismatch`). `testing.FakeSolver` reports
   `fake`, so it cannot serve a pipeline run.
 
@@ -113,9 +114,9 @@ contract must be written without.
   set it generously.
 - `max_objects` and `max_total_bytes` count acquired source files only: one object and its size each time a file is
   fetched, failed downloads included.
-- `max_solver_calls` counts each time the solver or `lean` decides a unit. An `exact` derivation goes to the lab's
-  `replay` adapter and spends none; controls spend none either. With D the expected units (the most that can be
-  decided) and G the golden units, allow for:
+- `max_solver_calls` counts each time the solver or `lean` decides a claim of a unit. An `exact` derivation goes to the lab's
+  `replay` adapter and spends none; controls spend none either. With D the expected (claim, unit) pairs (the most that
+  can be decided) and G the golden pairs, allow for:
   - one full pass (`audit`, `qualify`, `attest`): 3·D + 2·G
   - a reproduction (`fetch`, `audit`, `qualify`, `candidate`): 2·D + G. It also outdates the attestation (see below).
   - each `replay`: D
@@ -131,18 +132,18 @@ zero.
 - `reader` and `checker`: the stubs in `src/<module>/`. See "The reader and the checker" below.
 - `independent`: an `IndependentAdapter`, `recompute(source_refs, contract)`. It is a second implementation that reads
   the raw files without the reader. The contract requires it, so until it is supplied `replicate_independent` is
-  blocked (`independent_adapter_missing`). It returns counts. `expected`, `compatible` and `contradictory` are
-  required. Any other count the audit has (`processed`, `inconclusive`, `unavailable`, `missing`, `blocked`) may be
-  added. Each must be an int equal to the audit's count, or the phase fails (`replication_mismatch`). Only totals
-  are compared, not units.
+  blocked (`independent_adapter_missing`). It returns `{claim_id: counts}` for every claim of the contract. In each,
+  `expected`, `compatible` and `contradictory` are required. Any other count the audit has (`processed`,
+  `inconclusive`, `unavailable`, `missing`, `blocked`) may be added. Each must be an int equal to the audit's count for
+  that claim, or the phase fails (`replication_mismatch`). Only the totals of each claim are compared, not units.
 - `lean`: a `LeanBridge`, the external re-decider. Its command and timeout must equal the contract's
   `solver.independent.command` and `timeout_seconds` (`command_not_allowed` otherwise). It decides `lean-input`
-  derivations, and every decisive unit when the engine is `lean` or `both`.
+  derivations, and every decisive result when the engine is `lean` or `both`.
 - `replay`: a callable that takes an evidence record and returns a `Verdict`. It decides `exact` derivations and
   replays `lean-input` records. Without it those replays are inconclusive, and qualify blocks.
-- `controls`: `NegativeControl(name, observations, reported, expected)`. Each is a deliberately wrong input, shaped
-  like real input, with the verdict a correct checker must give. At least one must expect UNSAT,
-  and one must expect SAT unless a golden claim's outcome includes a `SAT`, as `SAT,UNSAT` does. Otherwise `qualify` fails
+- `controls`: `NegativeControl(name, claim_id, observations, reported, expected)`. Each is a deliberately wrong input,
+  shaped like real input, with the verdict a correct checker must give for that claim. At least one must expect UNSAT,
+  and every claim needs a control or golden unit that expects UNSAT and one that expects SAT. Otherwise `qualify` fails
   (`negative_control_failed`).
 - `formatter`: a `FormatterAdapter` for the publication text. `derive_fields(evidence_rows)` returns any of `subject`,
   `result`, `example`, `figure_alt` and `limitation`; a missing one is published as null. If it sets `figure_name` to
@@ -155,12 +156,15 @@ zero.
   variable denominators first.
 
 ### The reader and the checker
-- `Reader.expected_units(contract)` lists every unit once, whether or not it has data.
-- `Reader.decode` yields one observation per reported value and per record. Each value is
+- `Reader.expected_units(contract)` lists a `(claim_id, unit_ref)` tuple for every unit each claim covers, once,
+  whether or not the unit has data.
+- `Reader.decode` yields one observation per reported value and per record. It names no claim: a unit's observations
+  serve every claim expected for it. Each value is
   `{raw, value, status, reason}`. An `ok` value is a canonical rational in lowest terms, the result of
   `format_rational(parse_rational(raw))`: `"5/2"`, never `"2.5"`. A missing or invalid value is null with a status and
   a reason, never zero.
-- `Checker.check` returns one ClaimResult per unit. Its `population` holds the expected and observed record counts.
+- `Checker.check(claim_id, observations, reported, contract)` returns one ClaimResult per claim and unit, which names
+  that claim and unit. Its `population` holds the expected and observed record counts.
   A unit without records reports 0 and 0, and its verdict is UNAVAILABLE. A count mismatch turns the verdict into
   UNKNOWN, unless the checker returned ERROR.
 - A SAT or UNSAT verdict needs a second method, named by its derivation: `smtlib` goes to the solver, `lean-input` to
@@ -168,10 +172,10 @@ zero.
   any `method:<name>` are reserved.
 
 ## Synthetic cases and the synthetic test
-- `SYNTHETIC` in `cli.py` holds three `testing.SyntheticCase(contract, reported, records)` cases: `feasible` (SAT),
+- `SYNTHETIC` in `cli.py` holds three `testing.SyntheticCase(contract, reported, records, claim_id)` cases: `feasible` (SAT),
   `infeasible` (UNSAT) and `empty` (UNAVAILABLE). Keep those names and verdicts. The built-in cases are about a mean.
   For your claim, build each case from the lab's contract (load `contracts/<slug>-contract-vN.json`), a reported
-  observation and records, in the reader's shape, with the claim's id.
+  observation and records, in the reader's shape, and the claim's id.
 - A decisive case is derived again by its own method: `smtlib` by the solver, and `lean-input` or `exact` by the replay
   adapter (`ADAPTERS.replay`, which the synthetic test passes). A decisive verdict that is not verified gives ERROR.
 - The synthetic test runs the checker on `SYNTHETIC`. `make verify-fast` runs it. It needs no data.
@@ -179,11 +183,10 @@ zero.
 
 ## Qualify, attest and promote
 - `qualify` runs every gate that needs no attestation: the golden file, the controls, a replay of every decisive
-  record, coverage, the inconclusive count, missing or blocked units, and evidence for every claim. On failure it
-  stops with
+  record, the coverage of each claim, the inconclusive count, and missing or blocked units. On failure it stops with
   `not_qualified`, naming each failed code.
 - `attest` runs in a fresh verifier session. It runs the checks again with its own adapters: the audit from the
-  evidence and the units the reader expects now, the replays, the golden file, the controls, the recount, and the
+  evidence and the pairs the reader expects now, the replays, the golden file, the controls, the recount, and the
   manifest. It signs only what it computed. It does not decode raw files, and it does not recheck the observations or
   the checker's results, which rest on the operator.
 - An attestation is outdated when a later event shows trouble. Any later phase event under this contract stops
@@ -238,7 +241,7 @@ Run them from the repo root with `make`. With one investigation, `SLUG` is found
   `.gitignore`.
 
 ## Limits, to repeat in every report
-- The independent recount compares totals, not units. Two opposite errors can cancel out.
+- The independent recount compares the totals of each claim, not units. Two opposite errors can cancel out.
 - Attest does not decode the raw files. Without an independent adapter, the link from a raw file to its evidence
   rests on the operator.
 - The golden file is judged at `qualify` and `attest`, not again at `promote`.

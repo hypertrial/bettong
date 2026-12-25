@@ -9,14 +9,16 @@ about the world: no real source, population, measurement or result is involved.
 
 ## What it shows
 
-- A contract draft, which `freeze_contract` seals as frozen. It has one claim: the published count, min, mean and
-  max of a unit match its readings.
+- A contract draft, which `freeze_contract` seals as frozen. It has two claims over the same units: `mean` (the
+  published count and mean of a unit match its readings) and `extremes` (the published min and max do).
 - A reader that classifies every cell as ok, missing or invalid, so a blank is never zero.
-- A checker that compares the four statistics exactly and writes an SMT-LIB payload that Z3 re-decides.
+- A checker that compares the statistics of one claim exactly and writes an SMT-LIB payload that Z3 re-decides.
 - An independent recount, which reads the raw file without the reader or the checker.
-- Negative controls (one must expect UNSAT) and a golden file that pins the checker's behaviour.
-- Three units with three verdicts: a multi-record unit that is SAT, a single-record unit that is UNSAT, and a unit
-  with no readings that is UNAVAILABLE. The coverage of 2/3 is met by the two decided units.
+- Negative controls and a golden file that pin the checker's behaviour. Each claim has, between them, a case that
+  expects SAT and one that expects UNSAT.
+- Three units: `widget-a` has several records and is SAT for both claims, `widget-b` has one record and is UNSAT for
+  `mean` but SAT for `extremes`, and `widget-c` has no readings and is UNAVAILABLE. Each claim meets the coverage of
+  2/3 on its own, by its two decided units.
 - Operator and verifier sessions: the verifier attests the candidate in its own session, then the operator promotes.
 - A replay kit that anyone can check offline.
 
@@ -47,8 +49,8 @@ fault to the log line on stderr. The run needs no network, and everything it wri
 The envelope is the one `bettong` commands print. It has `status`, `artifacts` (the publication files and the
 kit's `manifest.json`, each with its SHA-256), `errors` and `data`:
 
-- `data.verdicts`: the verdict of each unit.
-- `data.audit`: the audit counts.
+- `data.verdicts`: the verdict of each unit, by claim.
+- `data.audit`: the audit counts over all claims. `data.claims`: the same counts for each claim.
 - `data.edition`: the promoted edition file and its status.
 - `data.kit`: how many records the replay kit verified, how many were inconclusive, and whether every decided
   record was verified. A kit that is not fully replayed adds a `replay_inconclusive` error and exit code 3.
@@ -61,8 +63,8 @@ kit's `manifest.json`, each with its SHA-256), `errors` and `data`:
 - `data/`: the content store. `assets/` holds the sealed evidence records, the audit and the manifests,
   addressed by digest. `state/` holds the run state that lets a later session resume.
 - `publication/`: the promoted edition. Its file names are the slug, then the start of the claim digest. `*.json` is the manifest,
-  `*-evidence.csv` holds one row per unit, and `*-figure.svg` is the figure.
-- `kit/`: the replay kit. `evidence/` holds one record per unit, next to `audit.json`, `manifest.json`,
+  `*-evidence.csv` holds one row per claim and unit, and `*-figure.svg` is the figure.
+- `kit/`: the replay kit. `evidence/` holds one record per claim and unit, next to `audit.json`, `manifest.json`,
   `attestation.json` and `SHA256SUMS`. Anyone can check it offline with
   `uv run --no-sync bettong replay <kit folder>`. Exit 0 means that the records replay. Compare `claim_digest` and
   `status` in its data with the manifest in `publication/` to know that the kit is the published claim.

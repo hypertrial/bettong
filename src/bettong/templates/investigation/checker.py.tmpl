@@ -14,9 +14,13 @@ class Checker:
     """Lab checker. Its check method is a stub that blocks until it is implemented."""
 
     def check(
-        self, observations: list[dict[str, Any]], reported: dict[str, Any], contract: dict[str, Any]
+        self,
+        claim_id: str,
+        observations: list[dict[str, Any]],
+        reported: dict[str, Any],
+        contract: dict[str, Any],
     ) -> ClaimResult:
-        """Return the ClaimResult of one unit.
+        """Return the ClaimResult of one claim for one unit.
 
         observations are the unit's records. reported is the unit's reported observation, whole.
         Raises BlockedError (domain_adapter_missing) until implemented. No side effects.

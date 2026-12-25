@@ -12,20 +12,21 @@ from bettong.evidence import ClaimResult
 from bettong.policy import GateResult
 from bettong.solver import Verdict
 
-_MISSING = "MISSING"  # a claim the golden evaluation did not report; it never passes, whatever was expected
+_MISSING = "MISSING"  # a pair the golden evaluation did not report; it never passes, whatever was expected
 
 
 @dataclass(frozen=True)
 class RegressionCase:
-    """One golden claim: the outcome the contract expects and the outcome the checker gave."""
+    """One golden unit of a claim: the verdict the contract expects and the verdict the checker gave."""
 
     claim_id: str
+    unit_ref: str
     expected: str
     actual: str
 
     @property
     def passed(self) -> bool:
-        """Return True when the claim was reported and its outcome equals the expected one."""
+        """Return True when the unit was reported and its verdict equals the expected one."""
         return self.expected == self.actual != _MISSING
 
 
@@ -33,26 +34,31 @@ class RegressionCase:
 class NegativeControl:
     """A deliberately wrong input and the verdict a correct checker must return for it.
 
-    observations and reported have the shapes the checker receives for one unit: its records, and its whole
-    reported observation, not only the values.
+    claim_id, observations and reported are what the checker receives for one unit: the claim, the unit's
+    records, and its whole reported observation, not only the values.
     """
 
     name: str
+    claim_id: str
     observations: list[dict[str, Any]]
     reported: dict[str, Any]
     expected: Verdict
 
 
 def check_golden(
-    contract: Mapping[str, Any], golden_path: Path, evaluate: Callable[[Path], Mapping[str, str]]
+    contract: Mapping[str, Any],
+    golden_path: Path,
+    evaluate: Callable[[Path], Mapping[str, Mapping[str, str]]],
 ) -> list[RegressionCase]:
-    """Return one case per claim in regression.expected, after checking the golden file is unchanged.
+    """Return one case per unit of each claim in regression.expected, after checking the golden file is
+    unchanged.
 
     The file's SHA-256 must equal regression.golden_sha256 before evaluate is called. evaluate maps claim ids
-    to actual outcomes. A claim the evaluation did not report gives a failed case (actual "MISSING"). Cases
-    are sorted by claim id. Raises PreconditionError: file_missing or file_unreadable (from the file read),
-    golden_drift (hash mismatch). Raises ValidationError: unexpected_claim (the evaluation reports a claim
-    that regression.expected does not list). No side effects beyond reading the file.
+    to {unit_ref: actual verdict}. A listed unit the evaluation did not report gives a failed case (actual
+    "MISSING"). Cases are sorted by (claim_id, unit_ref). Raises PreconditionError: file_missing or
+    file_unreadable (from the file read), golden_drift (hash mismatch). Raises ValidationError: unexpected_unit
+    (the evaluation reports a unit that regression.expected does not list for its claim). No side effects
+    beyond reading the file.
     """
     regression = contract["regression"]
     if file_sha256(golden_path) != regression["golden_sha256"]:
@@ -63,25 +69,26 @@ def check_golden(
         )
     expected = regression["expected"]
     actual = evaluate(golden_path)
-    extra = sorted(set(actual) - set(expected))
-    if extra:
+    extra = sum(len(units.keys() - expected.get(claim_id, {}).keys()) for claim_id, units in actual.items())
+    if extra:  # counted, not named: they come from the golden file
         raise ValidationError(
-            f"golden evaluation reports claims the contract does not expect: {', '.join(extra)}",
-            code="unexpected_claim",
-            next_action="Remove those claims from the evaluation, or list them in regression.expected.",
+            f"golden evaluation reports {extra} units the contract does not expect",
+            code="unexpected_unit",
+            next_action="Remove those units from the evaluation, or list them in regression.expected.",
         )
     return [
-        RegressionCase(claim_id, expected[claim_id], actual.get(claim_id, _MISSING))
-        for claim_id in sorted(expected)
+        RegressionCase(claim_id, unit_ref, verdict, actual.get(claim_id, {}).get(unit_ref, _MISSING))
+        for claim_id, units in sorted(expected.items())
+        for unit_ref, verdict in sorted(units.items())
     ]
 
 
 def run_negative_controls(
-    checker: Callable[[list[dict[str, Any]], dict[str, Any], Mapping[str, Any]], ClaimResult],
+    checker: Callable[[str, list[dict[str, Any]], dict[str, Any], Mapping[str, Any]], ClaimResult],
     controls: Sequence[NegativeControl],
     contract: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    """Run checker on each control and return {"name", "expected", "actual", "passed"} for each.
+    """Run checker on each control and return {"name", "claim_id", "expected", "actual", "passed"} for each.
 
     The checker receives deep copies, so it cannot alter the controls or the contract. A control passes only
     when the checker's verdict equals its expected verdict. A checker that raises a
@@ -99,9 +106,12 @@ def run_negative_controls(
     for control in controls:
         try:
             actual = str(
-                checker(deepcopy(control.observations), deepcopy(control.reported), deepcopy(contract))[
-                    "verdict"
-                ]
+                checker(
+                    control.claim_id,
+                    deepcopy(control.observations),
+                    deepcopy(control.reported),
+                    deepcopy(contract),
+                )["verdict"]
             )
             passed = actual == control.expected
         except BettongError:
@@ -109,7 +119,13 @@ def run_negative_controls(
         except Exception:
             actual, passed = "ERROR", False
         results.append(
-            {"name": control.name, "expected": str(control.expected), "actual": actual, "passed": passed}
+            {
+                "name": control.name,
+                "claim_id": control.claim_id,
+                "expected": str(control.expected),
+                "actual": actual,
+                "passed": passed,
+            }
         )
     return results
 
@@ -118,16 +134,17 @@ def qualify(*, golden: Sequence[RegressionCase], controls: Sequence[Mapping[str,
     """Return the regression gate: every golden case must pass and every control must pass.
 
     Failures are collected, never raised. Codes: golden_regression (a failed golden case, or no golden
-    cases at all) and negative_control_failed (a failed control, no control that expects UNSAT, or no golden
-    case or control that expects a SAT, which a checker answering only UNSAT would otherwise pass). Each
-    failure is {"code", "next_action"}. No side effects.
+    cases at all) and negative_control_failed (a failed control, no control that expects UNSAT, or a claim of
+    the cases and controls without a golden case or control that expects UNSAT, or without one that expects
+    SAT: a rule broken for one claim would otherwise hide behind another). Each failure is
+    {"code", "next_action"}. No side effects.
     """
     failures: list[dict[str, str]] = []
     if not golden:
         failures.append(
             {
                 "code": "golden_regression",
-                "next_action": "Add the golden claims to regression.expected in a new contract version.",
+                "next_action": "Add golden units to regression.expected in a new contract version.",
             }
         )
     for case in golden:
@@ -135,20 +152,22 @@ def qualify(*, golden: Sequence[RegressionCase], controls: Sequence[Mapping[str,
             failures.append(
                 {
                     "code": "golden_regression",
-                    "next_action": f"Restore golden claim {case.claim_id!r} to {case.expected!r}, "
+                    "next_action": f"Restore a golden unit of claim {case.claim_id!r} to {case.expected!r}, "
                     "or make a new contract version.",
                 }
             )
-    # An outcome is the verdicts of a claim's units, joined by commas.
-    if not any(Verdict.SAT in case.expected.split(",") for case in golden) and not any(
-        control["expected"] == Verdict.SAT for control in controls
-    ):
-        failures.append(
-            {
-                "code": "negative_control_failed",
-                "next_action": "Add a control with a consistent input whose expected verdict is SAT.",
-            }
-        )
+    outcomes = {(case.claim_id, case.expected) for case in golden}
+    outcomes |= {(control["claim_id"], control["expected"]) for control in controls}
+    for claim_id in sorted({claim_id for claim_id, _ in outcomes}):
+        for verdict in (Verdict.SAT, Verdict.UNSAT):
+            if (claim_id, verdict) not in outcomes:
+                failures.append(
+                    {
+                        "code": "negative_control_failed",
+                        "next_action": f"Add a control or golden unit of claim {claim_id!r} whose expected "
+                        f"verdict is {verdict.value}.",
+                    }
+                )
     if not any(control["expected"] == Verdict.UNSAT for control in controls):
         failures.append(
             {

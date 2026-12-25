@@ -28,8 +28,13 @@ def refused(code: str, call: Callable[[], object]) -> None:
 
 
 def golden_contract(expected: Mapping[str, str]) -> dict[str, Any]:
+    """The contract whose claims each expect the given verdict of one unit, "g"."""
     doc = with_value(contract(), ["regression", "golden_sha256"], GOLDEN_SHA)
-    return with_value(doc, ["regression", "expected"], dict(expected))
+    return with_value(doc, ["regression", "expected"], {name: {"g": v} for name, v in expected.items()})
+
+
+def case(claim_id: str, expected: str, actual: str, unit_ref: str = "g") -> RegressionCase:
+    return RegressionCase(claim_id, unit_ref, expected, actual)
 
 
 @pytest.fixture
@@ -40,15 +45,15 @@ def golden(tmp_path: Path) -> Path:
 
 
 class Spy:
-    """Records every call to an evaluation callable and returns a fixed mapping."""
+    """Records every call to an evaluation callable and returns a fixed mapping, of unit "g" for each claim."""
 
     def __init__(self, result: Mapping[str, str] | None = None) -> None:
         self.result = dict(result or {})
         self.calls = 0
 
-    def __call__(self, path: Path) -> dict[str, str]:
+    def __call__(self, path: Path) -> dict[str, dict[str, str]]:
         self.calls += 1
-        return dict(self.result)
+        return {name: {"g": verdict} for name, verdict in self.result.items()}
 
 
 # check_golden
@@ -59,7 +64,7 @@ def test_matching_outcomes_pass_and_cases_are_sorted(golden: Path) -> None:
     spy = Spy({"alpha": "SAT", "zeta": "UNSAT"})
     cases = check_golden(doc, golden, spy)
     assert spy.calls == 1
-    assert cases == [RegressionCase("alpha", "SAT", "SAT"), RegressionCase("zeta", "UNSAT", "UNSAT")]
+    assert cases == [case("alpha", "SAT", "SAT"), case("zeta", "UNSAT", "UNSAT")]
     assert all(case.passed for case in cases)
 
 
@@ -90,7 +95,7 @@ def test_drifted_or_unreported_outcome_fails_its_case(
     ],
 )
 def test_case_passes_only_when_reported_and_equal(expected: str, actual: str, passed: bool) -> None:
-    assert RegressionCase("count", expected, actual).passed is passed
+    assert case("count", expected, actual).passed is passed
 
 
 def test_golden_file_that_changed_stops_before_evaluation(golden: Path) -> None:
@@ -117,17 +122,23 @@ def test_golden_path_that_is_a_directory_is_unreadable(tmp_path: Path) -> None:
 
 def test_claim_the_contract_does_not_expect_is_refused(golden: Path) -> None:
     doc = golden_contract({"count": "SAT"})
-    refused("unexpected_claim", lambda: check_golden(doc, golden, Spy({"count": "SAT", "extra": "SAT"})))
+    refused("unexpected_unit", lambda: check_golden(doc, golden, Spy({"count": "SAT", "extra": "SAT"})))
+
+
+def test_unit_the_claim_does_not_list_is_refused(golden: Path) -> None:
+    doc = golden_contract({"count": "SAT"})
+    found = {"count": {"g": "SAT", "h": "SAT"}}
+    refused("unexpected_unit", lambda: check_golden(doc, golden, lambda path: found))
 
 
 # run_negative_controls
 
-COMPATIBLE = NegativeControl("compatible", [{"bad": False}], {}, Verdict.SAT)
-CONTRADICTION = NegativeControl("contradiction", [{"bad": True}], {}, Verdict.UNSAT)
+COMPATIBLE = NegativeControl("compatible", "count", [{"bad": False}], {}, Verdict.SAT)
+CONTRADICTION = NegativeControl("contradiction", "count", [{"bad": True}], {}, Verdict.UNSAT)
 
 
 def checker_by_observation(
-    observations: list[dict[str, Any]], reported: dict[str, Any], doc: Any
+    claim_id: str, observations: list[dict[str, Any]], reported: dict[str, Any], doc: Any
 ) -> dict[str, str]:
     """A correct checker for the two controls above: any bad observation is a contradiction."""
     return {"verdict": "UNSAT" if any(item.get("bad") for item in observations) else "SAT"}
@@ -136,23 +147,33 @@ def checker_by_observation(
 def test_correct_checker_passes_every_control() -> None:
     results = run_negative_controls(checker_by_observation, [CONTRADICTION, COMPATIBLE], {})
     assert results == [
-        {"name": "contradiction", "expected": "UNSAT", "actual": "UNSAT", "passed": True},
-        {"name": "compatible", "expected": "SAT", "actual": "SAT", "passed": True},
+        {
+            "name": "contradiction",
+            "claim_id": "count",
+            "expected": "UNSAT",
+            "actual": "UNSAT",
+            "passed": True,
+        },
+        {"name": "compatible", "claim_id": "count", "expected": "SAT", "actual": "SAT", "passed": True},
     ]
 
 
 def test_checker_that_always_says_sat_fails_the_contradiction_control() -> None:
-    results = run_negative_controls(lambda obs, rep, doc: {"verdict": "SAT"}, [CONTRADICTION, COMPATIBLE], {})
+    results = run_negative_controls(
+        lambda claim, obs, rep, doc: {"verdict": "SAT"}, [CONTRADICTION, COMPATIBLE], {}
+    )
     by_name = {item["name"]: item for item in results}
     assert by_name["contradiction"]["passed"] is False
     assert by_name["contradiction"]["actual"] == "SAT"
     assert by_name["compatible"]["passed"] is True
-    gate = qualify(golden=[RegressionCase("count", "SAT", "SAT")], controls=results)
+    gate = qualify(golden=[case("count", "SAT", "SAT")], controls=results)
     assert not gate.passed
     assert [failure["code"] for failure in gate.failures] == ["negative_control_failed"]
 
 
-def boom(observations: list[dict[str, Any]], reported: dict[str, Any], doc: Any) -> dict[str, str]:
+def boom(
+    claim_id: str, observations: list[dict[str, Any]], reported: dict[str, Any], doc: Any
+) -> dict[str, str]:
     raise ValueError("checker crashed")
 
 
@@ -160,16 +181,22 @@ def boom(observations: list[dict[str, Any]], reported: dict[str, Any], doc: Any)
     "crashing",
     [
         pytest.param(boom, id="raises"),
-        pytest.param(lambda obs, rep, doc: {}, id="no-verdict-key"),
-        pytest.param(lambda obs, rep, doc: None, id="returns-none"),
+        pytest.param(lambda claim, obs, rep, doc: {}, id="no-verdict-key"),
+        pytest.param(lambda claim, obs, rep, doc: None, id="returns-none"),
     ],
 )
 @pytest.mark.parametrize("expected", [Verdict.UNSAT, Verdict.ERROR], ids=["expects-unsat", "expects-error"])
 def test_crashing_checker_fails_its_control(crashing: Callable[..., Any], expected: Verdict) -> None:
-    control = NegativeControl("probe", [], {}, expected)
-    anchor = NegativeControl("contradiction", [], {}, Verdict.UNSAT)
+    control = NegativeControl("probe", "count", [], {}, expected)
+    anchor = NegativeControl("contradiction", "count", [], {}, Verdict.UNSAT)
     results = run_negative_controls(crashing, [control, anchor], {})
-    assert results[0] == {"name": "probe", "expected": str(expected), "actual": "ERROR", "passed": False}
+    assert results[0] == {
+        "name": "probe",
+        "claim_id": "count",
+        "expected": str(expected),
+        "actual": "ERROR",
+        "passed": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -181,7 +208,7 @@ def test_crashing_checker_fails_its_control(crashing: Callable[..., Any], expect
     ],
 )
 def test_bettong_error_from_checker_propagates(error: BettongError) -> None:
-    def raising(obs: list[dict[str, Any]], rep: dict[str, Any], doc: Any) -> dict[str, str]:
+    def raising(claim: str, obs: list[dict[str, Any]], rep: dict[str, Any], doc: Any) -> dict[str, str]:
         raise error
 
     refused(error.code, lambda: run_negative_controls(raising, [CONTRADICTION], {}))
@@ -197,7 +224,7 @@ def test_bettong_error_from_checker_propagates(error: BettongError) -> None:
 def test_controls_without_an_unsat_case_are_refused(controls: list[NegativeControl]) -> None:
     spy = Spy()
 
-    def checker(obs: list[dict[str, Any]], rep: dict[str, Any], doc: Any) -> dict[str, str]:
+    def checker(claim: str, obs: list[dict[str, Any]], rep: dict[str, Any], doc: Any) -> dict[str, str]:
         spy.calls += 1
         return {"verdict": "SAT"}
 
@@ -210,26 +237,26 @@ def test_controls_without_an_unsat_case_are_refused(controls: list[NegativeContr
 
 def test_qualify_passes_when_every_case_and_control_passes() -> None:
     controls = run_negative_controls(checker_by_observation, [CONTRADICTION, COMPATIBLE], {})
-    gate = qualify(golden=[RegressionCase("count", "SAT", "SAT")], controls=controls)
+    gate = qualify(golden=[case("count", "SAT", "SAT")], controls=controls)
     assert gate.passed is True
     assert gate.failures == ()
 
 
 def test_checker_that_always_says_unsat_cannot_qualify() -> None:
-    results = run_negative_controls(lambda obs, rep, doc: {"verdict": "UNSAT"}, [CONTRADICTION], {})
+    results = run_negative_controls(lambda claim, obs, rep, doc: {"verdict": "UNSAT"}, [CONTRADICTION], {})
     assert results[0]["passed"] is True
-    gate = qualify(golden=[RegressionCase("count", "UNSAT", "UNSAT")], controls=results)
+    gate = qualify(golden=[case("count", "UNSAT", "UNSAT")], controls=results)
     assert gate.passed is False
     assert [failure["code"] for failure in gate.failures] == ["negative_control_failed"]
     assert "SAT" in gate.failures[0]["next_action"]
 
 
 def test_checker_gets_copies_of_the_controls_and_contract() -> None:
-    control = NegativeControl("contradiction", [{"bad": True}], {"count": "3"}, Verdict.UNSAT)
+    control = NegativeControl("contradiction", "count", [{"bad": True}], {"count": "3"}, Verdict.UNSAT)
     doc: dict[str, Any] = {"investigation": "widgets-demo"}
     before = copy.deepcopy((control.observations, control.reported, doc))
 
-    def meddle(observations: Any, reported: Any, contract: Any) -> dict[str, str]:
+    def meddle(claim_id: str, observations: Any, reported: Any, contract: Any) -> dict[str, str]:
         observations[0]["bad"] = False
         reported["count"] = "9"
         contract["investigation"] = "other"
@@ -242,8 +269,10 @@ def test_checker_gets_copies_of_the_controls_and_contract() -> None:
 
 def test_qualify_collects_every_failure_at_once() -> None:
     gate = qualify(
-        golden=[RegressionCase("ok", "SAT", "SAT"), RegressionCase("drift", "SAT", "UNSAT")],
-        controls=[{"name": "wrong", "expected": "SAT", "actual": "UNSAT", "passed": False}],
+        golden=[case("count", "SAT", "SAT"), case("count", "UNSAT", "SAT", "drifted")],
+        controls=[
+            {"name": "wrong", "claim_id": "count", "expected": "SAT", "actual": "UNSAT", "passed": False}
+        ],
     )
     assert gate.passed is False
     codes = sorted(failure["code"] for failure in gate.failures)
@@ -257,50 +286,61 @@ def test_qualify_failures_carry_a_code_and_a_next_action() -> None:
     assert all(failure["next_action"] for failure in gate.failures)
 
 
+def judged(expected: str, actual: str, *, name: str, claim_id: str = "count") -> dict[str, Any]:
+    return {"name": name, "claim_id": claim_id, "expected": expected, "actual": actual, "passed": True}
+
+
+CAUGHT = judged("UNSAT", "UNSAT", name="u")
+
+
 @pytest.mark.parametrize(
     ("golden", "controls", "codes"),
     [
+        pytest.param([], [CAUGHT], ["golden_regression", "negative_control_failed"], id="no-golden"),
         pytest.param(
-            [],
-            [{"name": "u", "expected": "UNSAT", "actual": "UNSAT", "passed": True}],
-            ["golden_regression", "negative_control_failed"],
-            id="no-golden",
+            [case("count", "UNSAT", "UNSAT")], [CAUGHT], ["negative_control_failed"], id="no-sat-expectation"
         ),
         pytest.param(
-            [RegressionCase("count", "UNSAT", "UNSAT")],
-            [{"name": "u", "expected": "UNSAT", "actual": "UNSAT", "passed": True}],
-            ["negative_control_failed"],
-            id="no-sat-expectation",
-        ),
-        pytest.param(
-            [RegressionCase("count", "SAT", "SAT")],
-            [{"name": "s", "expected": "SAT", "actual": "SAT", "passed": True}],
-            ["negative_control_failed"],
+            [case("count", "SAT", "SAT")],
+            [judged("SAT", "SAT", name="s")],
+            [
+                "negative_control_failed",
+                "negative_control_failed",
+            ],  # no UNSAT control, and none for the claim
             id="no-unsat-control",
         ),
         pytest.param(
-            [RegressionCase("count", "SAT", "MISSING")],
-            [{"name": "u", "expected": "UNSAT", "actual": "UNSAT", "passed": True}],
-            ["golden_regression"],
-            id="unreported-golden-claim",
+            [case("count", "SAT", "MISSING")], [CAUGHT], ["golden_regression"], id="unreported-golden-claim"
         ),
         pytest.param(
-            [RegressionCase("count", "SAT", "SAT")],
-            [{"name": "u", "expected": "UNSAT", "actual": "SAT", "passed": True}],
+            [case("count", "SAT", "SAT")],
+            [judged("UNSAT", "SAT", name="u")],
             ["negative_control_failed"],
             id="control-flag-contradicts-its-verdicts",
         ),
         pytest.param(
-            [RegressionCase("count", "SAT,UNSAT", "SAT,UNSAT")],
-            [{"name": "u", "expected": "UNSAT", "actual": "UNSAT", "passed": True}],
+            [case("count", "SAT", "SAT"), case("count", "UNSAT", "UNSAT", "h")],
+            [CAUGHT],
             [],
             id="several-units-with-a-sat-outcome",
         ),
         pytest.param(
-            [RegressionCase("count", "UNSAT,UNSAT", "UNSAT,UNSAT")],
-            [{"name": "u", "expected": "UNSAT", "actual": "UNSAT", "passed": True}],
+            [case("count", "UNSAT", "UNSAT"), case("count", "UNSAT", "UNSAT", "h")],
+            [CAUGHT],
             ["negative_control_failed"],
             id="several-units-without-a-sat-outcome",
+        ),
+        pytest.param(
+            [case("count", "SAT", "SAT"), case("mean", "SAT", "SAT")],
+            [CAUGHT],
+            ["negative_control_failed"],
+            id="one-claim-without-an-unsat-expectation",
+        ),
+        pytest.param(
+            [case("count", "SAT", "SAT"), case("mean", "UNSAT", "UNSAT")],
+            [CAUGHT],
+            ["negative_control_failed"],
+            id="one-claim-without-a-sat-expectation",
         ),
     ],
 )

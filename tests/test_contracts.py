@@ -145,7 +145,7 @@ def test_exploratory_contract_may_be_unsealed_or_stamped() -> None:
     [
         (("claims", 0, "population_id"), "no-such-population"),
         (("tolerances", 0, "claim_id"), "no-such-claim"),
-        (("regression", "expected"), {"no-such-claim": "SAT"}),
+        (("regression", "expected"), {"no-such-claim": {"unit": "SAT"}}),
     ],
     ids=["claim-population", "tolerance-claim", "regression-claim"],
 )
@@ -169,7 +169,9 @@ def test_an_exploratory_contract_may_leave_a_claim_out_of_regression_expected() 
 
 def test_a_sealed_contract_that_names_every_claim_is_valid() -> None:
     document = with_value(
-        _with_second_claim(contract()), ("regression", "expected"), {"count": "SAT", "rate": "SAT"}
+        _with_second_claim(contract()),
+        ("regression", "expected"),
+        {"count": {"unit": "SAT"}, "rate": {"unit": "SAT"}},
     )
     validate_contract(stamp(with_value(document, ("mode",), "frozen")))
 

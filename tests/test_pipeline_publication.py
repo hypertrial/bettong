@@ -197,7 +197,8 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
         endings = names(run)
     lab.ledger.verify(saved(run)["ledger_head"])
 
-    assert audit["frame"] == {"kind": "confirmation", "expected_units": 3, "window": "synthetic window"}
+    assert audit["frame"] == {"kind": "confirmation", "expected": {"mean": 3}, "window": "synthetic window"}
+    assert audit["claims"] == {"mean": audit["counts"]}
     counted = {name: number for name, number in audit["counts"].items() if number}
     assert counted == {"expected": 3, "processed": 3, "compatible": 1, "contradictory": 1, "unavailable": 1}
     assert attestation["statements"] == list(THREE)
@@ -211,7 +212,7 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     assert files.keys() == set(endings.values())
     assert json.loads(files[endings[".json"]]) == manifest
     assert files[endings["-evidence.csv"]] == (
-        b"unit_ref,verdict\nwidget-1,SAT\nwidget-2,UNSAT\nwidget-3,UNAVAILABLE\n"
+        b"claim_id,unit_ref,verdict\nmean,widget-1,SAT\nmean,widget-2,UNSAT\nmean,widget-3,UNAVAILABLE\n"
     )
     assert b"widget-2 UNSAT" in files[endings["-figure.svg"]]
     assert manifest["files"] == {
@@ -252,7 +253,7 @@ def test_a_recount_is_signed_only_when_the_verifier_ran_one(
     lab.reach(CANDIDATE, independent=operator)
     lab.reach(ATTEST, independent=verifier)
     with lab.open() as run:
-        recounted = {"expected": 3, "compatible": 1, "contradictory": 1} if operator else None
+        recounted = {"mean": {"expected": 3, "compatible": 1, "contradictory": 1}} if operator else None
         assert asset(run, "replication") == {"required": bool(contract), "counts": recounted}
         assert sorted(asset(run, "attestation")["statements"]) == sorted(statements)
         lab.phase(run, PROMOTE)
@@ -301,7 +302,7 @@ WRONG_CONTROL = (*CONTROLS, control("wrong", FEASIBLE, Verdict.UNSAT))
 NOT_PUBLIC = {"policy": {**exploratory_contract()["policy"], "publish": False}}
 # Name: contract changes, adapter changes, failed gates. Each run passes every phase before qualification.
 GATES: dict[str, tuple[Changes, Changes, set[str]]] = {
-    "coverage": (promotion(min_coverage="5/7"), {}, {"coverage_below_minimum"}),
+    "coverage": (promotion(min_coverage="5/7"), {}, {"claim_coverage_below_minimum"}),
     "missing": (promotion(min_coverage="1/2"), {"reader": Reader()}, {"missing_units"}),
     "inconclusive": (promotion(min_coverage="1/3"), deciding("UNKNOWN"), {"inconclusive_overrun"}),
     "blocked": (promotion(min_coverage="1/3"), deciding("ERROR"), {"blocked_units"}),
@@ -310,7 +311,12 @@ GATES: dict[str, tuple[Changes, Changes, set[str]]] = {
     "several": (
         {**promotion(min_coverage="1"), **NOT_PUBLIC},
         {"controls": WRONG_CONTROL, **deciding("TIMEOUT")},
-        {"coverage_below_minimum", "publish_disabled", "negative_control_failed", "inconclusive_overrun"},
+        {
+            "claim_coverage_below_minimum",
+            "publish_disabled",
+            "negative_control_failed",
+            "inconclusive_overrun",
+        },
     ),
 }
 
@@ -391,9 +397,10 @@ def change_golden(lab: Lab) -> None:
 
 
 def recounting(**counts: int) -> Any:
-    return patched(
-        Recount, recompute=lambda self, refs, contract: Recount.recompute(self, refs, contract) | counts
-    )
+    def recompute(self: Any, refs: Any, contract: Any) -> Any:
+        return {"mean": Recount.recompute(self, refs, contract)["mean"] | counts}
+
+    return patched(Recount, recompute=recompute)
 
 
 OTHER_TEXT = patched(Formatter, derive_fields=lambda self, rows: {"result": "0 of 3 disagree"})
@@ -1294,7 +1301,7 @@ def test_a_damaged_raw_file_is_not_attested(at: At) -> None:
 
 @pytest.mark.parametrize("phase", ["replicate_independent", ATTEST])
 def test_an_independent_adapter_may_not_change_the_files(at: At, phase: str) -> None:
-    def recompute(self: Any, refs: Any, contract: Any) -> dict[str, int]:
+    def recompute(self: Any, refs: Any, contract: Any) -> dict[str, dict[str, int]]:
         counts = Recount.recompute(self, refs, contract)
         damage(Path(refs[0]["path"]))
         return counts
@@ -1502,31 +1509,35 @@ def _gate_codes(error: BettongError) -> set[str]:
 def test_a_claim_the_reader_never_yields_stops_qualify_and_publishes_nothing(tmp_path: Path) -> None:
     lab = two_claims(tmp_path, examined=False)
     error = refused("not_qualified", lab.reach, "qualify_investigation")
-    assert _gate_codes(error) == {"claim_not_examined", "missing_units"}
+    assert _gate_codes(error) == {"claim_coverage_below_minimum", "missing_units"}
     assert list(lab.publication_dir.iterdir()) == []
 
 
-def test_a_claim_whose_only_record_is_unavailable_is_examined_and_a_healthy_pair_promotes(
-    tmp_path: Path,
-) -> None:
+def test_a_claim_whose_only_record_is_unavailable_is_not_covered(tmp_path: Path) -> None:
+    lab = two_claims(tmp_path, other_unit="widget-3")
+    error = refused("not_qualified", lab.reach, "qualify_investigation")
+    assert _gate_codes(error) == {"claim_coverage_below_minimum"}
+    assert list(lab.publication_dir.iterdir()) == []
+
+
+def test_two_covered_claims_promote(tmp_path: Path) -> None:
     lab = two_claims(tmp_path)
     lab.reach("promote_publication")
     assert len(list(lab.publication_dir.iterdir())) == 3  # the edition's json, evidence.csv and figure.svg
 
 
 @pytest.mark.parametrize(
-    ("stage", "target", "code"),
+    ("stage", "target"),
     [
-        pytest.param("build_publication_candidate", "attest_publication", "not_qualified", id="attest"),
-        pytest.param("attest_publication", "promote_publication", "not_promotable", id="promote"),
+        pytest.param("build_publication_candidate", "attest_publication", id="attest"),
+        pytest.param("attest_publication", "promote_publication", id="promote"),
     ],
 )
 def test_attest_and_promote_refuse_a_claim_whose_record_is_gone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, target: str, code: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, target: str
 ) -> None:
-    """Attest and promote do not read the reader again: they read the evidence the state holds. So the record of the
-    second claim is dropped from that evidence, and the audit rebuild is set to the stored audit (it would differ
-    first with audit_mismatch). The claim gate is the only one left to fail.
+    """Attest and promote build the audit again from the evidence the state holds. With the record of the second
+    claim dropped from that evidence, the rebuild counts its pair as missing and differs from the stored audit.
     """
     lab = two_claims(tmp_path)
     lab.reach(stage)
@@ -1538,9 +1549,7 @@ def test_attest_and_promote_refuse_a_claim_whose_record_is_gone(
             record for record in records(run) if record["subject"]["grain"]["claim_id"] != OTHER_CLAIM
         ],
     )
-    monkeypatch.setattr(pipeline, "_checked_audit", lambda run: pipeline._load(run, "audit"))
-    error = refused(code, lab.reach, target)
-    assert _gate_codes(error) == {"claim_not_examined"}
+    refused("audit_mismatch", lab.reach, target)
     assert list(lab.publication_dir.iterdir()) == []
 
 
@@ -1691,8 +1700,10 @@ def test_the_re_decider_gets_the_same_claim_at_the_audit_and_at_every_replay(tmp
     lab = lean_lab(tmp_path)
     checked: list[dict[str, Any]] = []
 
-    def check(self: Any, records: Any, reported: dict[str, Any], contract: dict[str, Any]) -> dict[str, Any]:
-        result = Checker.check(self, records, reported, contract)
+    def check(
+        self: Any, claim_id: str, records: Any, reported: dict[str, Any], contract: dict[str, Any]
+    ) -> dict[str, Any]:
+        result = Checker.check(self, claim_id, records, reported, contract)
         checked.append(result)
         return result
 

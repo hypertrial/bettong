@@ -94,7 +94,15 @@
       "properties": {
         "golden_ref": {"$ref": "#/$defs/text"},
         "golden_sha256": {"$ref": "#/$defs/sha256"},
-        "expected": {"type": "object", "additionalProperties": {"$ref": "#/$defs/text"}}
+        "expected": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "minProperties": 1,
+            "propertyNames": {"minLength": 1},
+            "additionalProperties": {"enum": ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR", "UNAVAILABLE"]}
+          }
+        }
       }
     },
     "budgets": {

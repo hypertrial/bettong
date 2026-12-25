@@ -17,7 +17,8 @@ ADAPTERS = Adapters(reader=Reader(), checker=Checker())
 # Source requests for `fetch`, each {"source_id": ..., "url": ...} or {"source_id": ..., "path": ...}.
 REQUESTS: list[dict[str, str]] = []
 # Synthetic cases named feasible, infeasible and empty, with verdicts SAT, UNSAT and UNAVAILABLE. Replace the
-# built-in cases with cases of your claim, in the shape of testing.SyntheticCase(contract, reported, records).
+# built-in cases with cases of your claim, in the shape of testing.SyntheticCase(contract, reported, records,
+# claim_id).
 SYNTHETIC = SYNTHETIC_CASES
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ from lab import (
     evidence,
     fake_solver,
     kill_at,
+    pairs,
     patched,
     raising,
     reading,
@@ -126,7 +127,8 @@ def test_clean_run_with_the_real_solver(lab: Lab) -> None:
         events = lab.ledger.events()
         records = evidence(run)
         assert verdicts(run) == VERDICTS
-        assert asset(run, "units") == {"missing": ["widget-4"]}
+        assert asset(run, "units") == {"missing": [["mean", "widget-4"]]}
+        assert asset(run, "frame") == [["mean", unit] for unit in UNITS]
         assert [(s["id"], s["url"]) for s in asset(run, "sources")] == [
             ("archive", "local:archive"),
             ("feed", FEED_URL),
@@ -149,7 +151,9 @@ def test_clean_run_with_the_real_solver(lab: Lab) -> None:
     known = {"contract": sha256}
     for result, event in zip(results, events[1:], strict=True):
         assert result.phase == event["phase"]
-        assert result.outputs == event["outputs"] and list(result.outputs) == [OUTPUT[result.phase]]
+        also = ["frame"] if result.phase == "validate_population" else []
+        assert result.outputs == event["outputs"]
+        assert list(result.outputs) == [OUTPUT[result.phase], *also]
         assert event["inputs"] == known  # each phase names everything it builds on
         known |= result.outputs
     assert state["digests"] == {name: digest for name, digest in known.items() if name != "contract"}
@@ -356,7 +360,7 @@ def test_a_contract_edited_under_its_stamp_does_not_open(lab: Lab) -> None:
 
 
 @pytest.mark.parametrize("change", ["swap", "drop"])
-@pytest.mark.parametrize("name", [OUTPUT[phase] for phase in HERE[:-1]])
+@pytest.mark.parametrize("name", [*(OUTPUT[phase] for phase in HERE[:-1]), "frame"])
 def test_a_hand_edited_state_is_refused(lab: Lab, name: str, change: str) -> None:
     with lab.open() as run:
         lab.advance(run, "validate_population")
@@ -928,7 +932,7 @@ def test_a_misclassified_value_is_refused(lab: Lab, entry: Any) -> None:
     ("reader", "phase", "code"),
     [
         (with_first(lambda row: {"source_sha256": "b" * 64}), "decode_population", "source_mismatch"),
-        (with_first(lambda row: {"claim_id": "median"}), "validate_population", "observation_invalid"),
+        (with_first(lambda row: {"claim_id": "mean"}), "validate_population", "observation_invalid"),
         (with_first(lambda row: {"kind": "guess"}), "validate_population", "observation_invalid"),
         (with_first(lambda row: {"note": "extra"}), "validate_population", "observation_invalid"),
         (with_first(lambda row: {"unit_ref": row["unit_ref"] + "x"}), "validate_population", "out_of_frame"),
@@ -939,19 +943,22 @@ def test_a_misclassified_value_is_refused(lab: Lab, entry: Any) -> None:
             "duplicate_record",
         ),
         (
-            patched(Reader, expected_units=lambda self, contract: [*UNITS, "widget-1"]),
+            patched(Reader, expected_units=lambda self, contract: [*pairs(UNITS), ("mean", "widget-1")]),
             "validate_population",
             "duplicate_unit",
         ),
-        (
-            patched(Reader, expected_units=lambda self, contract: [*UNITS, 5]),
-            "validate_population",
-            "expected_units_invalid",
+        *(
+            (
+                patched(Reader, expected_units=lambda self, contract, bad=bad: [*pairs(UNITS), bad]),
+                "validate_population",
+                "expected_units_invalid",
+            )
+            for bad in (("mean", 5), ("mean", ""), ("median", "widget-1"), "widget-1", ["mean", "widget-9"])
         ),
     ],
     ids=[
         "wrong source",
-        "unknown claim",
+        "claim named",
         "unknown kind",
         "extra key",
         "out of frame",
@@ -959,6 +966,10 @@ def test_a_misclassified_value_is_refused(lab: Lab, entry: Any) -> None:
         "record twice",
         "expected twice",
         "bad unit",
+        "empty unit",
+        "expected claim unknown",
+        "unit without a claim",
+        "not a tuple",
     ],
 )
 def test_a_bad_population_is_refused(lab: Lab, reader: Any, phase: str, code: str) -> None:
@@ -1010,11 +1021,13 @@ def hunted(**fields: Any) -> dict[str, Any]:
         hunted(values={CELL: value("1", CELL, "ok")}),
         hunted(values={"mean": value(CELL, "1", CELL)}),
         {"reader": reading(lambda rows: [{**rows[0], "ref": CELL, "kind": "record"}] * 2)},
-        {"reader": patched(Reader, expected_units=lambda self, contract: [CELL, CELL])},
+        {"reader": patched(Reader, expected_units=lambda self, contract: pairs([CELL, CELL]))},
+        {"reader": patched(Reader, expected_units=lambda self, contract: [(CELL, "widget-1")])},
         {"checker": claiming(lambda _: {"reported": {CELL: CELL}})},
         {"checker": claiming(lambda _: {"recomputed": {CELL: 1}})},
         {"checker": claiming(lambda _: {"recomputed": {CELL: object()}})},
         {"checker": claiming(lambda _: {"unit_ref": CELL})},
+        {"checker": claiming(lambda _: {"claim_id": CELL})},
         {"checker": claiming(lambda _: {"verdict": CELL})},
         {"checker": claiming(lambda _: {"tolerances_applied": [CELL]})},
         {"checker": claiming(lambda _: {"derivation": {"kind": CELL, "payload": CELL}})},
@@ -1030,10 +1043,12 @@ def hunted(**fields: Any) -> dict[str, Any]:
         "status",
         "ref",
         "expected unit",
+        "expected claim",
         "reported",
         "recomputed",
         "claim no JSON",
         "claimed unit",
+        "claimed claim",
         "verdict",
         "tolerance",
         "derivation",
@@ -1054,7 +1069,7 @@ def test_a_unit_with_records_only_is_missing_and_gets_no_evidence(lab: Lab) -> N
     )
     with lab.open(reader=reader) as run:
         lab.advance(run, "check_population")
-        assert asset(run, "units")["missing"] == ["widget-1", "widget-4"]
+        assert asset(run, "units")["missing"] == [["mean", "widget-1"], ["mean", "widget-4"]]
         assert verdicts(run) == {unit: VERDICTS[unit] for unit in ("widget-2", "widget-3")}
 
 
@@ -1220,7 +1235,7 @@ def test_a_null_field_cannot_become_a_number(
     reader = reading(lambda rows: [{**row, "values": values} if row["kind"] == kind else row for row in rows])
     checker = patched(
         Checker,
-        check=lambda self, records, reported, contract: {
+        check=lambda self, claim_id, records, reported, contract: {
             **claim_result("2", ("1", "3"), unit_ref=reported["unit_ref"]),
             "reported": {"mean": None},
             **claimed,
@@ -1240,8 +1255,8 @@ def test_a_population_mismatch_is_unknown_never_a_contradiction(lab: Lab) -> Non
 def test_a_checker_sees_one_unit_and_cannot_change_anything(tmp_path: Path) -> None:
     seen: dict[str, Any] = {}
 
-    def check(self: Any, records: Rows, reported: Any, contract: Any) -> dict[str, Any]:
-        result = Checker.check(self, records, reported, contract)
+    def check(self: Any, claim_id: str, records: Rows, reported: Any, contract: Any) -> dict[str, Any]:
+        result = Checker.check(self, claim_id, records, reported, contract)
         seen[reported["unit_ref"]] = (digest_of(records), digest_of(reported))
         records.clear()
         reported["values"].clear()

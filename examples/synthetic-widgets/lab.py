@@ -1,8 +1,8 @@
 """Lab code for the synthetic widgets example: the reader, checker, recount, formatter, controls and contract.
 
 Every number is invented. The data describes nothing in the world. Read widgets.csv as the pattern for a lab:
-the reader turns rows into observations, the checker compares one unit, and Recount repeats the totals
-without using any of them.
+the reader turns rows into observations, the checker compares one claim of one unit, and Recount repeats the
+totals without using any of them.
 """
 
 import csv
@@ -25,10 +25,15 @@ SOURCE = HERE / "widgets.csv"
 GOLDEN = HERE / "golden.csv"
 SOURCE_ID = "widgets"
 INVESTIGATION = "synthetic-widgets"
-CLAIM = "statistics"
 STATISTICS = ("count", "min", "mean", "max")
+# Two claims over the same units, each with its own published statistics.
+CLAIMS = {"extremes": ("min", "max"), "mean": ("count", "mean")}
+DESCRIPTIONS = {
+    "extremes": "Published min and max match the readings.",
+    "mean": "Published count and mean match the readings.",
+}
 UNITS = ("widget-a", "widget-b", "widget-c")  # the frame: a unit missing from the file is audited as missing
-COLUMNS = ["unit_ref", "verdict"] + [
+COLUMNS = ["claim_id", "unit_ref", "verdict"] + [
     f"{side}.{name}" for name in STATISTICS for side in ("reported", "recomputed")
 ]
 ZERO_SHA256 = "0" * 64  # the source of the controls, which come from no file
@@ -42,7 +47,6 @@ def observations_of(lines: Iterable[str], source_sha256: str) -> Iterator[dict[s
     for row in rows:
         base = {
             "unit_ref": row["unit"],
-            "claim_id": CLAIM,
             "source_sha256": source_sha256,
             "ref": f"line {rows.line_num}",
         }
@@ -67,17 +71,17 @@ def _value(raw: str) -> dict[str, Any]:
 class Reader:
     """Reads widgets.csv, or any file in the same layout."""
 
-    def expected_units(self, contract: dict[str, Any]) -> list[str]:
-        return list(UNITS)
+    def expected_units(self, contract: dict[str, Any]) -> list[tuple[str, str]]:
+        return [(claim_id, unit) for claim_id in CLAIMS for unit in UNITS]
 
     def decode(self, raw_path: Path, contract: dict[str, Any]) -> Iterator[dict[str, Any]]:
         with raw_path.open(newline="", encoding="utf-8") as handle:
             yield from observations_of(handle, raw_path.name)  # the store names each file by its SHA-256
 
 
-def _published(reported: dict[str, Any]) -> dict[str, Fraction] | None:
+def _published(reported: dict[str, Any], names: Sequence[str]) -> dict[str, Fraction] | None:
     """Return the published statistics as exact numbers, or None when one of them is missing."""
-    texts = {name: reported["values"][name]["value"] for name in STATISTICS}
+    texts = {name: reported["values"][name]["value"] for name in names}
     if any(text is None for text in texts.values()):
         return None
     return {name: parse_rational(text) for name, text in texts.items() if text is not None}
@@ -96,42 +100,46 @@ def _statistics(readings: list[Fraction]) -> dict[str, Fraction] | None:
 
 
 class Checker:
-    """Compares the four published statistics of a unit with the same statistics of its readings, exactly.
+    """Compares the published statistics of one claim with the same statistics of a unit's readings, exactly.
 
-    A unit with no readings, or with a missing published statistic, is UNAVAILABLE. Otherwise a statistic is SAT
-    when it equals the reading's value and UNSAT when it does not, and the unit is SAT only when all four are.
-    A reading that cannot be read is expected but not observed, so the unit becomes UNKNOWN, not UNSAT.
+    A unit with no readings, or with a missing published statistic of the claim, is UNAVAILABLE. Otherwise a
+    statistic is SAT when it equals the reading's value and UNSAT when it does not, and the claim is SAT only when
+    both of its statistics are. A reading that cannot be read is expected but not observed, so the result becomes
+    UNKNOWN, not UNSAT.
     """
 
     def check(
-        self, observations: list[dict[str, Any]], reported: dict[str, Any], contract: dict[str, Any]
+        self,
+        claim_id: str,
+        observations: list[dict[str, Any]],
+        reported: dict[str, Any],
+        contract: dict[str, Any],
     ) -> ClaimResult:
+        names = CLAIMS[claim_id]
         readings = [
             parse_rational(item["values"]["reading"]["value"])
             for item in observations
             if item["values"]["reading"]["value"] is not None
         ]
-        published, found = _published(reported), _statistics(readings)
-        reported_text = {name: reported["values"][name]["value"] for name in STATISTICS}
+        published, found = _published(reported, names), _statistics(readings)
+        reported_text = {name: reported["values"][name]["value"] for name in names}
         recomputed: dict[str, str | None]
         if published is None or found is None:
             verdict = Verdict.UNAVAILABLE
-            verdicts = dict.fromkeys(STATISTICS, Verdict.UNAVAILABLE)
-            recomputed = dict.fromkeys(STATISTICS)
+            verdicts = dict.fromkeys(names, Verdict.UNAVAILABLE)
+            recomputed = dict.fromkeys(names)
             payload = ""
         else:
             verdicts = {
-                name: Verdict.SAT if published[name] == found[name] else Verdict.UNSAT for name in STATISTICS
+                name: Verdict.SAT if published[name] == found[name] else Verdict.UNSAT for name in names
             }
             verdict = Verdict.SAT if all(item is Verdict.SAT for item in verdicts.values()) else Verdict.UNSAT
-            recomputed = {name: format_rational(found[name]) for name in STATISTICS}
-            asserts = [
-                f"(assert (= {smt_real(published[name])} {smt_real(found[name])}))" for name in STATISTICS
-            ]
+            recomputed = {name: format_rational(found[name]) for name in names}
+            asserts = [f"(assert (= {smt_real(published[name])} {smt_real(found[name])}))" for name in names]
             payload = "\n".join([*asserts, "(check-sat)"])
         return {
             "unit_ref": reported["unit_ref"],
-            "claim_id": reported["claim_id"],
+            "claim_id": claim_id,
             "verdict": verdict.value,
             "reported": reported_text,
             "recomputed": recomputed,
@@ -142,7 +150,7 @@ class Checker:
                     "detail": f"published {reported_text[name] or 'unavailable'}, "
                     f"readings give {recomputed[name] or 'unavailable'}",
                 }
-                for name in STATISTICS
+                for name in names
             ],
             "assumptions": [],
             "tolerances_applied": [],
@@ -154,7 +162,9 @@ class Checker:
 class Recount:
     """Repeats the totals from the raw file. It reads the CSV itself and shares no code with Reader or Checker."""
 
-    def recompute(self, source_refs: list[dict[str, Any]], contract: dict[str, Any]) -> dict[str, int]:
+    def recompute(
+        self, source_refs: list[dict[str, Any]], contract: dict[str, Any]
+    ) -> dict[str, dict[str, int]]:
         published: dict[str, dict[str, str]] = {}
         readings: dict[str, list[Fraction]] = {}
         for ref in source_refs:
@@ -164,22 +174,23 @@ class Recount:
                         published[row["unit"]] = row
                     elif row["kind"] == "reading":
                         readings.setdefault(row["unit"], []).append(Fraction(row["reading"]))
-        compatible = contradictory = 0
+        totals = {
+            claim_id: {"expected": len(published), "compatible": 0, "contradictory": 0}
+            for claim_id in ("extremes", "mean")
+        }
         for unit, row in published.items():
             values = readings.get(unit, [])
             if not values:
                 continue  # unavailable: counted in neither total
-            count, low, high = Fraction(len(values)), min(values), max(values)
-            mean = sum(values) / len(values)
-            same = (
-                Fraction(row["count"]) == count
-                and Fraction(row["min"]) == low
-                and Fraction(row["mean"]) == mean
-                and Fraction(row["max"]) == high
-            )
-            compatible += same
-            contradictory += not same
-        return {"expected": len(published), "compatible": compatible, "contradictory": contradictory}
+            low, high = min(values), max(values)
+            count, mean = Fraction(len(values)), sum(values) / len(values)
+            same = {
+                "extremes": Fraction(row["min"]) == low and Fraction(row["max"]) == high,
+                "mean": Fraction(row["count"]) == count and Fraction(row["mean"]) == mean,
+            }
+            for claim_id, equal in same.items():
+                totals[claim_id]["compatible" if equal else "contradictory"] += 1
+        return totals
 
 
 class Formatter:
@@ -193,38 +204,48 @@ class Formatter:
             "subject": "Published count, min, mean and max of invented widget units.",
             "result": f"{verdicts['SAT']} consistent, {verdicts['UNSAT']} contradicted, "
             f"{verdicts['UNAVAILABLE']} unavailable.",
-            "figure_alt": "One line per unit, with its verdict.",
+            "figure_alt": "One line per claim and unit, with its verdict.",
             "limitation": "Synthetic data. The numbers describe nothing in the world.",
         }
 
     def regenerate_figure(self, out_path: Path, rows: list[dict[str, str]]) -> None:
         lines = [
-            f'<text x="10" y="{20 * (at + 1)}">{escape(row["unit_ref"])}: {row["verdict"]}</text>'
+            f'<text x="10" y="{20 * (at + 1)}">'
+            f"{escape(row['claim_id'])} {escape(row['unit_ref'])}: {row['verdict']}</text>"
             for at, row in enumerate(rows)
         ]
         body = "".join(lines)
         out_path.write_text(f'<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>\n', encoding="utf-8")
 
 
-def _control(name: str, lines: Sequence[str], expected: Verdict) -> NegativeControl:
+def _control(name: str, claim_id: str, lines: Sequence[str], expected: Verdict) -> NegativeControl:
     observations = list(observations_of(lines, ZERO_SHA256))
     reported = next(item for item in observations if item["kind"] == "reported")
     records = [item for item in observations if item["kind"] == "record"]
-    return NegativeControl(name, records, reported, expected)
+    return NegativeControl(name, claim_id, records, reported, expected)
 
 
 _HEADER = "unit,kind,count,min,mean,max,reading"
 CONTROLS = (
     # The published mean says 2.5, but the one reading is 2.0: a checker that misses this is broken.
     _control(
-        "contradiction",
+        "mean-contradiction",
+        "mean",
         [_HEADER, "control,published,1,2.0,2.5,2.0,", "control,reading,,,,,2.0"],
         Verdict.UNSAT,
     ),
     _control(
-        "consistent",
+        "mean-consistent",
+        "mean",
         [_HEADER, "control,published,2,1.0,2.0,3.0,", "control,reading,,,,,1.0", "control,reading,,,,,3.0"],
         Verdict.SAT,
+    ),
+    # The published max says 3.0, but the one reading is 2.0.
+    _control(
+        "extremes-contradiction",
+        "extremes",
+        [_HEADER, "control,published,1,2.0,2.0,3.0,", "control,reading,,,,,2.0"],
+        Verdict.UNSAT,
     ),
 )
 
@@ -262,7 +283,7 @@ def registry() -> dict[str, Any]:
 def contract(golden_sha256: str) -> dict[str, Any]:
     """The contract draft. freeze_contract seals it as frozen, and the rest of the run reads that frozen file.
 
-    Coverage of 2/3 is reached by two decided units of three.
+    Each claim reaches the coverage of 2/3 by two decided units of three.
     """
     return {
         "schema": "bettong.contract/1",
@@ -272,11 +293,8 @@ def contract(golden_sha256: str) -> dict[str, Any]:
         "mode": "exploratory",
         "populations": [{"id": "widgets", "description": "Invented widgets.", "predicate": "all"}],
         "claims": [
-            {
-                "id": CLAIM,
-                "description": "Published statistics match the readings.",
-                "population_id": "widgets",
-            }
+            {"id": claim_id, "description": DESCRIPTIONS[claim_id], "population_id": "widgets"}
+            for claim_id in CLAIMS
         ],
         "tolerances": [],
         "rules": [],
@@ -293,7 +311,10 @@ def contract(golden_sha256: str) -> dict[str, Any]:
         "regression": {
             "golden_ref": GOLDEN.name,
             "golden_sha256": golden_sha256,
-            "expected": {CLAIM: "SAT,UNSAT"},
+            "expected": {
+                "extremes": {"golden-1": "SAT", "golden-2": "SAT"},
+                "mean": {"golden-1": "SAT", "golden-2": "UNSAT"},
+            },
         },
         "budgets": {
             "max_total_bytes": 100_000,

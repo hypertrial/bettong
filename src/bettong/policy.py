@@ -1,7 +1,7 @@
 """Contract policy: allowed hosts, budgets, usage counters and gate results."""
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Self
 
@@ -123,8 +123,8 @@ def can_promote(
 ) -> GateResult:
     """Return the last gate before publishing: everything not proven by the arguments is a failure.
 
-    Params: regression_results is {"golden": [{claim_id, expected, actual}], "controls": [{name, expected,
-    actual, passed}]}. Failures are collected, never raised, malformed arguments included. Codes:
+    Params: regression_results is {"golden": [{claim_id, unit_ref, expected, actual}], "controls": [{name,
+    claim_id, expected, actual, passed}]}. Failures are collected, never raised, malformed arguments included. Codes:
     - those of Policy.from_contract, when the contract is invalid; the audit gates are then skipped
     - contract_mismatch: policy is not the contract's
     - publish_disabled, exploratory_not_promotable
@@ -138,8 +138,7 @@ def can_promote(
 
     Not checked here, because the arguments cannot show it: that the attestation is recorded in the ledger,
     comes from a separate session and matches the claim digest (promote_publication checks this), that the
-    audit's frame is the real unit list, that every claim has evidence (unexamined_claims), and that budgets
-    were kept.
+    audit's frame is the real unit list, and that budgets were kept.
     """
     failures: list[dict[str, str]] = []
     declared = None
@@ -170,41 +169,32 @@ def can_promote(
     return GateResult(passed=not failures, failures=tuple(failures))
 
 
-def unexamined_claims(
-    contract: Mapping[str, Any], evidence: Sequence[Mapping[str, Any]]
-) -> list[dict[str, str]]:
-    """Return a gate failure, claim_not_examined, for each claim of contract that no evidence record is about.
-
-    A record with any verdict counts, UNAVAILABLE included. An audit cannot show this: its rows name units, not
-    claims. Params: a valid contract, and records that pass check_evidence. No side effects.
-    """
-    examined = {record["subject"]["grain"]["claim_id"] for record in evidence}
-    return [
-        _failure(
-            "claim_not_examined",
-            f"Have the reader give at least one unit for claim {claim['id']!r}, then run every phase from "
-            "decode_population again. Or remove the claim in a new contract version.",
-        )
-        for claim in contract["claims"]
-        if claim["id"] not in examined
-    ]
-
-
 def _regression_failures(results: object, contract: Mapping[str, Any] | None) -> list[dict[str, str]]:
     from bettong.regression import RegressionCase, qualify  # regression imports GateResult from here
 
-    golden, golden_ok = _entries(results, "golden", ("claim_id", "expected", "actual"))
-    controls, controls_ok = _entries(results, "controls", ("name", "expected", "actual", "passed"))
-    cases = [RegressionCase(case["claim_id"], case["expected"], case["actual"]) for case in golden]
+    golden, golden_ok = _entries(results, "golden", ("claim_id", "unit_ref", "expected", "actual"))
+    controls, controls_ok = _entries(
+        results, "controls", ("name", "claim_id", "expected", "actual", "passed")
+    )
+    cases = [
+        RegressionCase(case["claim_id"], case["unit_ref"], case["expected"], case["actual"])
+        for case in golden
+    ]
     failures = []
-    claims = sorted((case.claim_id, case.expected) for case in cases)
+    given = sorted((case.claim_id, case.unit_ref, case.expected) for case in cases)
     if not golden_ok or (
-        contract is not None and claims != sorted(contract["regression"]["expected"].items())
+        contract is not None
+        and given
+        != sorted(
+            (claim_id, unit_ref, verdict)
+            for claim_id, units in contract["regression"]["expected"].items()
+            for unit_ref, verdict in units.items()
+        )
     ):
         failures.append(
             _failure(
                 "golden_regression",
-                "Re-run check_golden: give one well-formed case for each claim in regression.expected.",
+                "Re-run check_golden: give one well-formed case for each unit in regression.expected.",
             )
         )
     if not controls_ok:

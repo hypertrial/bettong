@@ -48,11 +48,16 @@ GOLDEN = {"golden-1": ("1", ("1",)), "golden-2": ("2", ("1",))}
 Rows = list[dict[str, Any]]
 
 
+def pairs(units: Sequence[str], claim_id: str = "mean") -> list[tuple[str, str]]:
+    """The expected pairs of one claim over units."""
+    return [(claim_id, unit) for unit in units]
+
+
 class Reader:
     """Reads a source file: a JSON object that maps each unit to its published mean and readings."""
 
-    def expected_units(self, contract: dict[str, Any]) -> list[str]:
-        return list(UNITS)
+    def expected_units(self, contract: dict[str, Any]) -> list[tuple[str, str]]:
+        return pairs(UNITS)
 
     def decode(self, raw_path: Path, contract: dict[str, Any]) -> Any:
         for unit, case in json.loads(raw_path.read_text(encoding="utf-8")).items():
@@ -63,7 +68,7 @@ class Checker:
     """A correct checker for the observations of Reader. It skips readings without a value."""
 
     def check(
-        self, records: list[dict[str, Any]], reported: dict[str, Any], contract: dict[str, Any]
+        self, claim_id: str, records: list[dict[str, Any]], reported: dict[str, Any], contract: dict[str, Any]
     ) -> dict[str, Any]:
         readings = [item["values"]["reading"]["value"] for item in records]
         return dict(
@@ -71,6 +76,7 @@ class Checker:
                 reported["values"]["mean"]["value"],
                 [value for value in readings if value is not None],
                 unit_ref=reported["unit_ref"],
+                claim_id=claim_id,
             )
         )
 
@@ -78,14 +84,15 @@ class Checker:
 class Recount:
     """An independent adapter: counts straight from the source files, without Reader or Checker."""
 
-    def recompute(self, source_refs: Rows, contract: dict[str, Any]) -> dict[str, int]:
+    def recompute(self, source_refs: Rows, contract: dict[str, Any]) -> dict[str, dict[str, int]]:
         cases = [case for ref in source_refs for case in json.loads(Path(ref["path"]).read_text()).values()]
         same = [
             Fraction(published) * len(readings) == sum(map(Fraction, readings))
             for published, readings in cases
             if published is not None and readings
         ]
-        return {"expected": len(cases), "compatible": sum(same), "contradictory": len(same) - sum(same)}
+        counts = {"expected": len(cases), "compatible": sum(same), "contradictory": len(same) - sum(same)}
+        return {"mean": counts}
 
 
 class Formatter:
@@ -140,7 +147,7 @@ def fake_solver() -> Scripted:
 def control(name: str, case: tuple[str | None, Sequence[str]], expected: Verdict) -> NegativeControl:
     """A control whose inputs have the shapes that check_population gives the checker."""
     reported, *records = observations(*case)
-    return NegativeControl(name, records, reported, expected)
+    return NegativeControl(name, "mean", records, reported, expected)
 
 
 CONTROLS = (
@@ -278,17 +285,18 @@ class Lab:
 VERIFIER = {"session": "session-verifier", "role": "verifier"}
 
 
-def golden_regression(outcome: str = "SAT,UNSAT") -> dict[str, Any]:
-    """The contract's regression section for GOLDEN, expecting outcome."""
+def golden_regression(second: str = "UNSAT") -> dict[str, Any]:
+    """The contract's regression section for GOLDEN, expecting SAT of golden-1 and second of golden-2."""
     sha256 = sha256_hex(json.dumps(GOLDEN).encode())
-    return {"golden_ref": "golden.json", "golden_sha256": sha256, "expected": {"mean": outcome}}
+    expected = {"mean": {"golden-1": "SAT", "golden-2": second}}
+    return {"golden_ref": "golden.json", "golden_sha256": sha256, "expected": expected}
 
 
 def publishable(root: Path, **changes: Any) -> Lab:
     """A frozen Lab that can be promoted: every unit has data, a golden file is pinned, a formatter is set."""
     lab = Lab(root, **{"regression": golden_regression(), **changes})
     write_json(lab.golden_path, GOLDEN)
-    reader = patched(Reader, expected_units=lambda self, contract: list(CASES))
+    reader = patched(Reader, expected_units=lambda self, contract: pairs(list(CASES)))
     lab.adapters = {"reader": reader, "formatter": Formatter()}
     return lab
 
@@ -362,43 +370,32 @@ def lean_lab(root: Path, *, engine: str = "lean", timeout: float = 10, **changes
 
 
 OTHER_CLAIM = "other"
-OTHER_UNIT = "widget-3"  # the only unit of OTHER_CLAIM: EMPTY, so its one record is UNAVAILABLE
-OTHER_GOLDEN = "golden-3"  # the golden file's unit of OTHER_CLAIM, so the golden file can pin it
 
 
-def two_claims(root: Path, *, examined: bool = True) -> Lab:
-    """A frozen, publishable lab with two claims: "mean" on widget-1 and widget-2, and OTHER_CLAIM on OTHER_UNIT.
+def two_claims(root: Path, *, other_unit: str = "widget-2", examined: bool = True) -> Lab:
+    """A frozen, publishable lab with two claims: OTHER_CLAIM on other_unit, and "mean" on the other two units.
 
-    With examined False, the reader never yields OTHER_UNIT, so OTHER_CLAIM has no evidence record. The golden
-    file has OTHER_GOLDEN for OTHER_CLAIM, so regression.expected can name both claims.
+    With examined False, the reader never yields other_unit, so OTHER_CLAIM has no evidence record. With other_unit
+    "widget-3", which has no readings, OTHER_CLAIM has one record and it is UNAVAILABLE.
     """
-    golden = {**GOLDEN, OTHER_GOLDEN: EMPTY}
     claims = [
         {"id": "mean", "description": "Published mean matches readings.", "population_id": "widgets"},
-        {"id": OTHER_CLAIM, "description": "The unit without readings.", "population_id": "widgets"},
+        {"id": OTHER_CLAIM, "description": "The same check, of one unit.", "population_id": "widgets"},
     ]
-    regression = {
-        "golden_ref": "golden.json",
-        "golden_sha256": sha256_hex(json.dumps(golden).encode()),
-        "expected": {"mean": "SAT,UNSAT", OTHER_CLAIM: "UNAVAILABLE"},
-    }
-    promotion = {"min_coverage": "2/3", "max_inconclusive": 1, "require_independent_replication": False}
+    regression = golden_regression()
+    regression["expected"] = {name: regression["expected"]["mean"] for name in ("mean", OTHER_CLAIM)}
+    promotion = {"min_coverage": "1/2", "max_inconclusive": 1, "require_independent_replication": False}
     lab = Lab(root, claims=claims, regression=regression, promotion=promotion)
-    write_json(lab.golden_path, golden)
+    write_json(lab.golden_path, GOLDEN)
 
     def decode(self: Any, path: Path, contract: dict[str, Any]) -> Any:
         for item in Reader.decode(self, path, contract):
-            if item["unit_ref"] == OTHER_UNIT and not examined:
-                continue
-            if item["unit_ref"] in (OTHER_UNIT, OTHER_GOLDEN):
-                item = {**item, "claim_id": OTHER_CLAIM}
-            yield item
+            if examined or item["unit_ref"] != other_unit:
+                yield item
 
-    def check(self: Any, records: Any, reported: dict[str, Any], contract: dict[str, Any]) -> dict[str, Any]:
-        return {**Checker.check(self, records, reported, contract), "claim_id": reported["claim_id"]}
-
-    reader = patched(Reader, decode=decode, expected_units=lambda self, contract: list(CASES))
-    lab.adapters = {"reader": reader, "checker": patched(Checker, check=check), "formatter": Formatter()}
+    expected = [*pairs([unit for unit in CASES if unit != other_unit]), (OTHER_CLAIM, other_unit)]
+    reader = patched(Reader, decode=decode, expected_units=lambda self, contract: expected)
+    lab.adapters = {"reader": reader, "formatter": Formatter()}
     return lab
 
 

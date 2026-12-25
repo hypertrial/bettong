@@ -20,7 +20,6 @@ from bettong.contracts import contract_content_sha256, validate_contract
 from bettong.errors import PreconditionError, ValidationError
 from bettong.evidence import ReplayAdapter, check_evidence, replay_evidence
 from bettong.ledger import required_statements, verify_attestation
-from bettong.policy import unexamined_claims
 from bettong.publication import require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
 from bettong.solver import DECISIVE, Solver
@@ -36,7 +35,7 @@ _SUMS_LINE = re.compile(rf"([0-9a-f]{{64}})  ({_NAME})\n")
 class KitResult:
     """Outcome of verify_replay_kit. Only the records counted in verified had their verdict derived again.
 
-    records holds one dict per evidence record, sorted by unit_ref: unit_ref, digest, recorded (the verdict in
+    records holds one dict per evidence record, sorted by (claim_id, unit_ref): claim_id, unit_ref, digest, recorded (the verdict in
     the record), status ("verified" or "inconclusive"), verdict and detail, the last three as in ReplayResult.
     A kit is fully replayed only when at least one record is "verified" and every record with a recorded SAT or UNSAT
     is. The other recorded verdicts decide nothing and are always inconclusive.
@@ -120,11 +119,12 @@ def verify_replay_kit(
     "lean-input" and "exact" payloads. A record whose solver or adapter is absent is inconclusive.
 
     Checks: only regular files, all listed in SHA256SUMS with the right digest; one contract throughout;
-    audit rows and evidence match one to one in unit, source, verdict and digest; the audit's counts; public
+    audit rows and evidence match one to one in claim, unit, source, verdict and digest; the audit's counts, total
+    and per claim; public
     source urls; the manifest, whose claim digest covers the evidence and the audit's frame and counts, and which
     must cite the id, url and sha256 of every evidence source, with evidence.csv rebuilt from the evidence; when there is an attestation, or the manifest is attested, promoted
-    or retired, that the contract is not exploratory, the audit passes audit_failures and every claim has
-    evidence; the attestation, which must be about that manifest and from a session that made none of the evidence.
+    or retired, that the contract is not exploratory and the audit passes audit_failures, so that every claim is
+    covered; the attestation, which must be about that manifest and from a session that made none of the evidence.
     Not checked, because the kit cannot show it: which units are missing (only how many), the manifest's
     text and figure (they need the lab's formatter), the ledger event the attestation names, and what the claim
     digest leaves out: each record's validator, the audit's inputs and generated_by, the manifest's status and the
@@ -147,6 +147,7 @@ def verify_replay_kit(
         )
         records.append(
             {
+                "claim_id": record["subject"]["grain"]["claim_id"],
                 "unit_ref": record["subject"]["ref"],
                 "digest": record["digest"],
                 "recorded": record["verdict"],
@@ -206,7 +207,9 @@ def _find_files(kit_dir: Path) -> set[str]:
 def _check_content(
     files: Mapping[str, bytes],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None]:
-    """Check that the kit's documents are valid and agree. Return the contract, evidence by unit_ref, manifest."""
+    """Check that the kit's documents are valid and agree. Return the contract, the evidence by
+    (claim_id, unit_ref), and the manifest.
+    """
     documents = {name: loads_strict(data) for name, data in files.items()}
     if None in documents.values():  # it would pass for an absent file below
         raise _refused("schema_invalid", "a file in the kit holds only null")
@@ -236,12 +239,11 @@ def _check_content(
             raise _refused("contract_mismatch", "an evidence record was made under another contract")
         require_public_urls([record["source"]])
         evidence.append(record)
-    evidence.sort(key=lambda record: (record["subject"]["ref"], record["digest"]))
+    evidence.sort(key=lambda record: (*_pair(record), record["digest"]))
     _check_audit(audit, evidence, failed)
 
     if manifest is not None:
         validate_manifest(manifest, contract=contract, evidence=evidence, audit=audit)
-        failed += sorted({failure["code"] for failure in unexamined_claims(contract, evidence)})
         if failed and (attestation is not None or manifest["status"] in _QUALIFIED):
             raise _refused(
                 "kit_not_qualified", f"the publication is attested, but fails the gates: {', '.join(failed)}"
@@ -274,14 +276,23 @@ def _source_key(source: Mapping[str, Any]) -> tuple[str, str, str]:
 def _check_audit(
     audit: Mapping[str, Any], evidence: Sequence[Mapping[str, Any]], failed: Sequence[str]
 ) -> None:
-    made = [(r["subject"]["ref"], r["source"]["sha256"], r["verdict"], r["digest"]) for r in evidence]
-    audited = [(r["unit_ref"], r["source_sha256"], r["verdict"], r["evidence_digest"]) for r in audit["rows"]]
+    made = [(*_pair(r), r["source"]["sha256"], r["verdict"], r["digest"]) for r in evidence]
+    audited = [
+        (r["claim_id"], r["unit_ref"], r["source_sha256"], r["verdict"], r["evidence_digest"])
+        for r in audit["rows"]
+    ]
     if sorted(audited) != sorted(made):
         raise _refused("kit_audit_mismatch", "audit rows and evidence records do not match one to one")
     if "duplicate_unit" in failed:
-        raise _refused("duplicate_unit", "a unit has more than one evidence record")
+        raise _refused("duplicate_unit", "a claim has more than one evidence record for a unit")
+    if "out_of_frame" in failed:
+        raise _refused("kit_audit_mismatch", "the audit has rows for a claim the contract does not have")
     if "count_mismatch" in failed:
         raise _refused("kit_audit_mismatch", "the audit's counts do not match its rows")
+
+
+def _pair(record: Mapping[str, Any]) -> tuple[str, str]:
+    return record["subject"]["grain"]["claim_id"], record["subject"]["ref"]
 
 
 def _sums(digests: Mapping[str, str]) -> bytes:

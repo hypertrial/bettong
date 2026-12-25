@@ -12,6 +12,17 @@
   compares the two checkers. CI runs that only when one of them changed, and a release needs it.
 - `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.
 - CI runs when a pull request is opened ready for review or marked ready, not on each push.
+- 2.0.0.dev0: several claims can share a unit. Evidence, audit, coverage, the CSV and replay kits have one row per
+  pair of claim and unit. Breaking, with no conversion: `expected_units` returns `(claim_id, unit_ref)` tuples,
+  observations have no `claim_id`, `check`, `NegativeControl`, `SyntheticCase` and `RegressionCase` take it,
+  `recompute` returns counts per claim, and `regression.expected` is `{claim_id: {unit_ref: verdict}}`.
+- Each claim meets `promotion.min_coverage` on its own (`claim_coverage_below_minimum`, which replaces
+  `coverage_below_minimum` and `claim_not_examined`). New refusals: `csv_ambiguous` and `unexpected_unit`, which
+  replaces `unexpected_claim`.
+- New schema numbers: `bettong.audit-report/2`, `bettong.evidence/2` and `bettong.manifest/3`. Records, audits,
+  manifests and kits made by 1.x are refused with their usual schema errors. An investigation with an edition
+  promoted by 1.x cannot be corrected: it stays on 1.x, or starts again with a new ledger, data root and
+  publication folder.
 
 ## 1.1.1
 
