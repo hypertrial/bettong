@@ -59,7 +59,7 @@ A module may import only from modules in an earlier layer. Layers, from the code
 
 ## 4. Make targets
 
-Run `make help` for the list. Every target except `help` starts with `setup`, which runs `uv sync --locked
+Run `make help` for the list. Every target except `help` and `clean` starts with `setup`, which runs `uv sync --locked
 --all-extras` and writes `.venv/`.
 
 | Target | What it does | Side effects |

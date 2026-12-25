@@ -22,7 +22,9 @@ A lab supplies the domain:
 - A thin command line that calls `lab_main`, or the pipeline functions directly.
 
 Rules at the boundary: a lab imports Bettong and never copies its source. Adapters exchange JSON-serialisable
-dicts, which Bettong passes as copies. An exception from lab code becomes `adapter_failed`, with only its type name.
+dicts, which Bettong passes as copies. A `BettongError` from lab code keeps its code and
+`next_action`, except the codes in `errors.NOT_JUDGED`. Any other exception becomes `adapter_failed`. The text of
+the exception is dropped, and only its type name is kept.
 
 ## Modules
 
@@ -87,7 +89,8 @@ An ERROR, or a SAT and an UNSAT together, gives ERROR.
   decisive record replays.
 - Attestation: the verifier's session holds no other role in the investigation, and the attestation makes every
   statement the contract requires.
-- Budgets: a phase that would pass a cap is refused with `budget_exceeded`, and its cost is not recorded.
+- Budgets: the charge that would pass a cap is refused with `budget_exceeded`. Runtime, received bytes and earlier
+  charges stay spent.
 - Publication: `can_promote` collects every failed gate. A contradiction never fails a gate.
 
 ## Modes
@@ -132,8 +135,8 @@ notice. The latest pointer moves last, then the state is saved. If a promotion i
 exists with different bytes is refused (`publication_conflict`).
 
 A correction opens a new state that supersedes the promoted edition. Its reason becomes the event's action, so it
-holds no data. The old edition is never edited. The correction runs under a newer contract version, because an
-older one cannot supersede a newer edition (`contract_version_older`).
+holds no data. The old edition is never edited. The correction runs under the same contract or a newer version,
+because an older one cannot supersede a newer edition (`contract_version_older`).
 
 Resume needs only the ledger and the run state. A later session opens the run, verifies the ledger against the
 saved head, and continues. A phase out of order is refused (`phase_out_of_order`).
@@ -168,12 +171,13 @@ covers, but a forged event can publish one that was doubted.
 
 Ledger and state:
 
-- The hash chain cannot show that the last events were dropped. The saved head in the run state can, and
-  `bettong check` compares it.
+- The hash chain alone cannot show that the last events were dropped, or rewritten and hashed again. The saved head
+  in the run state can, and `bettong check` compares it.
 - A hard kill loses the spend of that phase. Deleting a state file resets its contract's budgets.
 - An investigation has one ledger and one data root. If the root that recorded an edition is lost, no other root
   can correct it.
-- Session ids are compared as plain text. Lab error text and `next_action` go into the ledger, so they hold no data.
+- Session ids are compared as plain text.
+- The `next_action` of a lab error goes into the ledger, so it must hold no data.
 
 Verification:
 
@@ -186,7 +190,8 @@ Verification:
 - A unit whose expected and observed counts differ becomes UNKNOWN, even if the checker said UNAVAILABLE. A unit
   without records reports 0 and 0, and is UNAVAILABLE.
 - Promotion counts from its ledger event. A check that fails after promotion is answered by a correction.
-- Any phase event after the attestation outdates it, even a successful one, except promotion. A reproduction
+- Any phase event after the attestation outdates it, even a successful one, except promotion and a refusal with a
+  code in `errors.NOT_JUDGED`. A reproduction
   (fetch through candidate again) does this too, so a new attestation is needed.
 
 Solver and concurrency:
@@ -203,6 +208,8 @@ Replay kits, publication and budgets:
 - `SHA256SUMS` shows integrity, not authorship.
 - A hidden file such as `.DS_Store` makes a kit fail (`kit_unlisted_file`).
 - A CSV cell that a spreadsheet could read as a formula gets one leading apostrophe. Remove it to recover the value.
+- The runtime budget is not a hard stop: a stalled download can overrun it by one read timeout.
+- The path of a source URL is published, so it must hold no secret. The query is never recorded.
 - `terms_url` and `attribution` are free text, and Bettong does not check them as URLs.
 - Two runs over the same inputs give the same claim digest, evidence CSV and figure. The edition file differs,
   because it cites a timed attestation.

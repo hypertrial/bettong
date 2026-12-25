@@ -313,7 +313,8 @@ def build_attestation(
     """Return an attestation record by actor about subject_digest, stamped with the current time.
 
     Params: statements are the checks the verifier has just passed, from STATEMENTS; ledger_ref names the
-    ledger event that recorded them. A subset of STATEMENTS can be built but will not pass verify_attestation.
+    ledger event that recorded them. A subset of STATEMENTS can be built, but
+    verify_attestation refuses one that lacks a statement it is asked for.
     Raises PolicyDeniedError (not_verifier) and ValidationError (schema_invalid). No side effects.
     """
     _require_verifier(actor.role)

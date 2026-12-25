@@ -459,8 +459,8 @@ copy of the whole record.
 Returns a `ReplayResult` with status `verified` only when a decisive verdict is derived again and equals the
 recorded one. Otherwise the status is `inconclusive`: the record is not decisive, the solver or adapter is absent,
 or the re-derivation is not decisive. Raises `ValidationError` `invalid_timeout`, `schema_invalid`,
-`not_canonical`, `seal_mismatch`, `payload_mismatch`, `evidence_inconsistent` or `verdict_mismatch`. Errors from
-the solver or the adapter pass through. No side effects of its own.
+`not_canonical`, `seal_mismatch`, `payload_mismatch`, `evidence_inconsistent` or `verdict_mismatch`. A
+`BettongError` from the solver or the adapter passes through; any other exception gives `inconclusive`. No side effects of its own.
 
 ### `ReplayResult`
 
@@ -759,8 +759,8 @@ Every read verifies the whole chain. Reads share a lock on the file, and appends
   Raises `PreconditionError` `ledger_moved` (retryable), `ValidationError` `event_field_reserved`, `schema_invalid`
   or `not_canonical`. Side effects: creates the file if missing, and writes and fsyncs one line. A failed write
   is truncated away.
-- `verify` checks every line and that `expected_head` (`{seq, hash}`) is still in the chain. A hash chain cannot
-  show that trailing events were dropped, so pass the head saved in a `RunState`. Events after it are allowed.
+- `verify` checks every line and that `expected_head` (`{seq, hash}`) is still in the chain. A hash chain
+  alone cannot show that the last events were dropped, or rewritten and hashed again, so pass the head saved in a `RunState`. Events after it are allowed.
 - `events` returns every event in order, verified. `head` returns `{seq, hash}` of the last event, or None.
 
 Every method raises `PreconditionError` `platform_unsupported`, `file_missing`, `ledger_symlinked`,
@@ -806,7 +806,7 @@ build_attestation(
 
 Returns an attestation about `subject_digest`, by `actor`, stamped with the current time. `statements` are the
 checks the verifier has passed, taken from `STATEMENTS`. `ledger_ref` names the ledger event that recorded them.
-A subset of `STATEMENTS` can be built, but `verify_attestation` will refuse it. Raises `PolicyDeniedError`
+A subset of `STATEMENTS` can be built; `verify_attestation` refuses one that lacks a statement it is asked for. Raises `PolicyDeniedError`
 `not_verifier` when the actor is not a verifier, and `ValidationError` `schema_invalid`. No side effects.
 
 ### `verify_attestation`
@@ -941,6 +941,11 @@ evidence. A run resumes at the phase after the one saved in the state, or starts
 `PolicyDeniedError` `contract_version_frozen`; `PreconditionError` `write_failed` or `data_root_shared`; and the
 errors of `load_contract`, `Store`, `Ledger` and `RunState.load`. Side effects: creates the data root and its state
 folder when they are missing.
+
+Every phase that takes a `Run` first checks that the store is open, the ledger head, the role, the phase before it
+and the runtime left. It then does its work, stores its assets, appends one ledger event and saves the state. So
+every phase may raise `store_closed`, `ledger_tampered`, `role_not_allowed`, `phase_out_of_order` or
+`budget_exceeded`, besides its own errors.
 
 ### `freeze_contract`
 

@@ -1,8 +1,8 @@
 """Scaffold: the generated tree, refusals, reuse, rollback and bettong.mk.
 
 Covers what init_investigation writes, what it refuses or undoes, how the generated Makefile include behaves
-under make, how the generated synthetic test behaves under pytest (section 9), and that BETTONG_AGENT.md names only
-what the source has (section 10). Expected file lists are written out by hand.
+under make, how the generated synthetic test behaves under pytest, and that BETTONG_AGENT.md names only
+what the source has. Expected file lists are written out by hand.
 Each test writes only into its own temp folder, and the shared module folder is only read.
 """
 

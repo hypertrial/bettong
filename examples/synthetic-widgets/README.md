@@ -60,7 +60,7 @@ kit's `manifest.json`, each with its SHA-256), `errors` and `data`:
   the only one written by the verifier's session.
 - `data/`: the content store. `assets/` holds the sealed evidence records, the audit and the manifests,
   addressed by digest. `state/` holds the run state that lets a later session resume.
-- `publication/`: the promoted edition. Its file names begin with the claim digest. `*.json` is the manifest,
+- `publication/`: the promoted edition. Its file names are the slug, then the start of the claim digest. `*.json` is the manifest,
   `*-evidence.csv` holds one row per unit, and `*-figure.svg` is the figure.
 - `kit/`: the replay kit. `evidence/` holds one record per unit, next to `audit.json`, `manifest.json`,
   `attestation.json` and `SHA256SUMS`. Anyone can check it offline with

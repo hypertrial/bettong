@@ -1,6 +1,6 @@
 """Repository hygiene: banned names, URL hosts, banned calls in src, and parent-directory traversal.
 
-Covers spec sections 17 and 19. Banned terms are stored only as SHA-256 hashes. A hit is reported by
+Banned terms are stored only as SHA-256 hashes. A hit is reported by
 file, line and hash prefix, never by the word itself.
 """
 

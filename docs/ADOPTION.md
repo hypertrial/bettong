@@ -9,7 +9,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
 
 ## Steps
 
-1. Pin Bettong. Use one exact version, not a range. Use the source the repo owner gives you, which is one of:
+1. Pin Bettong. Use one exact version, not a range, from the first of these that is available:
    - a package index entry, once that version is published: `"bettong[solver]==<version>"` in `[project]`
      dependencies;
    - a git tag: `bettong = { git = "<repository URL>", tag = "<tag>" }` under `[tool.uv.sources]`, with
@@ -43,13 +43,13 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    - `independent`: the scaffold's contract requires a second implementation. Read the raw files without the reader
      or the checker. Return `expected`, `compatible` and `contradictory`, and any other count the audit has, each
      equal to the audit's count. Only totals are compared.
-   - `lean`: a `LeanBridge`, only when the engine is `lean` or `both`. Its command must be the contract's
-     `solver.independent.command`.
+   - `lean`: a `LeanBridge`, needed for `lean-input` derivations under any engine, and when the engine is `lean` or
+     `both`. Its command and timeout must equal `solver.independent.command` and `timeout_seconds` in the contract.
    - `replay`: decides `exact` and `lean-input` records. Without it, qualify blocks.
    - `formatter`: only when the publication has text or a figure. Its methods must be deterministic. Set
      `figure_name` to `figure.<extension>` if it writes a figure.
-   - `controls`: `NegativeControl` items with input shaped like real input. At least one must expect UNSAT
-     (`no_negative_controls` otherwise).
+   - `controls`: `NegativeControl` items with input shaped like real input. At least one must expect UNSAT,
+     and one must expect SAT, unless a golden claim's whole outcome is `SAT`. Otherwise qualify fails.
 
 5. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the
    reader, the checker and the second methods, so they spend solver calls. Set `regression.golden_sha256` to its
@@ -58,6 +58,8 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
 6. Fill the contract, `contracts/<slug>-contract-v1.json`. Replace every TODO, and replace the `4/5` placeholder in
    `promotion`. Keep `policy.allowed_hosts` empty for local files. Put the units under `extensions` as `x_...` keys,
    because the reader gets only the contract. Validate it with `bettong validate contract <file>`.
+   Register each source in `contracts/data-sources.json`, and add one request per file to `REQUESTS` in
+   `src/<module>/cli.py`. `fetch` refuses an empty `REQUESTS` (`request_invalid`).
 
 7. Set the budgets in the contract. Size them from the expected unit count and the golden unit count, with the
    formulas in `BETTONG_AGENT.md`. Size them from invented data only. A budget of 0 allows nothing, so `fetch`
@@ -67,7 +69,9 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    stamps the contract and pins its hash in the ledger. A frozen version never changes. A change is a new version
    (step 15).
 
-9. Check the repo. Run `make verify-fast`, which runs the synthetic test. It needs no data and must pass. Run
+9. Check the repo. Unless the claim is a mean, first replace `SYNTHETIC` in `src/<module>/cli.py` with cases of your
+   own claim. Then run `make verify-fast`, which runs the synthetic test. It needs no data and must pass. Create an
+   empty data root outside the repo, set `<VAR>` to its absolute path, and run
    `bettong doctor --data-dir <absolute path> --contract <file>` to check the data root and the store lock.
 
 10. Run the operator phases. Each verb needs `--agent-id`, `--session-id` and `--git-revision`:
@@ -105,7 +109,8 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
 ## Wiring the pipeline in Python
 
 The lab's verbs are a thin layer over the functions in `bettong.pipeline`. This file calls them directly. Save it as
-`src/<module>/wiring.py`, and change the adapter import to the lab's own modules. Run one step per session, with a
+`src/<module>/wiring.py`, and change the adapter import, the slug, the source id, the environment variables and the
+golden file's path to the lab's own. Run one step per session, with a
 new session id each time: `python -m <module>.wiring <step> <session-id> <git-revision>`, with `<step>` one of
 `freeze`, `operator`, `attest` or `promote`.
 
