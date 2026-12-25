@@ -45,7 +45,7 @@ A module may import only from modules in an earlier layer. Layers, from the code
 | 1 | `canonical`, `exact`, `solver` | canonical JSON, digests, seals; rationals; verdicts and `run_solver` |
 | 2 | `schemas`, `store`, `leanbridge`, `linear` | the JSON Schemas and their loader; the store; the re-decider subprocess; linear systems and their certificates |
 | 3 | `rules` | declared tables and claims; the one place that reads a unit's text into numbers |
-| 4 | `contracts` | contract and registry validation, loading and hashing |
+| 4 | `contracts`, `worker` | contract and registry validation, loading and hashing; Bettong's own tasks in child processes |
 | 5 | `ledger` | actors, the hash-chained ledger, `RunState`, attestations |
 | 6 | `evidence`, `scaffold` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates |
 | 7 | `audit`, `publication` | verdict tallies and coverage; manifests, evidence CSV, claim digest |
@@ -107,6 +107,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | publication | `tests/test_publication.py` |
 | replay kits | `tests/test_replaykit.py` |
 | promotion gate | `tests/test_can_promote.py` |
+| worker processes | `tests/test_worker.py` |
 | ledger and attestation | `tests/test_ledger.py`, `tests/test_attestation.py` |
 | pipeline | `tests/test_pairs.py`, `tests/test_pipeline_population.py`, `tests/test_streaming.py`, `tests/test_pipeline_publication.py`, `tests/test_errors.py` |
 | scaffold | `tests/test_scaffold.py` |

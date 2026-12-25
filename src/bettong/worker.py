@@ -1,0 +1,368 @@
+"""Run Bettong's own tasks, in order, in this process or in a pool of child processes that import Bettong only.
+
+The wire is length-prefixed pickles, written by Bettong to its own child and back. A request names a function;
+a reply is (True, result) or (False, BettongError).
+"""
+
+import contextlib
+import importlib
+import os
+import pickle
+import queue
+import selectors
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from collections.abc import Iterable, Iterator
+from typing import Any
+
+from bettong.canonical import canonical_json_bytes
+from bettong.errors import BettongError, BlockedError
+from bettong.rules import Rules, compile_rules
+
+# What a pool may run. Each function takes what setup returned (None without one) and then its job.
+TASKS: dict[str, str] = {
+    "canonical_json": "bettong.worker:_canonical_json",
+    "compile_rules": "bettong.worker:_compile_rules",
+}
+_GRACE_SECONDS = 1.0
+_PROTOCOL = pickle.HIGHEST_PROTOCOL
+
+
+def _canonical_json(state: Any, value: Any) -> bytes:
+    return canonical_json_bytes(value)
+
+
+def _compile_rules(state: Any, value: Any) -> Rules:
+    return compile_rules(value["tables"], value["claims"])
+
+
+def _internal(message: str) -> BettongError:
+    return BettongError(message, code="internal", next_action="Report the error.")
+
+
+def _worker_failed() -> BlockedError:
+    return BlockedError(
+        "a worker process ended without an answer",
+        code="worker_failed",
+        next_action="Run the command again.",
+        retryable=True,
+    )
+
+
+def _target(name: str) -> str:
+    if name not in TASKS:
+        raise _internal("the task is not in the table of tasks")
+    return TASKS[name]
+
+
+def _call(request: bytes, state: Any) -> tuple[bool, Any]:
+    try:
+        target, argument = pickle.loads(request)
+        module, _, name = target.partition(":")
+        return True, getattr(importlib.import_module(module), name)(state, argument)
+    except KeyboardInterrupt:
+        raise
+    except BettongError as error:
+        return False, error
+    except BaseException as error:
+        return False, _internal(f"a worker task raised {type(error).__name__}")
+
+
+def _encode(outcome: tuple[bool, Any]) -> bytes:
+    try:
+        return pickle.dumps(outcome, _PROTOCOL)
+    except Exception as error:
+        failure = _internal(f"the outcome of a task could not be sent ({type(error).__name__})")
+        return pickle.dumps((False, failure), _PROTOCOL)
+
+
+class _Runner:
+    """What one process holds, child or parent: what setup returned, or the reply that says why it failed."""
+
+    def __init__(self, setup: bytes) -> None:
+        ok, value = _call(setup, None) if setup else (True, None)
+        self.state = value if ok else None
+        self.failed = None if ok else _encode((False, value))
+
+    def answer(self, request: bytes) -> bytes:
+        return self.failed or _encode(_call(request, self.state))
+
+
+def serve() -> None:
+    """Be a worker: take the setup and then jobs from descriptor 0 and reply on descriptor 1, until the input
+    closes, also in the middle of a job. SIGINT is left to the parent.
+
+    Side effects: descriptor 0 becomes os.devnull and 1 standard error, so that no print can reach the wire.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})  # the parent starts us with it blocked
+    jobs = os.fdopen(os.dup(0), "rb")
+    replies = os.fdopen(os.dup(1), "wb")
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    inbox: queue.SimpleQueue[bytes] = queue.SimpleQueue()
+
+    def receive() -> None:
+        # A thread, so that a parent that was killed is noticed while a job runs.
+        try:
+            while len(header := jobs.read(8)) == 8:
+                inbox.put(jobs.read(int.from_bytes(header)))
+        finally:
+            os._exit(0)
+
+    threading.Thread(target=receive, daemon=True).start()
+    runner = _Runner(inbox.get())
+    while True:
+        reply = runner.answer(inbox.get())
+        try:
+            replies.write(len(reply).to_bytes(8))
+            replies.write(reply)
+            replies.flush()
+        except BrokenPipeError:
+            os._exit(0)
+
+
+@contextlib.contextmanager
+def _no_interrupt() -> Iterator[None]:
+    """Hold SIGINT back, so that no child is started and lost, or left running, by a Ctrl-C."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
+class _Child:
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+        assert process.stdin is not None and process.stdout is not None
+        self.process = process
+        self.stdin, self.stdout = process.stdin.fileno(), process.stdout.fileno()
+        self.job: int | None = None
+        self.outbox = bytearray()
+        self.inbox = bytearray()
+        self.dead = False
+
+
+type _Outcomes = dict[int, bytes | bytearray | BaseException]
+
+
+class Pool:
+    """Workers that run tasks of TASKS and give the results back in the order of the jobs. Used once, as a
+    context manager; no child outlives it."""
+
+    def __init__(self, workers: int, setup: tuple[str, Any] | None = None) -> None:
+        """Store the settings; nothing starts yet.
+
+        Params: workers is the number of child processes; 1 means none, and tasks run in this process, with
+        arguments and results copied the same way. setup is a task name and argument, run once in each worker
+        as task(None, argument); what it returns is the first argument of every task.
+        Raises BettongError (internal) on workers below 1 or a setup that is not in TASKS.
+        """
+        if workers < 1:
+            raise _internal("a pool needs at least one worker")
+        self.workers = workers
+        self._setup = None if setup is None else (_target(setup[0]), setup[1])
+        self._selector = selectors.DefaultSelector()
+        self._children: list[_Child] = []
+        self._runner: _Runner | None = None
+        self._entered = self._open = self._busy = False
+
+    def __enter__(self) -> "Pool":
+        """Start the workers. Raises BlockedError (worker_failed) when one cannot be started."""
+        if self._entered:
+            raise _internal("a pool can be entered once")
+        self._entered = True
+        try:
+            setup = b"" if self._setup is None else pickle.dumps(self._setup, _PROTOCOL)
+            if self.workers == 1:
+                self._runner = _Runner(setup)
+            else:
+                for _ in range(self.workers):
+                    self._start(setup)
+        except BaseException:
+            self.close()
+            raise
+        self._open = True
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Stop every child (terminate, a short wait, kill), wait for it, and close its pipes."""
+        with _no_interrupt():
+            self._open = False
+            self._runner = None
+            children, self._children = self._children, []
+            for child in children:
+                child.process.terminate()
+            deadline = time.monotonic() + _GRACE_SECONDS
+            for child in children:
+                try:
+                    child.process.wait(max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    child.process.kill()
+                    child.process.wait()
+                for pipe in (child.process.stdin, child.process.stdout):
+                    assert pipe is not None
+                    pipe.close()
+            self._selector.close()
+
+    def run(self, name: str, jobs: Iterable[Any]) -> Iterator[Any]:
+        """Return the results of task name for each of jobs, in the order of the jobs.
+
+        At most 2 * workers jobs are taken from jobs beyond the last result given out. The error raised is that
+        of the first job in order that failed: the task's BettongError; BettongError (internal) for any other
+        exception of a task; BlockedError (worker_failed, retryable) when a worker ended. An exception of jobs
+        itself is raised in its place in that order. An error, or closing the iterator early, closes the pool.
+        Raises BettongError (internal) when name is not in TASKS, the pool is not open, or a run is unfinished.
+        """
+        return self._run(_target(name), jobs)
+
+    def _run(self, target: str, jobs: Iterable[Any]) -> Iterator[Any]:
+        if not self._open or self._busy:
+            raise _internal("the pool is not open, or a run of it is unfinished")
+        self._busy = True
+        waiting: deque[tuple[int, bytes]] = deque()
+        done: _Outcomes = {}
+        taken = given = 0
+        more = True
+        try:
+            source = iter(jobs)
+            while True:
+                while more and taken - given < 2 * self.workers:
+                    try:
+                        job = next(source)
+                    except StopIteration:
+                        more = False
+                        break
+                    except Exception as error:
+                        done[taken] = error
+                        more = False
+                    else:
+                        try:
+                            waiting.append((taken, pickle.dumps((target, job), _PROTOCOL)))
+                        except Exception as error:
+                            done[taken] = _internal(f"a job could not be sent ({type(error).__name__})")
+                    taken += 1
+                if given == taken:
+                    return
+                while True:
+                    if not self._open:
+                        raise _internal("the pool was closed during a run")
+                    self._pump(given, waiting, done)
+                    if given in done:
+                        break
+                outcome = done.pop(given)
+                given += 1
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                try:
+                    ok, value = pickle.loads(outcome)
+                except Exception as error:
+                    raise _internal(f"a result could not be read ({type(error).__name__})") from None
+                if not ok:
+                    raise value
+                yield value
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            self._busy = False
+
+    def _pump(self, head: int, waiting: deque[tuple[int, bytes]], done: _Outcomes) -> None:
+        """Move the work on: wait for a pipe unless the result of job head is already there."""
+        if self._runner is not None:
+            if head not in done:
+                index, request = waiting.popleft()
+                done[index] = self._runner.answer(request)
+            return
+        self._dispatch(waiting, done)
+        for key, events in self._selector.select(0 if head in done else None):
+            if events & selectors.EVENT_WRITE:
+                self._write(key.data)
+            else:
+                self._read(key.data, done)
+        self._dispatch(waiting, done)
+
+    def _start(self, setup: bytes) -> None:
+        # The child imports from this process's import path; -P keeps the working folder out of it, and the
+        # warning filter keeps runpy quiet once the bettong package imports this module itself.
+        command = [sys.executable, "-P", "-W", "ignore::RuntimeWarning:runpy", "-m", "bettong.worker"]
+        path = os.pathsep.join(entry for entry in sys.path if isinstance(entry, str))
+        with _no_interrupt():
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    env={**os.environ, "PYTHONPATH": path},
+                    bufsize=0,
+                )
+            except OSError as error:
+                raise _worker_failed() from error
+            child = _Child(process)
+            self._children.append(child)
+        os.set_blocking(child.stdin, False)
+        self._selector.register(child.stdout, selectors.EVENT_READ, child)
+        self._send(child, setup)
+
+    def _dispatch(self, waiting: deque[tuple[int, bytes]], done: _Outcomes) -> None:
+        # One job per child at a time, so a slow job never holds another one back.
+        for child in self._children:
+            if waiting and child.job is None:
+                index, request = waiting.popleft()
+                if child.dead:
+                    done[index] = _worker_failed()
+                else:
+                    child.job = index
+                    self._send(child, request)
+
+    def _send(self, child: _Child, data: bytes) -> None:
+        child.outbox += len(data).to_bytes(8)
+        child.outbox += data
+        self._write(child)
+
+    def _write(self, child: _Child) -> None:
+        if child.dead:
+            return
+        try:
+            del child.outbox[: os.write(child.stdin, child.outbox)]
+        except BlockingIOError:
+            pass
+        except OSError:
+            child.process.kill()  # it closed its input; the end of its output reports it
+            child.outbox.clear()
+        registered = child.stdin in self._selector.get_map()
+        if child.outbox and not registered:
+            self._selector.register(child.stdin, selectors.EVENT_WRITE, child)
+        elif registered and not child.outbox:
+            self._selector.unregister(child.stdin)
+
+    def _read(self, child: _Child, done: _Outcomes) -> None:
+        chunk = os.read(child.stdout, 1 << 20)
+        if not chunk:
+            child.dead = True
+            for descriptor in (child.stdin, child.stdout):
+                if descriptor in self._selector.get_map():
+                    self._selector.unregister(descriptor)
+            if child.job is not None:
+                done[child.job] = _worker_failed()
+                child.job = None
+            return
+        child.inbox += chunk
+        if len(child.inbox) >= 8 and len(child.inbox) - 8 >= int.from_bytes(child.inbox[:8]):
+            assert child.job is not None
+            del child.inbox[:8]
+            done[child.job], child.inbox, child.job = child.inbox, bytearray(), None
+
+
+if __name__ == "__main__":
+    serve()

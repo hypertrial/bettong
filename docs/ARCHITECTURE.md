@@ -45,6 +45,7 @@ One line each, in `src/bettong/`:
 - `ledger`: actors, the hash-chained ledger, the run state and attestations.
 - `solver`: verdicts, and the Z3 runner for SMT-LIB payloads.
 - `leanbridge`: runs a lab's external re-decider, and combines verdicts from several methods.
+- `worker`: a pool of child processes that run Bettong's own tasks and give the results back in job order.
 - `evidence`: sealed evidence records built from a checker's result, the one function that reads them in packs, and
   their offline replay.
 - `audit`: verdict tallies, coverage checks and the comparison with an independent recount.
