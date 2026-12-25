@@ -315,6 +315,28 @@ def test_unsafe_payload_is_an_error(quiet: Callable[[], None], smtlib: str) -> N
     quiet()
 
 
+DEEP = 20_000  # deeper than str() can print a list, so the name cannot be turned into text
+
+
+@pytest.mark.parametrize(
+    "smtlib",
+    [
+        pytest.param("(" * DEEP + "x" + ")" * DEEP + "(assert true)", id="command-name"),
+        pytest.param(
+            "(set-logic " + "(" * DEEP + "x" + ")" * DEEP + ")(assert true)", id="set-logic-argument"
+        ),
+        pytest.param(
+            "(declare-const " + "(" * DEEP + "x" + ")" * DEEP + " Int)(assert true)", id="declared-name"
+        ),
+    ],
+)
+def test_a_name_nested_too_deep_to_print_is_an_error_not_an_exception(
+    quiet: Callable[[], None], smtlib: str
+) -> None:
+    assert verdict_of(smtlib) == ERROR
+    quiet()
+
+
 @pytest.mark.parametrize(
     "term",
     [

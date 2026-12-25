@@ -1318,6 +1318,42 @@ def test_the_candidate_pointer_moves_only_with_its_event(at: At, monkeypatch: py
         assert run.store.get_pointer("candidate") == before
 
 
+# A replay cut short by the budget keeps the failures found before the cut, and names the cut as well.
+KNOWN_FAILURES: dict[str, tuple[Changes, str]] = {
+    "negative control": ({"controls": WRONG_CONTROL}, "negative_control_failed"),
+    "golden case": (
+        {"checker": claiming(lambda result: {"verdict": "SAT"} if result["unit_ref"] == "golden-2" else {})},
+        "golden_regression",
+    ),
+}
+
+
+@pytest.mark.parametrize("spare", [2, 3], ids=["before the first replay", "after one replay"])
+@pytest.mark.parametrize("known", KNOWN_FAILURES)
+def test_a_known_failure_and_a_cut_short_replay_are_both_named(
+    tmp_path: Path, known: str, spare: int
+) -> None:
+    changes, code = KNOWN_FAILURES[known]
+    lab = publishable(tmp_path)
+    lab.adapters |= changes
+    lab.reach("build_audit_report")
+    with lab.open() as run:
+        run.usage.solver_calls = run.policy.max_solver_calls - spare
+        error = refused("not_qualified", lab.phase, run, QUALIFY)
+        kept = kept_results(lab, run, error, "qualification", {code, "budget_exceeded"})
+        assert run.store.get_asset(kept)["replay"] < 2  # the replay stopped before every decisive record
+
+
+@pytest.mark.parametrize("spare", [2, 3], ids=["before the first replay", "after one replay"])
+def test_a_replay_cut_short_with_no_known_failure_stays_budget_exceeded(tmp_path: Path, spare: int) -> None:
+    lab = publishable(tmp_path)
+    lab.reach("build_audit_report")
+    with lab.open() as run:
+        run.usage.solver_calls = run.policy.max_solver_calls - spare
+        refused("budget_exceeded", lab.phase, run, QUALIFY)
+        assert "qualification" not in run.state.digests
+
+
 # Corrections and replays
 
 

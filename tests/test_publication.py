@@ -56,14 +56,16 @@ def temporary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return folder
 
 
-def record(unit: str, case: tuple[str | None, tuple[str, ...]], **claim_changes: Any) -> dict[str, Any]:
+def record(
+    unit: str, case: tuple[str | None, tuple[str, ...]], *, actor: Actor = OPERATOR, **claim_changes: Any
+) -> dict[str, Any]:
     source = {"id": "feed", "url": FEED_URL, "sha256": digest_of(observations(*case)), "ref": "row 1"}
     return build_evidence(
         contract=CONTRACT,
         claim={**claim_result(*case, unit_ref=unit), **claim_changes},
         source=source,
         subject={"ref": unit, "grain": {}},
-        actor=OPERATOR,
+        actor=actor,
         git_revision="synthetic-revision",
     )
 
@@ -235,6 +237,46 @@ def test_the_contract_mode_limits_the_status(mode: str, status: str) -> None:
 def test_attested_and_promoted_need_an_attestation_digest() -> None:
     for status in ("attested", "promoted"):
         refusal(lambda status=status: manifest(status=status), "schema_invalid")
+
+
+@pytest.mark.parametrize(
+    ("status", "attestation"), [("candidate", None), ("promoted", DIGEST_A)], ids=["candidate", "promoted"]
+)
+@pytest.mark.parametrize("missing", ["evidence", "audit"])
+def test_a_manifest_that_is_not_a_draft_names_both_the_evidence_and_the_audit(
+    missing: str, status: str, attestation: str | None
+) -> None:
+    refusal(lambda: manifest(**{missing: None}, status=status, attestation=attestation), "schema_invalid")
+
+
+@pytest.mark.parametrize(
+    "given",
+    [{"evidence": EVIDENCE}, {"audit": AUDIT}, {"evidence": EVIDENCE, "audit": AUDIT}],
+    ids=["evidence", "audit", "both"],
+)
+def test_a_draft_names_no_evidence_and_no_audit(given: dict[str, Any]) -> None:
+    empty: dict[str, Any] = {"status": "draft", "fields": {}, "files": {}, "evidence": None, "audit": None}
+    refusal(lambda: manifest(**{**empty, **given}), "schema_invalid")
+
+
+def test_the_claim_digest_ignores_the_order_and_the_session_of_the_evidence() -> None:
+    other = Actor("operator", "agent-other", "session-other")
+    cases = (("widget-1", FEASIBLE), ("widget-2", INFEASIBLE), ("widget-3", EMPTY))
+    records = [record(unit, case, actor=other) for unit, case in cases]
+    assert {item["digest"] for item in records}.isdisjoint(item["digest"] for item in EVIDENCE)
+    audit = build_audit(
+        contract=CONTRACT,
+        frame={"kind": "confirmation", "window": "synthetic window"},
+        evidence=records,
+        expected_refs=[unit for unit, _ in cases],
+        inputs={},
+        actor=other,
+    )
+    want = manifest()
+    for order in itertools.permutations(records):
+        built = manifest(evidence=list(order), audit=audit)
+        assert built["claim_digest"] == want["claim_digest"]
+        validate_manifest(built, contract=CONTRACT, evidence=list(order), audit=audit, formatter=Formatter())
 
 
 def test_status_and_attestation_leave_the_claim_digest_unchanged() -> None:

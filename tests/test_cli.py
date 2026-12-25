@@ -16,7 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -25,6 +25,7 @@ import pytest
 from instances import data_sources, evidence, with_value, without
 from lab import Formatter
 from test_lab_cli import FREEZE, OPERATOR, SLUG, Lab, make_lab, publish, snapshot, verb
+from test_lab_cli import run as run_lab
 
 import bettong
 from bettong import cli
@@ -499,6 +500,67 @@ def test_usage_errors_carry_argparse_message_and_exit_2(
     assert run.envelope["errors"][0]["code"] == "usage_invalid"
     assert message in run.envelope["errors"][0]["message"]
     assert run.envelope["data"] == {}
+
+
+def _tables() -> dict[str, tuple[Mapping[str, Any], tuple[Any, ...]]]:
+    """The command tables with their shared flags: bettong's, and a lab's (its verbs only bind the lab)."""
+    return {
+        "bettong": (COMMANDS, cli._SHARED),
+        "lab": (cli._lab_commands(None), (*cli._LAB_FLAGS, *cli._SHARED)),
+    }
+
+
+def _argv(verb: str, arguments: Sequence[Any], target: str, value: str) -> list[str]:
+    """The argv of verb with every required argument filled in, and the argument named target given value."""
+    argv = [verb]
+    for names, options in arguments:
+        flag = names[0]
+        if flag == target:
+            given = [value]
+        elif not flag.startswith("-"):
+            given = [(options.get("choices") or ("placeholder",))[0]]
+        elif options.get("required"):
+            given = ["placeholder"]
+        else:
+            continue
+        argv += given if not flag.startswith("-") else [flag, *given]
+    return argv
+
+
+# Found by walking the tables, so a new PATH argument is covered without an edit here.
+EMPTY_PATH_CASES = [
+    (table, verb, names[0])
+    for table, (commands, shared) in _tables().items()
+    for verb, command in commands.items()
+    for names, options in (*shared, *command.arguments)
+    if options.get("metavar") == "PATH" or options.get("type") is cli._path
+]
+
+
+@pytest.mark.parametrize(
+    ("table", "verb", "name"), EMPTY_PATH_CASES, ids=["-".join(c) for c in EMPTY_PATH_CASES]
+)
+def test_an_empty_path_argument_is_a_usage_error_and_creates_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+    verb: str,
+    name: str,
+) -> None:
+    lab = make_lab(tmp_path / "lab")
+    monkeypatch.chdir(tmp_path)  # an empty path would otherwise mean the current folder
+    commands, shared = _tables()[table]
+    arguments = (*shared, *commands[verb].arguments)
+    # The same argv with a value in place of the empty one must parse, so the empty string is the only problem.
+    parser = cli._parser(commands, prog=table, shared=shared)
+    parser.parse_args(_argv(verb, arguments, name, "widgets"))
+    before = snapshot(tmp_path)
+    argv = _argv(verb, arguments, name, "")
+    run = invoke(capsys, argv) if table == "bettong" else run_lab(lab, argv)
+    assert run.code == 2
+    assert [error["code"] for error in run.envelope["errors"]] == ["usage_invalid"]
+    assert snapshot(tmp_path) == before
 
 
 def test_help_prints_argparse_text_on_stdout_and_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
@@ -2227,6 +2289,37 @@ def test_work_that_keeps_or_closes_stdout_still_gives_one_document_on_a_pipe(mod
     assert "kept reference" not in done.stdout and "dunder" not in done.stdout
     for line in done.stderr.splitlines():
         json.loads(line)  # stderr holds only the log line
+
+
+def test_an_envelope_that_stdout_refuses_exits_5_and_logs_write_failed(tmp_path: Path) -> None:
+    """The read end of stdout is closed before the command starts, so its one envelope cannot be written."""
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from bettong.cli import main; sys.exit(main(['capabilities']))",
+            ],
+            stdout=write,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_script_env(),
+            timeout=60,
+            check=False,
+        )
+    finally:
+        os.close(write)
+    assert done.returncode == 5
+    (line,) = done.stderr.splitlines()  # no traceback: stderr holds only the log line
+    log = json.loads(line)
+    assert (log["event"], log["command"], log["exit_code"], log["codes"]) == (
+        "command_finished",
+        "capabilities",
+        5,
+        ["write_failed"],
+    )
 
 
 # init, validate and formatters: the data env name and the formatter's own refusals.

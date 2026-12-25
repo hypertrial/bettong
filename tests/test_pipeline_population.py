@@ -43,7 +43,8 @@ from lab import (
     write_json,
 )
 
-from bettong.canonical import digest_of
+from bettong import pipeline
+from bettong.canonical import digest_of, sha256_hex
 from bettong.contracts import contract_content_sha256, load_contract
 from bettong.errors import BettongError, BlockedError, PolicyDeniedError, PreconditionError, ValidationError
 from bettong.evidence import check_evidence
@@ -191,6 +192,36 @@ def test_freeze_stamps_in_place_once(tmp_path: Path) -> None:
     (event,) = lab.ledger.events()
     assert (event["phase"], event["status"]) == ("freeze_contract", "ok")
     assert event["outputs"] == {"contract": sha256}
+
+
+@pytest.mark.parametrize("empty", [True, False], ids=["empty ledger", "ledger with an event"])
+def test_a_freeze_that_another_event_overtakes_is_refused_and_freezes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty: bool
+) -> None:
+    lab, actor = Lab(tmp_path, freeze=False), Actor("operator", "agent-operator", "session-freeze")
+    if not empty:
+        earlier = {"investigation": "synthetic-widgets", "phase": "init", "action": "init", "status": "ok"}
+        lab.ledger.append({**earlier, "actor": Actor("operator", "agent-other", "session-other").to_dict()})
+    before = lab.contract_path.read_bytes()
+    raced: list[bool] = []
+    real_append = pipeline._append
+
+    def overtaken(ledger: Ledger, *args: Any, **options: Any) -> Any:
+        if not raced:  # another session freezes a different content of the same version, first
+            raced.append(True)
+            rival = lab.contract_path.with_name("rival.json")
+            rival.write_bytes(before.replace(b"?", b"??", 1))
+            pipeline.freeze_contract(rival, ledger=ledger, actor=actor)
+        return real_append(ledger, *args, **options)
+
+    monkeypatch.setattr(pipeline, "_append", overtaken)
+    error = refused(
+        "ledger_moved", pipeline.freeze_contract, lab.contract_path, ledger=lab.ledger, actor=actor
+    )
+    assert error.retryable
+    assert lab.contract_path.read_bytes() == before
+    assert [e["status"] for e in lab.ledger.events() if e["phase"] == "freeze_contract"] == ["ok", "failed"]
+    refused("contract_version_frozen", lab.freeze)
 
 
 def _claims_with_a_second() -> list[dict[str, str]]:
@@ -749,6 +780,26 @@ def test_one_less_is_not(tmp_path: Path, budget: dict[str, int], last: str) -> N
         assert "sources" not in run.state.digests
         assert saved(run)["counters"]["objects"] >= 1  # the first source stays paid for
         assert saved(run)["counters"]["total_bytes"] > 0
+
+
+def test_a_local_file_that_grows_after_its_size_is_charged_is_refused_and_stored_nowhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = Lab(tmp_path)
+    lab.requests = [{"source_id": "archive", "path": str(lab.archive_path)}]
+    with lab.open() as run:
+        lab.phase(run, "register_sources")
+        charge = run.usage.charge
+
+        def grow(policy: Any, **amounts: int) -> None:
+            charge(policy, **amounts)
+            lab.archive_path.write_bytes(lab.archive_path.read_bytes() + b"\n" + b"growth" * 100)
+
+        monkeypatch.setattr(run.usage, "charge", grow)
+        refused("object_too_large", lab.phase, run, "acquire_sources")
+        assert "sources" not in run.state.digests
+    grown = sha256_hex(lab.archive_path.read_bytes())
+    assert not [path for path in lab.data_root.rglob("*") if path.name.startswith(grown)]
 
 
 @pytest.mark.parametrize("budget", ["max_total_bytes", "max_objects", "max_runtime_seconds"])
