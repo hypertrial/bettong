@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import tracemalloc
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -33,7 +33,7 @@ from lab import (
     write_json,
 )
 
-from bettong import pipeline, replaykit
+from bettong import contracts, pipeline, replaykit
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.cli import main
 from bettong.ledger import STATEMENTS, Actor, build_attestation
@@ -73,10 +73,10 @@ class Figure:
 
     figure_name = "figure.svg"
 
-    def derive_fields(self, rows: Iterator[dict[str, str]]) -> dict[str, str]:
+    def derive_fields(self, rows: Iterable[dict[str, str]]) -> dict[str, str]:
         return {"result": f"{sum(row['verdict'] == 'UNSAT' for row in rows)} contradictions"}
 
-    def regenerate_figure(self, out_path: Path, rows: Iterator[dict[str, str]]) -> None:
+    def regenerate_figure(self, out_path: Path, rows: Iterable[dict[str, str]]) -> None:
         out_path.write_text("".join(f"<g>{row['unit_ref']}</g>" for row in rows), encoding="utf-8")
 
 
@@ -481,8 +481,8 @@ def test_a_pack_changed_while_the_formatter_reads_stops_the_candidate(at: At) ->
         last = file_of(run, entries(run)[-1])
 
         class Sly(Figure):
-            def derive_fields(self, rows: Iterator[dict[str, str]]) -> dict[str, str]:
-                next(rows)
+            def derive_fields(self, rows: Iterable[dict[str, str]]) -> dict[str, str]:
+                next(iter(rows))
                 last.write_bytes(last.read_bytes() + b"{}\n")
                 try:
                     list(rows)
@@ -794,16 +794,16 @@ class Lazy:
         self.seen: list[tuple[str, Any]] = []
         self.given: list[Any] = []
 
-    def derive_fields(self, rows: Iterator[dict[str, str]]) -> dict[str, str]:
-        assert iter(rows) is rows and not isinstance(rows, list)
+    def derive_fields(self, rows: Iterable[dict[str, str]]) -> dict[str, str]:
+        assert not isinstance(rows, list)
         self.given.append(rows)
-        row = next(rows)
+        row = next(iter(rows))
         self.seen.append(("first", dict(row)))
         row.update(unit_ref="spoiled", verdict="spoiled")
         return {"result": "one row read"}
 
-    def regenerate_figure(self, out_path: Path, rows: Iterator[dict[str, str]]) -> None:
-        assert iter(rows) is rows and not isinstance(rows, list)
+    def regenerate_figure(self, out_path: Path, rows: Iterable[dict[str, str]]) -> None:
+        assert not isinstance(rows, list)
         self.given.append(rows)
         found = list(rows)
         self.seen.append(("all", found))
@@ -811,12 +811,12 @@ class Lazy:
 
 
 class Unread(Lazy):
-    def derive_fields(self, rows: Iterator[dict[str, str]]) -> dict[str, str]:
+    def derive_fields(self, rows: Iterable[dict[str, str]]) -> dict[str, str]:
         return {"result": "none read"}
 
 
 @pytest.mark.parametrize("formatter", [Lazy, Unread])
-def test_each_call_of_the_formatter_gets_a_fresh_iterator(tmp_path: Path, formatter: type[Lazy]) -> None:
+def test_each_call_of_the_formatter_gets_fresh_rows(tmp_path: Path, formatter: type[Lazy]) -> None:
     lazy = formatter()
     lab = make(tmp_path / "lab", formatter=lazy)
     lab.reach(PROMOTE)  # the candidate is derived again at attestation and promotion
@@ -835,13 +835,12 @@ def test_each_call_of_the_formatter_gets_a_fresh_iterator(tmp_path: Path, format
 
 
 def test_a_golden_file_with_too_many_pairs_is_refused(at: At, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert pipeline.MAX_GOLDEN_PAIRS == 10_000
-    lab = at(AUDIT)
-    with lab.open() as run:
-        monkeypatch.setattr(pipeline, "MAX_GOLDEN_PAIRS", 3)  # regression.expected lists four
-        refused("golden_too_large", lab.phase, run, QUALIFY)
-        monkeypatch.setattr(pipeline, "MAX_GOLDEN_PAIRS", 4)
-        lab.phase(run, QUALIFY)
+    assert contracts.MAX_GOLDEN_PAIRS == 10_000
+    contract = json.loads(at(AUDIT).contract_path.read_text(encoding="utf-8"))
+    monkeypatch.setattr(contracts, "MAX_GOLDEN_PAIRS", 3)  # regression.expected lists four
+    refused("golden_too_large", contracts.validate_contract, contract)
+    monkeypatch.setattr(contracts, "MAX_GOLDEN_PAIRS", 4)
+    contracts.validate_contract(contract)
 
 
 # Replay kits

@@ -31,6 +31,7 @@ from bettong.pipeline import (
     qualify_investigation,
     register_sources,
     replay_evidence_record,
+    replay_evidence_records,
     replicate_independent,
     validate_population,
 )
@@ -93,6 +94,7 @@ __all__ = [
     "register_sources",
     "replay_evidence",
     "replay_evidence_record",
+    "replay_evidence_records",
     "replicate_independent",
     "run_negative_controls",
     "run_solver",

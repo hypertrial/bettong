@@ -118,6 +118,7 @@ PUBLIC_NAMES = (
     "attest_publication",
     "promote_publication",
     "replay_evidence_record",
+    "replay_evidence_records",
     "open_correction",
     "init_investigation",
     "capability_manifest",

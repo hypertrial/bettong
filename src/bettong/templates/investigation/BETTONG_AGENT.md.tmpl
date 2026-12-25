@@ -115,8 +115,8 @@ Do this for any change after a freeze, including a correction and a larger budge
 Budgets start at 0, which allows nothing. `freeze` accepts them, and `fetch` then stops with `budget_exceeded`.
 Size them before you freeze, and never by running the real data first: that would show you the outcomes that the
 contract must be written without.
-- `max_runtime_seconds` counts the wall time of every phase, rounded up, failed phases included. Each replayed record
-  is a phase of its own. The budget is only a cap: unused time costs nothing, and too little costs a new version, so
+- `max_runtime_seconds` counts the wall time of every phase, rounded up, failed phases included. A `replay` is one
+  phase. The budget is only a cap: unused time costs nothing, and too little costs a new version, so
   set it generously.
 - `max_objects` and `max_total_bytes` count acquired source files only: one object and its size each time a file is
   fetched, failed downloads included.
@@ -152,8 +152,8 @@ zero.
   must give for that claim. At least one must expect UNSAT,
   and every claim needs a control or golden unit that expects UNSAT and one that expects SAT. Otherwise `qualify` fails
   (`negative_control_failed`).
-- `formatter`: a `FormatterAdapter` for the publication text. Each method gets an iterator over the evidence rows,
-  a new one per call: walk it once and keep only what you need. `derive_fields(evidence_rows)` returns any of `subject`,
+- `formatter`: a `FormatterAdapter` for the publication text. Each method gets the evidence rows as an iterable
+  with no length or index, each walk a complete pass: keep only what you need. `derive_fields(evidence_rows)` returns any of `subject`,
   `result`, `example`, `figure_alt` and `limitation`; a missing one is published as null. If it sets `figure_name` to
   `figure.<extension>`, `regenerate_figure(out_path, evidence_rows)` writes the figure. Both must be deterministic,
   because the output is derived again and compared. `attest` and `promote` block with `formatter_missing` when the

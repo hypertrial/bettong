@@ -153,7 +153,8 @@ source holds and what is checked, and have the shapes of the `rules` schema. A c
 The tables of a claim follow from its fields, or, for a `linear` claim, which gives no `fields`, from its readings.
 An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. Unless its mode is exploratory, a contract whose
 `regression.expected` misses one of its claims is `contract_invalid`. `regression.expected` is
-`{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names. `publication.csv_columns` without
+`{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names, and more than 10,000 pairs in all
+are `golden_too_large`. `publication.csv_columns` without
 `unit_ref`, or without `claim_id` when there are several claims, or with a `reported.` column that is not
 `reported.<table>.<field>` of a reported field that some claim uses, is `contract_invalid`. In the published CSV, a
 `reported.` or `recomputed.` column that the row's claim does not use holds `not used`, as does a `reported.` column that
@@ -576,15 +577,15 @@ effects.
 A lab's publication formatter. It must be deterministic, because its output is derived again and compared.
 
 ```python
-FormatterAdapter.derive_fields(self, evidence_rows: Iterator[dict[str, str]], /) -> dict[str, str | None]
-FormatterAdapter.regenerate_figure(self, out_path: Path, evidence_rows: Iterator[dict[str, str]], /) -> None
+FormatterAdapter.derive_fields(self, evidence_rows: Iterable[dict[str, str]], /) -> dict[str, str | None]
+FormatterAdapter.regenerate_figure(self, out_path: Path, evidence_rows: Iterable[dict[str, str]], /) -> None
 ```
 
 `derive_fields` returns the manifest text for any of `FIELDS` (`subject`, `result`, `example`, `figure_alt`,
 `limitation`). A field left out is published as null. `regenerate_figure` writes the figure to `out_path`. It is
-called only when the formatter sets `figure_name` to `figure.<extension>`. Both methods receive an iterator over
-fresh copies of the evidence rows, a new one for each call. Walk it once, and keep only what is needed: the rows of
-a large population do not fit in memory.
+called only when the formatter sets `figure_name` to `figure.<extension>`. Both methods receive the evidence rows as
+an iterable without length or index. Each walk of it is a new, complete pass over fresh copies of the rows. Keep only
+what is needed: the rows of a large population do not fit in memory.
 
 ### `build_manifest`
 
@@ -952,7 +953,8 @@ The phase functions run the investigation in this order, with the side paths bel
     check_population -> replicate_independent -> build_audit_report -> qualify_investigation ->
     build_publication_candidate -> attest_publication -> promote_publication
 
-Side paths: `replay_evidence_record` at any time, and `open_correction` after a promotion.
+Side paths: `replay_evidence_record` and `replay_evidence_records` at any time, and `open_correction` after a
+promotion.
 
 Roles allowed for each phase:
 
@@ -961,7 +963,7 @@ Roles allowed for each phase:
 - `operator` or `falsifier`: `replicate_independent`, `qualify_investigation`.
 - `verifier`: `attest_publication`.
 - `operator` or `verifier`: `promote_publication`.
-- Any role: `replay_evidence_record`.
+- Any role: `replay_evidence_record`, `replay_evidence_records`.
 
 Every phase that takes a `Run` runs the same steps, which the `Run` entry describes. `freeze_contract` takes a
 ledger and an actor instead. A failed phase is recorded in the ledger as a failed or blocked event, and the error is
@@ -1231,8 +1233,7 @@ qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult
 ```
 
 Runs every gate that needs no attestation, and stores the asset `qualification`. Every phase from here on counts again
-from the packs of evidence, and never trusts a stored count. A contract that lists more than 10,000 golden pairs in
-`regression.expected` is `golden_too_large`. A record of another source than the run acquired is `evidence_mismatch`,
+from the packs of evidence, and never trusts a stored count. A record of another source than the run acquired is `evidence_mismatch`,
 here and in every later phase. The gates are those of `can_promote`, applied to an audit rebuilt from the evidence,
 plus a replay of every decisive record. The golden run checks exactly the pairs of `regression.expected`: a unit of the
 golden file that no claim lists is `unexpected_unit`. The same gates apply again in `attest_publication` and, except
@@ -1302,6 +1303,23 @@ fails. Raises the errors of the store, `replay_evidence`, the solver, the re-dec
 phase. When
 the re-decider decided the record, or `solver.independent.engine` is `lean` or `both`, it must derive the verdict again too: a different
 verdict is `verdict_mismatch`, a missing binary `redecider_missing`, and a missing adapter `second_method_missing`.
+
+### `replay_evidence_records`
+
+```python
+replay_evidence_records(run: Run) -> PhaseResult
+```
+
+Replays every record of the state's evidence, once each and in the order of the packs, each as
+`replay_evidence_record` does, holding one pack at a time, and records one event for all of them. It leaves the
+state's phase and digests alone. The result's data holds the counts `verified`, `inconclusive` and `failed`;
+`unverified`, the first 20 records not verified, each as `claim_id`, `unit_ref`, `digest`, `recorded`, `status`,
+`verdict` and `detail`; and `blocking`, the first record with a recorded `SAT` or `UNSAT` that was not verified, or
+None. A record whose replay raises is `failed`, with the error code as its `detail`, and the batch goes on. Then the
+first such error is raised, a `verdict_mismatch` before any other, even when the budget or an interrupt stopped the
+batch. The event's outputs `replayed` and `replay` are the evidence and data as assets, also on a failure. Raises
+`PreconditionError` `evidence_missing`, the errors of `replay_evidence_record` on a record and of the state's packs,
+and every phase.
 
 ### `open_correction`
 

@@ -11,7 +11,7 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -94,14 +94,14 @@ class Formatter:
 
     figure_name = "figure.svg"
 
-    def derive_fields(self, rows: Iterator[dict[str, str]]) -> dict[str, str]:
+    def derive_fields(self, rows: Iterable[dict[str, str]]) -> dict[str, str]:
         found = [row["verdict"] for row in rows]
         return {
             "result": f"{found.count('UNSAT')} of {len(found)} published means disagree",
             "figure_alt": "Verdicts",
         }
 
-    def regenerate_figure(self, out_path: Path, rows: Iterator[dict[str, str]]) -> None:
+    def regenerate_figure(self, out_path: Path, rows: Iterable[dict[str, str]]) -> None:
         lines = "".join(f"<text>{row['unit_ref']} {row['verdict']}</text>" for row in rows)
         out_path.write_text(f"<svg>{lines}</svg>", encoding="utf-8")
 

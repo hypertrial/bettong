@@ -79,8 +79,9 @@ The pipeline runs twelve phases in this order. Each phase appends one ledger eve
 11. `attest_publication` (verifier): runs every check again in its own session, then signs the claim digest.
 12. `promote_publication` (operator or verifier): records the edition in the ledger, then writes the files.
 
-Side paths outside the order: `replay_evidence_record` runs in any role, and `open_correction` runs as operator
-after a promotion.
+Side paths outside the order: `replay_evidence_record` and `replay_evidence_records` run in any role, and
+`open_correction` runs as operator after a promotion. `replay_evidence_records` replays the whole evidence in one
+pass over its packs and records one event.
 
 A decisive verdict (SAT or UNSAT) needs a second method for its derivation: `smtlib` goes to the solver,
 `lean-input` to the Lean bridge, and `exact` to the lab's replay adapter. `check_agreement` combines the results.
@@ -242,6 +243,4 @@ Replay kits, publication and budgets:
 - Two runs over the same inputs give the same claim digest, evidence CSV and figure. The edition file differs,
   because it cites a timed attestation.
 - `max_total_bytes` and `max_objects` count the acquired source files only, not assets or publication files.
-- A lab's `replay` replays each record in a phase of its own, and each looks for its record in the packs, so its
-  time grows with the square of the number of records.
 - `check` ignores hidden `.tmp` files left by a crash. Do not treat them as results.

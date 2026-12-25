@@ -10,7 +10,7 @@ import io
 import itertools
 import tempfile
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -757,3 +757,37 @@ def test_no_argument_is_changed() -> None:
     check(document)
     assert canonical_json_bytes(document) == before
     assert CONTRACT == contract
+
+
+def test_a_formatter_may_walk_its_rows_again() -> None:
+    class Twice(Formatter):
+        def derive_fields(self, found: Iterable[dict[str, str]]) -> Any:
+            with pytest.raises(TypeError):
+                len(found)  # type: ignore[arg-type]
+            wrong = sum(row["verdict"] == "UNSAT" for row in found)
+            return {"result": f"{wrong} of {sum(1 for _ in found)}"}
+
+    fields, _ = derive_publication(evidence_rows(PACKS), COLUMNS, Twice())
+    assert fields["result"] == "1 of 3"
+
+
+def test_a_formatter_cannot_hide_that_reading_its_rows_failed() -> None:
+    loaded: list[str] = []
+
+    def load(digest: str) -> list[dict[str, Any]]:
+        loaded.append(digest)
+        if len(loaded) > 2:  # once for the columns, once for the CSV, then the formatter
+            raise LookupError(SECRET)
+        return EVIDENCE
+
+    class Swallows(Formatter):
+        def derive_fields(self, found: Iterable[dict[str, str]]) -> Any:
+            try:
+                list(found)
+            except Exception:
+                pass
+            return {"result": "0 of 0"}
+
+    rows = evidence_rows(Packs([{"sha256": DIGEST_A}], load))
+    with pytest.raises(LookupError):
+        derive_publication(rows, COLUMNS, Swallows())

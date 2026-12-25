@@ -199,7 +199,7 @@ class Formatter:
 
     figure_name = "figure.svg"
 
-    def derive_fields(self, rows: Iterator[dict[str, str]]) -> dict[str, str | None]:
+    def derive_fields(self, rows: Iterable[dict[str, str]]) -> dict[str, str | None]:
         verdicts = Counter((row["claim_id"], row["verdict"]) for row in rows)
         result = " ".join(
             f"{claim_id}: {verdicts[claim_id, 'SAT']} consistent, {verdicts[claim_id, 'UNSAT']} contradicted, "
@@ -213,7 +213,7 @@ class Formatter:
             "limitation": "Synthetic data. The numbers describe nothing in the world.",
         }
 
-    def regenerate_figure(self, out_path: Path, rows: Iterator[dict[str, str]]) -> None:
+    def regenerate_figure(self, out_path: Path, rows: Iterable[dict[str, str]]) -> None:
         lines = [
             f'<text x="10" y="{20 * (at + 1)}">'
             f"{escape(row['claim_id'])} {escape(row['unit_ref'])}: {row['verdict']}</text>"

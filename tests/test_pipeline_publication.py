@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from itertools import count
@@ -264,7 +265,11 @@ def test_a_recount_is_signed_only_when_the_verifier_ran_one(
 
 
 def test_order_and_roles(lab: Lab) -> None:
-    assert SIDE_PATHS == {"replay_evidence_record": ROLES, "open_correction": ("operator",)}
+    assert SIDE_PATHS == {
+        "replay_evidence_record": ROLES,
+        "replay_evidence_records": ROLES,
+        "open_correction": ("operator",),
+    }
     with lab.open() as run:
         lab.advance(run, "check_population")
         operator = run.actor
@@ -1491,6 +1496,86 @@ def test_a_replay_that_disagrees_or_finds_no_record_fails(at: At) -> None:
             refused("invalid_digest", lab.phase, run, "replay_evidence_record", digest=junk)
 
 
+@pytest.mark.parametrize("role", ROLES)
+def test_all_records_are_replayed_in_one_event(
+    at: At, role: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pipeline, "PACK_UNITS", 1)
+    lab = at("check_population")
+    with lab.open("session-x", role=role) as run:
+        before, count_before = run.state, len(lab.ledger.events())
+        result = lab.phase(run, "replay_evidence_records")
+        (event,) = lab.ledger.events()[count_before:]
+        assert (event["phase"], event["status"], event["action"]) == (
+            "replay_evidence_records",
+            "ok",
+            "replay verified",
+        )
+        assert event["outputs"] == result.outputs
+        assert result.outputs["replayed"] == before.digests["evidence"]
+        assert run.store.get_asset(result.outputs["replay"]) == result.data
+        assert (result.data["verified"], result.data["inconclusive"], result.data["failed"]) == (2, 1, 0)
+        assert [item["unit_ref"] for item in result.data["unverified"]] == ["widget-3"]
+        assert result.data["blocking"] is None
+        assert (run.state.phase, run.state.digests) == (before.phase, before.digests)
+
+
+def test_a_failed_record_does_not_stop_the_batch_and_a_contradiction_is_the_error(at: At) -> None:
+    lab = at("check_population")
+
+    def solver(payload: str, timeout: float) -> SolverResult:
+        if payload == claim_result(*CASES["widget-1"])["derivation"]["payload"]:
+            return SolverResult(Verdict.SAT, engine="fake")  # engine_mismatch, found first
+        return SolverResult(Verdict.SAT, engine="z3")  # widget-2 is recorded UNSAT
+
+    with lab.open(solver=solver) as run:
+        refused("verdict_mismatch", lab.phase, run, "replay_evidence_records")
+        event = lab.ledger.events()[-1]
+        assert (event["status"], event["error"]["code"]) == ("failed", "verdict_mismatch")
+        report = run.store.get_asset(event["outputs"]["replay"])
+        assert (report["verified"], report["inconclusive"], report["failed"]) == (0, 1, 2)
+        assert [(item["unit_ref"], item["detail"]) for item in report["unverified"][:2]] == [
+            ("widget-1", "engine_mismatch"),
+            ("widget-2", "verdict_mismatch"),
+        ]
+        assert report["blocking"] == report["unverified"][0]
+
+
+def test_a_batch_that_the_budget_stops_still_records_its_contradiction(tmp_path: Path) -> None:
+    lab = publishable(tmp_path, budgets=budgets(max_solver_calls=3))  # 2 to check, 1 for the batch
+    lab.reach("check_population")
+    with lab.open(solver=lambda payload, timeout: SolverResult(Verdict.UNSAT, engine="z3")) as run:
+        refused("verdict_mismatch", lab.phase, run, "replay_evidence_records")
+        event = lab.ledger.events()[-1]
+        assert event["error"]["code"] == "verdict_mismatch"
+        assert run.store.get_asset(event["outputs"]["replay"])["failed"] == 1
+
+
+def test_check_reads_the_units_of_a_claim_only_where_it_has_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pipeline, "PACK_UNITS", 1)
+    lab = two_claims(tmp_path)  # each pack of one pair: read once for the frame and once for its claim
+    lab.reach("validate_population")
+    with lab.open() as run:
+        packs = run.store.get_asset(run.state.digests["units"])["packs"]
+        read: list[str] = []
+        get_pack = run.store.get_pack
+        monkeypatch.setattr(run.store, "get_pack", lambda digest: read.append(digest) or get_pack(digest))
+        lab.phase(run, "check_population")
+    assert len(packs) == 3 and Counter(digest for digest in read if digest in packs) == dict.fromkeys(
+        packs, 2
+    )
+
+
+def test_a_contradiction_that_the_batch_finds_stops_promote(ready: Lab) -> None:
+    with ready.open(solver=solver_with(Verdict.SAT, "widget-2")) as run:
+        refused("verdict_mismatch", ready.phase, run, "replay_evidence_records")
+    with ready.open() as run:
+        refused("attestation_outdated", ready.phase, run, PROMOTE)
+    assert published(ready) == {}
+
+
 def test_records_of_an_earlier_edition_can_be_replayed(at: At) -> None:
     lab = at(PROMOTE)
     with lab.open() as run:
@@ -1522,16 +1607,6 @@ def test_a_claim_whose_only_record_is_unavailable_is_not_covered(tmp_path: Path)
     error = refused("not_qualified", lab.reach, "qualify_investigation")
     assert _gate_codes(error) == {"claim_coverage_below_minimum"}
     assert list(lab.publication_dir.iterdir()) == []
-
-
-def test_too_many_golden_pairs_are_refused_before_any_is_read(
-    at: At, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    lab = at("build_audit_report")
-    monkeypatch.setattr(pipeline, "MAX_GOLDEN_PAIRS", 1)
-    with lab.open() as run:
-        refused("golden_too_large", lab.phase, run, QUALIFY)
-        assert "qualification" not in run.state.digests
 
 
 def test_another_maker_written_into_the_audit_is_refused(at: At) -> None:

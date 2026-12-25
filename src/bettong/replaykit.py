@@ -20,7 +20,14 @@ from bettong.canonical import (
 )
 from bettong.contracts import contract_content_sha256, validate_contract
 from bettong.errors import PreconditionError, ValidationError
-from bettong.evidence import MAX_RECORD_BYTES, Packs, ReplayAdapter, checked_packs, replay_checked
+from bettong.evidence import (
+    MAX_RECORD_BYTES,
+    SCHEMA_CHECKED,
+    Packs,
+    ReplayAdapter,
+    checked_packs,
+    replay_checked,
+)
 from bettong.ledger import required_statements, verify_attestation
 from bettong.publication import require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
@@ -219,7 +226,14 @@ def kit_packs(kit_dir: Path, audit: Mapping[str, Any]) -> Packs:
 
 
 def _load_pack(kit_dir: Path, digest: str) -> list[Any]:
-    return [loads_strict(line) for line in _pack_lines(kit_dir, digest)]
+    new, records = digest not in SCHEMA_CHECKED, []
+    for line in _pack_lines(kit_dir, digest):
+        record = loads_strict(line)
+        if new:  # before the next line is parsed: what is no record must not add up
+            validate_instance("evidence", record)
+        records.append(record)
+    SCHEMA_CHECKED.add(digest)  # so that checked_packs does not check the schema again
+    return records
 
 
 def _pack_lines(folder: Path, digest: str) -> list[bytes]:

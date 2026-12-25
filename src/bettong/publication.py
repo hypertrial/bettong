@@ -34,15 +34,15 @@ class FormatterAdapter(Protocol):
     """A lab's publication formatter. It must be deterministic: its output is derived again and compared.
 
     A lab that publishes a figure also sets the attribute figure_name to "figure.<extension>" in lower case.
-    Both methods receive an iterator over fresh copies of evidence_rows(), a new one for each call. It reads the
-    evidence as it goes: walk it once, and keep only what is needed.
+    Both methods receive the rows of evidence_rows() as an iterable without length or index. Each walk of it is a
+    new, complete pass over fresh copies, reading the evidence as it goes: keep only what is needed.
     """
 
-    def derive_fields(self, evidence_rows: Iterator[dict[str, str]], /) -> dict[str, str | None]:
+    def derive_fields(self, evidence_rows: Iterable[dict[str, str]], /) -> dict[str, str | None]:
         """Return the manifest text for any of FIELDS. A field left out is published as null."""
         ...
 
-    def regenerate_figure(self, out_path: Path, evidence_rows: Iterator[dict[str, str]], /) -> None:
+    def regenerate_figure(self, out_path: Path, evidence_rows: Iterable[dict[str, str]], /) -> None:
         """Write the figure to out_path. Called only when figure_name is set."""
         ...
 
@@ -166,8 +166,9 @@ def derive_publication(
 
     Raises ValidationError: csv_column_unknown, and formatter_invalid (a bad figure_name, a result that is not
     text for FIELDS, or no figure written). Raises BettongError (adapter_failed) naming only the type of any
-    other exception from the formatter; its Bettong errors keep their kind and code, not their message. A refusal
-    of the evidence while the formatter reads it is raised, whatever the formatter does with it. Raises
+    other exception from the formatter; its Bettong errors keep their kind and code, not their message. What fails
+    while the formatter reads the rows, a refusal of the evidence included, is raised, whatever the formatter does
+    with it. Raises
     PreconditionError (write_failed, file_unreadable) when the temporary directory fails, and the errors of
     write. No lasting side effects beyond those of write.
     """
@@ -196,26 +197,27 @@ def derive_publication(
 
 
 def _lent(
-    what: str, use: Callable[[Iterator[dict[str, str]]], Any], rows: Iterable[Mapping[str, str]]
+    what: str, use: Callable[[Iterable[dict[str, str]]], Any], rows: Iterable[Mapping[str, str]]
 ) -> Any:
-    """Call lab code with its own iterator over copies of rows."""
-    refused: list[BettongError] = []
+    """Call lab code with copies of rows, which it may walk again."""
+    failed: list[Exception] = []
 
-    def read() -> Iterator[dict[str, str]]:
-        try:
-            yield from (dict(row) for row in rows)
-        except BettongError as error:
-            refused.append(error)
-            raise
+    class Lent:
+        def __iter__(self) -> Iterator[dict[str, str]]:
+            try:
+                yield from (dict(row) for row in rows)
+            except Exception as error:
+                failed.append(error)
+                raise
 
     try:
-        result = call_adapter(what, lambda: use(read()))
+        result = call_adapter(what, lambda: use(Lent()))
     except BettongError:
-        if not refused:
+        if not failed:
             raise
-    # The lab's code passed it on or caught it: either way it is not the lab's refusal, and counts.
-    if refused:
-        raise refused[0]
+    # The lab's code passed it on or caught it: either way it is not the lab's failure, and what it read is a part.
+    if failed:
+        raise failed[0]
     return result
 
 

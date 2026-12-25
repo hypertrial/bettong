@@ -10,7 +10,7 @@ import os
 import pickle
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from copy import deepcopy
@@ -110,6 +110,7 @@ PHASES: dict[str, tuple[str, ...]] = {
 # Outside the order: an earlier record can be replayed at any time, and a promoted edition can be corrected.
 SIDE_PATHS: dict[str, tuple[str, ...]] = {
     "replay_evidence_record": ROLES,
+    "replay_evidence_records": ROLES,
     "open_correction": ("operator",),
 }
 
@@ -119,7 +120,7 @@ PACK_ROWS = 200_000  # a pack of rows also closes after the unit that brings it 
 # what the store takes.
 PACK_BYTES = 1 << 28
 MAX_UNIT_ROWS = 1_000_000  # a unit is never split, so one with more could not be read back safely
-MAX_GOLDEN_PAIRS = 10_000  # the golden rows are held in memory
+_UNVERIFIED = 20  # records that a replay of all of them lists
 
 _ROW_KEYS = {"unit_ref", "table", "ref", "values"}
 _END = object()
@@ -1148,9 +1149,9 @@ def check_population(run: Run) -> PhaseResult:
         raise linear_not_wired()
     sources = {source["sha256"]: source for source in _load(run, "sources")}
     listed = _load(run, "units")
-    missing = _check_frame(run, listed["packs"])
+    missing, holding = _check_frame(run, listed["packs"])
     # For each claim, its units with data still to be checked, and the first of them.
-    waiting = {claim_id: _present(run, listed["packs"], claim_id) for claim_id in sorted(listed["expected"])}
+    waiting = {claim: _present(run, holding.get(claim, []), claim) for claim in sorted(listed["expected"])}
     ahead = {claim_id: next(units, None) for claim_id, units in waiting.items()}
     entries: list[dict[str, Any]] = []
     verdicts: Counter[str] = Counter()
@@ -1203,22 +1204,26 @@ def check_population(run: Run) -> PhaseResult:
     return PhaseResult("check_population", outputs, data)
 
 
-def _check_frame(run: Run, packs: Sequence[str]) -> int:
-    """Return the number of missing pairs, after checking that the packs of units give each pair of the frame
-    exactly once, in its order. One pack at a time.
+def _check_frame(run: Run, packs: Sequence[str]) -> tuple[int, dict[str, list[str]]]:
+    """Return the number of missing pairs and, for each claim, the packs of units that hold units with data of
+    it, after checking that the packs give each pair of the frame exactly once, in its order. One pack at a time.
     """
     missing = 0
+    holding: defaultdict[str, list[str]] = defaultdict(list)
 
     def pairs() -> Iterator[list[list[str]]]:
         nonlocal missing
         for digest in packs:
+            _time_left(run)
             lines = run.store.get_pack(digest)
             missing += sum(not present for _, _, present in lines)
+            for claim_id in {claim for claim, _, present in lines if present}:
+                holding[claim_id].append(digest)
             yield [line[:2] for line in lines]
 
     if _pairs_digest(pairs()) != run.state.digests["frame"]:
         raise _packs_disagree("the packs do not give each pair of the frame exactly once")
-    return missing
+    return missing, holding
 
 
 def _pairs_digest(chunks: Iterable[Sequence[Any]]) -> str:
@@ -1234,6 +1239,7 @@ def _pairs_digest(chunks: Iterable[Sequence[Any]]) -> str:
 def _present(run: Run, packs: Sequence[str], claim_id: str) -> Iterator[str]:
     """Yield the units with data of one claim, in order, holding the names of one pack of units."""
     for digest in packs:
+        _time_left(run)
         yield from [unit for claim, unit, found in run.store.get_pack(digest) if found and claim == claim_id]
 
 
@@ -1715,12 +1721,6 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
     rows = _unpacked(rules, (loads_strict(line) for _, line in _decode_file(run, rules, sha256)))
     expected = run.contract["regression"]["expected"]
     pairs = [(claim_id, unit) for claim_id, outcomes in sorted(expected.items()) for unit in sorted(outcomes)]
-    if len(pairs) > MAX_GOLDEN_PAIRS:
-        raise ValidationError(
-            f"regression.expected lists more than {MAX_GOLDEN_PAIRS} pairs",
-            code="golden_too_large",
-            next_action="Keep a small golden file, in a new contract version.",
-        )
     listed = {unit for _, unit in pairs}
     raise_problems(
         "golden file",
@@ -2110,7 +2110,7 @@ def _require_no_doubt(run: Run, attested_at: int) -> None:
         phase, code = event["phase"], event["error"] and event["error"]["code"]
         if event["seq"] <= attested_at:
             continue
-        if phase == "replay_evidence_record":
+        if phase in ("replay_evidence_record", "replay_evidence_records"):
             doubtful = code == "verdict_mismatch"
         elif event["inputs"].get("contract") != run.state.contract_content_sha256:
             doubtful = False
@@ -2204,6 +2204,72 @@ def replay_evidence_record(run: Run, digest: str) -> PhaseResult:
     run._action = f"replay {result.status}"
     data = {"status": result.status, "verdict": result.verdict.value, "detail": result.detail}
     return PhaseResult("replay_evidence_record", {"replayed": digest}, data)
+
+
+@_phase
+def replay_evidence_records(run: Run) -> PhaseResult:
+    """Replay every record of the state's evidence, once each and in the order of the packs, as
+    replay_evidence_record does, with one event for all of them. The state's phase and digests stay.
+
+    data holds the counts verified, inconclusive and failed; unverified, the first 20 records not verified, as
+    claim_id, unit_ref, digest, recorded, status, verdict and detail; and blocking, the first record with a
+    recorded SAT or UNSAT that was not verified, or None. A record whose replay raises is "failed", with the error
+    code as its detail, and the next one is replayed. Then the first such error is raised, a verdict_mismatch
+    before any other. The event's outputs "replayed" and "replay" are the evidence and data, also on a failure.
+    Raises PreconditionError (evidence_missing), the errors of replay_evidence_record on a record and of the
+    state's packs, and every phase.
+    """
+    if "evidence" not in run.state.digests:
+        raise PreconditionError(
+            "this investigation's state has no evidence to replay",
+            code="evidence_missing",
+            next_action="Run check_population first.",
+        )
+    run._aside = True
+    report: dict[str, Any] = {
+        "verified": 0,
+        "inconclusive": 0,
+        "failed": 0,
+        "unverified": [],
+        "blocking": None,
+    }
+    refusal: BettongError | None = None
+    try:
+        for records in _checked_evidence(run):
+            for record in records:
+                status: str
+                try:
+                    result = _replay(run, record)
+                    status, verdict, detail = result.status, result.verdict.value, result.detail
+                except BettongError as error:
+                    if error.code in NOT_JUDGED:  # about the run, not this record: budget_exceeded
+                        raise
+                    status, verdict, detail = "failed", record["verdict"], error.code
+                    if refusal is None or error.code == "verdict_mismatch" != refusal.code:
+                        refusal = error
+                report[status] += 1
+                if status == "verified":
+                    continue
+                item = {
+                    "claim_id": record["subject"]["grain"]["claim_id"],
+                    "unit_ref": record["subject"]["ref"],
+                    "digest": record["digest"],
+                    "recorded": record["verdict"],
+                    "status": status,
+                    "verdict": verdict,
+                    "detail": detail,
+                }
+                if len(report["unverified"]) < _UNVERIFIED:
+                    report["unverified"].append(item)
+                if report["blocking"] is None and Verdict(record["verdict"]) in DECISIVE:
+                    report["blocking"] = item
+    finally:
+        run._kept = {"replayed": run.state.digests["evidence"], "replay": run.store.put_asset(report)}
+        # Even when the batch is stopped: a contradiction it found must reach the ledger (_require_no_doubt).
+        if refusal is not None:
+            raise refusal from None
+    run._action = f"replay {'verified' if report['verified'] and not report['blocking'] else 'inconclusive'}"
+    return PhaseResult("replay_evidence_records", dict(run._kept), report)
 
 
 def _find_record(run: Run, digest: str) -> dict[str, Any]:

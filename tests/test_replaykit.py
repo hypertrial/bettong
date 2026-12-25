@@ -17,13 +17,14 @@ from typing import Any
 import pytest
 from instances import DIGEST_A, FEED_URL, TIMESTAMP, with_value
 
-from bettong import replaykit
+from bettong import evidence, replaykit
 from bettong.audit import FRAME_KIND, build_audit
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.errors import BettongError, PolicyDeniedError, PreconditionError
-from bettong.evidence import build_evidence
+from bettong.evidence import SCHEMA_CHECKED, build_evidence
 from bettong.publication import build_manifest, derive_publication, evidence_rows
 from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.schemas import validate_instance
 from bettong.solver import Verdict, run_solver
 from bettong.testing import (
     EMPTY,
@@ -1034,3 +1035,25 @@ def test_a_result_lists_the_first_twenty_unverified_and_still_finds_a_later_deci
     assert [item["unit_ref"] for item in result.unverified] == [f"unit-{number:02}" for number in range(20)]
     assert result.blocking is not None and result.blocking["unit_ref"] == "unit-99"
     assert not result.fully_replayed
+
+
+def test_a_line_that_is_no_record_is_refused_before_the_next_is_parsed(tmp_path: Path) -> None:
+    data = b"[[]]\nnot json\n"
+    (tmp_path / "evidence").mkdir()
+    (tmp_path / "evidence" / f"{sha256_hex(data)}.jsonl").write_bytes(data)
+    packs = replaykit.kit_packs(tmp_path, {"packs": [{"sha256": sha256_hex(data)}]})
+    refusal(lambda: list(packs), "schema_invalid")
+
+
+def test_the_schema_of_a_kit_record_is_checked_once(kit: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checked: list[str] = []
+
+    def counting(kind: str, instance: Any) -> None:
+        checked.extend([kind] if kind == "evidence" else [])
+        validate_instance(kind, instance)
+
+    monkeypatch.setattr(replaykit, "validate_instance", counting)
+    monkeypatch.setattr(evidence, "validate_instance", counting)
+    SCHEMA_CHECKED.clear()
+    result = verify_replay_kit(kit, solver=run_solver)
+    assert len(checked) == result.verified + result.inconclusive

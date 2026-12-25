@@ -22,7 +22,7 @@ import bettong
 from bettong.canonical import digest_of, file_sha256, load_json, read_failure, utc_now
 from bettong.contracts import contract_content_sha256, load_contract, load_registry
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
-from bettong.evidence import Packs, check_evidence, checked_packs, replay_evidence
+from bettong.evidence import check_evidence, replay_evidence
 from bettong.ledger import ROLES, Actor, Ledger, RunState
 from bettong.pipeline import (
     Adapters,
@@ -40,7 +40,7 @@ from bettong.pipeline import (
     promote_publication,
     qualify_investigation,
     register_sources,
-    replay_evidence_record,
+    replay_evidence_records,
     replicate_independent,
     validate_population,
 )
@@ -1345,8 +1345,9 @@ def _lab_correct(lab: _Lab, args: argparse.Namespace) -> CommandResult:
 
 
 def _lab_replay(lab: _Lab, args: argparse.Namespace) -> CommandResult:
-    """Replay every evidence record of the current state. Succeeds like a kit: every decisive record verified,
-    and at least one verified. Otherwise BlockedError (replay_inconclusive).
+    """Replay every evidence record of the current state, in one phase. Succeeds like a kit: every decisive record
+    verified, and at least one verified. Otherwise BlockedError (replay_inconclusive), or the error of the first
+    record whose replay failed; data holds the report either way.
 
     Raises PreconditionError (evidence_missing) when the state has no evidence; run the audit verb first.
     """
@@ -1357,33 +1358,25 @@ def _lab_replay(lab: _Lab, args: argparse.Namespace) -> CommandResult:
                 code="evidence_missing",
                 next_action="Run the audit verb first; it must reach check_population.",
             )
-        index = run.store.get_asset(run.state.digests["evidence"])
-        packs = Packs(index["packs"], run.store.get_pack)
-        found = [
-            (record["digest"], Verdict(record["verdict"]) in DECISIVE)
-            for _, records in checked_packs(packs, contract=run.contract, listed=index["packs"])
-            for record in records
-        ]
-        decisive = [needed for _, needed in found]
-        result = _finish([partial(replay_evidence_record, run, digest) for digest, _ in found])
-    if result.errors:
+        result = _finish([partial(replay_evidence_records, run)])
+        if result.errors:
+            *_, event = run.ledger.events()  # the failed batch: its report is what it had counted
+            if "replay" in event["outputs"]:
+                phase = {"phase": event["phase"], "outputs": event["outputs"]}
+                phase["data"] = run.store.get_asset(event["outputs"]["replay"])
+                return CommandResult({"phases": [phase]}, errors=result.errors)
+            return result
+    report = result.data["phases"][0]["data"]
+    pending = report["blocking"]
+    if report["verified"] and pending is None:
         return result
-    phases = [item["data"] for item in result.data["phases"]]
-    statuses = [item["status"] for item in phases]
-    if "verified" in statuses and all(
-        status == "verified" for status, needed in zip(statuses, decisive, strict=True) if needed
-    ):
-        return result
-    failed = [
-        data for data, needed in zip(phases, decisive, strict=True) if needed and data["status"] != "verified"
-    ]
-    if not failed:
+    if pending is None:
         action = _NOTHING_DECIDED
-    elif Verdict(failed[0]["verdict"]) is Verdict.UNAVAILABLE:
-        second = failed[0]["detail"].startswith("re-decider:") or lab.adapters.replay is not None
+    elif Verdict(pending["verdict"]) is Verdict.UNAVAILABLE:
+        second = pending["detail"].startswith("re-decider:") or lab.adapters.replay is not None
         action = _REPLAY_NEXT[Verdict.ERROR] if second else _NO_REPLAY_ADAPTER
     else:
-        action = _REPLAY_NEXT[Verdict(failed[0]["verdict"])]
+        action = _REPLAY_NEXT[Verdict(pending["verdict"])]
     blocked = BlockedError(
         "the investigation could not be fully replayed", code="replay_inconclusive", next_action=action
     )
