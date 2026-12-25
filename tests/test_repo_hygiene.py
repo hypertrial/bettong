@@ -1,4 +1,4 @@
-"""Repository hygiene: banned names, URL hosts, banned calls in src, and parent-directory traversal.
+"""Repository hygiene: banned names, URL hosts, banned calls in src, parent-directory traversal, and the version.
 
 Banned terms are stored only as SHA-256 hashes. A hit is reported by
 file, line and hash prefix, never by the word itself.
@@ -9,10 +9,13 @@ import bisect
 import hashlib
 import re
 import subprocess
+import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+
+import bettong
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIPPED_NAMES = frozenset({"uv.lock", "LICENSE"})
@@ -269,3 +272,9 @@ def test_src_has_no_parent_directory_references(files: dict[str, str]) -> None:
 def test_traversal_checker_flags_the_reference_line() -> None:
     assert traversal_lines("src/x.py", "ok = 1\n" + "open('" + "../" + "x')\n") == [2]
     assert traversal_lines("src/x.py", "ok = 1\n") == []
+
+
+def test_the_package_version_is_the_project_version() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert bettong.__version__ == project["version"]
+    assert f'`"{project["version"]}"`' in (ROOT / "docs" / "API.md").read_text(encoding="utf-8")

@@ -186,8 +186,11 @@ The public API is `bettong.__all__`, plus the names of `bettong.pipeline`, `bett
 
 1. In one pull request, set the version in `pyproject.toml`, `src/bettong/__init__.py` and `docs/API.md`, run
    `uv lock`, and add the version to `CHANGELOG.md`.
-2. After it is merged and CI on `main` passes, tag that commit and push the tag:
+2. CI runs on pull requests only, so merge once it passes. Then tag the merged commit on `main` and push the tag:
    `git tag -a v<version> -m "Bettong <version>"`, then `git push origin v<version>`.
 3. `.github/workflows/release.yml` checks the tag against the version, runs `make verify`, builds, and publishes to
    PyPI. It uses Trusted Publishing, so there is no token to store. PyPI never accepts the same version twice: fix a
    bad release with a new version.
+
+The PyPI trusted publisher is the repository `hypertrial/bettong`, workflow `release.yml`, environment `pypi`. The
+GitHub environment `pypi` must accept only `v*` tags; otherwise any branch could publish.
