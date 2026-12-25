@@ -312,7 +312,8 @@ def _assert_code(document: dict[str, Any], kind: str, code: str = "schema_invali
 def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
     schema = load_schema(kind)
     Draft202012Validator.check_schema(schema)
-    assert schema["properties"]["schema"]["const"] == f"bettong.{kind}/{2 if kind == 'manifest' else 1}"
+    version = {"manifest": 3, "audit-report": 2, "evidence": 2}.get(kind, 1)
+    assert schema["properties"]["schema"]["const"] == f"bettong.{kind}/{version}"
 
 
 def test_kinds_are_the_spec_kinds() -> None:
@@ -362,7 +363,7 @@ def test_unknown_nested_field_fails(kind: str, path: tuple[str | int, ...]) -> N
 
 @pytest.mark.parametrize("kind", KINDS)
 def test_wrong_schema_version_fails(kind: str) -> None:
-    _assert_code(with_value(BUILDERS[kind](), ("schema",), f"bettong.{kind}/3"), kind)
+    _assert_code(with_value(BUILDERS[kind](), ("schema",), f"bettong.{kind}/9"), kind)
 
 
 @pytest.mark.parametrize(("kind", "path", "value"), BAD_ENUM_OR_CONST, ids=lambda value: str(value)[:40])
@@ -620,6 +621,16 @@ def test_rational_length_is_capped_at_1000_characters(length: int, valid: bool) 
         validate_instance("contract", document)
     else:
         _assert_code(document, "contract")
+
+
+@pytest.mark.parametrize(
+    "expected",
+    ["SAT", {}, {"": "SAT"}, {"unit": "MISSING"}],
+    ids=["text", "no-unit", "empty-unit", "verdict"],
+)
+def test_regression_expected_maps_each_claim_to_the_verdicts_of_its_units(expected: Any) -> None:
+    contract = with_value(BUILDERS["contract"](), ("regression", "expected"), {"count": expected})
+    _assert_code(contract, "contract")
 
 
 def test_rational_length_cap_applies_to_min_coverage() -> None:

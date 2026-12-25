@@ -57,8 +57,8 @@ def test_observations_follow_the_reader_format() -> None:
     assert [row["kind"] for row in rows] == ["reported", "record", "record"]
     assert len({row["ref"] for row in rows}) == 3
     for row in rows:
-        assert set(row) == {"unit_ref", "claim_id", "kind", "source_sha256", "ref", "values"}
-        assert (row["unit_ref"], row["claim_id"], row["source_sha256"]) == ("widget-9", "mean", "b" * 64)
+        assert set(row) == {"unit_ref", "kind", "source_sha256", "ref", "values"}
+        assert (row["unit_ref"], row["source_sha256"]) == ("widget-9", "b" * 64)
     values = [value for row in rows for value in row["values"].values()]
     assert [(value["raw"], value["value"], value["status"]) for value in values] == [
         ("-5/2", "-5/2", "ok"),
@@ -168,7 +168,11 @@ class _Recording:
         self.calls: list[tuple[int, str]] = []
 
     def check(
-        self, observations: list[dict[str, Any]], reported: dict[str, Any], contract: dict[str, Any]
+        self,
+        claim_id: str,
+        observations: list[dict[str, Any]],
+        reported: dict[str, Any],
+        contract: dict[str, Any],
     ) -> Any:
         self.calls.append((len(observations), reported["kind"]))
         readings = [item["values"]["reading"]["value"] for item in observations]
@@ -223,7 +227,11 @@ class _Lean:
         self.kind = kind
 
     def check(
-        self, observations: list[dict[str, Any]], reported: dict[str, Any], contract: dict[str, Any]
+        self,
+        claim_id: str,
+        observations: list[dict[str, Any]],
+        reported: dict[str, Any],
+        contract: dict[str, Any],
     ) -> Any:
         readings = [item["values"]["reading"]["value"] for item in observations]
         claim = testing.claim_result(
@@ -282,11 +290,11 @@ def test_own_cases_of_another_claim_run_under_their_own_names_and_contract() -> 
     seen: list[str] = []
 
     class Named(_Recording):
-        def check(self, observations: Any, reported: Any, received: dict[str, Any]) -> Any:
+        def check(self, claim_id: str, observations: Any, reported: Any, received: dict[str, Any]) -> Any:
             seen.append(received["question"])
-            return super().check(observations, reported, received)
+            return super().check(claim_id, observations, reported, received)
 
-    cases = {"other-claim": testing.SyntheticCase(contract, rows[0], rows[1:])}
+    cases = {"other-claim": testing.SyntheticCase(contract, rows[0], rows[1:], "mean")}
     assert testing.run_synthetic(Named(), FakeSolver([Verdict.SAT]), cases=cases) == {"other-claim": "SAT"}
     assert seen == ["another question"]
 
@@ -295,7 +303,7 @@ def test_a_checker_error_passes_through_unchanged() -> None:
     error = BlockedError("the checker is not written yet", code="domain_adapter_missing")
 
     class Blocked:
-        def check(self, observations: Any, reported: Any, contract: Any) -> Any:
+        def check(self, claim_id: str, observations: Any, reported: Any, contract: Any) -> Any:
             raise error
 
     with pytest.raises(BlockedError) as caught:
@@ -305,7 +313,7 @@ def test_a_checker_error_passes_through_unchanged() -> None:
 
 def test_a_malformed_claim_is_refused_by_build_evidence() -> None:
     class Partial:
-        def check(self, observations: Any, reported: Any, contract: Any) -> Any:
+        def check(self, claim_id: str, observations: Any, reported: Any, contract: Any) -> Any:
             claim = testing.claim_result(reported["values"]["mean"]["value"], [])
             del claim["derivation"]
             return claim
@@ -315,9 +323,20 @@ def test_a_malformed_claim_is_refused_by_build_evidence() -> None:
     assert caught.value.code == "claim_invalid"
 
 
+@pytest.mark.parametrize("changed", [{"claim_id": "other"}, {"unit_ref": "widget-9"}], ids=["claim", "unit"])
+def test_a_result_of_another_claim_or_unit_is_refused(changed: dict[str, str]) -> None:
+    class Elsewhere(_Recording):
+        def check(self, *args: Any) -> Any:
+            return {**super().check(*args), **changed}
+
+    with pytest.raises(ValidationError) as caught:
+        testing.run_synthetic(Elsewhere(), FakeSolver([]))
+    assert caught.value.code == "claim_invalid"
+
+
 def test_a_checker_that_edits_its_contract_cannot_change_the_next_case() -> None:
     class Clearing(_Recording):
-        def check(self, observations: Any, reported: Any, contract: dict[str, Any]) -> Any:
+        def check(self, claim_id: str, observations: Any, reported: Any, contract: dict[str, Any]) -> Any:
             self.calls.append((len(contract["claims"]), reported["kind"]))
             contract["claims"].clear()
             return testing.claim_result(reported["values"]["mean"]["value"], [])

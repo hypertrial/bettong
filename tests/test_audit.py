@@ -39,7 +39,14 @@ BUCKET_OF = {
     "ERROR": "blocked",
 }
 BUCKETS = ("compatible", "contradictory", "inconclusive", "unavailable", "blocked")
-REFS = ["u1", "u2", "u3"]
+CLAIM = "count"  # the claim of the instance contract and of the instance evidence
+
+
+def pairs(*units: str) -> list[tuple[str, str]]:
+    return [(CLAIM, unit) for unit in units]
+
+
+REFS = pairs("u1", "u2", "u3")
 BASE_VERDICTS = {"u1": "SAT", "u2": "UNSAT", "u3": "UNKNOWN"}  # two of three decided: coverage 2/3
 
 
@@ -50,7 +57,7 @@ def refused(code: str, call: Callable[[], object]) -> None:
 
 
 def row(unit: str, verdict: Any) -> dict[str, Any]:
-    return {"unit_ref": unit, "verdict": verdict, "evidence_digest": DIGEST_C}
+    return {"claim_id": CLAIM, "unit_ref": unit, "verdict": verdict, "evidence_digest": DIGEST_C}
 
 
 def contract_at(minimum: str) -> dict[str, Any]:
@@ -65,7 +72,9 @@ def sealed(unit: str, verdict: str, contract_hash: str) -> dict[str, Any]:
     return seal_record(record)
 
 
-def build(doc: dict[str, Any], verdicts: dict[str, str], refs: list[str] = REFS) -> dict[str, Any]:
+def build(
+    doc: dict[str, Any], verdicts: dict[str, str], refs: list[tuple[str, str]] = REFS
+) -> dict[str, Any]:
     digest = contract_content_sha256(doc)
     records = [sealed(unit, verdict, digest) for unit, verdict in verdicts.items()]
     return audit.build_audit(
@@ -90,13 +99,13 @@ def base() -> tuple[dict[str, Any], dict[str, Any]]:
 
 @pytest.mark.parametrize(("verdict", "bucket"), BUCKET_OF.items())
 def test_each_verdict_counts_once_in_its_bucket(verdict: str, bucket: str) -> None:
-    counts = audit.tally([row("u1", verdict)], ["u1", "u2", "u3"])
+    counts = audit.tally([row("u1", verdict)], REFS)
     want = dict.fromkeys(COUNT_NAMES, 0) | {"expected": 3, "processed": 1, "missing": 2, bucket: 1}
     assert counts == want
 
 
 def test_tally_reports_units_without_a_row_as_missing() -> None:
-    frame = [f"u{i}" for i in range(5)]
+    frame = pairs(*(f"u{i}" for i in range(5)))
     counts = audit.tally([row("u0", "SAT"), row("u4", "UNSAT")], frame)
     assert (counts["expected"], counts["processed"], counts["missing"]) == (5, 2, 3)
 
@@ -111,9 +120,10 @@ def test_tally_does_not_change_its_rows() -> None:
 def test_category_sum_invariant_over_seeded_mixes() -> None:
     rng = random.Random(20261225)
     for _ in range(300):
-        frame = [f"u{i}" for i in range(rng.randint(0, 12))]
+        frame = pairs(*(f"u{i}" for i in range(rng.randint(0, 12))))
         rows = [
-            row(unit, rng.choice(list(BUCKET_OF))) for unit in rng.sample(frame, rng.randint(0, len(frame)))
+            row(unit, rng.choice(list(BUCKET_OF)))
+            for _, unit in rng.sample(frame, rng.randint(0, len(frame)))
         ]
         counts = audit.tally(rows, frame)
         assert counts["expected"] == len(frame)
@@ -128,7 +138,7 @@ def test_category_sum_invariant_over_seeded_mixes() -> None:
     ("rows", "refs", "code"),
     [
         pytest.param([row("u1", "SAT"), row("u1", "SAT")], REFS, "duplicate_unit", id="duplicate-row"),
-        pytest.param([], ["u1", "u1"], "duplicate_unit", id="duplicate-expected-unit"),
+        pytest.param([], pairs("u1", "u1"), "duplicate_unit", id="duplicate-expected-unit"),
         pytest.param([row("u9", "SAT")], REFS, "out_of_frame", id="row-outside-frame"),
         pytest.param([row("u1", "OK")], REFS, "invalid_verdict", id="unknown-verdict"),
         pytest.param([row("u1", "sat")], REFS, "invalid_verdict", id="verdict-wrong-case"),
@@ -136,11 +146,11 @@ def test_category_sum_invariant_over_seeded_mixes() -> None:
         pytest.param([row("u1", None)], REFS, "invalid_verdict", id="null-verdict"),
         pytest.param([row("u1", 1)], REFS, "invalid_verdict", id="numeric-verdict"),
         pytest.param([row("u1", True)], REFS, "invalid_verdict", id="boolean-verdict"),
-        pytest.param([{"unit_ref": "u1"}], REFS, "invalid_verdict", id="verdict-absent"),
+        pytest.param([{"claim_id": CLAIM, "unit_ref": "u1"}], REFS, "invalid_verdict", id="verdict-absent"),
     ],
 )
 def test_tally_refuses_duplicates_out_of_frame_and_unknown_verdicts(
-    rows: list[dict[str, Any]], refs: list[str], code: str
+    rows: list[dict[str, Any]], refs: list[tuple[str, str]], code: str
 ) -> None:
     refused(code, lambda: audit.tally(rows, refs))
 
@@ -150,16 +160,22 @@ def test_tally_refuses_duplicates_out_of_frame_and_unknown_verdicts(
 
 def test_rows_are_sorted_and_the_frame_takes_the_expected_count() -> None:
     doc = contract_at("2/3")
-    stale = {**FRAME, "expected_units": 99}
+    stale = {**FRAME, "expected": {CLAIM: 99}}
     records = [
         sealed("u3", "UNSAT", contract_content_sha256(doc)),
         sealed("u1", "SAT", contract_content_sha256(doc)),
     ]
     report = audit.build_audit(
-        contract=doc, frame=stale, evidence=records, expected_refs=["u3", "u2", "u1"], inputs={}, actor=ACTOR
+        contract=doc,
+        frame=stale,
+        evidence=records,
+        expected_refs=pairs("u3", "u2", "u1"),
+        inputs={},
+        actor=ACTOR,
     )
     assert [item["unit_ref"] for item in report["rows"]] == ["u1", "u3"]
-    assert report["frame"] == {**FRAME, "expected_units": 3}
+    assert report["frame"] == {**FRAME, "expected": {CLAIM: 3}}
+    assert report["claims"] == {CLAIM: report["counts"]}
     assert report["counts"]["expected"] == 3
     assert report["contract_content_sha256"] == contract_content_sha256(doc)
     assert [item["evidence_digest"] for item in report["rows"]] == [
@@ -183,7 +199,7 @@ def test_broken_seal_is_refused(tamper: Callable[[dict[str, Any]], None], code: 
     refused(
         code,
         lambda: audit.build_audit(
-            contract=doc, frame=FRAME, evidence=[record], expected_refs=["u1"], inputs={}, actor=ACTOR
+            contract=doc, frame=FRAME, evidence=[record], expected_refs=pairs("u1"), inputs={}, actor=ACTOR
         ),
     )
 
@@ -199,7 +215,7 @@ def test_resealed_population_forgery_is_refused_not_counted() -> None:
             contract=doc,
             frame=FRAME,
             evidence=[seal_record(forged)],
-            expected_refs=["u1"],
+            expected_refs=pairs("u1"),
             inputs={},
             actor=ACTOR,
         ),
@@ -212,7 +228,7 @@ def test_record_missing_fields_is_refused_not_a_crash() -> None:
     refused(
         "schema_invalid",
         lambda: audit.build_audit(
-            contract=doc, frame=FRAME, evidence=[partial], expected_refs=["u1"], inputs={}, actor=ACTOR
+            contract=doc, frame=FRAME, evidence=[partial], expected_refs=pairs("u1"), inputs={}, actor=ACTOR
         ),
     )
 
@@ -224,7 +240,7 @@ def test_evidence_from_another_contract_is_refused() -> None:
     refused(
         "contract_mismatch",
         lambda: audit.build_audit(
-            contract=doc, frame=FRAME, evidence=[record], expected_refs=["u1"], inputs={}, actor=ACTOR
+            contract=doc, frame=FRAME, evidence=[record], expected_refs=pairs("u1"), inputs={}, actor=ACTOR
         ),
     )
 
@@ -232,13 +248,13 @@ def test_evidence_from_another_contract_is_refused() -> None:
 @pytest.mark.parametrize(
     ("verdicts", "refs", "code"),
     [
-        pytest.param({"u1": "SAT", "u2": "SAT"}, ["u1"], "out_of_frame", id="unit-outside-frame"),
-        pytest.param({"u1": "SAT"}, ["u1", "u1"], "duplicate_unit", id="repeated-expected-unit"),
-        pytest.param({"u1": "OK"}, ["u1"], "schema_invalid", id="unknown-verdict"),
+        pytest.param({"u1": "SAT", "u2": "SAT"}, pairs("u1"), "out_of_frame", id="unit-outside-frame"),
+        pytest.param({"u1": "SAT"}, pairs("u1", "u1"), "duplicate_unit", id="repeated-expected-unit"),
+        pytest.param({"u1": "OK"}, pairs("u1"), "schema_invalid", id="unknown-verdict"),
     ],
 )
 def test_frame_and_verdict_failures_pass_through(
-    verdicts: dict[str, str], refs: list[str], code: str
+    verdicts: dict[str, str], refs: list[tuple[str, str]], code: str
 ) -> None:
     doc = contract_at("2/3")
     digest = contract_content_sha256(doc)
@@ -260,7 +276,7 @@ def test_frame_kind_outside_the_schema_is_refused() -> None:
             contract=doc,
             frame={**FRAME, "kind": "bogus"},
             evidence=[record],
-            expected_refs=["u1"],
+            expected_refs=pairs("u1"),
             inputs={},
             actor=ACTOR,
         ),
@@ -284,7 +300,12 @@ def test_build_audit_does_not_mutate_its_arguments() -> None:
     inputs = {"feed": DIGEST_B}
     frozen = copy.deepcopy((doc, FRAME, records, inputs))
     report = audit.build_audit(
-        contract=doc, frame=FRAME, evidence=records, expected_refs=["u1", "u2"], inputs=inputs, actor=ACTOR
+        contract=doc,
+        frame=FRAME,
+        evidence=records,
+        expected_refs=pairs("u1", "u2"),
+        inputs=inputs,
+        actor=ACTOR,
     )
     assert (doc, FRAME, records, inputs) == frozen
     report["inputs"]["feed"] = "f" * 64
@@ -308,12 +329,10 @@ def test_each_altered_stored_count_is_caught(base: tuple[dict[str, Any], dict[st
 
 
 @pytest.mark.parametrize("delta", [1, -1])
-def test_altered_frame_expected_units_is_caught(
-    base: tuple[dict[str, Any], dict[str, Any]], delta: int
-) -> None:
+def test_altered_frame_expected_is_caught(base: tuple[dict[str, Any], dict[str, Any]], delta: int) -> None:
     doc, report = base
     tampered = copy.deepcopy(report)
-    tampered["frame"]["expected_units"] += delta
+    tampered["frame"]["expected"][CLAIM] += delta
     refused("count_mismatch", lambda: audit.check_coverage(tampered, doc, REFS))
 
 
@@ -365,24 +384,24 @@ def test_one_digest_serving_several_units_is_refused(base: tuple[dict[str, Any],
 
 def test_row_outside_the_frame_is_refused(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
     doc, report = base
-    refused("out_of_frame", lambda: audit.check_coverage(report, doc, ["u1", "u2"]))
+    refused("out_of_frame", lambda: audit.check_coverage(report, doc, pairs("u1", "u2")))
 
 
 def test_frame_larger_than_the_audit_is_a_count_mismatch(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
     doc, report = base
-    refused("count_mismatch", lambda: audit.check_coverage(report, doc, ["u1", "u2", "u3", "u4"]))
+    refused("count_mismatch", lambda: audit.check_coverage(report, doc, pairs("u1", "u2", "u3", "u4")))
 
 
 def test_repeated_expected_unit_is_refused(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
     doc, report = base
-    refused("duplicate_unit", lambda: audit.check_coverage(report, doc, ["u1", "u1", "u2", "u3"]))
+    refused("duplicate_unit", lambda: audit.check_coverage(report, doc, pairs("u1", "u1", "u2", "u3")))
 
 
 def test_gap_lowers_coverage_below_the_minimum() -> None:
     one = {"u1": "SAT"}  # u2 and u3 have no row: coverage 1/3
     exact, above = contract_at("1/3"), contract_at("34/100")
-    audit.check_coverage(build(exact, one, refs=REFS), exact, REFS)
-    refused("coverage_below_minimum", lambda: audit.check_coverage(build(above, one, refs=REFS), above, REFS))
+    audit.check_coverage(build(exact, one), exact, REFS)
+    refused("claim_coverage_below_minimum", lambda: audit.check_coverage(build(above, one), above, REFS))
 
 
 def test_audit_made_under_another_contract_is_refused(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
@@ -421,11 +440,13 @@ def test_minimum_is_compared_exactly(minimum: str, passes: bool) -> None:
     doc = contract_at(minimum)
     report = build(doc, BASE_VERDICTS)
     frozen = frozen_at(minimum, max_inconclusive=1)
-    assert failed(build(frozen, BASE_VERDICTS), frozen) == ([] if passes else ["coverage_below_minimum"])
+    assert failed(build(frozen, BASE_VERDICTS), frozen) == (
+        [] if passes else ["claim_coverage_below_minimum"]
+    )
     if passes:
         audit.check_coverage(report, doc, REFS)
     else:
-        refused("coverage_below_minimum", lambda: audit.check_coverage(report, doc, REFS))
+        refused("claim_coverage_below_minimum", lambda: audit.check_coverage(report, doc, REFS))
 
 
 @pytest.mark.parametrize(
@@ -446,7 +467,7 @@ def test_only_compatible_and_contradictory_units_count(verdict: str, counts: boo
         if passes:
             audit.check_coverage(report, doc, REFS)
         else:
-            refused("coverage_below_minimum", lambda d=doc, r=report: audit.check_coverage(r, d, REFS))
+            refused("claim_coverage_below_minimum", lambda d=doc, r=report: audit.check_coverage(r, d, REFS))
 
 
 def test_contradictions_never_lower_coverage() -> None:
@@ -458,22 +479,22 @@ def test_contradictions_never_lower_coverage() -> None:
 def test_unavailable_unit_lowers_coverage_below_a_full_minimum() -> None:
     doc = contract_at("1")
     report = build(doc, {"u1": "SAT", "u2": "UNSAT", "u3": "UNAVAILABLE"})
-    refused("coverage_below_minimum", lambda: audit.check_coverage(report, doc, REFS))
+    refused("claim_coverage_below_minimum", lambda: audit.check_coverage(report, doc, REFS))
 
 
 def test_empty_frame_with_a_positive_minimum_is_refused() -> None:
     doc = contract_at("2/3")
     report = build(doc, {}, refs=[])
-    refused("coverage_below_minimum", lambda: audit.check_coverage(report, doc, []))
+    refused("claim_coverage_below_minimum", lambda: audit.check_coverage(report, doc, []))
 
 
 # check_headline
 
 
 def test_matching_headline_passes(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
-    counts = base[1]["counts"]
-    audit.check_headline(counts, {"expected": 3, "compatible": 1, "contradictory": 1})
-    audit.check_headline(counts, {**counts, "processed": 3})
+    claims = base[1]["claims"]
+    audit.check_headline(claims, {CLAIM: {"expected": 3, "compatible": 1, "contradictory": 1}})
+    audit.check_headline(claims, {CLAIM: {**claims[CLAIM], "processed": 3}})
 
 
 @pytest.mark.parametrize(
@@ -495,14 +516,34 @@ def test_matching_headline_passes(base: tuple[dict[str, Any], dict[str, Any]]) -
 def test_headline_mismatch_is_refused(
     base: tuple[dict[str, Any], dict[str, Any]], independent: dict[str, Any]
 ) -> None:
-    refused("replication_mismatch", lambda: audit.check_headline(base[1]["counts"], independent))
+    refused("replication_mismatch", lambda: audit.check_headline(base[1]["claims"], {CLAIM: independent}))
+
+
+@pytest.mark.parametrize(
+    "independent",
+    [
+        pytest.param({}, id="claim-missing"),
+        pytest.param({CLAIM: 3}, id="counts-not-a-mapping"),
+        pytest.param({"expected": 3, "compatible": 1, "contradictory": 1}, id="totals-without-claims"),
+        pytest.param(
+            {CLAIM: {"expected": 3, "compatible": 1, "contradictory": 1}, "hunter2": {}}, id="extra"
+        ),
+    ],
+)
+def test_a_recount_of_other_claims_is_refused(
+    base: tuple[dict[str, Any], dict[str, Any]], independent: dict[str, Any]
+) -> None:
+    with pytest.raises(BettongError) as caught:
+        audit.check_headline(base[1]["claims"], independent)
+    assert caught.value.code == "replication_mismatch"
+    assert "hunter2" not in str(vars(caught.value))
 
 
 def test_a_headline_refusal_does_not_quote_unknown_names(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
     counts = {"expected": 3, "compatible": 2, "contradictory": 1, "hunter2": 0}
     with pytest.raises(BettongError) as caught:
-        audit.check_headline(base[1]["counts"], counts)
-    assert "compatible" in caught.value.message
+        audit.check_headline(base[1]["claims"], {CLAIM: counts})
+    assert f"{CLAIM}.compatible" in caught.value.message
     assert "hunter2" not in str(vars(caught.value))
 
 
@@ -531,18 +572,18 @@ def failed(report: dict[str, Any], doc: dict[str, Any]) -> list[str]:
         ("2/3", {"u1": "SAT", "u2": "SAT"}, REFS, ["missing_units"]),
         ("2/3", {"u1": "SAT", "u2": "SAT", "u3": "ERROR"}, REFS, ["blocked_units"]),
         ("2/3", {"u1": "SAT", "u2": "SAT", "u3": "TIMEOUT"}, REFS, ["inconclusive_overrun"]),
-        ("1", {"u1": "SAT", "u2": "SAT", "u3": "UNAVAILABLE"}, REFS, ["coverage_below_minimum"]),
-        ("0", {}, [], ["missing_units"]),
+        ("1", {"u1": "SAT", "u2": "SAT", "u3": "UNAVAILABLE"}, REFS, ["claim_coverage_below_minimum"]),
+        ("0", {}, [], ["claim_coverage_below_minimum", "missing_units"]),
         (
             "1",
             {"u1": "ERROR", "u2": "UNKNOWN"},
             REFS,
-            ["blocked_units", "coverage_below_minimum", "inconclusive_overrun", "missing_units"],
+            ["blocked_units", "claim_coverage_below_minimum", "inconclusive_overrun", "missing_units"],
         ),
     ],
 )
 def test_every_failed_gate_is_listed(
-    minimum: str, verdicts: dict[str, str], refs: list[str], codes: list[str]
+    minimum: str, verdicts: dict[str, str], refs: list[tuple[str, str]], codes: list[str]
 ) -> None:
     doc = frozen_at(minimum)
     assert failed(build(doc, verdicts, refs), doc) == codes
@@ -559,11 +600,13 @@ def test_inconclusive_units_are_allowed_up_to_the_maximum() -> None:
     [
         (["counts", "compatible"], 2, ["count_mismatch"]),
         (["counts", "blocked"], 1, ["count_mismatch"]),  # the stored counts are never what is judged
-        (["frame", "expected_units"], 2, ["count_mismatch"]),
+        (["frame", "expected", CLAIM], 2, ["count_mismatch"]),
+        (["claims", CLAIM, "compatible"], 2, ["count_mismatch"]),
+        (["rows", 1, "claim_id"], "extra", ["out_of_frame"]),
         (
-            ["frame", "expected_units"],
+            ["frame", "expected", CLAIM],
             10**5000,
-            ["count_mismatch", "coverage_below_minimum", "missing_units"],
+            ["claim_coverage_below_minimum", "count_mismatch", "missing_units"],
         ),
         (["frame", "kind"], "discovery", ["contract_mismatch"]),
         (["investigation"], "other-widgets", ["contract_mismatch"]),
@@ -581,5 +624,5 @@ def test_an_edited_audit_is_recounted_and_never_raises(
 
 def test_a_frame_shrunk_to_hide_a_row_does_not_pass() -> None:
     doc = frozen_at("2/3", 1)
-    report = with_value(build(doc, BASE_VERDICTS), ["frame", "expected_units"], 2)
+    report = with_value(build(doc, BASE_VERDICTS), ["frame", "expected", CLAIM], 2)
     assert "count_mismatch" in failed(with_value(report, ["counts", "expected"], 2), doc)

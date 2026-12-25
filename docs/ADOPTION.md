@@ -25,35 +25,42 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
 
 3. Write the reader and the checker in `src/<module>/reader.py` and `checker.py`. Until then the stubs block with
    `domain_adapter_missing`.
-   - `expected_units` lists every unit once, whether or not it has data.
-   - `decode` yields one reported observation per unit and one record per reading. A missing or invalid value is
+   - `expected_units` returns a `(claim_id, unit_ref)` tuple for every unit that each claim covers, each pair once,
+     whether or not the unit has data. A claim may cover only some units.
+   - `decode` yields one reported observation per unit and one record per reading. They name no claim: a unit's rows
+     serve every claim that expects it. A missing or invalid value is
      null, with its status and a reason. It is never zero. A blank cell is missing.
    - An ok value is a rational in lowest terms: `format_rational(parse_rational(raw))`, so `"5/2"`, never `"2.5"`.
    - Give each record a `ref` that is unique within its unit, such as its line number. A repeat is refused
      (`duplicate_record`).
-   - `check` returns a ClaimResult per unit: verdict, reported, recomputed, subclaims, a derivation, and the
+   - `check(claim_id, observations, reported, contract)` returns a ClaimResult for that claim and unit: verdict, reported, recomputed, subclaims, a derivation, and the
      population counts `expected` and `observed`. Use `bettong.exact` for every number, never floats.
    - Multiply out variable denominators before you write SMT-LIB. The solver refuses division by a non-constant,
      even a guarded one.
    - A unit without records reports 0 and 0, with verdict UNAVAILABLE. A decisive verdict on an empty population is
      refused (`claim_invalid`).
+   - `reported` names every field of the reported observation that the claim depends on, with null for a blank one:
+     Bettong cannot see a field that is left out. A decisive verdict stands only if each of them has a value, and a
+     `recomputed` field has one.
    - The subclaim ids `population` and `method:<name>` are reserved.
 
 4. Add the adapters that the contract needs. Put them in `ADAPTERS` in `cli.py`.
    - `independent`: the scaffold's contract requires a second implementation. Read the raw files without the reader
-     or the checker. Return `expected`, `compatible` and `contradictory`, and any other count the audit has, each
-     equal to the audit's count. Only totals are compared.
+     or the checker. Return `{claim_id: counts}` for every claim, with `expected`, `compatible` and `contradictory`,
+     and any other count the audit has, each equal to that claim's count in the audit. Only totals are compared.
    - `lean`: a `LeanBridge`, needed for `lean-input` derivations under any engine, and when the engine is `lean` or
      `both`. Its command and timeout must equal `solver.independent.command` and `timeout_seconds` in the contract.
    - `replay`: decides `exact` and `lean-input` records. Without it, qualify blocks.
    - `formatter`: only when the publication has text or a figure. Its methods must be deterministic. Set
      `figure_name` to `figure.<extension>` if it writes a figure.
-   - `controls`: `NegativeControl` items with input shaped like real input. At least one must expect UNSAT,
-     and one must expect SAT, unless a golden claim's outcome includes a `SAT`, as `SAT,UNSAT` does. Otherwise qualify fails.
+   - `controls`: `NegativeControl` items, each with its `claim_id` and input shaped like real input. At least one
+     must expect UNSAT. Every claim needs a control or golden unit that expects UNSAT and one that expects SAT.
+     Otherwise qualify fails.
 
 5. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the
    reader, the checker and the second methods, so they spend solver calls. Set `regression.golden_sha256` to its
-   SHA-256, and `regression.expected` to each claim id's outcome. The zero placeholder blocks. `freeze` refuses a contract
+   SHA-256, and `regression.expected` to `{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim.
+   Bettong checks exactly those pairs, and refuses a golden unit that no claim lists (`unexpected_unit`). The zero placeholder blocks. `freeze` refuses a contract
    whose `expected` leaves out a claim (`contract_invalid`).
 
 6. Fill the contract, `contracts/<slug>-contract-v1.json`. Replace every TODO, and replace the `4/5` placeholder in
@@ -236,7 +243,11 @@ if __name__ == "__main__":
 - Nothing checks that the checker's reported values and population counts match its observations. Test that
   yourself.
 - A golden file is refused when it changes (`golden_drift`). Its units go through the checker and the second
-  methods. A claim's outcome is its units' verdicts in `unit_ref` order, joined by commas.
+  methods, once for each claim that lists them.
+- Each claim meets `promotion.min_coverage` on its own, and has at least one decided unit
+  (`claim_coverage_below_minimum`).
+- `publication.csv_columns` needs `unit_ref`, and `claim_id` when there are several claims
+  (`contract_invalid`).
 - Use a fresh session for every attestation. A verifier session attests and does nothing else. Never reuse an
   operator's session for attestation.
 - Evidence with `lean-input` or `exact` derivations needs `Adapters.replay`.

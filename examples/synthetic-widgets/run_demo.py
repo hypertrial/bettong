@@ -110,10 +110,15 @@ def demo(out: Path) -> CommandResult:
 
     replay = verify_replay_kit(kit, solver=run_solver)
     files = results["promote_publication"].data["files"]
+    verdicts: dict[str, dict[str, str]] = {}
+    for record in evidence:
+        claim_id = record["subject"]["grain"]["claim_id"]
+        verdicts.setdefault(claim_id, {})[record["subject"]["ref"]] = record["verdict"]
     data = {
         "claim_digest": edition["claim_digest"],
-        "verdicts": {record["subject"]["ref"]: record["verdict"] for record in evidence},
+        "verdicts": verdicts,
         "audit": results["build_audit_report"].data["counts"],
+        "claims": results["build_audit_report"].data["claims"],
         "edition": {
             "file": f"{lab.INVESTIGATION}-{edition['claim_digest'][:16]}.json",
             "status": edition["status"],

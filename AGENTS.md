@@ -105,7 +105,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | replay kits | `tests/test_replaykit.py` |
 | promotion gate | `tests/test_can_promote.py` |
 | ledger and attestation | `tests/test_ledger.py`, `tests/test_attestation.py` |
-| pipeline | `tests/test_pipeline_population.py`, `tests/test_pipeline_publication.py`, `tests/test_errors.py` |
+| pipeline | `tests/test_pairs.py`, `tests/test_pipeline_population.py`, `tests/test_pipeline_publication.py`, `tests/test_errors.py` |
 | scaffold | `tests/test_scaffold.py` |
 | CLI and lab CLI | `tests/test_cli.py`, `tests/test_lab_cli.py`, `tests/test_demo.py` |
 | testing helpers | `tests/test_testing.py`, with `tests/lab.py` and `tests/transport.py` |

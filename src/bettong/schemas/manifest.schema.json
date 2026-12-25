@@ -9,7 +9,7 @@
     "evidence_content_sha256", "audit_content_sha256"
   ],
   "properties": {
-    "schema": {"const": "bettong.manifest/2"},
+    "schema": {"const": "bettong.manifest/3"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "status": {"enum": ["draft", "candidate", "preliminary", "attested", "promoted", "retired"]},
     "contract_content_sha256": {"$ref": "#/$defs/sha256"},

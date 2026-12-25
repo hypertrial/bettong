@@ -29,7 +29,7 @@ match `inspect.signature`, with module prefixes removed from the annotations.
 
 ### `__version__`
 
-The package version, `"1.1.1"`. It matches the version in `pyproject.toml`.
+The package version, `"2.0.0.dev0"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -148,7 +148,9 @@ load_contract(path: Path) -> dict[str, Any]
 Reads a contract file, validates it and returns it. Raises `PreconditionError` `file_missing` or
 `file_unreadable`; `ValidationError` `invalid_json`; and the codes of `validate_contract`, such as
 `contract_invalid`, `contract_drift` and `contract_unsealed`. Unless its mode is exploratory, a contract whose
-`regression.expected` misses one of its claims is `contract_invalid`. No side effects.
+`regression.expected` misses one of its claims is `contract_invalid`. `regression.expected` is
+`{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names. `publication.csv_columns` without
+`unit_ref`, or without `claim_id` when there are several claims, is `contract_invalid`. No side effects.
 
 ### `contract_content_sha256`
 
@@ -243,19 +245,14 @@ can_promote(
 
 The last gate before publishing. `regression_results` is `{"golden": [...], "controls": [...]}`. It collects every
 failed gate and never raises for one. Codes include `publish_disabled`, `exploratory_not_promotable`,
-`coverage_below_minimum`, `missing_units`, `blocked_units`, `inconclusive_overrun`, `golden_regression`,
+`claim_coverage_below_minimum`, `missing_units`, `blocked_units`, `inconclusive_overrun`, `golden_regression`,
 `negative_control_failed`, `attestation_missing`, `not_verifier`, `attestation_incomplete` and `contract_mismatch`.
-Contradictory units never fail a gate. It does not check the ledger, the session separation, the budgets or that
-every claim has evidence; `promote_publication` does. No side effects.
+Contradictory units never fail a gate. It does not check the ledger, the session separation or the budgets;
+`promote_publication` does. No side effects.
 
-### `unexamined_claims`
-
-```python
-unexamined_claims(contract: Mapping[str, Any], evidence: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]
-```
-
-Not in `__all__`; the pipeline and the replay kit use it. Returns a gate failure `claim_not_examined` for each claim
-of the contract that no evidence record is about. A record with any verdict counts, `UNAVAILABLE` included. Pure.
+Coverage is held by each claim on its own: the audit's counts for a claim must have at least one decided unit and
+meet `promotion.min_coverage`, so one claim never makes up for another. A golden entry holds `claim_id` and
+`unit_ref`, and a control holds `claim_id`. The golden cases must be exactly the pairs of `regression.expected`.
 
 ## bettong.store
 
@@ -497,9 +494,12 @@ build_audit(
 ) -> dict[str, Any]
 ```
 
-Returns an audit report built from one sealed evidence record per unit. `frame` holds `kind` and `window`;
-`expected_units` is the number of `expected_refs`. Each record must pass `check_evidence`, and its contract hash
-must be this contract's. Rows are sorted by `unit_ref`. Raises `ValidationError` with the codes of
+Returns an audit report (`bettong.audit-report/2`) built from one sealed evidence record per pair of claim and unit.
+`expected_refs` holds the expected `(claim_id, unit_ref)` pairs. `frame` holds `kind` and `window`, and gets
+`expected`, the number of expected pairs of each claim: `{claim_id: number}`. Each row has `claim_id`, `unit_ref`,
+`verdict`, `evidence_digest` and `source_sha256`, sorted by `(claim_id, unit_ref)`. `counts` is the total over the
+pairs, and `claims` maps every claim of the contract to its own eight counts. Each record must pass
+`check_evidence`, and its contract hash must be this contract's. Raises `ValidationError` with the codes of
 `check_evidence`, `contract_mismatch`, `duplicate_unit`, `out_of_frame`, `invalid_verdict` or `schema_invalid`.
 No side effects.
 
@@ -509,10 +509,12 @@ No side effects.
 check_coverage(audit: Mapping[str, Any], contract: Mapping[str, Any], expected_refs: Collection[str]) -> None
 ```
 
-Hard-fails an audit that does not cover its frame, or whose coverage is below `promotion.min_coverage`. Counts
-are recomputed from the rows, and every stored count must match them. It raises `ValidationError` with the first
+Hard-fails an audit that does not cover its frame, or in which a claim has no decided unit or less coverage than
+`promotion.min_coverage`. `expected_refs` holds the expected `(claim_id, unit_ref)` pairs. `counts`, `claims` and
+`frame.expected` are recomputed from the rows and the pairs, and every stored count must match. It raises `ValidationError` with the first
 of these codes that fails, in this order: `duplicate_unit`, `out_of_frame`, `invalid_verdict`, `missing_digest`,
-`duplicate_evidence`, `count_mismatch`, `contract_mismatch` and `coverage_below_minimum`. No side effects.
+`duplicate_evidence`, `count_mismatch`, `contract_mismatch` and `claim_coverage_below_minimum`. The last one names
+the claims. No side effects.
 
 ## bettong.publication
 
@@ -560,7 +562,7 @@ Two fields bind the evidence and the audit to the claim digest. Both are null in
 - `evidence_content_sha256` is the SHA-256 of the canonical JSON list of the evidence records, each without
   `digest` and `validator`, sorted by the SHA-256 of their canonical JSON. The order of `evidence` does not matter.
 - `audit_content_sha256` is the SHA-256 of the canonical JSON of the audit's `investigation`,
-  `contract_content_sha256`, `frame` and `counts`.
+  `contract_content_sha256`, `frame`, `counts` and `claims`.
 
 What they leave out names the session that made it, so two sessions over the same inputs give the same claim.
 
@@ -639,9 +641,9 @@ verify_replay_kit(
 
 Checks the kit from its folder alone, then replays every evidence record. A record whose solver or adapter is
 absent is inconclusive. The checks include regular files only, `SHA256SUMS` digests, one contract throughout,
-audit rows that match the evidence one to one, the audit's counts, public source URLs, the manifest's digests of
+audit rows that match the evidence one to one by claim and unit, the audit's counts, public source URLs, the manifest's digests of
 the evidence and the audit, its citations, and the attestation. A kit without a manifest binds nothing to a claim. With an attestation, or a manifest that is attested, promoted or retired, a failed audit gate,
-an exploratory contract or a claim without evidence is `kit_not_qualified`. Raises `ValidationError`
+or an exploratory contract is `kit_not_qualified`. Raises `ValidationError`
 `kit_path_unsafe`, `kit_sums_invalid`, `kit_missing_file`,
 `kit_unlisted_file`, `kit_digest_mismatch`, `invalid_json`, `contract_mismatch`, `kit_audit_mismatch`,
 `duplicate_unit`, `kit_not_qualified`, `kit_source_uncited`, `source_invalid` or `attestation_mismatch`, and the
@@ -660,7 +662,8 @@ KitResult(
 KitResult.fully_replayed -> bool   # property
 ```
 
-`records` holds one dict per evidence record, sorted by `unit_ref`, with `unit_ref`, `digest`, `recorded`
+`records` holds one dict per evidence record, sorted by `(claim_id, unit_ref)`, with `claim_id`, `unit_ref`,
+`digest`, `recorded`
 (the verdict the record holds), `status`, `verdict` and `detail`. `fully_replayed` is True only when at least one
 record was verified, and every record that holds SAT or UNSAT was verified.
 
@@ -674,12 +677,12 @@ values with the publication or the ledger to know that. An edition that was corr
 ### `RegressionCase`
 
 ```python
-RegressionCase(claim_id: str, expected: str, actual: str) -> None
+RegressionCase(claim_id: str, unit_ref: str, expected: str, actual: str) -> None
 RegressionCase.passed -> bool   # property
 ```
 
-One golden claim: its expected outcome and the outcome the checker gave. `passed` is True when the claim was
-reported and the two outcomes are equal.
+One golden pair of claim and unit: its expected verdict and the verdict the checker gave. `passed` is True when the
+pair was reported and the two verdicts are equal.
 
 ### `check_golden`
 
@@ -687,36 +690,43 @@ reported and the two outcomes are equal.
 check_golden(
     contract: Mapping[str, Any],
     golden_path: Path,
-    evaluate: Callable[[Path], Mapping[str, str]],
+    evaluate: Callable[[Path], Mapping[str, Mapping[str, str]]],
 ) -> list[RegressionCase]
 ```
 
-Returns one case per claim in `regression.expected`, sorted by claim id, after checking that the golden file is
-unchanged. The file's SHA-256 must equal `regression.golden_sha256` before `evaluate` is called. A claim that
-`evaluate` did not report gets actual `MISSING` and fails. Raises `PreconditionError` `file_missing`,
-`file_unreadable` or `golden_drift`, and `ValidationError` `unexpected_claim`. No side effects beyond reading the
-golden file.
+Returns one case per pair of claim and unit in `regression.expected`, sorted by `(claim_id, unit_ref)`, after
+checking that the golden file is unchanged. The file's SHA-256 must equal `regression.golden_sha256` before
+`evaluate` is called, and `evaluate` returns `{claim_id: {unit_ref: verdict}}`. A pair that it did not report gets
+actual `MISSING` and fails. A reported pair that is not listed is refused. Raises `PreconditionError`
+`file_missing`, `file_unreadable` or `golden_drift`, and `ValidationError` `unexpected_unit`. No side effects beyond
+reading the golden file.
 
 ### `NegativeControl`
 
 ```python
-NegativeControl(name: str, observations: list[dict[str, Any]], reported: dict[str, Any], expected: Verdict) -> None
+NegativeControl(
+    name: str,
+    claim_id: str,
+    observations: list[dict[str, Any]],
+    reported: dict[str, Any],
+    expected: Verdict,
+) -> None
 ```
 
-One input that a checker must answer with the expected verdict. Its `observations` and `reported` must have the
-shapes that the checker receives.
+One input that a checker must answer with the expected verdict for one claim. Its `claim_id`, `observations` and
+`reported` are what the checker receives.
 
 ### `run_negative_controls`
 
 ```python
 run_negative_controls(
-    checker: Callable[[list[dict[str, Any]], dict[str, Any], Mapping[str, Any]], ClaimResult],
+    checker: Callable[[str, list[dict[str, Any]], dict[str, Any], Mapping[str, Any]], ClaimResult],
     controls: Sequence[NegativeControl],
     contract: Mapping[str, Any],
 ) -> list[dict[str, Any]]
 ```
 
-Runs `checker` on each control and returns `{"name", "expected", "actual", "passed"}` for each. The checker gets
+Runs `checker` on each control and returns `{"name", "claim_id", "expected", "actual", "passed"}` for each. The checker gets
 deep copies, so it cannot change the controls or the contract. A checker that raises a non-Bettong exception fails
 its control with actual `ERROR`. A `BettongError` propagates. Raises `PreconditionError` `no_negative_controls`
 when no control expects UNSAT. No side effects.
@@ -729,7 +739,8 @@ qualify(*, golden: Sequence[RegressionCase], controls: Sequence[Mapping[str, Any
 
 Returns the regression gate. Every golden case and every control must pass. Failures are collected, not raised.
 Codes: `golden_regression` (a failed case, or no golden cases) and `negative_control_failed` (a failed control, no
-control that expects UNSAT, or no case or control that expects SAT). No side effects.
+control that expects UNSAT, or a claim without a golden case or control that expects SAT, or without one that
+expects UNSAT). No side effects.
 
 ## bettong.leanbridge
 
@@ -897,13 +908,14 @@ then raised again.
 ### `ReaderAdapter`
 
 ```python
-ReaderAdapter.expected_units(self, contract: dict[str, Any]) -> list[str]
+ReaderAdapter.expected_units(self, contract: dict[str, Any]) -> Iterable[tuple[str, str]]
 ReaderAdapter.decode(self, raw_path: Path, contract: dict[str, Any]) -> Iterable[dict[str, Any]]
 ```
 
-Lab code that knows the units of a population and reads them from a source file. `expected_units` returns each
-unit's `unit_ref` once, whether or not the unit has data. `decode` yields the observations of one file, which it
-must not change. An observation has `unit_ref`, `claim_id`, `kind` (`reported` or `record`), `source_sha256`,
+Lab code that knows the units of a population and reads them from a source file. `expected_units` returns a
+`(claim_id, unit_ref)` tuple for every unit that each claim covers, each pair once, whether or not the unit has
+data. A claim may cover only some units. `decode` yields the observations of one file, which it must not change.
+A unit's observations serve every claim that expects it. An observation has `unit_ref`, `kind` (`reported` or `record`), `source_sha256`,
 `ref` and `values`. Each value has `raw`, `value`, `status` (`ok`, `missing`, `invalid`, `clipped` or
 `qualified`) and `reason`. A value is a rational in lowest terms, such as `"5/2"` and never `"2.5"`, so use
 `format_rational(parse_rational(raw))`. A missing or invalid value is null, never zero.
@@ -913,14 +925,16 @@ must not change. An observation has `unit_ref`, `claim_id`, `kind` (`reported` o
 ```python
 CheckerAdapter.check(
     self,
+    claim_id: str,
     observations: list[dict[str, Any]],
     reported: dict[str, Any],
     contract: dict[str, Any],
 ) -> ClaimResult
 ```
 
-Lab code that compares one unit's published values with its records. `observations` are the unit's records, and
-`reported` is its reported observation. It returns a `ClaimResult`. The checker has no access to other units.
+Lab code that decides one claim for one unit. `observations` are the unit's records, and `reported` is its reported
+observation. It is called once for each expected pair with a reported observation, with fresh copies each time, and
+returns a `ClaimResult` that names the same claim and unit. The checker has no access to other units.
 
 ### `IndependentAdapter`
 
@@ -932,9 +946,10 @@ IndependentAdapter.recompute(
 ) -> dict[str, Any]
 ```
 
-A second implementation that reads the source files without the production reader. It returns counts that
-`replicate_independent` compares with the audit's totals. Each source ref has `id`, `url`, `sha256` and `path`.
-Only totals are compared, not units, so two opposite errors can cancel out.
+A second implementation that reads the source files without the production reader. It returns
+`{claim_id: counts}` for every claim of the contract, and `replicate_independent` compares each claim's counts with
+the audit's. `counts` holds at least `expected`, `compatible` and `contradictory`. Each source ref has `id`, `url`,
+`sha256` and `path`. Only each claim's totals are compared, not units, so two opposite errors can cancel out.
 
 ### `Adapters`
 
@@ -1050,8 +1065,9 @@ was read from, and the errors of the reader, the store and every phase.
 validate_population(run: Run) -> PhaseResult
 ```
 
-Checks the observations against the expected units, and stores the asset `units`. The asset's `missing` lists the
-expected units with no reported observation. Those units get no evidence but stay in the frame. Raises
+Checks the observations against the expected pairs, and stores the assets `units` and `frame`. `frame` lists the
+expected `[claim_id, unit_ref]` pairs, sorted, and `units` holds `missing`: the sorted pairs without a reported
+observation. Those pairs get no evidence but stay in the frame. A unit has at most one reported observation. Raises
 `ValidationError` `expected_units_invalid`, `observation_invalid`, `out_of_frame`, `duplicate_unit` or
 `duplicate_record`, and the errors of the reader and every phase.
 
@@ -1061,12 +1077,16 @@ expected units with no reported observation. Those units get no evidence but sta
 check_population(run: Run) -> PhaseResult
 ```
 
-Checks every unit that has a reported observation, and stores the asset `evidence`. Each unit gets one sealed
-evidence record, stored as an asset of its own. The asset lists `unit_ref`, `evidence_digest` and `asset`, sorted by
-`unit_ref`. A decisive checker verdict needs a second method to decide the same derivation: the solver for
+Checks every expected pair that has a reported observation, and stores the asset `evidence`. Each pair gets one
+sealed evidence record, stored as an asset of its own. The asset lists `claim_id`, `unit_ref`, `evidence_digest` and
+`asset`, sorted by `(claim_id, unit_ref)`. A decisive checker verdict needs a second method to decide the same derivation: the solver for
 `smtlib`, the re-decider for `lean-input`, or the replay adapter for `exact`. When `solver.independent.engine` is
-`lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`. A unit without a
-usable value is `UNAVAILABLE`. Solver and re-decider calls are charged to `solver_calls` before they run. Raises
+`lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`. A claim is
+`UNAVAILABLE` (`ERROR` stays) when a `reported` field it names has no value in the reported observation, or no record
+has a usable value. `SAT` and `UNSAT` are `UNAVAILABLE` too unless the claim gives a value for at least one `reported`
+field, for every one it names, and for one `recomputed` field. Different expected and observed counts then make any
+verdict but `ERROR` `UNKNOWN`. A `reported` field that the observation does not have, or blank text instead of null,
+is `claim_invalid`. Solver and re-decider calls are charged to `solver_calls` before they run. Raises
 `BlockedError` `second_method_missing`, `PolicyDeniedError` `command_not_allowed` or `budget_exceeded`,
 `ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of `build_evidence`, the adapters and every
 phase.
@@ -1080,7 +1100,8 @@ replicate_independent(run: Run) -> PhaseResult
 Recounts the results with the independent adapter, and stores the asset `replication`. The asset holds `required`
 (whether the contract demands a recount) and `counts`, which are null when no recount ran. A recount runs whenever
 the adapter is supplied, and then it must agree. Raises `BlockedError` `independent_adapter_missing` when a recount
-is required and no adapter is given, `ValidationError` `replication_mismatch`, and the errors of the adapter and
+is required and no adapter is given, `ValidationError` `frame_mismatch` when the reader now expects other pairs than
+the stored `frame`, `replication_mismatch`, and the errors of the adapter and
 every phase.
 
 ### `build_audit_report`
@@ -1089,7 +1110,8 @@ every phase.
 build_audit_report(run: Run, *, window: str) -> PhaseResult
 ```
 
-Audits the evidence against the units the reader expects now, and stores the asset `audit`. `window` describes the
+Audits the evidence against the pairs of the stored `frame`, and refuses (`frame_mismatch`) when the reader now
+expects others, and stores the asset `audit`. `window` describes the
 period covered. The frame kind follows the contract's mode. Low coverage is recorded here and stops
 `qualify_investigation`. Raises the errors of `build_audit`, the reader and every phase.
 
@@ -1100,11 +1122,13 @@ qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult
 ```
 
 Runs every gate that needs no attestation, and stores the asset `qualification`. The gates are those of
-`can_promote`, applied to an audit rebuilt from the evidence, plus a replay of every decisive record, and
-`claim_not_examined` for a claim without any evidence record. The same gates apply again in `attest_publication`
+`can_promote`, applied to an audit rebuilt from the evidence, plus a replay of every decisive record. The golden
+run checks exactly the pairs of `regression.expected`: a unit of the golden file that no claim lists is
+`unexpected_unit`. The same gates apply again in `attest_publication`
 and, except the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError` `not_qualified`, naming every failed code. That is also the code when the budget or an interrupt cuts the replay short after a failure was found. The asset is
 kept, and its digest is in the blocked event. Raises `PreconditionError` `golden_drift` or `no_negative_controls`,
-`ValidationError` `audit_mismatch` or `verdict_mismatch`, and the errors of `check_population` and every phase.
+`ValidationError` `audit_mismatch`, `frame_mismatch` or `verdict_mismatch`, and the errors of `check_population` and
+every phase.
 
 ### `build_publication_candidate`
 
@@ -1140,7 +1164,7 @@ promote_publication(run: Run, *, publication_dir: Path) -> PhaseResult
 
 Records the attested candidate as the current edition in the ledger, then writes it to `publication_dir`, which
 must exist. The ledger event comes first, and it is added only if no other event was added since the gates were
-judged. The edition is `<slug>-<claim16>.json` and its files are `<slug>-<claim16>-<name>`. A superseded edition
+judged. Raises `ValidationError` `frame_mismatch` when the reader now expects other pairs than the stored frame. The edition is `<slug>-<claim16>.json` and its files are `<slug>-<claim16>-<name>`. A superseded edition
 gets `<slug>-<old16>-retired.json`. Files already there must hold the same bytes. Running the call again finishes a
 recorded edition that was cut short. Raises `BlockedError` `not_promotable`, `attestation_outdated` or
 `formatter_missing`; `ValidationError` `attestation_not_recorded`; `PolicyDeniedError` `same_session`; and
@@ -1340,7 +1364,9 @@ reading are exact rationals as text. A published value of None is missing. Raise
 ### `claim_result`
 
 ```python
-claim_result(published: str | None, readings: Sequence[str], *, unit_ref: str = 'widget-1') -> ClaimResult
+claim_result(
+    published: str | None, readings: Sequence[str], *, unit_ref: str = 'widget-1', claim_id: str = 'mean'
+) -> ClaimResult
 ```
 
 Returns the result that a correct checker gives for the same case, with a payload that Z3 can decide. The verdict is
@@ -1350,10 +1376,13 @@ when there is no published value or no reading. Raises `ValidationError` `invali
 ### `SyntheticCase`
 
 ```python
-SyntheticCase(contract: dict[str, Any], reported: dict[str, Any], records: list[dict[str, Any]])
+SyntheticCase(
+    contract: dict[str, Any], reported: dict[str, Any], records: list[dict[str, Any]], claim_id: str
+)
 ```
 
-A named tuple: one synthetic unit for `run_synthetic`, with its contract, its reported observation and its records.
+A named tuple: one claim of one synthetic unit for `run_synthetic`, with its contract, its reported observation,
+its records and its claim id.
 
 ### `run_synthetic`
 
@@ -1368,7 +1397,7 @@ run_synthetic(
 
 Runs a lab's checker on each case, and returns each case's verdict as `{case name: verdict value}`. Each result goes
 through `build_evidence`, and each decisive verdict is derived again by `replay_evidence`. A decisive verdict that is
-not verified becomes `ERROR`. Raises the `BettongError` from the checker, the solver, the adapter or
+not verified becomes `ERROR`. A result that names another claim or unit than its case is `claim_invalid`. Raises the `BettongError` from the checker, the solver, the adapter or
 `build_evidence`, unchanged. Writes nothing. Side effects: whatever the checker, solver and adapter do.
 
 ### `StubResponse`

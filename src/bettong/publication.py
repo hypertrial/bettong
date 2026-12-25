@@ -18,7 +18,8 @@ _CSV = "evidence.csv"
 _UNAVAILABLE = "unavailable"
 _NOT_CLAIMED = ("status", "attestation", "claim_digest")
 _NOT_EVIDENCE = ("digest", "validator")  # they name the session, and two sessions must reach the same claim
-_AUDITED = ("investigation", "contract_content_sha256", "frame", "counts")  # the rest names session records
+# The rest names session records.
+_AUDITED = ("investigation", "contract_content_sha256", "frame", "counts", "claims")
 _FIGURE_NAME = re.compile(r"figure\.[a-z0-9]+")
 # What a spreadsheet may read as a formula. A leading apostrophe is included so that escaping can be undone.
 _FORMULA = re.compile(r"[\t\r\n']|[\s\x00-\x1f\ufeff]*[=+\-@\uff1d\uff0b\uff0d\uff20]")
@@ -43,9 +44,10 @@ class FormatterAdapter(Protocol):
 
 
 def evidence_rows(evidence: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
-    """Return one flat row per evidence record, sorted by unit_ref and independent of the input order.
+    """Return one flat row per evidence record, sorted by (claim_id, unit_ref) and independent of the input
+    order.
 
-    Columns are unit_ref, claim_id, verdict, then reported.<field> and recomputed.<field> for every field
+    Columns are claim_id, unit_ref, verdict, then reported.<field> and recomputed.<field> for every field
     that any record has. A value that is null, blank or absent from a record becomes "unavailable".
     Raises the ValidationError codes of check_evidence. No side effects.
     """
@@ -56,8 +58,8 @@ def evidence_rows(evidence: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]
     )
     rows = [
         {
-            "unit_ref": record["subject"]["ref"],
             "claim_id": record["subject"]["grain"]["claim_id"],
+            "unit_ref": record["subject"]["ref"],
             "verdict": record["verdict"],
             **{f"{side}.{field}": _shown(record[side].get(field)) for side, field in fields},
         }
@@ -74,15 +76,15 @@ def build_evidence_csv(rows: Sequence[Mapping[str, str | None]], columns: Sequen
     Plain negative numbers ("-3", "-3/4", "-0.5") are left alone. Cells with separators, quotes, line breaks
     or control characters are quoted, so a line break inside a value cannot start a new record.
 
-    Raises ValidationError (csv_column_unknown) for a column that no row has. With no rows the columns cannot
-    be checked and only the header is returned. No side effects.
+    Raises ValidationError csv_column_unknown for a column that no row has. With no rows the columns cannot be
+    checked and only the header is returned. No side effects.
     """
     unknown = set(columns) - {name for row in rows for name in row} if rows else set()
     if unknown:
         raise ValidationError(
             f"no evidence row has the columns: {', '.join(sorted(unknown))}",
             code="csv_column_unknown",
-            next_action="Use unit_ref, claim_id, verdict, reported.<field> or recomputed.<field>.",
+            next_action="Use claim_id, unit_ref, verdict, reported.<field> or recomputed.<field>.",
         )
     lines = [columns, *([_shown(row.get(name)) for name in columns] for row in rows)]
     return "".join(",".join(map(_cell, line)) + "\n" for line in lines).encode("utf-8")
@@ -140,7 +142,8 @@ def build_manifest(
     are stored sorted, with the query and fragment of url dropped; files maps published names to SHA-256;
     evidence and audit are the records and the audit report that the manifest is about, needed for every status
     but draft, which may have neither; evidence_content_sha256 covers each record except its digest and
-    validator, in any order, and audit_content_sha256 the audit's investigation, contract hash, frame and counts;
+    validator, in any order, and audit_content_sha256 the audit's investigation, contract hash, frame, counts and
+    claims;
     attestation is the digest of the attestation; supersedes is the claim digest of the edition replaced.
     Not checked: that the audit's rows and counts agree with the evidence, as the pipeline and verify_replay_kit do.
     Raises ValidationError: field_unknown (fields has a name outside FIELDS), source_invalid, contract_mismatch
@@ -160,7 +163,7 @@ def build_manifest(
     manifest = {
         **dict.fromkeys(FIELDS),
         **fields,
-        "schema": "bettong.manifest/2",
+        "schema": "bettong.manifest/3",
         "investigation": contract.get("investigation"),
         "status": status,
         "contract_content_sha256": contract_sha256,

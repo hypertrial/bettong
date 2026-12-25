@@ -129,7 +129,7 @@ def build_evidence(
         raise _claim_invalid("an empty population cannot decide a claim: use UNAVAILABLE")
     record = seal_record(
         {
-            "schema": "bettong.evidence/1",
+            "schema": "bettong.evidence/2",
             "investigation": contract["investigation"],
             "contract": {
                 "version": contract["version"],

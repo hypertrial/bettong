@@ -10,13 +10,13 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Concatenate, Protocol, Self
 
-from bettong.audit import FRAME_KIND, build_audit, check_headline, tally
+from bettong.audit import FRAME_KIND, build_audit, check_headline, claim_tallies
 from bettong.canonical import (
     canonical_json_bytes,
     digest_of,
@@ -66,7 +66,7 @@ from bettong.ledger import (
     required_statements,
     verify_attestation,
 )
-from bettong.policy import Policy, Usage, can_promote, unexamined_claims
+from bettong.policy import Policy, Usage, can_promote
 from bettong.publication import (
     FIELDS,
     FormatterAdapter,
@@ -101,7 +101,7 @@ SIDE_PATHS: dict[str, tuple[str, ...]] = {
     "open_correction": ("operator",),
 }
 
-_OBSERVATION_KEYS = {"unit_ref", "claim_id", "kind", "source_sha256", "ref", "values"}
+_OBSERVATION_KEYS = {"unit_ref", "kind", "source_sha256", "ref", "values"}
 _VALUE_KEYS = {"raw", "value", "status", "reason"}
 _VALUE_STATUSES = ("ok", "missing", "invalid", "clipped", "qualified")
 _METHOD_FOR = {"smtlib": "solver", "lean-input": "lean", "exact": "replay"}  # names of Adapters fields
@@ -110,15 +110,17 @@ _METHOD_FOR = {"smtlib": "solver", "lean-input": "lean", "exact": "replay"}  # n
 class ReaderAdapter(Protocol):
     """Lab code that knows the units of a population and reads them out of a source file."""
 
-    def expected_units(self, contract: dict[str, Any]) -> list[str]:
-        """Return the unit_ref of every unit the contract covers, each once, whether or not it has data."""
+    def expected_units(self, contract: dict[str, Any]) -> Iterable[tuple[str, str]]:
+        """Return a (claim_id, unit_ref) pair for every unit each claim covers, each pair once, whether or not
+        the unit has data. A claim may cover only some units.
+        """
         ...
 
     def decode(self, raw_path: Path, contract: dict[str, Any]) -> Iterable[dict[str, Any]]:
         """Yield the observations in one source file, which must not be changed.
 
-        An observation has unit_ref, claim_id, kind ("reported" or "record"), source_sha256, ref and values.
-        ref locates it in the file, and differs between the records of one unit. values maps each field to
+        An observation has unit_ref, kind ("reported" or "record"), source_sha256, ref and values. The
+        observations of a unit serve every claim expected for it. ref locates it in the file, and differs between the records of one unit. values maps each field to
         raw, value, status ("ok", "missing", "invalid", "clipped" or "qualified") and reason. A value is a
         rational in lowest terms ("5/2", never "2.5"): use format_rational(parse_rational(raw)). A missing or
         invalid value is null, never zero, and so is one whose raw text is blank.
@@ -130,9 +132,15 @@ class CheckerAdapter(Protocol):
     """Lab code that compares one unit's published values with its records."""
 
     def check(
-        self, observations: list[dict[str, Any]], reported: dict[str, Any], contract: dict[str, Any]
+        self,
+        claim_id: str,
+        observations: list[dict[str, Any]],
+        reported: dict[str, Any],
+        contract: dict[str, Any],
     ) -> ClaimResult:
-        """Return the result for one unit: observations are its records, reported is its reported observation."""
+        """Return the result of one claim for one unit: observations are the unit's records, reported is its
+        reported observation. The result names this claim_id and the unit of reported.
+        """
         ...
 
 
@@ -140,9 +148,10 @@ class IndependentAdapter(Protocol):
     """A second implementation that reads the source files without the production reader."""
 
     def recompute(self, source_refs: list[dict[str, Any]], contract: dict[str, Any]) -> dict[str, Any]:
-        """Return counts comparable to the audit's. Each source ref has id, url, sha256 and path.
+        """Return {claim_id: counts} for every claim of the contract, comparable to the audit's claims. Each
+        source ref has id, url, sha256 and path. counts holds at least expected, compatible and contradictory.
 
-        Only totals are compared, not units, so two opposite errors cancel out.
+        Only the totals of each claim are compared, not units, so two opposite errors cancel out.
         """
         ...
 
@@ -151,14 +160,16 @@ class IndependentAdapter(Protocol):
 class Adapters:
     """The lab code, and the second methods, that a run uses.
 
-    reader decodes source files. checker checks each unit. independent recounts the totals; it is needed when
+    reader decodes source files. checker checks each claim of each unit. independent recounts the totals of
+    each claim; it is needed when
     the contract requires replication. lean is the LeanBridge for lean-input payloads, and for engine lean or
     both. formatter derives publication text and the figure. solver decides smtlib payloads, by run_solver
     unless replaced. replay re-derives lean-input and exact payloads. controls are the negative controls of
     qualification.
 
     The solver's results must name the contract's solver.engine. A control holds what the checker is given for
-    one unit: observations are its records, and reported is a whole reported observation, not only its values.
+    one claim and unit: claim_id, observations (the unit's records), and reported, a whole reported
+    observation, not only its values.
     """
 
     reader: ReaderAdapter
@@ -781,20 +792,22 @@ def _decoded(run: Run, path: Path) -> list[dict[str, Any]]:
 
 @_phase
 def validate_population(run: Run) -> PhaseResult:
-    """Check the observations against the expected units, and store the asset "units".
+    """Check the observations against the expected pairs, and store the assets "units" and "frame".
 
-    The asset holds missing: the expected units without a reported observation, which get no evidence but stay
-    in the frame.
+    frame holds the expected (claim_id, unit_ref) pairs as judged here, sorted; check_population checks
+    those. units holds missing: the pairs without a reported observation, which get no evidence but stay in
+    the frame.
 
-    Raises ValidationError: expected_units_invalid, observation_invalid (a malformed or misclassified value, an
-    unknown claim, or a unit with several claims), out_of_frame, duplicate_unit (an expected unit listed
-    twice, or a unit with several reported observations) and duplicate_record (two records of a unit with the
-    same source and ref). Raises the errors of the reader and every phase.
+    Raises ValidationError: expected_units_invalid (not a pair of non-empty strings with a claim of the
+    contract), observation_invalid (a malformed or misclassified value), out_of_frame (a unit in no expected
+    pair), duplicate_unit (an expected pair listed twice, or a unit with several reported observations) and
+    duplicate_record (two records of a unit with the same source and ref). Raises the errors of the reader and
+    every phase.
     """
     expected = _expected_units(run)
     observations = _load(run, "observations")
     units = _population(run, observations)
-    outside = units.keys() - set(expected)
+    outside = units.keys() - {unit for _, unit in expected}
     _refuse(
         "out_of_frame",
         (
@@ -804,9 +817,12 @@ def validate_population(run: Run) -> PhaseResult:
         ),
     )
     reported = {item["unit_ref"] for item in observations if item["kind"] == "reported"}
-    asset = {"missing": sorted(set(expected) - reported)}
-    data = {"expected": len(expected), "missing": len(asset["missing"])}
-    return PhaseResult("validate_population", {"units": run.store.put_asset(asset)}, data)
+    missing = [pair for pair in expected if pair[1] not in reported]
+    outputs = {
+        "units": run.store.put_asset({"missing": [list(pair) for pair in missing]}),
+        "frame": run.store.put_asset([list(pair) for pair in expected]),
+    }
+    return PhaseResult("validate_population", outputs, {"expected": len(expected), "missing": len(missing)})
 
 
 def _refuse(code: str, problems: Iterable[str]) -> None:
@@ -818,13 +834,27 @@ def _refuse(code: str, problems: Iterable[str]) -> None:
     )
 
 
-def _expected_units(run: Run) -> list[str]:
-    """Return the units the reader expects now, sorted."""
+def _expected_units(run: Run) -> list[tuple[str, str]]:
+    """Return the (claim_id, unit_ref) pairs the reader expects now, sorted."""
+    claim_ids = {claim["id"] for claim in run.contract["claims"]}
     expected = call_adapter(
         "reader", lambda: list(run.adapters.reader.expected_units(deepcopy(run.contract)))
     )
-    if not all(isinstance(unit, str) and unit for unit in expected):
-        _refuse("expected_units_invalid", ["the expected units are not all non-empty strings"])
+    _refuse(
+        "expected_units_invalid",
+        (
+            f"expected units[{at}]: not a (claim_id, unit_ref) pair of a claim of the contract and a unit"
+            for at, pair in enumerate(expected)
+            if not (
+                isinstance(pair, tuple)
+                and len(pair) == 2
+                and all(
+                    isinstance(part, str) and part.strip() for part in pair
+                )  # blank prints as unavailable
+                and pair[0] in claim_ids
+            )
+        ),
+    )
     _refuse("duplicate_unit", (f"expected units[{at}]: repeats an earlier one" for at in _repeats(expected)))
     return sorted(expected)
 
@@ -845,22 +875,12 @@ def _population(run: Run, observations: Sequence[dict[str, Any]]) -> dict[str, l
 
     The problems give positions, never unit refs or field names: errors reach the ledger, those are data.
     """
-    claim_ids = {claim["id"] for claim in run.contract["claims"]}
     _refuse(
         "observation_invalid",
         (
             f"$[{at}]{problem}"
             for at, item in enumerate(observations)
-            for problem in _observation_problems(item, claim_ids)
-        ),
-    )
-    units = _by_unit(observations)
-    _refuse(
-        "observation_invalid",
-        (
-            f"$[{at}].claim_id: differs from the claim of an earlier observation of the unit"
-            for at, item in enumerate(observations)
-            if item["claim_id"] != units[item["unit_ref"]][0]["claim_id"]
+            for problem in _observation_problems(item)
         ),
     )
     repeats = _repeats(
@@ -870,7 +890,7 @@ def _population(run: Run, observations: Sequence[dict[str, Any]]) -> dict[str, l
     for kind, code in (("reported", "duplicate_unit"), ("record", "duplicate_record")):
         found = (at for at in repeats if observations[at]["kind"] == kind)
         _refuse(code, (f"$[{at}]: repeats an earlier {kind} observation of the unit" for at in found))
-    return units
+    return _by_unit(observations)
 
 
 def _by_unit(observations: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -880,16 +900,14 @@ def _by_unit(observations: Iterable[dict[str, Any]]) -> dict[str, list[dict[str,
     return units
 
 
-def _observation_problems(item: dict[str, Any], claim_ids: set[str]) -> Iterator[str]:
+def _observation_problems(item: dict[str, Any]) -> Iterator[str]:
     """Yield what is wrong with an observation, without quoting its values."""
     if item.keys() != _OBSERVATION_KEYS:
         yield f": needs exactly {', '.join(sorted(_OBSERVATION_KEYS))}"
         return
-    for name in ("unit_ref", "claim_id", "ref"):
+    for name in ("unit_ref", "ref"):
         if not isinstance(item[name], str) or not item[name]:
             yield f".{name}: not a non-empty string"
-    if isinstance(item["claim_id"], str) and item["claim_id"] not in claim_ids:
-        yield ".claim_id: not a claim of the contract"
     if item["kind"] not in ("reported", "record"):
         yield ".kind: neither reported nor record"
     if not isinstance(item["values"], dict) or not item["values"]:
@@ -932,17 +950,21 @@ def _is_rational(value: Any) -> bool:
 
 @_phase
 def check_population(run: Run) -> PhaseResult:
-    """Check every unit that has a reported observation, and store the asset "evidence".
+    """Check every claim of every unit that has a reported observation, and store the asset "evidence".
 
-    Each unit gets one sealed evidence record, stored as an asset of its own. "evidence" lists unit_ref,
-    evidence_digest (the record's seal) and asset (its address in the store), sorted by unit_ref.
+    Each expected (claim_id, unit_ref) pair of a unit with a reported observation gets one sealed evidence
+    record, stored as an asset of its own. "evidence" lists claim_id, unit_ref, evidence_digest (the record's
+    seal) and asset (its address in the store), sorted by (claim_id, unit_ref).
 
     The checker's verdict never stands alone. When it is SAT or UNSAT, a second method decides the same
     derivation: the solver for smtlib, the re-decider for lean-input, the replay adapter for exact. When
-    solver.independent.engine is lean or both, the re-decider decides every such unit too. check_agreement
+    solver.independent.engine is lean or both, the re-decider decides every such pair too. check_agreement
     combines them, so a disagreement is ERROR. Each method's own verdict is a subclaim "method:<name>", with
-    the names checker, solver, lean and replay. A unit without a usable reported value, or without a usable
-    value in any record, is UNAVAILABLE whatever the checker says, except that ERROR stays ERROR.
+    the names checker, solver, lean and replay. A claim is UNAVAILABLE whatever the checker says, except that
+    ERROR stays ERROR, when a reported field it names has no value in the reported observation, or no record has a
+    usable value. SAT and UNSAT are UNAVAILABLE too unless the claim gives a value for at least one reported
+    field, for every reported field it names, and for one recomputed field. Last, build_evidence turns any verdict
+    but ERROR into UNKNOWN when the expected and observed counts differ.
 
     Solver and re-decider calls are charged to solver_calls before they run.
 
@@ -952,16 +974,19 @@ def check_population(run: Run) -> PhaseResult:
     and every phase.
     """
     sources = {source["sha256"]: source for source in _load(run, "sources")}
-    missing = set(_load(run, "units")["missing"])
+    units = _by_unit(_load(run, "observations"))
+    missing = {(claim_id, unit) for claim_id, unit in _load(run, "units")["missing"]}
     rows = []
     verdicts: Counter[str] = Counter()
-    for unit, items in sorted(_by_unit(_load(run, "observations")).items()):
-        if unit in missing:
+    for claim_id, unit in _load(run, "frame"):
+        if (claim_id, unit) in missing:
             continue
         _time_left(run)
-        record = _check_unit(run, items, sources)
+        record = _check_unit(run, claim_id, units[unit], sources)
         asset = run.store.put_asset(record)
-        rows.append({"unit_ref": unit, "evidence_digest": record["digest"], "asset": asset})
+        rows.append(
+            {"claim_id": claim_id, "unit_ref": unit, "evidence_digest": record["digest"], "asset": asset}
+        )
         verdicts[record["verdict"]] += 1
     outputs = {"evidence": run.store.put_asset(rows)}
     data = {"missing": len(missing), "verdicts": {verdict.value: verdicts[verdict] for verdict in Verdict}}
@@ -969,14 +994,16 @@ def check_population(run: Run) -> PhaseResult:
 
 
 def _check_unit(
-    run: Run, items: Sequence[dict[str, Any]], sources: Mapping[str, dict[str, str]]
+    run: Run, claim_id: str, items: Sequence[dict[str, Any]], sources: Mapping[str, dict[str, str]]
 ) -> dict[str, Any]:
-    """Return the sealed evidence record of one unit, given its validated observations."""
+    """Return the sealed evidence record of one claim of one unit, given the unit's validated observations."""
     reported = next(item for item in items if item["kind"] == "reported")
     records = [item for item in items if item["kind"] == "record"]
     result = call_adapter(
         "checker",
-        lambda: run.adapters.checker.check(deepcopy(records), deepcopy(reported), deepcopy(run.contract)),
+        lambda: run.adapters.checker.check(
+            claim_id, deepcopy(records), deepcopy(reported), deepcopy(run.contract)
+        ),
     )
     claim: ClaimResult = loads_strict(canonical_json_bytes(result))  # a copy the checker holds no part of
 
@@ -992,7 +1019,7 @@ def _check_unit(
             contract=run.contract,
             claim=claim,
             source={**sources[reported["source_sha256"]], "ref": reported["ref"]},
-            subject={"ref": reported["unit_ref"], "grain": {"claim_id": reported["claim_id"]}},
+            subject={"ref": reported["unit_ref"], "grain": {"claim_id": claim_id}},  # refuses another claim
             actor=run.actor,
             git_revision=run.git_revision,
             refs=[run.state.digests["observations"]],
@@ -1007,9 +1034,19 @@ def _check_unit(
         )
     verdict = Verdict(claim["verdict"])
     results = {"checker": SolverResult(verdict, engine="checker")}
-    if not (_usable(reported) and any(_usable(item) for item in records)):
+    # One observation serves several claims, so only the fields a claim names say whether it has data.
+    named = claim["reported"]
+    has_data = (
+        _usable(reported)
+        and all(reported["values"][name]["value"] is not None for name in named)
+        and any(_usable(item) for item in records)
+    )
+    shows_data = named and None not in named.values() and any(claim["recomputed"].values())
+    if not has_data:
         if verdict != Verdict.ERROR:
             verdict = Verdict.UNAVAILABLE
+    elif draft["verdict"] in DECISIVE and not shows_data:
+        verdict = Verdict.UNAVAILABLE  # only a decision needs values to show; UNKNOWN and TIMEOUT stay
     elif draft["verdict"] in DECISIVE:
         results |= _second_methods(run, claim, draft)
         verdict = check_agreement({name: found.verdict for name, found in results.items()})
@@ -1027,10 +1064,11 @@ def _check_unit(
 def _claim_problems(
     claim: Any, reported: Mapping[str, Any], records: Sequence[Mapping[str, Any]]
 ) -> Iterator[str]:
-    """Yield where a claim gives a value although every observation of that field was null.
+    """Yield where a claim names a reported field that the observation does not have, or gives a value
+    although every observation of that field was null.
 
-    Without any reported value, no reported field may have one, whatever its name. Fields that only the claim
-    knows are otherwise left to the checker. build_evidence checks the rest of the claim.
+    Recomputed fields that only the claim knows are left to the checker. build_evidence checks the rest of
+    the claim.
     """
     for side, observed in (("reported", [reported]), ("recomputed", records)):
         given = claim.get(side) if isinstance(claim, dict) else None
@@ -1038,9 +1076,13 @@ def _claim_problems(
         null = {name for name, _ in values} - {name for name, value in values if value["value"] is not None}
         for at, (name, value) in enumerate(sorted(given.items()) if isinstance(given, dict) else ()):
             where = f"$.{side}, field {at} in sorted order"
-            if not isinstance(value, str | None):
+            if side == "reported" and name not in reported["values"]:
+                yield f"{where}: not a field of the reported observation"
+            elif not isinstance(value, str | None):
                 yield f"{where}: neither text nor null"
-            elif value is not None and (name in null or (side == "reported" and not _usable(reported))):
+            elif value is not None and not value.strip():
+                yield f"{where}: blank text; null says that there is no value"
+            elif value is not None and name in null:
                 yield f"{where}: has a value, but the observed value is null"
 
 
@@ -1138,16 +1180,29 @@ def _require_contract_command(run: Run, lean: LeanBridge) -> None:
 def replicate_independent(run: Run) -> PhaseResult:
     """Recount the results with the independent adapter, and store the asset "replication".
 
-    The asset holds required (whether the contract demands a recount) and counts, which are null when no
-    recount ran. A recount runs whenever the adapter is supplied, and must then agree. It compares totals, not
-    units, so two opposite errors cancel out.
+    The asset holds required (whether the contract demands a recount) and counts, by claim id, which are null
+    when no recount ran. A recount runs whenever the adapter is supplied, and must then agree. It compares the
+    totals of each claim, not units, so two opposite errors cancel out.
 
     Raises BlockedError (independent_adapter_missing) when one is required but not supplied, ValidationError
-    (replication_mismatch), and the errors of the adapter and every phase.
+    (frame_mismatch when the reader now expects other pairs than validate_population judged,
+    replication_mismatch), and the errors of the adapter and every phase.
     """
-    counts = _recount(run, _records(run), _expected_units(run))
+    counts = _recount(run, _records(run), _frame_pairs(run))
     asset = {"required": replication_required(run.contract), "counts": counts}
     return PhaseResult("replicate_independent", {"replication": run.store.put_asset(asset)}, asset)
+
+
+def _frame_pairs(run: Run) -> list[tuple[str, str]]:
+    """Return the pairs the reader expects now, which must be those that validate_population judged."""
+    expected = _expected_units(run)
+    if [list(pair) for pair in expected] != _load(run, "frame"):
+        raise ValidationError(
+            "the reader now expects other claims and units than validate_population judged",
+            code="frame_mismatch",
+            next_action="Run validate_population and every phase after it again.",
+        )
+    return expected
 
 
 def _records(run: Run) -> list[dict[str, Any]]:
@@ -1155,7 +1210,7 @@ def _records(run: Run) -> list[dict[str, Any]]:
 
 
 def _recount(
-    run: Run, records: Sequence[Mapping[str, Any]], expected: Sequence[str]
+    run: Run, records: Sequence[Mapping[str, Any]], expected: Sequence[tuple[str, str]]
 ) -> dict[str, Any] | None:
     """Return the independent adapter's counts once they equal the evidence's, or None without an adapter."""
     independent = run.adapters.independent
@@ -1173,9 +1228,18 @@ def _recount(
     )
     _hash_sources(run)  # in case the adapter changed a file
     counts = loads_strict(canonical_json_bytes(found))
-    rows = [{"unit_ref": record["subject"]["ref"], "verdict": record["verdict"]} for record in records]
+    rows = [
+        {
+            "claim_id": record["subject"]["grain"]["claim_id"],
+            "unit_ref": record["subject"]["ref"],
+            "verdict": record["verdict"],
+        }
+        for record in records
+    ]
     try:
-        check_headline(tally(rows, expected), counts if isinstance(counts, dict) else {})
+        check_headline(
+            claim_tallies(run.contract, rows, expected), counts if isinstance(counts, dict) else {}
+        )
     except ValidationError as error:
         if error.code == "replication_mismatch":
             error.next_action = (
@@ -1194,31 +1258,31 @@ def _hash_sources(run: Run) -> None:
 
 @_phase
 def build_audit_report(run: Run, *, window: str) -> PhaseResult:
-    """Audit the evidence against the units the reader expects now, and store the asset "audit".
+    """Audit the evidence against the pairs of the frame, and store the asset "audit".
 
     Params: window describes the period covered. The frame kind follows the contract mode. Low coverage is
-    recorded here, and stops qualify_investigation. Raises the errors of build_audit, the reader and every
-    phase.
+    recorded here, and stops qualify_investigation. Raises ValidationError (frame_mismatch when the reader now
+    expects other pairs than the frame), and the errors of build_audit, the reader and every phase.
     """
     audit = _audit(run, window)
-    data = {"counts": audit["counts"]}
+    data = {"counts": audit["counts"], "claims": audit["claims"]}
     return PhaseResult("build_audit_report", {"audit": run.store.put_asset(audit)}, data)
 
 
 def _audit(run: Run, window: str) -> dict[str, Any]:
-    used = ("sources", "observations", "units", "evidence", "replication")
+    used = ("sources", "observations", "units", "frame", "evidence", "replication")
     return build_audit(
         contract=run.contract,
         frame={"kind": FRAME_KIND[run.contract["mode"]], "window": window},
         evidence=_records(run),
-        expected_refs=_expected_units(run),
+        expected_refs=_frame_pairs(run),
         inputs={name: run.state.digests[name] for name in used},
         actor=run.actor,
     )
 
 
 def _checked_audit(run: Run) -> dict[str, Any]:
-    """Return the audit after building it again from the evidence and the units the reader expects now."""
+    """Return the audit after building it again from the evidence and the pairs the reader expects now."""
     audit = _load(run, "audit")
     again = _audit(run, audit["frame"]["window"])
     differing = [name for name in audit if name != "generated_by" and audit[name] != again.get(name)]
@@ -1235,18 +1299,17 @@ def _checked_audit(run: Run) -> dict[str, Any]:
 def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     """Run every gate that needs no attestation, and store the asset "qualification".
 
-    The gates are those of can_promote, on an audit rebuilt from the evidence, evidence for every claim of the
-    contract (claim_not_examined), and a replay of every decisive record. The asset holds golden, controls, replay
-    (the number of records replayed) and failures.
+    The gates are those of can_promote, on an audit rebuilt from the evidence, and a replay of every decisive
+    record. The asset holds golden, controls, replay (the number of records replayed) and failures.
 
-    The golden file must be one the reader can decode. Its units are checked like any other, second methods
-    included. The outcome of a claim in regression.expected is the verdict of its unit; for several units,
-    their verdicts in the order of unit_ref, joined by commas. Its units need not be expected units.
+    The golden file must be one the reader can decode. regression.expected gives, by claim id, the verdict of
+    each of its units; exactly those pairs are checked, like any other, second methods included, and a unit
+    that no claim lists is refused (unexpected_unit). Its units need not be expected units.
 
     Raises BlockedError (not_qualified) naming every failed code, also when the replay is cut short after a
     failure was found: then the code that stopped it is named too. The asset is kept, and its digest is in the
     outputs of the blocked event. Raises PreconditionError (golden_drift, no_negative_controls),
-    ValidationError (audit_mismatch, verdict_mismatch), and the errors of check_population and every phase.
+    ValidationError (audit_mismatch, frame_mismatch, verdict_mismatch), and the errors of check_population and every phase.
     """
     results = _evaluate(run, "qualification", golden_path)
     return PhaseResult("qualify_investigation", run._kept, results)
@@ -1259,18 +1322,18 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
     controls = call_adapter(
         "set of negative controls",
         lambda: run_negative_controls(
-            lambda records, reported, contract: checker.check(records, reported, dict(contract)),
+            lambda claim_id, records, reported, contract: checker.check(
+                claim_id, records, reported, dict(contract)
+            ),
             run.adapters.controls,
             run.contract,
         ),
     )
     results: dict[str, Any] = {
-        "golden": [
-            {"claim_id": case.claim_id, "expected": case.expected, "actual": case.actual} for case in golden
-        ],
+        "golden": [asdict(case) for case in golden],
         "controls": controls,
     }
-    gate = _gate_failures(run, audit, results, None)
+    gate = can_promote(run.contract, audit, results, None, run.policy).failures
     failures = [failure for failure in gate if failure["code"] != "attestation_missing"]
     replayed = 0
     try:
@@ -1298,30 +1361,39 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
     return results
 
 
-def _gate_failures(
-    run: Run, audit: Mapping[str, Any], results: Mapping[str, Any], attestation: Mapping[str, Any] | None
-) -> list[dict[str, str]]:
-    """Return the failures of the gates that qualify, attest and promote share. audit must match the evidence."""
-    gate = can_promote(run.contract, audit, results, attestation, run.policy)
-    return [*gate.failures, *unexamined_claims(run.contract, _records(run))]
-
-
 def _stop_on(failures: Sequence[Mapping[str, str]], code: str, next_action: str) -> None:
     if failures:
         codes = ", ".join(sorted({failure["code"] for failure in failures}))
         raise BlockedError(f"gates failed: {codes}", code=code, next_action=next_action)
 
 
-def _golden_outcomes(run: Run, path: Path) -> dict[str, str]:
+def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
+    """Return the verdict of every pair of regression.expected whose unit has a reported observation."""
     run.store.ingest_file(path)  # the reader is given files by hash
     sha256 = run.contract["regression"]["golden_sha256"]
     source = {"id": "golden", "url": public_url("local:golden"), "sha256": sha256}
-    verdicts: dict[str, list[str]] = {}
-    for _, items in sorted(_population(run, _decode_file(run, sha256)).items()):
-        if any(item["kind"] == "reported" for item in items):
-            verdict = _check_unit(run, items, {sha256: source})["verdict"]
-            verdicts.setdefault(items[0]["claim_id"], []).append(verdict)
-    return {claim_id: ",".join(found) for claim_id, found in verdicts.items()}
+    observations = _decode_file(run, sha256)
+    units = _population(run, observations)
+    expected = run.contract["regression"]["expected"]
+    listed = {unit for outcomes in expected.values() for unit in outcomes}
+    raise_problems(
+        "golden file",
+        (
+            f"$[{at}]: a unit no claim lists"
+            for at, item in enumerate(observations)
+            if item["unit_ref"] not in listed
+        ),
+        code="unexpected_unit",
+        next_action="Remove the unit from the golden file, or list it in regression.expected.",
+    )
+    verdicts: dict[str, dict[str, str]] = {}
+    for claim_id, outcomes in sorted(expected.items()):
+        for unit in sorted(outcomes):
+            items = units.get(unit, [])
+            if any(item["kind"] == "reported" for item in items):
+                record = _check_unit(run, claim_id, items, {sha256: source})
+                verdicts.setdefault(claim_id, {})[unit] = record["verdict"]
+    return verdicts
 
 
 def _replay(run: Run, record: Mapping[str, Any]) -> ReplayResult:
@@ -1491,7 +1563,7 @@ def _require_succession(run: Run, claim: str | None = None) -> None:
 def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
     """Run every check again in the verifier's session, then sign the candidate's claim digest.
 
-    Computed again, with this session's adapters: the audit from the evidence and the units the reader expects
+    Computed again, with this session's adapters: the audit from the evidence and the pairs the reader expects
     now, the replay of every decisive record, the golden regression, the negative controls, the independent
     recount from the raw files, and the manifest with its text, files, sources and predecessor. The operator's
     qualification is not used. Every raw file is hashed again. Stores the assets "verification" (as
@@ -1521,7 +1593,7 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
         )
     _hash_sources(run)
     _evaluate(run, "verification", golden_path)
-    recounted = _recount(run, _records(run), _expected_units(run))
+    recounted = _recount(run, _records(run), _frame_pairs(run))
     _check_manifest(run, manifest)
     attestation = build_attestation(
         subject_digest=manifest["claim_digest"],
@@ -1594,7 +1666,7 @@ def promote_publication(run: Run, *, publication_dir: Path) -> PhaseResult:
 
     Gates: the attestation must be the one its verifier's ledger event recorded, be about this claim, name the
     candidate's event and come from a session of its own, with no doubtful event after it; can_promote must
-    pass with the regression results that the verifier computed; every claim must have evidence; the audit and
+    pass with the regression results that the verifier computed, so every claim must be covered; the audit and
     the manifest are built again; the edition must supersede the current one, if any; and a file already there must hold the same bytes.
 
     Raises BlockedError: not_promotable (naming every failed gate), attestation_outdated (since the attestation,
@@ -1665,7 +1737,8 @@ def _judged_edition(run: Run) -> dict[str, Any]:
             "else. This session took part in another role, so its attestation no longer counts.",
         )
     _require_no_doubt(run, event["seq"])
-    failures = _gate_failures(run, _checked_audit(run), _load(run, "verification"), attestation)
+    audit, verification = _checked_audit(run), _load(run, "verification")
+    failures = can_promote(run.contract, audit, verification, attestation, run.policy).failures
     _stop_on(failures, "not_promotable", "Fix the failed gates, then qualify and attest again.")
     _check_manifest(run, manifest)
     edition = {**attested, "status": "promoted"}

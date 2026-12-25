@@ -77,8 +77,9 @@ log line on stderr. `docs/API.md` describes the envelope and the exit codes.
 uv run --no-sync python examples/synthetic-widgets/run_demo.py --out demo-out/run-1 --json
 ```
 
-The envelope reports three verdicts: one SAT, one UNSAT and one UNAVAILABLE. It also reports the audit counts,
-the promoted edition and the replay kit. The example makes no claim about the world. Its README explains each file.
+The example checks two claims over the same three units. The envelope reports six verdicts, one for each pair of
+claim and unit: one unit is SAT for one claim and UNSAT for the other. It also reports the audit counts, in total
+and per claim, the promoted edition and the replay kit. The example makes no claim about the world. Its README explains each file.
 
 ## Read next
 

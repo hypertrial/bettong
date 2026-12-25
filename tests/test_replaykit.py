@@ -87,7 +87,10 @@ def make_parts(
         contract=contract,
         frame={"kind": FRAME_KIND[contract["mode"]], "window": "synthetic window"},
         evidence=records,
-        expected_refs=[*(r["subject"]["ref"] for r in records), *(f"absent-{n}" for n in range(missing))],
+        expected_refs=[
+            *((r["subject"]["grain"]["claim_id"], r["subject"]["ref"]) for r in records),
+            *(("mean", f"absent-{n}") for n in range(missing)),
+        ],
         inputs={},
         actor=Actor("operator", "agent-operator", "session-audit"),
     )
@@ -176,9 +179,11 @@ def test_a_kit_round_trips_with_the_real_solver(tmp_path: Path, absent: tuple[st
     want = [("verified", "SAT"), ("verified", "UNSAT"), ("inconclusive", "UNAVAILABLE")]
     assert result.fully_replayed  # the UNAVAILABLE record was never decisive
     assert [
-        {k: r[k] for k in ("unit_ref", "digest", "recorded", "status", "verdict")} for r in result.records
+        {k: r[k] for k in ("claim_id", "unit_ref", "digest", "recorded", "status", "verdict")}
+        for r in result.records
     ] == [
         {
+            "claim_id": "mean",
             "unit_ref": unit,
             "digest": record["digest"],
             "recorded": verdict,
@@ -283,11 +288,15 @@ def audit_with(path: list[str | int], value: Any) -> Callable[[Parts], Parts]:
     return lambda parts: {**parts, "audit": with_value(parts["audit"], path, value)}
 
 
-def counts_with(changes: dict[str, int], **frame: int) -> Callable[[Parts], Parts]:
+def counts_with(changes: dict[str, int], expected: int | None = None) -> Callable[[Parts], Parts]:
+    """Change the counts of the audit, total and claim "mean" alike, and its frame when expected is given."""
+
     def edit(parts: Parts) -> Parts:
         audit = copy.deepcopy(parts["audit"])
         audit["counts"] |= changes
-        audit["frame"] |= frame
+        audit["claims"]["mean"] |= changes
+        if expected is not None:
+            audit["frame"]["expected"]["mean"] = expected
         return {**parts, "audit": audit}
 
     return edit
@@ -295,7 +304,7 @@ def counts_with(changes: dict[str, int], **frame: int) -> Callable[[Parts], Part
 
 def rows_with(change: Callable[[list[Any]], list[Any]], **counts: int) -> Callable[[Parts], Parts]:
     def edit(parts: Parts) -> Parts:
-        edited = counts_with(counts, expected_units=counts.get("expected", 3))(parts)
+        edited = counts_with(counts, expected=counts.get("expected", 3))(parts)
         edited["audit"]["rows"] = change(edited["audit"]["rows"])
         return edited
 
@@ -386,10 +395,16 @@ FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
         for name in ("expected", "processed", "compatible", "contradictory")
         + ("inconclusive", "unavailable", "missing", "blocked")
     },
-    "frame size": ("kit_audit_mismatch", audit_with(["frame", "expected_units"], 5)),
+    "frame size": ("kit_audit_mismatch", audit_with(["frame", "expected", "mean"], 5)),
+    "frame of another claim": ("kit_audit_mismatch", audit_with(["frame", "expected", "other"], 0)),
+    "audit claim": ("kit_audit_mismatch", audit_with(["rows", 1, "claim_id"], "other")),
+    **{
+        f"claim count {name}": ("kit_audit_mismatch", audit_with(["claims", "mean", name], 7))
+        for name in ("expected", "compatible", "contradictory")
+    },
     "frame below rows": (
         "kit_audit_mismatch",
-        counts_with({"expected": 2}, expected_units=2),
+        counts_with({"expected": 2}, expected=2),
     ),
     "row dropped": (
         "kit_audit_mismatch",
@@ -471,14 +486,15 @@ def unqualified(gate: str) -> Parts:
     if gate == "missing_units":
         promotion = {**CONTRACT["promotion"], "min_coverage": "1/2"}
         return make_parts(frozen_contract(promotion=promotion), missing=1)
-    if gate == "coverage_below_minimum":
+    if gate == "below_minimum":
         return make_parts(frozen_contract(promotion={**CONTRACT["promotion"], "min_coverage": "1"}))
-    if gate == "claim_not_examined":  # a second claim that no record is about
+    if gate == "claim_without_a_record":  # a second claim that no record is about
         claims = [
             *CONTRACT["claims"],
             {"id": "other", "description": "No record.", "population_id": "widgets"},
         ]
-        regression = {**CONTRACT["regression"], "expected": {"mean": "SAT", "other": "UNAVAILABLE"}}
+        expected = {name: {"widget-1": "SAT"} for name in ("mean", "other")}
+        regression = {**CONTRACT["regression"], "expected": expected}
         contract = frozen_contract(claims=claims, regression=regression)
         return make_parts(
             contract, evidence=[make_record(unit, contract) for unit in ("widget-1", "widget-2")]
@@ -493,20 +509,22 @@ def unqualified(gate: str) -> Parts:
     "gate",
     [
         "missing_units",
-        "coverage_below_minimum",
+        "below_minimum",
         "blocked_units",
         "inconclusive_overrun",
-        "claim_not_examined",
+        "claim_without_a_record",
     ],
 )
 def test_a_failed_gate_is_refused_whenever_an_attestation_is_supplied_whatever_the_status(
     tmp_path: Path, gate: str
 ) -> None:
     parts = unqualified(gate)
+    covered = ("below_minimum", "claim_without_a_record")
+    code = "claim_coverage_below_minimum" if gate in covered else gate
     for status in ("candidate", "attested", "promoted", "retired"):
         forged = {**parts, "manifest": {**parts["manifest"], "status": status}}
         error = refusal(lambda f=forged: build_replay_kit(tmp_path / "built", **f), "kit_not_qualified")
-        assert error.message.endswith(f": {gate}")
+        assert error.message.endswith(f": {code}")
         by_hand = write_kit(tmp_path / f"by-hand-{status}", forged)
         refusal(lambda k=by_hand: verify_replay_kit(k), "kit_not_qualified")
     candidate = {**parts["manifest"], "status": "candidate", "attestation": None}
@@ -631,7 +649,7 @@ NARROW_FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
     },
     "counts and frame, consistently": (
         "audit_mismatch",
-        counts_with({"expected": 4, "missing": 1}, expected_units=4),
+        counts_with({"expected": 4, "missing": 1}, expected=4),
     ),
     "frame window": ("audit_mismatch", audit_with(["frame", "window"], "another window")),
 }
@@ -875,6 +893,7 @@ def test_a_kit_is_fully_replayed_only_when_every_decisive_record_is_verified_and
 ) -> None:
     records = tuple(
         {
+            "claim_id": "mean",
             "unit_ref": f"unit-{index}",
             "digest": DIGEST_A,
             "recorded": recorded,

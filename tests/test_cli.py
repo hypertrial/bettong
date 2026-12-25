@@ -194,7 +194,7 @@ def _audit(contract: dict[str, Any], records: list[dict[str, Any]]) -> dict[str,
         contract=contract,
         frame={"kind": "confirmation", "window": "synthetic window"},
         evidence=records,
-        expected_refs=[record["subject"]["ref"] for record in records],
+        expected_refs=[("mean", record["subject"]["ref"]) for record in records],
         inputs={},
         actor=Actor("operator", "agent-operator", "session-audit"),
     )

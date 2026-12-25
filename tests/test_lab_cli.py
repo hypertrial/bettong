@@ -29,6 +29,7 @@ from lab import (
     claiming,
     fake_solver,
     golden_regression,
+    pairs,
     patched,
     raising,
     registry,
@@ -107,7 +108,7 @@ def make_lab(base: Path) -> Lab:
     requests = [{"source_id": "feed", "path": str(feed)}, {"source_id": "archive", "path": str(archive)}]
     adapters = Adapters(
         # Every unit of CASES is expected, so the population is complete and can be promoted.
-        reader=patched(Reader, expected_units=lambda self, contract: list(CASES)),
+        reader=patched(Reader, expected_units=lambda self, contract: pairs(list(CASES))),
         checker=Checker(),
         solver=fake_solver(),
         controls=CONTROLS,
@@ -424,9 +425,9 @@ def test_demo_passes_a_right_checker_and_names_the_mismatch_of_a_wrong_one(
 
 def test_a_demo_checker_that_prints_leaves_one_envelope_on_stdout(tmp_path: Path) -> None:
     class Chatty(Checker):
-        def check(self, observations: Any, reported: Any, contract: Any) -> Any:
+        def check(self, claim_id: str, observations: Any, reported: Any, contract: Any) -> Any:
             print("the checker is talking")
-            return super().check(observations, reported, contract)
+            return super().check(claim_id, observations, reported, contract)
 
     lab = make_lab(tmp_path)
     result = run(lab, ["demo"], adapters=dataclasses.replace(lab.adapters, checker=Chatty()))

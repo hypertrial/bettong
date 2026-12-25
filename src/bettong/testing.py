@@ -43,8 +43,8 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
     """Return a fresh, valid, unsealed contract with one claim: a widget's published mean equals the mean
     of its readings.
 
-    changes replace whole top-level fields; the result is not validated. regression.golden_sha256 is a
-    placeholder of zeros, so a test that qualifies must replace regression.
+    changes replace whole top-level fields; the result is not validated. regression.expected lists widget-1 for
+    claim "mean", and regression.golden_sha256 is a placeholder of zeros, so a test that qualifies must replace regression.
     """
     contract: dict[str, Any] = {
         "schema": "bettong.contract/1",
@@ -66,7 +66,7 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
         "regression": {
             "golden_ref": "golden.json",
             "golden_sha256": "0" * 64,
-            "expected": {"mean": "SAT"},
+            "expected": {"mean": {"widget-1": "SAT"}},
         },
         "budgets": {
             "max_total_bytes": 1_000_000,
@@ -84,7 +84,7 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
             "max_inconclusive": 0,
             "require_independent_replication": False,
         },
-        "publication": {"csv_columns": ["unit_ref", "verdict"], "allow_preliminary": False},
+        "publication": {"csv_columns": ["claim_id", "unit_ref", "verdict"], "allow_preliminary": False},
         "extensions": {},
     }
     return {**contract, **deepcopy(changes)}
@@ -118,7 +118,6 @@ def observations(
     return [
         {
             "unit_ref": unit_ref,
-            "claim_id": "mean",
             "kind": kind,
             "source_sha256": source_sha256,
             "ref": f"row {number}",
@@ -129,7 +128,7 @@ def observations(
 
 
 def claim_result(
-    published: str | None, readings: Sequence[str], *, unit_ref: str = "widget-1"
+    published: str | None, readings: Sequence[str], *, unit_ref: str = "widget-1", claim_id: str = "mean"
 ) -> ClaimResult:
     """Return the ClaimResult of a correct checker for the same case, with a payload Z3 can decide.
 
@@ -146,7 +145,7 @@ def claim_result(
         payload = f"(assert (= {smt_real(reported)} (/ (+ 0.0 {total}) {len(values)}.0)))"
     return {
         "unit_ref": unit_ref,
-        "claim_id": "mean",
+        "claim_id": claim_id,
         "verdict": verdict.value,
         "reported": {"mean": None if reported is None else format_rational(reported)},
         "recomputed": {"mean": None if mean is None else format_rational(mean)},
@@ -213,16 +212,19 @@ class StubTransport:
 
 
 class SyntheticCase(NamedTuple):
-    """One synthetic unit for run_synthetic: the contract, the reported observation and the unit's records."""
+    """One synthetic unit for run_synthetic: the contract, the reported observation, the unit's records and the
+    claim to check.
+    """
 
     contract: dict[str, Any]
     reported: dict[str, Any]
     records: list[dict[str, Any]]
+    claim_id: str
 
 
 def _synthetic(published: str | None, readings: Sequence[str]) -> SyntheticCase:
     rows = observations(published, readings)
-    return SyntheticCase(exploratory_contract(), rows[0], rows[1:])
+    return SyntheticCase(exploratory_contract(), rows[0], rows[1:], "mean")
 
 
 # The built-in cases, by name; their names are the keys of SYNTHETIC_EXPECTED.
@@ -246,8 +248,8 @@ def run_synthetic(
     its SyntheticCase, and the names are those of SYNTHETIC_EXPECTED, so a lab gives its own claim's shape under the
     same names. SYNTHETIC_CASES holds the built-in mean cases.
 
-    As in the pipeline, each result goes through build_evidence, which refuses a malformed result and applies the
-    population rule. Each decisive verdict is then derived again by replay_evidence, with the solver and the replay
+    As in the pipeline, each result goes through build_evidence, which refuses a malformed result, or one that
+    names another claim or unit than the case's, and applies the population rule. Each decisive verdict is then derived again by replay_evidence, with the solver and the replay
     adapter. A decisive verdict that is not verified gives ERROR, so it is never reported as the expected verdict.
     A verdict that replay_evidence refuses (verdict_mismatch, for example) is raised as the BettongError it is.
     Nothing is written.
@@ -259,7 +261,7 @@ def run_synthetic(
     verdicts: dict[str, str] = {}
     for name, case in cases.items():
         checked = deepcopy(case)  # the checker may change what it is given
-        claim = checker.check(checked.records, checked.reported, checked.contract)
+        claim = checker.check(case.claim_id, checked.records, checked.reported, checked.contract)
         record = build_evidence(
             contract=case.contract,
             claim=claim,
@@ -269,7 +271,7 @@ def run_synthetic(
                 "sha256": "a" * 64,
                 "ref": "row 1",
             },
-            subject={"ref": claim["unit_ref"], "grain": {}},
+            subject={"ref": case.reported["unit_ref"], "grain": {"claim_id": case.claim_id}},
             actor=actor,
             git_revision="synthetic",
         )

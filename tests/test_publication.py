@@ -79,7 +79,7 @@ def audit_of(contract: dict[str, Any], evidence: list[dict[str, Any]]) -> dict[s
         contract=contract,
         frame={"kind": FRAME_KIND[contract["mode"]], "window": "synthetic window"},
         evidence=evidence,
-        expected_refs=[item["subject"]["ref"] for item in evidence],
+        expected_refs=[(item["subject"]["grain"]["claim_id"], item["subject"]["ref"]) for item in evidence],
         inputs={},
         actor=OPERATOR,
     )
@@ -179,7 +179,7 @@ def test_a_built_manifest_has_the_specified_form_and_validates() -> None:
     assert all(document == built[0] for document in built)
     assert sorted(map(digest_of, built[0]["sources"])) == sorted(map(digest_of, sources))
     assert {**built[0], "sources": []} == {
-        "schema": "bettong.manifest/2",
+        "schema": "bettong.manifest/3",
         "investigation": "synthetic-widgets",
         "status": "candidate",
         "contract_content_sha256": contract_content_sha256(CONTRACT),
@@ -190,7 +190,7 @@ def test_a_built_manifest_has_the_specified_form_and_validates() -> None:
             )
         ),
         "audit_content_sha256": digest_of(
-            {k: AUDIT[k] for k in ("investigation", "contract_content_sha256", "frame", "counts")}
+            {k: AUDIT[k] for k in ("investigation", "contract_content_sha256", "frame", "counts", "claims")}
         ),
         "subject": "3 widgets",
         "result": "1 of 3 published means disagree",
@@ -275,7 +275,7 @@ def test_the_claim_digest_ignores_the_order_and_the_session_of_the_evidence() ->
         contract=CONTRACT,
         frame={"kind": "confirmation", "window": "synthetic window"},
         evidence=records,
-        expected_refs=[unit for unit, _ in cases],
+        expected_refs=[("mean", unit) for unit, _ in cases],
         inputs={},
         actor=other,
     )
@@ -295,7 +295,7 @@ def test_status_and_attestation_leave_the_claim_digest_unchanged() -> None:
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("schema", "bettong.manifest/3"),
+        ("schema", "bettong.manifest/2"),
         ("investigation", "other-widgets"),
         ("contract_content_sha256", DIGEST_A),
         ("evidence_content_sha256", DIGEST_A),
@@ -493,7 +493,7 @@ def test_no_value_is_unavailable_and_a_real_zero_stays(value: str | None, shown:
     assert rows[0]["recomputed.mean"] == shown
     for row in rows:  # a formatter may walk the row, so its order may not vary between processes
         assert list(row) == [
-            *("unit_ref", "claim_id", "verdict"),
+            *("claim_id", "unit_ref", "verdict"),
             *("recomputed.mean", "reported.count", "reported.mean"),
         ]
     cells = build_evidence_csv([{"a": value, "b": "1"}, {"b": "2"}], ["a", "b"])

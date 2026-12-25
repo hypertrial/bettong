@@ -63,7 +63,7 @@ def contract() -> dict[str, Any]:
         "regression": {
             "golden_ref": "golden/widgets.json",
             "golden_sha256": DIGEST_A,
-            "expected": {"count": "SAT"},
+            "expected": {"count": {"widgets-day-1": "SAT"}},
         },
         "budgets": {"max_total_bytes": 0, "max_objects": 0, "max_runtime_seconds": 0, "max_solver_calls": 0},
         "policy": {
@@ -72,7 +72,7 @@ def contract() -> dict[str, Any]:
             "requires_verifier_attestation": True,
         },
         "promotion": {"min_coverage": "2/3", "max_inconclusive": 0, "require_independent_replication": False},
-        "publication": {"csv_columns": ["count"], "allow_preliminary": False},
+        "publication": {"csv_columns": ["claim_id", "unit_ref", "count"], "allow_preliminary": False},
         "extensions": {},
     }
 
@@ -100,7 +100,7 @@ def evidence() -> dict[str, Any]:
     """Sealed evidence record with one SAT subclaim and an smtlib derivation."""
     payload = "(assert true)"
     record = {
-        "schema": "bettong.evidence/1",
+        "schema": "bettong.evidence/2",
         "investigation": INVESTIGATION,
         "contract": {"version": 1, "content_sha256": DIGEST_A},
         "validator": {
@@ -130,10 +130,10 @@ def evidence() -> dict[str, Any]:
 def audit_report() -> dict[str, Any]:
     """Audit with one row, consistent with its counts (one compatible unit of one expected)."""
     return {
-        "schema": "bettong.audit-report/1",
+        "schema": "bettong.audit-report/2",
         "investigation": INVESTIGATION,
         "contract_content_sha256": DIGEST_A,
-        "frame": {"kind": "confirmation", "expected_units": 1, "window": "synthetic window"},
+        "frame": {"kind": "confirmation", "expected": {"count": 1}, "window": "synthetic window"},
         "counts": {
             "expected": 1,
             "processed": 1,
@@ -144,8 +144,21 @@ def audit_report() -> dict[str, Any]:
             "missing": 0,
             "blocked": 0,
         },
+        "claims": {
+            "count": {
+                "expected": 1,
+                "processed": 1,
+                "compatible": 1,
+                "contradictory": 0,
+                "inconclusive": 0,
+                "unavailable": 0,
+                "missing": 0,
+                "blocked": 0,
+            }
+        },
         "rows": [
             {
+                "claim_id": "count",
                 "unit_ref": "widgets-day-1",
                 "source_sha256": DIGEST_B,
                 "verdict": "SAT",
@@ -160,7 +173,7 @@ def audit_report() -> dict[str, Any]:
 def manifest() -> dict[str, Any]:
     """Draft manifest: no claim fields, no attestation."""
     return {
-        "schema": "bettong.manifest/2",
+        "schema": "bettong.manifest/3",
         "investigation": INVESTIGATION,
         "status": "draft",
         "contract_content_sha256": DIGEST_A,

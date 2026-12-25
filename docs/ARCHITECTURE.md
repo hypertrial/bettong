@@ -15,7 +15,7 @@ scaffold.
 
 A lab supplies the domain:
 
-- A reader that turns one source file into observations, and a checker that compares one unit with its records.
+- A reader that turns one source file into observations, and a checker that decides one claim for one unit from its records.
 - Where needed: an independent recount, a Lean re-decider, a formatter for publication text and figure, and
   negative controls.
 - The contract, the golden file, the source registry and the synthetic cases.
@@ -46,7 +46,8 @@ One line each, in `src/bettong/`:
 - `audit`: verdict tallies, coverage checks and the comparison with an independent recount.
 - `regression`: the golden-file comparison, negative controls and the qualify gate.
 - `publication`: manifests, evidence rows and CSV, derived text and figure, and the claim digest. The claim digest
-  covers the evidence records and the audit's frame and counts, through two digests in the manifest.
+  covers the evidence records and the audit's frame and counts, total and per claim, through two digests in the
+  manifest.
 - `replaykit`: replay kits, folders that anyone can check offline.
 - `pipeline`: the adapter protocols, `Run` and the twelve phase functions.
 - `testing`: synthetic cases, a fake solver and a stub transport for offline tests.
@@ -64,7 +65,8 @@ The pipeline runs twelve phases in this order. Each phase appends one ledger eve
 4. `decode_population` (operator): runs the reader over each raw file.
 5. `validate_population` (operator): checks the observations: one reported observation per unit, classified
    values, and no units outside the frame.
-6. `check_population` (operator): runs the checker on each unit, and a second method for each decisive verdict.
+6. `check_population` (operator): runs the checker on each pair of claim and unit, and a second method for each
+   decisive verdict.
 7. `replicate_independent` (operator or falsifier): runs the recount and compares its totals.
 8. `build_audit_report` (operator): tallies the verdicts, checks coverage and writes the audit.
 9. `qualify_investigation` (operator or falsifier): runs the gates that need no attestation.
@@ -87,9 +89,10 @@ the pipeline.
 - Evidence: each record is sealed, its payload matches its digest, and its verdict derives again.
 - Audit: coverage meets `promotion.min_coverage` with no unexplained gap. Inconclusive units stay within
   `promotion.max_inconclusive`. Missing and blocked units fail.
-- Claims: every claim in the contract has at least one evidence record (`claim_not_examined`).
-- Replication: the recount's totals equal the audit's headline counts.
-- Qualification: the golden file gives its expected outcomes, each control gives its expected verdict, and every
+- Claims: each claim has at least one decided unit and meets `promotion.min_coverage` on its own
+  (`claim_coverage_below_minimum`).
+- Replication: the recount's totals for each claim equal that claim's counts in the audit.
+- Qualification: the golden file gives its expected verdicts, each control gives its expected verdict, and every
   decisive record replays.
 - Attestation: the verifier's session holds no other role in the investigation, and the attestation makes every
   statement the contract requires.
@@ -187,7 +190,7 @@ Verification:
 
 - Attestation does not decode the raw files, nor recheck the observations or the checker's results. Without an
   independent adapter, the link from raw file to evidence rests on the operator.
-- The independent recount compares totals, not units. Two opposite errors can cancel out.
+- The independent recount compares each claim's totals, not units. Two opposite errors can cancel out.
 - The golden file is judged at qualification and attestation, not again at promotion.
 - Nothing checks that the checker's reported values and population counts match its observations. Only null
   fields are checked.

@@ -44,7 +44,11 @@ PHASES = [
     "promote_publication",
 ]
 VERIFIER_SESSION = "verifier-session"
-VERDICTS = {"widget-a": "SAT", "widget-b": "UNSAT", "widget-c": "UNAVAILABLE"}
+# widget-b is SAT for one claim and UNSAT for the other.
+VERDICTS = {
+    "extremes": {"widget-a": "SAT", "widget-b": "SAT", "widget-c": "UNAVAILABLE"},
+    "mean": {"widget-a": "SAT", "widget-b": "UNSAT", "widget-c": "UNAVAILABLE"},
+}
 ENVELOPE_KEYS = {"status", "command", "bettong_version", "artifacts", "errors", "data"}
 LOG_KEYS = {"at", "level", "event", "command", "exit_code", "codes"}
 # Kit files that attestation and promotion write. They differ between runs (the example's README, Determinism).
@@ -187,15 +191,15 @@ def _records(kit: Path) -> list[dict[str, Any]]:
     return [json.loads(path.read_text(encoding="utf-8")) for path in _evidence_paths(kit)]
 
 
-def _record_of(kit: Path, unit: str) -> Path:
-    """Return the path of the evidence record of one unit."""
-    (found,) = [path for path in _evidence_paths(kit) if _unit_ref(path) == unit]
+def _record_of(kit: Path, claim_id: str, unit: str) -> Path:
+    """Return the path of the evidence record of one claim for one unit."""
+    (found,) = [path for path in _evidence_paths(kit) if _pair(path) == (claim_id, unit)]
     return found
 
 
-def _unit_ref(path: Path) -> str:
-    unit: str = json.loads(path.read_text(encoding="utf-8"))["subject"]["ref"]
-    return unit
+def _pair(path: Path) -> tuple[str, str]:
+    subject = json.loads(path.read_text(encoding="utf-8"))["subject"]
+    return subject["grain"]["claim_id"], subject["ref"]
 
 
 def _resum(kit: Path, name: str) -> None:
@@ -240,27 +244,30 @@ def test_the_network_block_is_in_force_and_the_control_is_not_blocked(offline: P
 def test_the_run_gives_the_verdicts_audit_counts_coverage_edition_and_kit(demo: Demo) -> None:
     data = _data(demo)
     assert data["verdicts"] == VERDICTS
+    none = {"inconclusive": 0, "missing": 0, "blocked": 0}
+    each = {"expected": 3, "processed": 3, "unavailable": 1, **none}
+    assert data["claims"] == {
+        "extremes": {**each, "compatible": 2, "contradictory": 0},
+        "mean": {**each, "compatible": 1, "contradictory": 1},
+    }
     assert data["audit"] == {
-        "expected": 3,
-        "processed": 3,
-        "compatible": 1,
+        "expected": 6,
+        "processed": 6,
+        "compatible": 3,
         "contradictory": 1,
-        "inconclusive": 0,
-        "unavailable": 1,
-        "missing": 0,
-        "blocked": 0,
+        "unavailable": 2,
+        **none,
     }
     contract = json.loads((demo.out / "kit" / "contract.json").read_text(encoding="utf-8"))
-    decided = Fraction(
-        data["audit"]["compatible"] + data["audit"]["contradictory"], data["audit"]["expected"]
-    )
-    assert decided == Fraction(contract["promotion"]["min_coverage"]) == Fraction(2, 3)
+    for counts in data["claims"].values():
+        decided = Fraction(counts["compatible"] + counts["contradictory"], counts["expected"])
+        assert decided == Fraction(contract["promotion"]["min_coverage"]) == Fraction(2, 3)
     assert data["edition"] == {
         "file": f"synthetic-widgets-{data['claim_digest'][:16]}.json",
         "status": "promoted",
     }
     assert (demo.out / "publication" / data["edition"]["file"]).is_file()
-    assert data["kit"] == {"verified": 2, "inconclusive": 1, "fully_replayed": True}
+    assert data["kit"] == {"verified": 4, "inconclusive": 2, "fully_replayed": True}
 
 
 def test_the_ledger_verifies_and_holds_the_twelve_phases_in_order(demo: Demo) -> None:
@@ -280,12 +287,17 @@ def test_only_the_attest_event_is_in_the_verifiers_session(demo: Demo) -> None:
     assert in_role == ["attest_publication"]
 
 
-def test_the_three_verdict_evidence_records_pass_their_schemas_and_digests(demo: Demo) -> None:
+def test_the_evidence_records_of_every_verdict_pass_their_schemas_and_digests(demo: Demo) -> None:
     records = _records(demo.out / "kit")
     for path, record in zip(_evidence_paths(demo.out / "kit"), records, strict=True):
         check_evidence(record)
         assert path.name == f"{record['digest']}.json"
-    assert {record["subject"]["ref"]: record["verdict"] for record in records} == VERDICTS
+    assert len(records) == 6
+    found: dict[str, dict[str, str]] = {}
+    for record in records:
+        claim_id, unit = record["subject"]["grain"]["claim_id"], record["subject"]["ref"]
+        found.setdefault(claim_id, {})[unit] = record["verdict"]
+    assert found == VERDICTS
 
 
 def test_the_evidence_csv_has_the_contract_columns_sorted_by_unit_and_no_timestamp(demo: Demo) -> None:
@@ -295,7 +307,11 @@ def test_the_evidence_csv_has_the_contract_columns_sorted_by_unit_and_no_timesta
     header, *rows = text.splitlines()
     assert header == ",".join(contract["publication"]["csv_columns"])
     cells = [row.split(",") for row in rows]
-    assert [(cell[0], cell[1]) for cell in cells] == sorted(VERDICTS.items())
+    assert [(cell[0], cell[1], cell[2]) for cell in cells] == [
+        (claim_id, unit, verdict)
+        for claim_id, units in sorted(VERDICTS.items())
+        for unit, verdict in sorted(units.items())
+    ]
     assert not re.search(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:", text)
 
 
@@ -340,8 +356,8 @@ def test_the_kit_is_replayed_fully_by_the_bettong_command_offline(demo: Demo, of
     data = _one_document(done)["data"]
     assert (data["kind"], data["verified"], data["inconclusive"], data["fully_replayed"]) == (
         "kit",
+        4,
         2,
-        1,
         True,
     )
 
@@ -351,7 +367,7 @@ def test_one_changed_byte_in_an_evidence_record_makes_replay_fail_with_its_code(
 ) -> None:
     kit = tmp_path / "kit"
     shutil.copytree(demo.out / "kit", kit)
-    record = _record_of(kit, "widget-a")
+    record = _record_of(kit, "mean", "widget-a")
     data = bytearray(record.read_bytes())
     at = data.index(b"widget-a") + len("widget-")
     assert data[at] == ord("a")

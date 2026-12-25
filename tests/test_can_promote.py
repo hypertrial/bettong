@@ -12,18 +12,19 @@ from typing import Any
 import pytest
 from instances import ALL_STATEMENTS, DIGEST_A, DIGEST_B, attestation, with_value, without
 
-from bettong.audit import tally
+from bettong.audit import claim_tallies, tally
 from bettong.canonical import digest_of
 from bettong.errors import BettongError
-from bettong.policy import Policy, can_promote, unexamined_claims
+from bettong.policy import Policy, can_promote
 from bettong.testing import exploratory_contract, frozen_contract
 
 ARGUMENTS = ("contract", "audit", "regression_results", "attestation", "policy")
 NOT_REPLICATED = [name for name in ALL_STATEMENTS if name != "independent_replicated"]
-MEAN = {"claim_id": "mean", "expected": "SAT", "actual": "SAT"}
-COUNT = {"claim_id": "count", "expected": "UNSAT", "actual": "UNSAT"}
-CAUGHT = {"name": "wrong mean", "expected": "UNSAT", "actual": "UNSAT", "passed": True}
-CONSISTENT = {"name": "right mean", "expected": "SAT", "actual": "SAT", "passed": True}
+MEAN = {"claim_id": "mean", "unit_ref": "g", "expected": "SAT", "actual": "SAT"}
+COUNT = {"claim_id": "count", "unit_ref": "g", "expected": "UNSAT", "actual": "UNSAT"}
+# Between them and the golden units, each claim has a case that expects SAT and one that expects UNSAT.
+CAUGHT = {"name": "wrong mean", "claim_id": "mean", "expected": "UNSAT", "actual": "UNSAT", "passed": True}
+CONSISTENT = {"name": "right count", "claim_id": "count", "expected": "SAT", "actual": "SAT", "passed": True}
 GOLDEN = ("regression_results", "golden")
 CONTROLS = ("regression_results", "controls")
 
@@ -33,7 +34,7 @@ def contract(**changes: Any) -> dict[str, Any]:
     base = exploratory_contract(
         claims=[{"id": name, "description": name, "population_id": "widgets"} for name in ("mean", "count")]
     )
-    base["regression"]["expected"] = {"mean": "SAT", "count": "UNSAT"}
+    base["regression"]["expected"] = {"mean": {"g": "SAT"}, "count": {"g": "UNSAT"}}
     merged = {key: {**base[key], **new} if isinstance(new, dict) else new for key, new in changes.items()}
     return frozen_contract(**{**base, "mode": "frozen", **merged})
 
@@ -42,25 +43,37 @@ def valid(
     document: dict[str, Any] | None = None,
     verdicts: Sequence[str] = ("SAT", "UNSAT", "SAT"),
     *,
+    count: Sequence[str] = ("SAT",),
     missing: int = 0,
     kind: str = "confirmation",
     statements: Sequence[str] = NOT_REPLICATED,
 ) -> dict[str, Any]:
-    """Return consistent arguments for document: one row per verdict, and honestly counted missing units."""
+    """Return consistent arguments for document: one row of claim "mean" per verdict, one of claim "count" per
+    entry of count, over the same units, and honestly counted missing units of "mean".
+    """
     document = document or contract()
     rows = [
-        {"unit_ref": f"u{n}", "source_sha256": DIGEST_A, "verdict": verdict, "evidence_digest": f"{n:064x}"}
-        for n, verdict in enumerate(verdicts)
+        {"claim_id": claim_id, "unit_ref": f"u{n}", "source_sha256": DIGEST_A, "verdict": verdict}
+        for claim_id, found in (("mean", verdicts), ("count", count))
+        for n, verdict in enumerate(found)
     ]
-    counts = tally(rows, [f"u{n}" for n in range(len(rows) + missing)])
+    rows = [{**row, "evidence_digest": f"{n:064x}"} for n, row in enumerate(rows)]
+    pairs = [("mean", f"u{n}") for n in range(len(verdicts) + missing)]
+    pairs += [("count", f"u{n}") for n in range(len(count))]
+    claims = claim_tallies(document, rows, pairs)
     return {
         "contract": document,
         "audit": {
-            "schema": "bettong.audit-report/1",
+            "schema": "bettong.audit-report/2",
             "investigation": document["investigation"],
             "contract_content_sha256": document["content_sha256"],
-            "frame": {"kind": kind, "expected_units": counts["expected"], "window": "all"},
-            "counts": counts,
+            "frame": {
+                "kind": kind,
+                "expected": {claim_id: found["expected"] for claim_id, found in claims.items()},
+                "window": "all",
+            },
+            "counts": tally(rows, pairs),
+            "claims": claims,
             "rows": rows,
             "inputs": {"feed": DIGEST_A},
             "generated_by": {"actor": "agent-operator", "bettong_version": "1.0.0"},
@@ -103,9 +116,13 @@ def test_valid_case_passes(case: dict[str, Any]) -> None:
         (("audit", "investigation"), "other-widgets", "contract_mismatch"),
         (("audit", "frame", "kind"), "discovery", "contract_mismatch"),
         (("audit", "frame", "kind"), "prospective", "contract_mismatch"),
-        (("audit", "frame", "expected_units"), 2, "count_mismatch"),
-        (("audit", "frame", "expected_units"), 4, "missing_units"),
+        (("audit", "frame", "expected", "mean"), 2, "count_mismatch"),
+        (("audit", "frame", "expected", "mean"), 4, "missing_units"),
+        (("audit", "frame", "expected", "extra"), 0, "count_mismatch"),
         *((("audit", "counts", name), 9, "count_mismatch") for name in tally([], [])),
+        *((("audit", "claims", "mean", name), 9, "count_mismatch") for name in tally([], [])),
+        (("audit", "claims", "extra"), tally([], []), "count_mismatch"),
+        (("audit", "rows", 1, "claim_id"), "extra", "out_of_frame"),
         (("audit", "rows", 1, "unit_ref"), "u0", "duplicate_unit"),
         (("audit", "rows", 1, "evidence_digest"), f"{0:064x}", "duplicate_evidence"),
         (GOLDEN, [], "golden_regression"),
@@ -138,7 +155,7 @@ def test_one_changed_value_is_refused(path: tuple[str | int, ...], value: Any, c
         (valid(verdicts=["SAT", "SAT", "ERROR"]), "blocked_units"),
         (valid(missing=1), "missing_units"),  # honestly counted, coverage 3/4: no other code applies
         (valid(verdicts=["SAT", "SAT", "UNKNOWN"]), "inconclusive_overrun"),
-        (valid(verdicts=["SAT", "UNAVAILABLE"]), "coverage_below_minimum"),
+        (valid(verdicts=["SAT", "UNAVAILABLE"]), "claim_coverage_below_minimum"),
     ],
     ids=lambda value: value if isinstance(value, str) else "",
 )
@@ -162,9 +179,13 @@ def test_policy_cannot_allow_publishing_that_the_contract_forbids() -> None:
 
 
 def test_checker_that_only_ever_answers_unsat_is_refused() -> None:
-    case = valid(contract(regression={"expected": {"mean": "UNSAT", "count": "UNSAT"}}))
+    case = valid(contract(regression={"expected": {"mean": {"g": "UNSAT"}, "count": {"g": "UNSAT"}}}))
     case = with_value(case, GOLDEN, [{**MEAN, "expected": "UNSAT", "actual": "UNSAT"}, COUNT])
-    assert gate(case) == set()  # the CONSISTENT control still expects SAT
+    consistent_mean = {**CONSISTENT, "claim_id": "mean"}
+    assert gate(with_value(case, CONTROLS, [CAUGHT, CONSISTENT, consistent_mean])) == set()
+    assert gate(with_value(case, CONTROLS, [CAUGHT, CONSISTENT])) == {
+        "negative_control_failed"
+    }  # no SAT mean
     assert gate(with_value(case, CONTROLS, [CAUGHT])) == {"negative_control_failed"}
 
 
@@ -175,12 +196,13 @@ def test_checker_that_only_ever_answers_unsat_is_refused() -> None:
         (
             "66666666666666666667/100000000000000000000",
             ["SAT", "UNSAT", "UNAVAILABLE"],
-            {"coverage_below_minimum"},
+            {"claim_coverage_below_minimum"},
         ),
         ("1", ["SAT", "UNSAT"], set()),
-        ("0", ["UNAVAILABLE"], set()),
+        ("0", ["UNAVAILABLE"], {"claim_coverage_below_minimum"}),
+        ("0", ["UNSAT", "UNAVAILABLE"], set()),
     ],
-    ids=["exactly at", "2/3 is just below", "full", "zero"],
+    ids=["exactly at", "2/3 is just below", "full", "zero needs a decided unit", "zero"],
 )
 def test_coverage_boundary_is_exact(minimum: str, verdicts: list[str], codes: set[str]) -> None:
     assert gate(valid(contract(promotion={"min_coverage": minimum}), verdicts)) == codes
@@ -197,8 +219,8 @@ def test_inconclusive_boundary(verdicts: list[str], codes: set[str]) -> None:
 
 
 def test_empty_frame_never_passes() -> None:
-    assert "coverage_below_minimum" in gate(valid(verdicts=[]))
-    assert gate(valid(contract(promotion={"min_coverage": "0"}), []))
+    assert "claim_coverage_below_minimum" in gate(valid(verdicts=[], count=[]))
+    assert gate(valid(contract(promotion={"min_coverage": "0"}), [], count=[]))
 
 
 def test_attestation_is_needed_even_when_the_contract_does_not_ask() -> None:
@@ -253,7 +275,7 @@ def broken() -> tuple[dict[str, Any], dict[str, set[str]]]:
     case["policy"] = replace(case["policy"], max_objects=0)
     return case, {
         "contract": {"exploratory_not_promotable"},
-        "audit": {"missing_units", "blocked_units", "inconclusive_overrun", "coverage_below_minimum"},
+        "audit": {"missing_units", "blocked_units", "inconclusive_overrun", "claim_coverage_below_minimum"},
         "regression_results": {"golden_regression", "negative_control_failed"},
         "attestation": {"not_verifier", "attestation_incomplete"},
         "policy": {"publish_disabled"},
@@ -275,7 +297,7 @@ def test_one_unusable_argument_does_not_hide_the_faults_of_the_others(name: str)
 
 def test_audit_from_another_contract_does_not_hide_low_coverage() -> None:
     case = with_value(valid(verdicts=["SAT", "UNAVAILABLE"]), ("audit", "contract_content_sha256"), DIGEST_B)
-    assert gate(case) == {"contract_mismatch", "coverage_below_minimum"}
+    assert gate(case) == {"contract_mismatch", "claim_coverage_below_minimum"}
 
 
 # Malformed arguments
@@ -371,30 +393,21 @@ def test_junk_at_any_depth_never_raises(name: str) -> None:
             gate(edited)
 
 
-# Every claim is examined: a claim with no evidence record is a gate failure, whatever verdict its records give.
-
-TWO_CLAIMS = {"claims": [{"id": "mean"}, {"id": "other"}]}
-
-
-def _record(claim: str, verdict: str = "SAT") -> dict[str, Any]:
-    return {"subject": {"ref": f"{claim}-unit", "grain": {"claim_id": claim}}, "verdict": verdict}
+# Every claim is covered on its own: a claim without a decided unit is a gate failure, whatever the other has.
 
 
 @pytest.mark.parametrize(
-    ("records", "missing"),
+    ("mean", "count"),
     [
-        pytest.param([_record("mean")], ["other"], id="no-record-for-other"),
-        pytest.param([_record("other")], ["mean"], id="no-record-for-mean"),
-        pytest.param([], ["mean", "other"], id="no-records"),
-        pytest.param([_record("mean"), _record("other")], [], id="both-examined"),
-        pytest.param([_record("mean"), _record("other", "UNAVAILABLE")], [], id="unavailable-counts"),
-        pytest.param([_record("mean", "UNSAT"), _record("other", "ERROR")], [], id="any-verdict-counts"),
+        pytest.param(["SAT"] * 9, [], id="no-pair-for-count"),
+        pytest.param([], ["SAT"] * 9, id="no-pair-for-mean"),
+        pytest.param(["SAT"] * 9, ["UNAVAILABLE"], id="unavailable-does-not-count"),
+        pytest.param(["SAT"] * 9, ["ERROR"], id="error-does-not-count"),
+        pytest.param(["SAT"] * 9, ["SAT", "UNAVAILABLE"], id="count-alone-below-the-minimum"),
     ],
 )
-def test_each_claim_without_a_record_is_one_claim_not_examined(
-    records: list[dict[str, Any]], missing: list[str]
-) -> None:
-    failures = unexamined_claims(TWO_CLAIMS, records)
-    assert [failure["code"] for failure in failures] == ["claim_not_examined"] * len(missing)
-    for claim, failure in zip(missing, failures, strict=True):
-        assert f"{claim!r}" in failure["next_action"]
+def test_one_claim_cannot_make_up_for_the_coverage_of_another(mean: list[str], count: list[str]) -> None:
+    assert "claim_coverage_below_minimum" in gate(valid(verdicts=mean, count=count))
+    result = can_promote(**valid(verdicts=mean, count=count))
+    short = "count" if len(mean) == 9 else "mean"
+    assert any(f"minimum coverage 2/3: {short})" in failure["next_action"] for failure in result.failures)
