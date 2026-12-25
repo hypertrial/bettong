@@ -10,6 +10,7 @@ import copy
 import json
 import os
 import shutil
+import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from fractions import Fraction
@@ -21,6 +22,7 @@ import pytest
 from bettong import ledger, pipeline
 from bettong.canonical import sha256_hex
 from bettong.errors import BettongError
+from bettong.leanbridge import LeanBridge
 from bettong.ledger import Actor, Ledger, RunState
 from bettong.pipeline import Adapters, PhaseResult, Run
 from bettong.regression import NegativeControl
@@ -288,6 +290,74 @@ def publishable(root: Path, **changes: Any) -> Lab:
     write_json(lab.golden_path, GOLDEN)
     reader = patched(Reader, expected_units=lambda self, contract: list(CASES))
     lab.adapters = {"reader": reader, "formatter": Formatter()}
+    return lab
+
+
+# The fake re-decider: a script that answers the unit named on its stdin, from a JSON file of answers that a test can
+# rewrite between phases. "HANG" makes it sleep past the contract's timeout. Other units get UNAVAILABLE.
+REDECIDER = """\
+import json, sys, time
+from pathlib import Path
+
+answers = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+answer = answers.get(sys.stdin.read().strip(), "UNAVAILABLE")
+if answer == "HANG":
+    time.sleep(60)
+print(answer)
+"""
+DECIDED = {
+    "widget-1": "SAT",
+    "widget-2": "UNSAT",
+    "widget-3": "UNAVAILABLE",
+    "golden-1": "SAT",
+    "golden-2": "UNSAT",
+}
+
+
+class UnitLean:
+    """The LeanAdapter of the fake re-decider. It sends the claim's unit, and records every claim it was given."""
+
+    def __init__(self) -> None:
+        self.claims: list[dict[str, Any]] = []
+
+    def serialize(self, claim: Mapping[str, Any]) -> str:
+        self.claims.append(copy.deepcopy(dict(claim)))
+        return claim["unit_ref"]
+
+    def parse(self, stdout: str) -> Verdict:
+        return Verdict(stdout.strip())
+
+
+def answer(root: Path, answers: Mapping[str, str]) -> None:
+    """Change what the fake re-decider in root answers from now on."""
+    (root / "answers.json").write_text(json.dumps(dict(answers)), encoding="utf-8")
+
+
+def write_redecider(root: Path, answers: Mapping[str, str] = DECIDED) -> list[str]:
+    """Write the fake re-decider in root, answering from answers, and return its command. The command's binary is a
+    shell wrapper, so deleting it makes the re-decider missing (redecider_missing), as a lab's binary would be.
+    """
+    body, binary = root / "redecider.py", root / "redecider"
+    body.write_text(REDECIDER, encoding="utf-8")
+    binary.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{body}" "$@"\n', encoding="utf-8")
+    binary.chmod(0o755)
+    answer(root, answers)
+    return [str(binary), str(root / "answers.json")]
+
+
+def lean_lab(root: Path, *, engine: str = "lean", timeout: float = 10, **changes: Any) -> Lab:
+    """publishable, whose contract needs the fake re-decider of write_redecider (engine lean, or both, which also
+    needs the independent recount). The lab's lean adapter is a LeanBridge for that command, with a UnitLean that
+    records what it is given.
+    """
+    command = write_redecider(root)
+    independent = {"required": True, "engine": engine, "command": command, "timeout_seconds": timeout}
+    lab = publishable(
+        root, solver={**exploratory_contract()["solver"], "independent": independent}, **changes
+    )
+    lab.adapters["lean"] = LeanBridge(command, timeout, UnitLean())
+    if engine == "both":
+        lab.adapters["independent"] = Recount()
     return lab
 
 

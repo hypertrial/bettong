@@ -76,7 +76,9 @@ after a promotion.
 
 A decisive verdict (SAT or UNSAT) needs a second method for its derivation: `smtlib` goes to the solver,
 `lean-input` to the Lean bridge, and `exact` to the lab's replay adapter. `check_agreement` combines the results.
-An ERROR, or a SAT and an UNSAT together, gives ERROR.
+An ERROR, or a SAT and an UNSAT together, gives ERROR. When `solver.independent.engine` is `lean` or `both`, the
+Lean bridge decides every decisive unit too. A record that it decided is decided by it again at each replay inside
+the pipeline.
 
 ### Gates
 
@@ -204,6 +206,8 @@ Solver and concurrency:
 Replay kits, publication and budgets:
 
 - A kit shows how many units are missing, not which ones.
+- `bettong replay` has no re-decider, so it verifies `smtlib` records with the solver alone, also when the contract
+  requires a re-decider. The lab's own `replay` verb runs both.
 - A kit cannot check the manifest's text or figure without the lab's formatter, nor the ledger event that the
   attestation names.
 - `SHA256SUMS` shows integrity, not authorship.

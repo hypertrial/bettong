@@ -1337,7 +1337,8 @@ def _lab_replay(lab: _Lab, args: argparse.Namespace) -> CommandResult:
     if not failed:
         action = _NOTHING_DECIDED
     elif Verdict(failed[0]["verdict"]) is Verdict.UNAVAILABLE:
-        action = _NO_REPLAY_ADAPTER
+        second = failed[0]["detail"].startswith("re-decider:") or lab.adapters.replay is not None
+        action = _REPLAY_NEXT[Verdict.ERROR] if second else _NO_REPLAY_ADAPTER
     else:
         action = _REPLAY_NEXT[Verdict(failed[0]["verdict"])]
     blocked = BlockedError(

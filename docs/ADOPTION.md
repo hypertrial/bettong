@@ -81,8 +81,10 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
     The wiring below runs the same phases in Python.
 
 11. Run the verify tiers from the repo root. `make verify-fast` runs the synthetic test. `make verify` also runs
-    `bettong check` on the repo and the data root, and needs `<VAR>` set or `DATA_DIR=<absolute path>`.
-    `make verify-release LAB_ARGS="..."` also replays every evidence record with the lab's adapters.
+    `doctor`, which fails when the solver or the re-decider is missing, and `bettong check` on the repo and the data
+    root, and needs `<VAR>` set or `DATA_DIR=<absolute path>`.
+    `make verify-release LAB_ARGS="..."` also replays every evidence record with the lab's adapters,
+    the re-decider included.
 
 12. Attest in a separate verifier session: `python -m <module>.cli attest --agent-id <id> --session-id <new id>
     --git-revision <rev>`. The role defaults to verifier. Use a new session id that does nothing else. The verifier
@@ -99,6 +101,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
     `out_dir` must be absent or empty. The bettong repository's `examples/synthetic-widgets/run_demo.py` shows the
     call in `_build_kit`.
     Then run `bettong replay <kit folder> --solver z3`. It exits 0 only when every decisive record is verified.
+    It never runs the re-decider: an `smtlib` record is verified by the solver alone.
     `bettong replay` has no lab adapter, so records that need one are inconclusive (exit 3). Replay those with the
     lab's own `replay` verb.
 

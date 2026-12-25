@@ -1045,11 +1045,7 @@ def _second_methods(run: Run, claim: ClaimResult, draft: Mapping[str, Any]) -> d
         needed.append("lean")
     lacking = [name for name in needed if getattr(adapters, name) is None]
     if lacking:
-        raise BlockedError(
-            f"a decisive verdict needs a second method that is not supplied: {', '.join(lacking)}",
-            code="second_method_missing",
-            next_action="Supply it in Adapters, then run check_population again.",
-        )
+        raise _second_method_missing(lacking)
     results: dict[str, Any] = {}
     for name in needed:
         if name == "solver":
@@ -1057,19 +1053,47 @@ def _second_methods(run: Run, claim: ClaimResult, draft: Mapping[str, Any]) -> d
             results[name] = _solve(run, claim["derivation"]["payload"], timeout)
             continue
         if name == "lean" and adapters.lean is not None:
-            _require_contract_command(run, adapters.lean)
-            run.usage.charge(run.policy, solver_calls=1)
-            call: Callable[[], Any] = partial(adapters.lean.decide, deepcopy(claim))
+            results[name] = _redecide(run, adapters.lean, draft)
         elif adapters.replay is not None:
-            call = partial(adapters.replay, deepcopy(draft))
-        found = call_adapter(name, call)
-        results[name] = SolverResult(found, engine=name) if name == "replay" else found
-    return {
-        name: found
-        if isinstance(found, SolverResult) and isinstance(found.verdict, Verdict)
-        else SolverResult(Verdict.ERROR, "the method did not return a verdict", name)
-        for name, found in results.items()
+            found = call_adapter(name, partial(adapters.replay, deepcopy(draft)))
+            results[name] = SolverResult(found, engine=name)
+    return {name: _with_verdict(name, found) for name, found in results.items()}
+
+
+def _second_method_missing(lacking: Sequence[str]) -> BlockedError:
+    return BlockedError(
+        f"a decisive verdict needs a second method that is not supplied: {', '.join(lacking)}",
+        code="second_method_missing",
+        next_action="Supply it in Adapters, then run the phase again.",
+    )
+
+
+def _with_verdict(name: str, found: Any) -> SolverResult:
+    if isinstance(found, SolverResult) and isinstance(found.verdict, Verdict):
+        return found
+    return SolverResult(Verdict.ERROR, "the method did not return a verdict", name)
+
+
+def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
+    """Charge and make one call of the contract's re-decider. Raises command_not_allowed for any other command.
+
+    The audit and every replay give it the same claim, rebuilt from the sealed record: the checker's ClaimResult
+    without population, which a record does not hold.
+    """
+    _require_contract_command(run, lean)
+    run.usage.charge(run.policy, solver_calls=1)
+    claim = {
+        "unit_ref": record["subject"]["ref"],
+        "claim_id": record["subject"]["grain"]["claim_id"],
+        "verdict": record["verdict"],
+        "reported": record["reported"],
+        "recomputed": record["recomputed"],
+        "subclaims": [item for item in record["subclaims"] if not item["id"].startswith("method:")],
+        "assumptions": record["assumptions"],
+        "tolerances_applied": record["tolerances_applied"],
+        "derivation": {key: record["derivation"][key] for key in ("kind", "payload")},
     }
+    return call_adapter("lean", partial(lean.decide, deepcopy(claim)))
 
 
 def _solve(run: Run, payload: str, timeout_seconds: float) -> SolverResult:
@@ -1275,14 +1299,38 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, str]:
 
 
 def _replay(run: Run, record: Mapping[str, Any]) -> ReplayResult:
-    replay = run.adapters.replay
+    """Replay a record with replay_evidence, and with the re-decider too when it decided the record or the
+    contract's engine is lean or both.
+
+    The record is verified only when both derive its verdict again. Raises BlockedError (second_method_missing)
+    without a re-decider in Adapters, PreconditionError (redecider_missing) without its binary, ValidationError
+    (verdict_mismatch) when it decides otherwise, and the errors of replay_evidence and the adapters.
+    """
+    replay, lean = run.adapters.replay, run.adapters.lean
     timeout = min(run.contract["solver"]["timeout_seconds"], _time_left(run))
-    return replay_evidence(
+    result = replay_evidence(
         record,
         solver=partial(_solve, run),
         adapter=replay and (lambda copy: call_adapter("replay", partial(replay, copy))),
         timeout_seconds=timeout,
     )
+    needs_lean = run.contract["solver"]["independent"]["engine"] in ("lean", "both") or any(
+        item["id"] == "method:lean" for item in record["subclaims"]
+    )
+    if result.status != "verified" or not needs_lean:
+        return result
+    if lean is None:
+        raise _second_method_missing(["lean"])
+    found = _with_verdict("lean", _redecide(run, lean, record))
+    if found.verdict not in DECISIVE:
+        return ReplayResult("inconclusive", found.verdict, f"re-decider: {found.detail or 'no verdict'}")
+    if found.verdict != result.verdict:
+        raise ValidationError(
+            f"record says {result.verdict}, but the re-decider derived {found.verdict}",
+            code="verdict_mismatch",
+            next_action="Do not use this record. Rebuild the evidence from its source.",
+        )
+    return result
 
 
 @_phase
@@ -1686,8 +1734,10 @@ def replay_evidence_record(run: Run, digest: str) -> PhaseResult:
     digest is the record's own digest, or its address in the store, which also finds records of earlier
     editions. data holds status, verdict and detail as in ReplayResult; an inconclusive replay is not an
     error, and the action of the event names the status. The event names the record's asset, also when the
-    replay fails. Raises the errors of Store.get_asset, replay_evidence,
-    the solver and replay adapters, and every phase.
+    replay fails. When the re-decider decided the record, or the contract's engine is lean or both, it must derive
+    the verdict again too.
+    Raises BlockedError (second_method_missing), and the errors of Store.get_asset, replay_evidence, the solver,
+    the re-decider, the replay adapter and every phase.
     """
     rows = _load(run, "evidence") if "evidence" in run.state.digests else []
     asset = next((row["asset"] for row in rows if row["evidence_digest"] == digest), digest)

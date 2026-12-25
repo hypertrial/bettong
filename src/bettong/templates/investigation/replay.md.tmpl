@@ -21,6 +21,7 @@ Replay one evidence record, or a replay kit folder, with no data root:
     uv run --no-sync python -m __MODULE__.cli replay --data-dir <absolute path> \
         --agent-id <id> --session-id <id> --git-revision <sha>
 
+Only the lab's replay runs the re-decider again; `bettong replay` verifies `smtlib` records with the solver alone.
 The lab's replay needs the adapters of the lab. A record that cannot be decided offline is reported as inconclusive,
 with the reason.
 

@@ -82,7 +82,8 @@ new version. Before you freeze, set and check:
 - `budgets` (below), and `policy.allowed_hosts`. A local file needs no host.
 - `regression`. `golden_ref` is normally `investigations/<slug>/golden.json`, written in the reader's format.
   `golden_sha256` is its SHA-256; the zero placeholder blocks. `expected` maps each claim id to its outcome, for example
-  `{"main": "SAT"}`. Every claim needs one, or `freeze` refuses. With several units, the outcome is their verdicts in unit_ref order, joined by commas.
+  `{"main": "SAT"}`. Every claim needs one, or `freeze` refuses. With several units, the outcome is their verdicts
+  in unit_ref order, joined by commas.
 - `solver.engine` is `z3`. A solver result must name that engine (`engine_mismatch`). `testing.FakeSolver` reports
   `fake`, so it cannot serve a pipeline run.
 
@@ -118,8 +119,8 @@ contract must be written without.
   - one full pass (`audit`, `qualify`, `attest`): 3·D + 2·G
   - a reproduction (`fetch`, `audit`, `qualify`, `candidate`): 2·D + G. It also outdates the attestation (see below).
   - each `replay`: D
-  - when `solver.independent.engine` is `lean` or `both`: D more for each `audit`, and G more for each `qualify` or
-    `attest`
+  - when `solver.independent.engine` is `lean` or `both`: twice each of these, because the re-decider decides every
+    unit again too, replays included
 
 Add up the passes, reproductions and replays you plan, and allow for one failed attempt of each. What was spent is in
 `counters` in `<data root>/state/<content_sha256>.json`. Spend belongs to a contract hash, so a new version starts at
@@ -178,7 +179,8 @@ zero.
 
 ## Qualify, attest and promote
 - `qualify` runs every gate that needs no attestation: the golden file, the controls, a replay of every decisive
-  record, coverage, the inconclusive count, missing or blocked units, and evidence for every claim. On failure it stops with
+  record, coverage, the inconclusive count, missing or blocked units, and evidence for every claim. On failure it
+  stops with
   `not_qualified`, naming each failed code.
 - `attest` runs in a fresh verifier session. It runs the checks again with its own adapters: the audit from the
   evidence and the units the reader expects now, the replays, the golden file, the controls, the recount, and the
@@ -217,10 +219,12 @@ Run the lab CLI from the repo root: `uv run --no-sync python -m <module>.cli <ve
 Run them from the repo root with `make`. With one investigation, `SLUG` is found on its own. With several, add
 `SLUG=<slug>`.
 - `make verify-fast`: the synthetic test. Needs no data. Run it after every change to the checker.
-- `make verify`: also `bettong check` on the repo, which covers contracts, ledgers, publication, hosts and relative
+- `make verify`: also `doctor`, which fails when the solver or the re-decider that the contract needs is missing, and
+  `bettong check` on the repo, which covers contracts, ledgers, publication, hosts and relative
   data paths. Needs the data root: set the investigation's `DATA_ENV` variable, or pass `DATA_DIR=<absolute path>`.
 - `make verify-release LAB_ARGS="--agent-id ... --session-id ... --git-revision ..."`: also the lab's replay of every
-  evidence record. Each decided `smtlib` record costs a solver call, so repeated runs spend the frozen budget.
+  evidence record, with the re-decider too when it decided the record or the contract's engine is `lean` or `both`.
+  Each decided record costs the solver calls of a `replay`, so repeated runs spend the frozen budget.
 
 ## Setup
 - The lab package must be installed, or `python -m <module>.cli` fails. In `pyproject.toml`, add a build backend and

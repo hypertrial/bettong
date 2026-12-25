@@ -726,7 +726,8 @@ LeanAdapter.serialize(self, claim: Mapping[str, Any]) -> str
 LeanAdapter.parse(self, stdout: str) -> Verdict
 ```
 
-Lab code that turns a claim into the re-decider's input, and its output into a `Verdict`.
+Lab code that turns a claim into the re-decider's input, and its output into a `Verdict`. In the pipeline, `claim` is
+the checker's `ClaimResult` without `population`, which sealed records do not hold.
 
 ### `check_agreement`
 
@@ -1032,8 +1033,8 @@ check_population(run: Run) -> PhaseResult
 Checks every unit that has a reported observation, and stores the asset `evidence`. Each unit gets one sealed
 evidence record, stored as an asset of its own. The asset lists `unit_ref`, `evidence_digest` and `asset`, sorted by
 `unit_ref`. A decisive checker verdict needs a second method to decide the same derivation: the solver for
-`smtlib`, the re-decider for `lean-input`, or the replay adapter for `exact`. Each method's verdict is recorded as a
-subclaim named `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`. A unit without a
+`smtlib`, the re-decider for `lean-input`, or the replay adapter for `exact`. When `solver.independent.engine` is
+`lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`. A unit without a
 usable value is `UNAVAILABLE`. Solver and re-decider calls are charged to `solver_calls` before they run. Raises
 `BlockedError` `second_method_missing`, `PolicyDeniedError` `command_not_allowed` or `budget_exceeded`,
 `ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of `build_evidence`, the adapters and every
@@ -1126,7 +1127,9 @@ Replays one evidence record, at any time and in any role, and leaves the state's
 is the record's own digest, or its address in the store, which also finds records of earlier editions. The result's
 data holds `status`, `verdict` and `detail`, as in `ReplayResult`. An inconclusive replay is not an error. The
 event names the record's asset, also when the replay fails. Raises the errors of `Store.get_asset`,
-`replay_evidence`, the solver and the replay adapter, and every phase.
+`replay_evidence`, the solver, the re-decider and the replay adapter, and every phase. When
+the re-decider decided the record, or `solver.independent.engine` is `lean` or `both`, it must derive the verdict again too: a different
+verdict is `verdict_mismatch`, a missing binary `redecider_missing`, and a missing adapter `second_method_missing`.
 
 ### `open_correction`
 

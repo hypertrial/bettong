@@ -188,14 +188,19 @@ def test_no_banned_terms_in_repository(files: dict[str, str]) -> None:
 @pytest.mark.parametrize(
     ("text", "hits"),
     [
-        ("".join(("tit", "anskies")), 1),  # single word
-        (" ".join(("".join(("trav", "el")), "".join(("can", "ary")))), 1),  # adjacent pair
-        ("".join(("E", "PA")), 1),  # acronym in capitals
-        ("".join(("e", "pa")), 0),  # acronyms are case-sensitive
-        ("".join(("clean", " ", "words")), 0),
+        ("A Zorblat.", 1),  # single word, any case
+        ("quill marsh", 1),  # adjacent pair
+        ("quill or marsh", 0),
+        ("QZX", 1),  # acronym in capitals
+        ("qzx", 0),  # acronyms are case-sensitive
+        ("clean words", 0),
     ],
 )
-def test_banned_matcher_catches_fragments(text: str, hits: int) -> None:
+def test_banned_matcher_catches_fragments(monkeypatch: pytest.MonkeyPatch, text: str, hits: int) -> None:
+    # invented terms, so that this file never spells a real one
+    monkeypatch.setitem(globals(), "BANNED_WORD_HASHES", {_sha("zorblat")})
+    monkeypatch.setitem(globals(), "BANNED_PAIR_HASHES", {_sha("quill marsh")})
+    monkeypatch.setitem(globals(), "BANNED_ACRONYM_HASHES", {_sha("QZX")})
     assert len(banned_hits(text)) == hits
 
 
