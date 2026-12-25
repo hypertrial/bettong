@@ -7,39 +7,34 @@ from typing import Any
 from bettong.canonical import digest_of, load_json
 from bettong.errors import ValidationError
 from bettong.exact import parse_rational
+from bettong.rules import compile_rules
 from bettong.schemas import raise_problems, validate_instance
 
 
 def validate_contract(contract: Mapping[str, Any]) -> None:
     """Check a contract against its schema and its cross-field rules, and check its content hash when stamped.
 
-    Checks: unique ids in populations, claims, tolerances and rules; claims cite known populations;
-    tolerances cite known claims and are non-negative; 0 <= min_coverage <= 1; regression.expected keys are
-    claim ids, and every claim id unless the mode is exploratory; publication.csv_columns has unit_ref, and
-    claim_id when there are several claims; independent.required with engine "none" is
+    Checks: tables and claims as compile_rules does, which owns their shapes; unique ids in populations; claims
+    cite known populations; 0 <= min_coverage <= 1; regression.expected keys are
+    claim ids, and every claim id unless the mode is exploratory; publication.csv_columns has unit_ref,
+    claim_id when there are several claims, and no "reported." column but reported.<table>.<field> of a reported
+    field that a claim uses; independent.required with engine "none" is
     invalid; engine lean or both needs a command.
     A present content_sha256 must equal contract_content_sha256. Frozen and prospective contracts must carry one.
     The content hash is always computed, so a valid contract always has one.
 
-    Raises ValidationError: schema_invalid (from the schema), contract_invalid (cross-field problems, bounded
-    to 20), not_canonical (the content cannot be hashed), contract_drift (hash mismatch) and contract_unsealed (frozen or prospective without a hash).
+    Raises ValidationError: schema_invalid (from either schema), rules_invalid (from compile_rules, also for a
+    repeated claim id), contract_invalid (other cross-field problems, bounded to 20), not_canonical (the content cannot be hashed), contract_drift (hash mismatch) and contract_unsealed (frozen or prospective without a hash).
     No side effects.
     """
     validate_instance("contract", contract)
+    rules = compile_rules(contract["tables"], contract["claims"])
     problems = _duplicate_ids("populations", contract["populations"])
-    problems += _duplicate_ids("claims", contract["claims"])
-    problems += _duplicate_ids("tolerances", contract["tolerances"])
-    problems += _duplicate_ids("rules", contract["rules"])
     population_ids = {item["id"] for item in contract["populations"]}
     claim_ids = {item["id"] for item in contract["claims"]}
     for index, claim in enumerate(contract["claims"]):
         if claim["population_id"] not in population_ids:
             problems.append(f"$.claims[{index}].population_id: unknown population")
-    for index, tolerance in enumerate(contract["tolerances"]):
-        if tolerance["claim_id"] not in claim_ids:
-            problems.append(f"$.tolerances[{index}].claim_id: unknown claim")
-        if parse_rational(tolerance["value"]) < 0:
-            problems.append(f"$.tolerances[{index}].value: negative")
     if not 0 <= parse_rational(contract["promotion"]["min_coverage"]) <= 1:
         problems.append("$.promotion.min_coverage: must be between 0 and 1")
     for claim_id in contract["regression"]["expected"]:
@@ -53,6 +48,12 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
         problems.append("$.publication.csv_columns: needs unit_ref")
     if len(contract["claims"]) > 1 and "claim_id" not in columns:
         problems.append("$.publication.csv_columns: needs claim_id when there are several claims")
+    stated = {f"reported.{name}" for name in rules.reported_fields()}
+    problems.extend(
+        f"$.publication.csv_columns[{index}]: not a reported field that a claim uses"
+        for index, column in enumerate(columns)
+        if column.startswith("reported.") and column not in stated
+    )
     independent = contract["solver"]["independent"]
     if independent["required"] and independent["engine"] == "none":
         problems.append("$.solver.independent: required but engine is none")
@@ -62,7 +63,7 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
         "contract",
         problems,
         code="contract_invalid",
-        next_action="Correct the listed fields so that ids, references and tolerances are consistent.",
+        next_action="Correct the listed fields so that ids and references are consistent.",
     )
     content_hash, stamped = contract_content_sha256(contract), contract.get("content_sha256")
     if stamped is not None and stamped != content_hash:

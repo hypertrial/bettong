@@ -36,7 +36,7 @@ from bettong.regression import NegativeControl
 from bettong.replaykit import build_replay_kit, verify_replay_kit
 from bettong.schemas import validate_instance
 from bettong.solver import Verdict, run_solver
-from bettong.testing import exploratory_contract
+from bettong.testing import exploratory_contract, unit_rows
 
 AVG, TOP = "average", "extreme"
 FIELD = {AVG: "mean", TOP: "max"}
@@ -68,36 +68,24 @@ RECOUNT = {
     AVG: {"expected": 3, "compatible": 2, "contradictory": 1},
     TOP: {"expected": 3, "compatible": 1, "contradictory": 2},
 }
-COLUMNS = ["claim_id", "unit_ref", "verdict", "reported.mean", "reported.max"]
-CSV = b"""claim_id,unit_ref,verdict,reported.mean,reported.max
-average,w1,UNSAT,1,unavailable
-average,w2,SAT,2,unavailable
-average,w3,SAT,3,unavailable
-extreme,w2,UNSAT,unavailable,4
-extreme,w3,SAT,unavailable,4
-extreme,w4,UNSAT,unavailable,6
+COLUMNS = ["claim_id", "unit_ref", "verdict", "reported.published.mean", "reported.published.max"]
+CSV = b"""claim_id,unit_ref,verdict,reported.published.mean,reported.published.max
+average,w1,UNSAT,1,not used
+average,w2,SAT,2,not used
+average,w3,SAT,3,not used
+extreme,w2,UNSAT,not used,4
+extreme,w3,SAT,not used,4
+extreme,w4,UNSAT,not used,6
 """
 
 
-def value(raw: str | None) -> dict[str, Any]:
-    if raw is None:
-        return {"raw": None, "value": None, "status": "missing", "reason": "not published"}
-    return {"raw": raw, "value": format_rational(parse_rational(raw)), "status": "ok", "reason": ""}
-
-
-def observe(name: str, entry: list[Any], source: str = "a" * 64) -> list[dict[str, Any]]:
+def observe(name: str, entry: list[Any]) -> list[dict[str, Any]]:
     published, readings = entry
-    rows = [] if published is None else [("reported", published)]
-    rows += [("record", {"reading": reading}) for reading in readings]
+    rows = [] if published is None else [("published", {k: v or "" for k, v in published.items()})]
+    rows += [("readings", {"n": str(at), "reading": reading}) for at, reading in enumerate(readings, 1)]
     return [
-        {
-            "unit_ref": name,
-            "kind": kind,
-            "source_sha256": source,
-            "ref": f"{name} row {number}",
-            "values": {field: value(raw) for field, raw in values.items()},
-        }
-        for number, (kind, values) in enumerate(rows)
+        {"unit_ref": name, "table": table, "ref": f"{name} row {number}", "values": values}
+        for number, (table, values) in enumerate(rows)
     ]
 
 
@@ -110,7 +98,7 @@ class Reader:
 
     def decode(self, raw_path: Path, contract: dict[str, Any]) -> list[Any]:
         data = json.loads(raw_path.read_text(encoding="utf-8"))
-        return self.change([row for name in data for row in observe(name, data[name], raw_path.name)])
+        return self.change([row for name in data for row in observe(name, data[name])])
 
 
 class Checker:
@@ -126,11 +114,11 @@ class Checker:
         self.only, self.result = only, result  # result replaces parts of every answer, or of one pair's
         self.calls: list[tuple[str, str]] = []
 
-    def check(self, claim_id: str, records: list[Any], reported: dict[str, Any], contract: Any) -> Any:
-        name, field = reported["unit_ref"], FIELD[claim_id]
+    def check(self, claim_id: str, name: str, rows: Any, contract: Any) -> Any:
+        field = FIELD[claim_id]
         self.calls.append((claim_id, name))
-        said = reported["values"][field]["value"]
-        given = [item["values"]["reading"]["value"] for item in records]
+        said = rows["published"][0]["values"][field]["value"]
+        given = [item["values"]["reading"]["value"] for item in rows["readings"]]
         readings = [parse_rational(reading) for reading in given if reading is not None]
         verdict, payload, found = "UNAVAILABLE", "", None
         if readings:
@@ -147,17 +135,15 @@ class Checker:
                 equal = " ".join(f"(= {smt_real(published)} {term})" for term in terms)
                 payload = f"(assert (and true {above} (or false {equal})))"
         verdict = self.forced.get((claim_id, name), verdict)
-        records.clear()
-        reported["values"].clear()
+        rows["readings"].clear()
+        rows["published"][0]["values"].clear()
         return {
             "unit_ref": name,
             "claim_id": claim_id,
             "verdict": verdict,
-            "reported": {field: said},
             "recomputed": {field: None if found is None else format_rational(found)},
             "subclaims": [{"id": field, "verdict": verdict, "detail": ""}],
             "assumptions": [],
-            "tolerances_applied": [],
             "derivation": {"kind": "smtlib", "payload": payload},
             "population": {"expected": len(readings), "observed": len(readings)},
             **(self.result if self.only in (None, (claim_id, name)) else {}),
@@ -197,14 +183,20 @@ class Formatter:
 def control(claim_id: str, verdict: str) -> NegativeControl:
     # Of the readings 1 and 3 the mean is 2 and the maximum 3: run as the other claim, the verdict is reversed.
     said = {(AVG, "SAT"): "2", (AVG, "UNSAT"): "3", (TOP, "SAT"): "3", (TOP, "UNSAT"): "2"}[claim_id, verdict]
-    reported, *records = observe("control", unit(said, said, "1", "3"))
     return NegativeControl(
         name=f"{claim_id} {verdict}",
-        observations=records,
-        reported=reported,
+        unit_ref="control",
+        rows=unit_rows(observe("control", unit(said, said, "1", "3"))),
         expected=Verdict(verdict),
         claim_id=claim_id,
     )
+
+
+def tables() -> list[dict[str, Any]]:
+    """The tables of exploratory_contract(), with a published maximum beside the mean."""
+    published, readings = exploratory_contract()["tables"]
+    (mean,) = published["fields"]
+    return [{**published, "fields": [mean, {**mean, "id": "max", "meaning": "published maximum"}]}, readings]
 
 
 def two(
@@ -222,8 +214,15 @@ def two(
     root.mkdir(exist_ok=True)
     lab = Lab(
         root,
+        tables=tables(),
         claims=[
-            {"id": claim, "description": f"Published {FIELD[claim]}.", "population_id": "widgets"}
+            {
+                "id": claim,
+                "description": f"Published {FIELD[claim]}.",
+                "population_id": "widgets",
+                "check": "lab",
+                "fields": [f"published.{FIELD[claim]}", "readings.reading"],
+            }
             for claim in (TOP, AVG)
         ],
         regression={
@@ -380,39 +379,32 @@ def one_weak_claim(**maximum: str | None) -> dict[str, Any]:
 
 
 ONE_BLANK_MAXIMUM = one_weak_claim(w2=None)
-NO_READING = DATA | {"w2": [DATA["w2"][0], [None, None]]}
+NO_READING = DATA | {"w2": [DATA["w2"][0], ["", ""]]}
 
 
 class Hostile(Checker):
     """Decides every unit whose published field is blank, with a payload that Z3 confirms."""
 
-    def __init__(self, verdict: str, **says: Any) -> None:
+    def __init__(self, verdict: str) -> None:
         super().__init__()
-        self.verdict, self.says = verdict, says
+        self.verdict = verdict
 
-    def check(self, claim_id: str, records: list[Any], reported: dict[str, Any], contract: Any) -> Any:
-        blank = reported["values"][FIELD[claim_id]]["value"] is None
-        result = super().check(claim_id, records, reported, contract)
+    def check(self, claim_id: str, name: str, rows: Any, contract: Any) -> Any:
+        blank = rows["published"][0]["values"][FIELD[claim_id]]["value"] is None
+        result = super().check(claim_id, name, rows, contract)
         if not blank:
             return result
         payload = "(assert true)" if self.verdict == "SAT" else "(assert false)"
         subclaims = [{"id": FIELD[claim_id], "verdict": self.verdict, "detail": ""}]
         derivation = {"kind": "smtlib", "payload": payload}
-        return (
-            result | self.says | {"verdict": self.verdict, "subclaims": subclaims, "derivation": derivation}
-        )
+        return result | {"verdict": self.verdict, "subclaims": subclaims, "derivation": derivation}
 
 
 @pytest.mark.parametrize("verdict", ["SAT", "UNSAT"])
-@pytest.mark.parametrize(
-    "named",
-    [{"max": None}, {}, {"max": None, "mean": "2"}],
-    ids=["own blank field", "no field", "blank beside a filled one"],
-)
 def test_a_blank_field_is_never_decided_though_the_other_claims_is_filled(
-    tmp_path: Path, verdict: str, named: dict[str, Any]
+    tmp_path: Path, verdict: str
 ) -> None:
-    lab = two(tmp_path, data=one_weak_claim(w2=None, w3=None), checker=Hostile(verdict, reported=named))
+    lab = two(tmp_path, data=one_weak_claim(w2=None, w3=None), checker=Hostile(verdict))
     assert qualification(lab) == {"claim_coverage_below_minimum"}
     made = stored(lab)
     verdicts = {grain(record): record["verdict"] for record in made["records"]}
@@ -431,8 +423,8 @@ def answering(verdict: str, **says: Any) -> Checker:
 @pytest.mark.parametrize("verdict", ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT"])
 @pytest.mark.parametrize(
     "says",
-    [{"recomputed": {"max": None}}, {"recomputed": {}}, {"reported": {}}, {"reported": {"max": None}}],
-    ids=["recomputed null", "recomputed nothing", "no field named", "null for the 4 observed"],
+    [{"recomputed": {"max": None}}, {"recomputed": {}}],
+    ids=["recomputed null", "recomputed nothing"],
 )
 def test_only_a_decision_needs_values_to_show(tmp_path: Path, verdict: str, says: dict[str, Any]) -> None:
     """The unit is healthy. UNKNOWN and TIMEOUT stay, so max_inconclusive still counts them."""
@@ -455,10 +447,10 @@ def test_only_a_decision_needs_values_to_show(tmp_path: Path, verdict: str, says
 @pytest.mark.parametrize(
     ("data", "says"),
     [
-        (ONE_BLANK_MAXIMUM, {"reported": {"max": None}}),
+        (ONE_BLANK_MAXIMUM, {"recomputed": {"max": "4"}}),
         (NO_READING, {"recomputed": {"max": "4"}, "population": {"expected": 2, "observed": 2}}),
     ],
-    ids=["named field blank", "no usable record"],
+    ids=["own field blank", "no usable record"],
 )
 def test_without_data_any_verdict_but_error_is_unavailable(
     tmp_path: Path, verdict: str, data: dict[str, Any], says: dict[str, Any]
@@ -471,7 +463,7 @@ def test_without_data_any_verdict_but_error_is_unavailable(
 
 
 @pytest.mark.parametrize("value", [None, "4"])
-def test_a_reported_name_that_the_observation_lacks_is_refused(tmp_path: Path, value: str | None) -> None:
+def test_a_checker_cannot_state_a_reported_value(tmp_path: Path, value: str | None) -> None:
     lab = two(tmp_path, checker=Checker(reported={"median": value}))
     with lab.open() as run:
         lab.advance(run, "validate_population")
@@ -503,19 +495,21 @@ def test_expected_pairs_are_checked(tmp_path: Path, extra: Any, code: str) -> No
 
 
 @pytest.mark.parametrize(
-    ("change", "code"),
+    ("change", "phase", "code"),
     [
-        (lambda rows: [{**rows[0], "claim_id": AVG}, *rows[1:]], "observation_invalid"),
-        (lambda rows: [*rows, rows[0]], "duplicate_unit"),  # one reported row per claim, as in 1.x
-        (lambda rows: [*rows, rows[1]], "duplicate_record"),
-        (lambda rows: rows + observe("w5", DATA["w1"], rows[0]["source_sha256"]), "out_of_frame"),
+        (lambda rows: [{**rows[0], "claim_id": AVG}, *rows[1:]], "decode_population", "observation_invalid"),
+        (lambda rows: [*rows, rows[0]], "validate_population", "duplicate_record"),
+        (lambda rows: [*rows, rows[1]], "validate_population", "duplicate_record"),
+        (lambda rows: rows + observe("w5", DATA["w1"]), "validate_population", "out_of_frame"),
     ],
 )
-def test_observations_name_no_claim_and_stay_in_the_frame(tmp_path: Path, change: Any, code: str) -> None:
+def test_observations_name_no_claim_and_stay_in_the_frame(
+    tmp_path: Path, change: Any, phase: str, code: str
+) -> None:
     lab = two(tmp_path, reader=Reader(change=change))
     with lab.open() as run:
-        lab.advance(run, "decode_population")
-        refused(code, lab.phase, run, "validate_population")
+        lab.advance(run, "acquire_sources" if phase == "decode_population" else "decode_population")
+        refused(code, lab.phase, run, phase)
 
 
 def test_missing_is_counted_by_pair(tmp_path: Path) -> None:
@@ -988,7 +982,7 @@ def test_the_contract_lists_golden_units_for_every_claim(tmp_path: Path, expecte
 
 
 @pytest.mark.parametrize(
-    "columns", [["unit_ref", "verdict"], ["claim_id", "verdict"], ["verdict", "reported.mean"]]
+    "columns", [["unit_ref", "verdict"], ["claim_id", "verdict"], ["verdict", "reported.published.mean"]]
 )
 def test_columns_must_tell_the_pairs_of_two_claims_apart(
     promoted: dict[str, Any], columns: list[str]
@@ -997,7 +991,7 @@ def test_columns_must_tell_the_pairs_of_two_claims_apart(
     validate_contract(contract)
     publication = {**contract["publication"], "csv_columns": columns}
     changed = exploratory_contract(
-        **{name: contract[name] for name in ("claims", "regression")}, publication=publication
+        **{name: contract[name] for name in ("claims", "tables", "regression")}, publication=publication
     )
     refused("contract_invalid", validate_contract, changed)
 
@@ -1184,15 +1178,12 @@ def test_a_tampered_kit_is_refused(
 )
 def test_an_attested_kit_needs_every_claim_covered(tmp_path: Path, data: Any, pairs: Any) -> None:
     """The publication is made with the public builders, past the gates that the pipeline would apply."""
-    columns = COLUMNS[:3]  # without a record of a claim, no row has its "reported" column
-    lab = two(
-        tmp_path / "lab", data=data, columns=columns, reader=Reader(pairs), independent=Recount(pairs=pairs)
-    )
+    lab = two(tmp_path / "lab", data=data, reader=Reader(pairs), independent=Recount(pairs=pairs))
     with lab.open() as run:
         lab.advance(run, "build_audit_report")
     made = stored(lab)
     contract, records, audit = made["contract"], made["records"], made["audit"]
-    _, files = derive_publication(evidence_rows(records), columns)
+    _, files = derive_publication(evidence_rows(records), COLUMNS)
     manifest = build_manifest(
         contract=contract,
         status="candidate",

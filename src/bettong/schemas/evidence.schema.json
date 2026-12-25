@@ -5,10 +5,10 @@
   "additionalProperties": false,
   "required": [
     "schema", "digest", "investigation", "contract", "validator", "source", "subject", "reported", "recomputed",
-    "verdict", "subclaims", "assumptions", "tolerances_applied", "derivation", "refs"
+    "verdict", "subclaims", "assumptions", "derivation", "refs"
   ],
   "properties": {
-    "schema": {"const": "bettong.evidence/2"},
+    "schema": {"const": "bettong.evidence/3"},
     "digest": {"$ref": "#/$defs/sha256"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "contract": {
@@ -77,7 +77,6 @@
       }
     },
     "assumptions": {"type": "array", "items": {"type": "string"}},
-    "tolerances_applied": {"type": "array", "items": {"$ref": "#/$defs/text"}},
     "derivation": {
       "type": "object",
       "additionalProperties": false,

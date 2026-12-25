@@ -11,6 +11,7 @@ from bettong.canonical import canonical_json_bytes, loads_strict, seal_record, s
 from bettong.contracts import contract_content_sha256, validate_contract
 from bettong.errors import BettongError, ValidationError
 from bettong.ledger import Actor
+from bettong.rules import UnitData
 from bettong.schemas import raise_problems, validate_instance
 from bettong.solver import DECISIVE, Solver, Verdict, check_timeout
 
@@ -18,7 +19,8 @@ from bettong.solver import DECISIVE, Solver, Verdict, check_timeout
 class ClaimResult(TypedDict):
     """What a lab's checker returns for one claim about one unit.
 
-    reported and recomputed map field names to strings, or to None when the value is unavailable.
+    recomputed maps field names to strings, or to None when the value is unavailable. The published values are
+    not the checker's to state: Bettong reads them.
     subclaims hold id, verdict and detail; the id "population" is reserved. derivation holds kind
     ("smtlib", "lean-input" or "exact") and payload. population holds the counts expected and observed.
     """
@@ -26,11 +28,9 @@ class ClaimResult(TypedDict):
     unit_ref: str
     claim_id: str
     verdict: str
-    reported: dict[str, str | None]
     recomputed: dict[str, str | None]
     subclaims: list[dict[str, str]]
     assumptions: list[str]
-    tolerances_applied: list[str]
     derivation: dict[str, str]
     population: dict[str, int]
 
@@ -81,10 +81,37 @@ def public_url(url: str) -> str:
     raise _source_invalid("source url is neither a plain https URL nor a local source label")
 
 
+def _after_counts(verdict: Verdict, population: Mapping[str, int]) -> Verdict:
+    """Return UNKNOWN for a SAT, UNSAT or TIMEOUT whose expected and observed counts differ."""
+    differ = population["expected"] != population["observed"]
+    return Verdict.UNKNOWN if differ and verdict in (*DECISIVE, Verdict.TIMEOUT) else verdict
+
+
+def after_rules(claim: Mapping[str, Any], data: UnitData) -> Verdict:
+    """Return what a checker's verdict becomes under the rules, in their order.
+
+    Real data, golden units, negative controls and synthetic cases all go through this: ERROR stays; then
+    UNAVAILABLE by the data; then UNKNOWN by the data; then the population counts; then a SAT or UNSAT without
+    any recomputed value is UNAVAILABLE. Raises KeyError or ValueError on a claim that is no ClaimResult.
+    """
+    verdict = Verdict(claim["verdict"])
+    if verdict == Verdict.ERROR:
+        return verdict
+    if data.unavailable:
+        return Verdict.UNAVAILABLE
+    if data.reason:
+        return Verdict.UNKNOWN
+    verdict = _after_counts(verdict, claim["population"])
+    if verdict in DECISIVE and not any(claim["recomputed"].values()):
+        return Verdict.UNAVAILABLE  # only a decision needs values to show
+    return verdict
+
+
 def build_evidence(
     *,
     contract: Mapping[str, Any],
     claim: ClaimResult,
+    reported: Mapping[str, str | None],
     source: Mapping[str, Any],
     subject: Mapping[str, Any],
     actor: Actor,
@@ -93,15 +120,16 @@ def build_evidence(
 ) -> dict[str, Any]:
     """Return a new sealed, schema-valid evidence record for one checked claim.
 
-    Params: contract supplies the version, content hash, claims and tolerances; claim is the checker's
-    result; source holds id, url, sha256 and ref; subject holds ref (equal to claim's unit_ref) and grain;
+    Params: contract supplies the version, content hash and claims; claim is the checker's result; reported
+    holds the published values as Bettong read them, "table.field" to value or None; source holds id, url, sha256 and ref; subject holds ref (equal to claim's unit_ref) and grain;
     git_revision is the consumer's revision; refs are digests of related evidence or assets.
 
     The query and fragment of source's url are dropped, because they may carry secrets. When the population
-    counts differ, a "population" subclaim records both counts and any verdict but ERROR becomes UNKNOWN.
+    counts differ, a "population" subclaim records both counts, and SAT, UNSAT and TIMEOUT become UNKNOWN.
     The claim is recorded as "claim_id" in the subject's grain.
 
-    Raises ValidationError: claim_invalid (malformed result, unknown claim, tolerance of no or another claim,
+    Raises ValidationError: claim_invalid (malformed result, a field ClaimResult does not have, an extra key in
+    derivation or a subclaim, unknown claim,
     bad counts, reserved subclaim, a grain that is no object or names another claim, decisive verdict on an
     empty population or without a payload, refs that are no sequence of strings),
     source_invalid (source is no mapping, or its url is refused by public_url), schema_invalid,
@@ -113,23 +141,19 @@ def build_evidence(
         raise _source_invalid("source is not a mapping")
     if isinstance(refs, str) or not isinstance(refs, Sequence) or not all(isinstance(r, str) for r in refs):
         raise _claim_invalid("refs is not a sequence of strings")
-    claim, source, subject, refs = loads_strict(canonical_json_bytes([claim, source, subject, list(refs)]))
-    _check_claim(claim, contract, subject)
+    claim, reported, source, subject, refs = loads_strict(
+        canonical_json_bytes([claim, reported, source, subject, list(refs)])
+    )
+    check_claim(claim, contract, subject)
     verdict, subclaims, population = claim["verdict"], claim["subclaims"], claim["population"]
     if population["expected"] != population["observed"]:
-        counts = f"expected {population['expected']}, observed {population['observed']}"
-        detail = f"{counts}; the checker returned {verdict}"
+        detail = f"expected {population['expected']}, observed {population['observed']}"
         subclaims = [*subclaims, {"id": "population", "verdict": Verdict.UNKNOWN.value, "detail": detail}]
-        if verdict != Verdict.ERROR:  # an error must keep the unit blocked, not merely inconclusive
-            verdict = Verdict.UNKNOWN.value
+        verdict = _after_counts(Verdict(verdict), population).value
     payload = claim["derivation"]["payload"]
-    if verdict in DECISIVE and not payload.strip():
-        raise _claim_invalid("a decisive verdict needs a derivation payload")
-    if verdict in DECISIVE and population["expected"] == 0:
-        raise _claim_invalid("an empty population cannot decide a claim: use UNAVAILABLE")
     record = seal_record(
         {
-            "schema": "bettong.evidence/2",
+            "schema": "bettong.evidence/3",
             "investigation": contract["investigation"],
             "contract": {
                 "version": contract["version"],
@@ -143,12 +167,11 @@ def build_evidence(
             },
             "source": {**source, "url": public_url(source.get("url", ""))},
             "subject": {**subject, "grain": {**subject["grain"], "claim_id": claim["claim_id"]}},
-            "reported": claim["reported"],
+            "reported": reported,
             "recomputed": claim["recomputed"],
             "verdict": verdict,
             "subclaims": subclaims,
             "assumptions": claim["assumptions"],
-            "tolerances_applied": claim["tolerances_applied"],
             "derivation": {**claim["derivation"], "payload_ref": sha256_hex(payload.encode("utf-8"))},
             "refs": refs,
         }
@@ -236,12 +259,18 @@ def replay_evidence(
     return ReplayResult("verified", verdict, detail)
 
 
-def _check_claim(claim: Any, contract: Mapping[str, Any], subject: Any) -> None:
+def check_claim(claim: Any, contract: Mapping[str, Any], subject: Any) -> None:
+    """Refuse a checker's result that is not a ClaimResult of the subject, a claim of the contract.
+
+    Raises ValidationError (claim_invalid), naming fields and positions only. No side effects.
+    """
     fields = claim if isinstance(claim, dict) else {}
     wrong = [name for name, kind in _CLAIM_TYPES.items() if not isinstance(fields.get(name), kind)]
     if wrong:
         raise _claim_invalid(f"missing or wrongly typed fields: {', '.join(wrong)}")
     problems = []
+    if claim.keys() - _CLAIM_TYPES.keys():  # not named: a checker could put data in a name
+        raise _claim_invalid("it has fields that a ClaimResult does not have")
     if claim["verdict"] not in Verdict:
         problems.append("$.verdict: unknown verdict")
     population = claim["population"]
@@ -251,12 +280,27 @@ def _check_claim(claim: Any, contract: Mapping[str, Any], subject: Any) -> None:
         problems.append("$.population: needs exactly expected and observed, as non-negative integers")
     if not isinstance(claim["derivation"].get("payload"), str):
         problems.append("$.derivation.payload: must be a string")
+    if claim["derivation"].keys() - {"kind", "payload"}:  # not named, here and below: a name could be data
+        problems.append("$.derivation: has a field other than kind and payload")
+    if any(
+        isinstance(item, dict) and item.keys() - {"id", "verdict", "detail"} for item in claim["subclaims"]
+    ):
+        problems.append("$.subclaims: has a field other than id, verdict and detail")
+    # By position: the schema would name the keys inside such a value, and a name could be data.
+    if not isinstance(claim["derivation"].get("kind", ""), str):
+        problems.append("$.derivation.kind: must be a string")
+    problems.extend(
+        f"$.subclaims[{at}]: has a value that is not text"
+        for at, item in enumerate(claim["subclaims"])
+        if isinstance(item, dict) and not all(isinstance(value, str) for value in item.values())
+    )
+    problems.extend(
+        f"$.assumptions[{at}]: not text"
+        for at, item in enumerate(claim["assumptions"])
+        if not isinstance(item, str)
+    )
     if claim["claim_id"] not in [item["id"] for item in contract["claims"]]:
         problems.append("$.claim_id: not a claim of the contract")
-    allowed = [item["id"] for item in contract["tolerances"] if item["claim_id"] == claim["claim_id"]]
-    for index, tolerance_id in enumerate(claim["tolerances_applied"]):
-        if tolerance_id not in allowed:
-            problems.append(f"$.tolerances_applied[{index}]: not a tolerance of this claim")
     if any(isinstance(item, dict) and item.get("id") == "population" for item in claim["subclaims"]):
         problems.append('$.subclaims: the id "population" is reserved')
     if not isinstance(subject, dict) or subject.get("ref") != claim["unit_ref"]:
@@ -265,6 +309,11 @@ def _check_claim(claim: Any, contract: Mapping[str, Any], subject: Any) -> None:
     if not isinstance(grain, dict) or grain.get("claim_id", claim["claim_id"]) != claim["claim_id"]:
         problems.append("$.claim_id: the subject grain is not an object, or names another claim")
     raise_problems("claim result", problems, code="claim_invalid", next_action=_FIX_CHECKER)
+    decisive = _after_counts(Verdict(claim["verdict"]), population) in DECISIVE
+    if decisive and not claim["derivation"]["payload"].strip():
+        raise _claim_invalid("a decisive verdict needs a derivation payload")
+    if decisive and population["expected"] == 0:
+        raise _claim_invalid("an empty population cannot decide a claim: use UNAVAILABLE")
 
 
 def _claim_invalid(problem: str) -> ValidationError:

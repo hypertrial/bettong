@@ -56,6 +56,7 @@ def make_record(unit: str, contract: dict[str, Any] = CONTRACT, **claim_changes:
     return build_evidence(
         contract=contract,
         claim={**claim_result(*case, unit_ref=unit), **claim_changes},
+        reported={"published.mean": case[0]},
         source=source,
         subject={"ref": unit, "grain": {}},
         actor=Actor("operator", "agent-operator", f"session-{unit}"),
@@ -417,7 +418,7 @@ FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
     "evidence dropped": ("kit_audit_mismatch", lambda parts: {**parts, "evidence": parts["evidence"][1:]}),
     "evidence resealed": (
         "kit_audit_mismatch",
-        record_with(["reported", "mean"], "2", follow=False),
+        record_with(["reported", "published.mean"], "2", follow=False),
     ),
     "two records for a unit": ("duplicate_unit", second_record_for_a_unit),
     "contract edited": ("contract_drift", contract_with(question="Do they agree at all?")),
@@ -437,7 +438,7 @@ FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
         "seal_mismatch",
         lambda parts: {
             **parts,
-            "evidence": [with_value(r, ["reported", "mean"], "9") for r in parts["evidence"]],
+            "evidence": [with_value(r, ["reported", "published.mean"], "9") for r in parts["evidence"]],
         },
     ),
     "evidence payload": ("payload_mismatch", record_with(["derivation", "payload"], "(assert true)")),
@@ -491,7 +492,7 @@ def unqualified(gate: str) -> Parts:
     if gate == "claim_without_a_record":  # a second claim that no record is about
         claims = [
             *CONTRACT["claims"],
-            {"id": "other", "description": "No record.", "population_id": "widgets"},
+            {**CONTRACT["claims"][0], "id": "other", "description": "No record."},
         ]
         expected = {name: {"widget-1": "SAT"} for name in ("mean", "other")}
         regression = {**CONTRACT["regression"], "expected": expected}
@@ -612,11 +613,10 @@ NARROW = frozen_contract(
 )
 PAYLOAD = "(assert false)"
 RECORD_EDITS: dict[str, list[tuple[list[str | int], Any]]] = {
-    "reported": [(["reported", "mean"], "3")],
+    "reported": [(["reported", "published.mean"], "3")],
     "recomputed": [(["recomputed", "mean"], "3")],
     "subclaims": [(["subclaims", 0, "detail"], "three readings")],
     "assumptions": [(["assumptions"], ["a second look"])],
-    "tolerances applied": [(["tolerances_applied"], ["exact"])],
     "derivation payload": [
         (["derivation", "payload"], PAYLOAD),
         (["derivation", "payload_ref"], sha256_hex(PAYLOAD.encode("utf-8"))),

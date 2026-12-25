@@ -1,7 +1,9 @@
 """Declared rules: checked once, then applied to one unit's raw text at a time.
 
-A rule and the text of a unit become a Problem of exact numbers, which bettong.linear decides. Anything unclear in
-the data is UNKNOWN with a reason, never a verdict. Anything unclear in a rule is refused when it is loaded.
+This is the one place that reads a source's text into numbers. For a "linear" claim the text of a unit becomes a
+Problem of exact numbers, which bettong.linear decides; for a "lab" claim it becomes the values the checker is given.
+Anything unclear in the data is UNKNOWN with a reason, never a verdict. Anything unclear in a rule is refused when
+it is loaded.
 """
 
 import math
@@ -12,8 +14,8 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Any
 
-from bettong.errors import ValidationError
-from bettong.exact import parse_rational
+from bettong.errors import BlockedError, ValidationError
+from bettong.exact import format_rational, parse_rational
 from bettong.linear import Equation, Extreme, Problem, Value, check_answer, solve_problem
 from bettong.schemas import raise_problems, validate_instance
 from bettong.solver import Verdict
@@ -93,6 +95,8 @@ class _Reading:
 class _Claim:
     expect: dict[str, tuple[str, Any]]
     readings: tuple[_Reading, ...]  # empty when the lab checks the claim
+    tables: tuple[str, ...]  # in declared order
+    fields: tuple[_Cell, ...]  # what a lab claim lists
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,35 @@ class Rules:
 
     tables: dict[str, _Table]
     claims: dict[str, _Claim]
+
+    def claim_tables(self, claim_id: str) -> tuple[str, ...]:
+        """Return the ids of the tables a claim uses, reported and record, in declared order.
+
+        Raises ValidationError (claim_unknown). No side effects.
+        """
+        claim = self.claims.get(claim_id)
+        if claim is None:
+            raise _not_declared("claim", claim_id, _NAME_A_CLAIM)
+        return claim.tables
+
+    def reported_fields(self) -> set[str]:
+        """Return "table.field" for every reported field that some claim uses. No side effects."""
+        cells: set[_Cell] = set()
+        for claim in self.claims.values():
+            cells.update(claim.fields, *(reading.radius for reading in claim.readings))
+            cells.update(argument for kind, argument in claim.expect.values() if kind == "count_field")
+        return {f"{table}.{name}" for table, name in cells if self.tables[table].reported}
+
+
+@dataclass(frozen=True)
+class UnitData:
+    """One unit's rows as one lab claim sees them, and what they forbid. Made by read_unit."""
+
+    rows: dict[str, list[dict[str, Any]]]  # per table of the claim, in key order: {"ref", "values"}
+    reported: dict[str, str | None]  # "table.field": value or None, for each reported field the claim lists
+    null_fields: frozenset[str]  # record "table.field" and bare field ids without a value in any row
+    unavailable: bool  # a number the claim needs is not there
+    reason: str  # why the rows cannot be relied on: "" or a data reason of linear claims
 
 
 # Loading.
@@ -413,9 +446,25 @@ def _expectation(
     return kind, argument
 
 
+def _lab_claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: set[str]) -> _Claim:
+    cells: list[_Cell] = []
+    for index, ref in enumerate(raw["fields"]):
+        table_id, _, name = ref.partition(".")
+        if table_id not in tables or name not in tables[table_id].fields:
+            problems.add(f"{path}.fields[{index}]: unknown field {ref!r}")
+        elif (table_id, name) in cells:
+            problems.add(f"{path}.fields[{index}]: {ref!r} is listed twice")
+        else:
+            cells.append((table_id, name))
+    if not any(tables[table].reported and tables[table].fields[name].number for table, name in cells):
+        problems.add(f"{path}.fields: no number field of a reported table")
+    used = {table for table, _ in cells}
+    return _Claim({}, (), tuple(table for table in tables if table in used), tuple(cells))
+
+
 def _claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: set[str]) -> _Claim:
-    if raw["check"] != "linear":
-        return _Claim({}, ())
+    if raw["check"] == "lab":
+        return _lab_claim(tables, raw, path, problems)
     expect = {
         table: _expectation(tables, table, entry, f"{path}.expect.{table}", problems)
         for table, entry in raw["expect"].items()
@@ -430,16 +479,18 @@ def _claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: 
     used = {table for reading in readings for table in reading.tables if not tables[table].reported}
     problems.update(f"{path}.expect: nothing for table {table!r}" for table in used - expect.keys())
     problems.update(f"{path}.expect.{table}: the claim does not use it" for table in expect.keys() - used)
-    return _Claim(expect, readings)
+    touched = {table for reading in readings for table in reading.tables}
+    return _Claim(expect, readings, tuple(table for table in tables if table in touched), ())
 
 
 def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) -> Rules:
     """Check the declared tables and claims once, and return them ready to apply to any number of units.
 
+    A table that no claim uses is a problem, as is a "lab" claim without a number field of a reported table.
     Raises ValidationError: schema_invalid when the rules break the rules schema, else rules_invalid, listing each
     problem by its path, at most 20. No side effects.
     """
-    validate_instance("rules", {"schema": "bettong.rules/1", "tables": tables, "claims": claims})
+    validate_instance("rules", {"schema": "bettong.rules/2", "tables": tables, "claims": claims})
     problems: set[str] = set()
     _unique(tables, "$.tables", problems)
     _unique(claims, "$.claims", problems)
@@ -450,6 +501,12 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
         claim["id"]: _claim(compiled, claim, f"$.claims[{index}]", problems)
         for index, claim in enumerate(claims)
     }
+    used = {table for claim in by_claim.values() for table in claim.tables}
+    problems.update(
+        f"$.tables[{index}]: no claim uses it"
+        for index, table in enumerate(tables)
+        if table["id"] not in used
+    )
     raise_problems("rule set", problems, code="rules_invalid", next_action="Correct the listed rules.")
     return Rules(compiled, by_claim)
 
@@ -458,11 +515,15 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
 
 
 def _parse(text: str) -> Fraction | None:
-    """Return the exact value of a number as written in the data, or None when text is not a number."""
+    """Return the exact value of a number as written in the data, or None when text is not a number.
+
+    A number whose lowest terms take more than 1000 characters is not one either.
+    """
     if len(text) > 1000 or not _NUMBER.fullmatch(text):
         return None
     try:
-        return Fraction(text)
+        number = Fraction(text)
+        return number if len(str(number)) <= 1000 else None
     except (ZeroDivisionError, ValueError):
         return None
 
@@ -486,8 +547,18 @@ def _cut(field: _Field, low: Fraction, high: Fraction) -> tuple[Fraction, Fracti
     )
 
 
-def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) -> _Data:
-    """Return every table's rows, records in key order. Raises ValidationError (rows_invalid)."""
+def _limit_reason(field: _Field, number: Fraction, radius: Fraction) -> str:
+    """Return why the field allows no value within radius of number, or ""."""
+    low, high = _cut(field, number - radius, number + radius)
+    if field.whole and math.ceil(number - radius) > math.floor(number + radius):
+        return "not_whole"
+    if low > high or field.whole and math.ceil(low) > math.floor(high):
+        return "outside_range"
+    return ""
+
+
+def _checked_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) -> _Data:
+    """Return every table's rows, in the order given. Raises ValidationError (rows_invalid)."""
 
     def valid(record: object, table: _Table) -> bool:
         return (
@@ -502,7 +573,7 @@ def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) 
             records = rows.get(table_id, ())
             if not (isinstance(records, Sequence) and all(valid(record, table) for record in records)):
                 break
-            data[table_id] = sorted(records, key=lambda record: [record[name] for name in table.key])
+            data[table_id] = list(records)
         else:
             return data
     raise ValidationError(
@@ -510,6 +581,14 @@ def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) 
         code="rows_invalid",
         next_action="Give, for each declared table, a list of rows holding every declared field as a string.",
     )
+
+
+def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) -> _Data:
+    """Return _checked_rows with records in key order."""
+    return {
+        table: sorted(records, key=lambda record: [record[name] for name in rules.tables[table].key])
+        for table, records in _checked_rows(rules, rows).items()
+    }
 
 
 def _repeated(table: _Table, keys: list[tuple[str, ...]]) -> bool:
@@ -539,34 +618,183 @@ def _as_expected(rules: Rules, data: _Data, expect: tuple[str, Any], keys: list[
     return True  # unstated
 
 
-def _shape(rules: Rules, claim: _Claim, reading: _Reading, data: _Data) -> str:
-    """Return why the rows a reading needs are not as declared, or "" when they are."""
-    reported = [table for table in reading.tables if rules.tables[table].reported]
-    records = [table for table in reading.tables if not rules.tables[table].reported]
+def _reported_reason(rules: Rules, tables: tuple[str, ...], data: _Data) -> str:
+    """Return why a reported table among tables does not have exactly one row, or ""."""
+    reported = [table for table in tables if rules.tables[table].reported]
     if any(not data[table] for table in reported):
         return "no_row"
-    if any(len(data[table]) > 1 for table in reported):
-        return "repeated_row"
-    if any(not data[table] for table in records):
-        return "no_records"
-    keys = {
+    return "repeated_row" if any(len(data[table]) > 1 for table in reported) else ""
+
+
+def _record_keys(rules: Rules, tables: tuple[str, ...], data: _Data) -> dict[str, list[tuple[str, ...]]]:
+    """Return the keys of the rows of each record table among tables."""
+    return {
         table: [tuple(record[name] for name in rules.tables[table].key) for record in data[table]]
-        for table in records
+        for table in tables
+        if not rules.tables[table].reported
     }
+
+
+def _key_reason(rules: Rules, keys: dict[str, list[tuple[str, ...]]]) -> str:
+    """Return why the keys cannot tell the rows of their tables apart, or break their limits, or ""."""
     columns = [
-        (rules.tables[table].fields[name], parts)
-        for table in records
-        for name, parts in zip(rules.tables[table].key, zip(*keys[table], strict=True), strict=True)
+        (rules.tables[table].fields[name], [key[at] for key in found])
+        for table, found in keys.items()
+        for at, name in enumerate(rules.tables[table].key)
     ]
     if any(not field.missing.isdisjoint(parts) for field, parts in columns):
         return "missing_key"
-    if any(field.number and any(_parse(part) is None for part in parts) for field, parts in columns):
+    numbers = [(field, _parse(part)) for field, parts in columns if field.number for part in parts]
+    if any(number is None for _, number in numbers):
         return "not_a_number"
-    if any(_repeated(rules.tables[table], keys[table]) for table in records):
+    broken = {_limit_reason(field, number, Fraction()) for field, number in numbers if number is not None}
+    if broken - {""}:
+        return min(broken - {""}, key=_VALUE_REASONS.index)
+    if any(_repeated(rules.tables[table], found) for table, found in keys.items()):
         return "repeated_key"
-    if not all(_as_expected(rules, data, claim.expect[table], keys[table]) for table in records):
+    return ""
+
+
+def _shape(rules: Rules, claim: _Claim, reading: _Reading, data: _Data) -> str:
+    """Return why the rows a reading needs are not as declared, or "" when they are."""
+    if reason := _reported_reason(rules, reading.tables, data):
+        return reason
+    keys = _record_keys(rules, reading.tables, data)
+    if not all(keys.values()):
+        return "no_records"
+    if reason := _key_reason(rules, keys):
+        return reason
+    if not all(_as_expected(rules, data, claim.expect[table], keys[table]) for table in keys):
         return "unexpected_records"
     return ""
+
+
+# What a lab claim's checker is given.
+
+
+def linear_not_wired() -> BlockedError:
+    """Return the refusal of a "linear" claim where a lab's checker would have to decide it."""
+    return BlockedError(
+        'claims whose check is "linear" cannot be checked yet',
+        code="linear_not_wired",
+        next_action='Run a contract whose claims all have check "lab".',
+    )
+
+
+def _entry(field: _Field, text: str) -> dict[str, str | None]:
+    """Read one text: a declared missing code, a text that is no number, or a value."""
+    if text in field.missing:
+        return {"raw": text, "value": None, "status": "missing", "reason": "missing_value"}
+    if not field.number:
+        return {"raw": text, "value": text, "status": "ok", "reason": ""}
+    number = _parse(text)
+    if number is None:
+        return {"raw": text, "value": None, "status": "invalid", "reason": "not_a_number"}
+    return {"raw": text, "value": format_rational(number), "status": "ok", "reason": ""}
+
+
+def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, Any]]]) -> UnitData:
+    """Read one unit's text rows for one lab claim.
+
+    Params: rows maps table ids to rows {"ref", "values"}, where values holds every declared field of the table
+    as text; their order does not matter, and tables of other claims are ignored.
+
+    Returns the rows of the claim's tables, holding the listed fields and the keys, each as {"raw", "value",
+    "status", "reason"}: status "missing" (a declared code, value None), "invalid" (a number field whose text is
+    no number, value None) or "ok" (a rational in lowest terms, or the text of a text field). Also the published
+    values, and what the rows forbid. A reported value is None unless its table has exactly one row with it.
+    unavailable: a listed reported number is not ok in every row or has no row, a listed record number is ok in no
+    row, or a record table has no row. reason: a reported table without exactly one row, keys that do not tell
+    rows apart, or a listed number that breaks its field's whole, min or max.
+
+    Raises ValidationError (claim_unknown, rows_invalid) and BlockedError (linear_not_wired). No side effects.
+    """
+    claim = rules.claims.get(claim_id)
+    if claim is None:
+        raise _not_declared("claim", claim_id, _NAME_A_CLAIM)
+    if claim.readings:
+        raise linear_not_wired()
+    wrapped = isinstance(rows, Mapping) and all(
+        isinstance(records, Sequence)
+        and all(
+            isinstance(record, Mapping)
+            and record.keys() == {"ref", "values"}
+            and isinstance(record["ref"], str)
+            and record["ref"]
+            for record in records
+        )
+        for records in rows.values()
+    )
+    values = (
+        {table: [record["values"] for record in records] for table, records in rows.items()}
+        if wrapped
+        else {}
+    )
+    data = _checked_rows(rules, values if wrapped else None)  # type: ignore[arg-type]  # None is refused
+
+    wanted = {
+        table_id: [
+            name
+            for name in rules.tables[table_id].fields
+            if name in rules.tables[table_id].key or (table_id, name) in claim.fields
+        ]
+        for table_id in claim.tables
+    }
+    read: dict[str, list[dict[str, Any]]] = {}
+    for table_id in claim.tables:
+        table = rules.tables[table_id]
+        ordered = sorted(
+            rows.get(table_id, ()),
+            key=lambda row: (
+                [row["values"][name] for name in table.key],
+                row["ref"],
+                [row["values"][name] for name in table.fields],
+            ),
+        )
+        read[table_id] = [
+            {
+                "ref": row["ref"],
+                "values": {
+                    name: _entry(table.fields[name], row["values"][name]) for name in wanted[table_id]
+                },
+            }
+            for row in ordered
+        ]
+
+    records = [table for table in claim.tables if not rules.tables[table].reported]
+    unavailable = any(not data[table] for table in records)
+    reported: dict[str, str | None] = {}
+    broken: set[str] = set()
+    for table_id, name in claim.fields:
+        field = rules.tables[table_id].fields[name]
+        entries = [row["values"][name] for row in read[table_id]]
+        good = [entry["status"] == "ok" for entry in entries]
+        if rules.tables[table_id].reported:
+            ok = bool(good) and all(good)
+            reported[f"{table_id}.{name}"] = entries[0]["value"] if ok and len(entries) == 1 else None
+        else:
+            ok = any(good)
+        if field.number:
+            unavailable = unavailable or not ok
+            numbers = [_parse(entry["value"]) for entry in entries if entry["value"] is not None]
+            broken.update(
+                _limit_reason(field, number, Fraction()) for number in numbers if number is not None
+            )
+
+    cells = {(table, name) for table in records for name in wanted[table]}
+    null = {
+        (table, name)
+        for table, name in cells
+        if all(row["values"][name]["value"] is None for row in read[table])
+    }
+    bare = {name for _, name in null} - {name for _, name in cells - null}
+    null_fields = frozenset(bare | {f"{table}.{name}" for table, name in null})
+    reason = (
+        _reported_reason(rules, claim.tables, data)
+        or _key_reason(rules, _record_keys(rules, claim.tables, data))
+        or min(broken - {""}, key=_VALUE_REASONS.index, default="")
+    )
+    return UnitData(read, reported, null_fields, unavailable, reason)
 
 
 class _Numbers:
@@ -714,11 +942,8 @@ class _Numbers:
             if radius is None:
                 self.reasons.add("decimals_unclear")
                 return None
-        low, high = _cut(field, number - radius, number + radius)
-        if field.whole and math.ceil(number - radius) > math.floor(number + radius):
-            self.reasons.add("not_whole")
-        elif low > high or field.whole and math.ceil(low) > math.floor(high):
-            self.reasons.add("outside_range")
+        if reason := _limit_reason(field, number, radius):
+            self.reasons.add(reason)
         elif kind == "constant" and not radius:
             return number
         else:
@@ -731,18 +956,18 @@ class _Numbers:
 # Deciding.
 
 
-def _not_declared(kind: str, name: str) -> ValidationError:
-    return ValidationError(
-        f"no {kind} {name!r} to decide",
-        code=f"{kind}_unknown",
-        next_action='Name a declared claim whose check is "linear", and one of its readings.',
-    )
+_NAME_A_CLAIM = "Name a declared claim."
+_NAME_A_READING = 'Name a declared claim whose check is "linear", and one of its readings.'
+
+
+def _not_declared(kind: str, name: str, next_action: str = _NAME_A_READING) -> ValidationError:
+    return ValidationError(f"no {kind} {name!r} to decide", code=f"{kind}_unknown", next_action=next_action)
 
 
 def _claim_of(rules: Rules, claim_id: str) -> _Claim:
     claim = rules.claims.get(claim_id)
     if claim is None or not claim.readings:
-        raise _not_declared("claim", claim_id)
+        raise _not_declared("claim", claim_id, _NAME_A_CLAIM if claim is None else _NAME_A_READING)
     return claim
 
 

@@ -37,11 +37,11 @@ from bettong.testing import EMPTY, FEASIBLE, INFEASIBLE, claim_result, frozen_co
 
 SECRET = "hunter2"
 OPERATOR = Actor("operator", "agent-operator", "session-operator-1")
-COLUMNS = ["unit_ref", "verdict", "reported.mean", "recomputed.mean"]
+COLUMNS = ["unit_ref", "verdict", "reported.published.mean", "recomputed.mean"]
 CONTRACT = frozen_contract(publication={"csv_columns": COLUMNS, "allow_preliminary": False})
 STATUSES = ["draft", "candidate", "preliminary", "attested", "promoted", "retired"]
 CSV = b"""\
-unit_ref,verdict,reported.mean,recomputed.mean
+unit_ref,verdict,reported.published.mean,recomputed.mean
 widget-1,SAT,2,2
 widget-2,UNSAT,5/2,2
 widget-3,UNAVAILABLE,unavailable,unavailable
@@ -57,12 +57,18 @@ def temporary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def record(
-    unit: str, case: tuple[str | None, tuple[str, ...]], *, actor: Actor = OPERATOR, **claim_changes: Any
+    unit: str,
+    case: tuple[str | None, tuple[str, ...]],
+    *,
+    actor: Actor = OPERATOR,
+    reported: dict[str, Any] | None = None,
+    **claim_changes: Any,
 ) -> dict[str, Any]:
     source = {"id": "feed", "url": FEED_URL, "sha256": digest_of(observations(*case)), "ref": "row 1"}
     return build_evidence(
         contract=CONTRACT,
         claim={**claim_result(*case, unit_ref=unit), **claim_changes},
+        reported={"published.mean": case[0]} if reported is None else reported,
         source=source,
         subject={"ref": unit, "grain": {}},
         actor=actor,
@@ -96,7 +102,7 @@ class Formatter:
         return {
             "subject": f"{len(rows)} widgets",
             "result": f"{len(wrong)} of {len(rows)} published means disagree",
-            "example": f"{wrong[0]['unit_ref']} publishes {wrong[0]['reported.mean']}",
+            "example": f"{wrong[0]['unit_ref']} publishes {wrong[0]['reported.published.mean']}",
             "figure_alt": f"{len(rows)} bars",
             "limitation": f"{sum(row['verdict'] == 'UNAVAILABLE' for row in rows)} widget has no mean",
         }
@@ -469,14 +475,14 @@ def test_rows_and_csv_have_the_exact_specified_content_in_any_evidence_order() -
         "unit_ref": "widget-2",
         "claim_id": "mean",
         "verdict": "UNSAT",
-        "reported.mean": "5/2",
+        "reported.published.mean": "5/2",
         "recomputed.mean": "2",
     }
     assert derive_publication(ROWS, COLUMNS) == (dict.fromkeys(FIELDS), {"evidence.csv": CSV})
 
 
 def test_an_altered_evidence_record_gives_no_rows() -> None:
-    altered = with_value(EVIDENCE[1], ["reported", "mean"], "2")
+    altered = with_value(EVIDENCE[1], ["reported", "published.mean"], "2")
     refusal(lambda: evidence_rows([EVIDENCE[0], altered]), "seal_mismatch")
 
 
@@ -485,16 +491,16 @@ def test_an_altered_evidence_record_gives_no_rows() -> None:
     [(None, "unavailable"), ("", "unavailable"), (" ", "unavailable"), ("\t\n", "unavailable"), ("0", "0")],
 )
 def test_no_value_is_unavailable_and_a_real_zero_stays(value: str | None, shown: str) -> None:
-    zero = record("widget-0", ("0", ("0",)), reported={"mean": value}, recomputed={"mean": value})
-    other = record("widget-1", FEASIBLE, reported={"count": "7"})  # has no reported.mean at all
+    zero = record("widget-0", ("0", ("0",)), reported={"published.mean": value}, recomputed={"mean": value})
+    other = record("widget-1", FEASIBLE, reported={"count": "7"})  # has no reported.published.mean at all
     rows = evidence_rows([other, zero])
-    assert [row["reported.mean"] for row in rows] == [shown, "unavailable"]
+    assert [row["reported.published.mean"] for row in rows] == [shown, "unavailable"]
     assert [row["reported.count"] for row in rows] == ["unavailable", "7"]
     assert rows[0]["recomputed.mean"] == shown
     for row in rows:  # a formatter may walk the row, so its order may not vary between processes
         assert list(row) == [
             *("claim_id", "unit_ref", "verdict"),
-            *("recomputed.mean", "reported.count", "reported.mean"),
+            *("recomputed.mean", "reported.count", "reported.published.mean"),
         ]
     cells = build_evidence_csv([{"a": value, "b": "1"}, {"b": "2"}], ["a", "b"])
     assert cells == f"a,b\n{shown},1\nunavailable,2\n".encode()
@@ -551,6 +557,8 @@ def test_plain_numbers_and_text_are_left_alone(value: str) -> None:
 def test_only_the_given_columns_appear_and_unknown_ones_are_refused() -> None:
     assert build_evidence_csv(ROWS[:1], ["verdict", "unit_ref"]) == b"verdict,unit_ref\nSAT,widget-1\n"
     assert build_evidence_csv([], ["verdict", "unit_ref"]) == b"verdict,unit_ref\n"
+    # every pair that would use the reported field is missing
+    assert build_evidence_csv(ROWS[:1], ["unit_ref", "reported.days.mean"]).endswith(b"\nwidget-1,not used\n")
     for call in (build_evidence_csv, derive_publication):
         refusal(lambda call=call: call(ROWS, ["unit_ref", "reported.median"]), "csv_column_unknown")
 

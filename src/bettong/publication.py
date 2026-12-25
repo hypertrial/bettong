@@ -48,7 +48,8 @@ def evidence_rows(evidence: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]
     order.
 
     Columns are claim_id, unit_ref, verdict, then reported.<field> and recomputed.<field> for every field
-    that any record has. A value that is null, blank or absent from a record becomes "unavailable".
+    that any record has. A column that no record of the row's claim has is "not used". Any other value that is
+    null, blank or absent from a record becomes "unavailable".
     Raises the ValidationError codes of check_evidence. No side effects.
     """
     for record in evidence:
@@ -56,12 +57,23 @@ def evidence_rows(evidence: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]
     fields = sorted(
         {(side, f) for record in evidence for side in ("reported", "recomputed") for f in record[side]}
     )
+    used = {
+        (record["subject"]["grain"]["claim_id"], side, f)
+        for record in evidence
+        for side, f in fields
+        if f in record[side]
+    }
     rows = [
         {
             "claim_id": record["subject"]["grain"]["claim_id"],
             "unit_ref": record["subject"]["ref"],
             "verdict": record["verdict"],
-            **{f"{side}.{field}": _shown(record[side].get(field)) for side, field in fields},
+            **{
+                f"{side}.{field}": _shown(record[side].get(field))
+                if (record["subject"]["grain"]["claim_id"], side, field) in used
+                else "not used"
+                for side, field in fields
+            },
         }
         for record in evidence
     ]
@@ -76,17 +88,23 @@ def build_evidence_csv(rows: Sequence[Mapping[str, str | None]], columns: Sequen
     Plain negative numbers ("-3", "-3/4", "-0.5") are left alone. Cells with separators, quotes, line breaks
     or control characters are quoted, so a line break inside a value cannot start a new record.
 
-    Raises ValidationError csv_column_unknown for a column that no row has. With no rows the columns cannot be
-    checked and only the header is returned. No side effects.
+    A reported.<table>.<field> column that no row has is "not used": every pair that would use it is missing.
+    Raises ValidationError csv_column_unknown for any other column that no row has. With no rows the columns
+    cannot be checked and only the header is returned. No side effects.
     """
-    unknown = set(columns) - {name for row in rows for name in row} if rows else set()
+    have = {name for row in rows for name in row}
+    absent = {name for name in columns if name.startswith("reported.") and name.count(".") == 2} - have
+    unknown = set(columns) - have - absent if rows else set()
     if unknown:
         raise ValidationError(
             f"no evidence row has the columns: {', '.join(sorted(unknown))}",
             code="csv_column_unknown",
-            next_action="Use claim_id, unit_ref, verdict, reported.<field> or recomputed.<field>.",
+            next_action="Use claim_id, unit_ref, verdict, reported.<table>.<field> or recomputed.<field>.",
         )
-    lines = [columns, *([_shown(row.get(name)) for name in columns] for row in rows)]
+    lines = [
+        columns,
+        *(["not used" if name in absent else _shown(row.get(name)) for name in columns] for row in rows),
+    ]
     return "".join(",".join(map(_cell, line)) + "\n" for line in lines).encode("utf-8")
 
 

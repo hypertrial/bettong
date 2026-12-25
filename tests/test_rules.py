@@ -17,7 +17,7 @@ import pytest
 import bettong.rules
 from bettong.errors import ValidationError
 from bettong.linear import check_answer, solve_problem
-from bettong.rules import build_problem, check_decision, compile_rules, decide
+from bettong.rules import build_problem, check_decision, compile_rules, decide, read_unit
 from bettong.solver import Verdict
 
 EXACT = {"radius": {"constant": "0"}}
@@ -527,7 +527,8 @@ def test_every_problem_is_listed_up_to_twenty() -> None:
 def test_lab_claims_and_hyphen_ids_load_and_rules_are_frozen_and_picklable() -> None:
     document = base()
     plain(document)["id"] = "all-hours"
-    document["claims"].append({"id": "by-lab", "description": "d", "population_id": "p", "check": "lab"})
+    lab = {"id": "by-lab", "description": "d", "population_id": "p", "check": "lab", "fields": ["tank.total"]}
+    document["claims"].append(lab)
     rules = compile_rules(**document)
     rows = {"tank": [TANK_ROW], "logs": logs("4", "6", w=["1", "1"], err=["0", "0"], flag=["ok", "ok"])}
     decision = run(rules, rows)
@@ -2329,3 +2330,58 @@ def test_one_reading_that_fits_wider_outweighs_an_undecided_one(monkeypatch: pyt
     decision = run(rules, FAILS)
     assert decision["review"] == ["assumed_exact", "fits_wider"]
     assert [item["wider"]["result"] for item in decision["readings"]] == ["fits", "undecided"]
+
+
+@pytest.mark.parametrize(
+    ("total", "x", "reason"),
+    [
+        ("2", "1", ""),
+        ("3/2", "1", "not_whole"),
+        ("-1", "1", "outside_range"),
+        ("2", "11", "outside_range"),
+        ("2", "1e-999", ""),  # its lowest terms take more than 1000 characters: no number
+    ],
+)
+def test_the_limits_of_a_listed_number_hold_for_lab_claims(total: str, x: str, reason: str) -> None:
+    tables = [
+        reported(num("total", whole=True, min="0")),
+        record(num("x", max="10"), num("y")),
+    ]
+    lab = {"id": "total", "description": "d", "population_id": "p", "check": "lab"}
+    rules = compile_rules(tables, [{**lab, "fields": ["tank.total", "logs.x", "logs.y"]}])
+    rows = {
+        "tank": [{"ref": "1", "values": {"total": total}}],
+        "logs": [{"ref": "2", "values": {"n": "1", "x": x, "y": "1"}}],
+    }
+    data = read_unit(rules, "total", rows)
+    assert (data.reason, data.unavailable) == (reason, x == "1e-999")
+    assert data.reported["tank.total"] == total  # a value outside its limits stays visible
+    assert read_unit(rules, "total", {**rows, "logs": []}).null_fields == {
+        "logs.n",
+        "logs.x",
+        "logs.y",
+        "n",
+        "x",
+        "y",
+    }
+
+
+@pytest.mark.parametrize(
+    ("key", "reason"), [("1", ""), ("3/2", "not_whole"), ("11", "outside_range"), ("x", "not_a_number")]
+)
+def test_a_number_key_is_held_to_its_limits_on_both_paths(key: str, reason: str) -> None:
+    logs = record(num("x"), id="logs") | {"fields": [num("n", whole=True, max="10"), num("x")]}
+    tables = [reported(num("total")), logs]
+    linear = claim(
+        reading(
+            {"tank.total": const("0"), "logs.x": const("0")},
+            eq(f("tank.total"), over("sum")),
+        ),
+        expect={"logs": {"unstated": "not said"}},
+    )
+    lab = {"id": "by-lab", "description": "d", "population_id": "p", "check": "lab"}
+    rules = compile_rules(tables, [linear, {**lab, "fields": ["tank.total", "logs.x"]}])
+    values = {"tank": [{"total": "1"}], "logs": [{"n": key, "x": "1"}]}
+    assert outcome(rules, values) == (unknown(reason) if reason else ("SAT", ""))
+    rows = {table: [{"ref": "1", "values": row} for row in found] for table, found in values.items()}
+    assert read_unit(rules, "by-lab", rows).reason == reason

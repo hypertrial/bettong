@@ -33,7 +33,7 @@ def _verifier() -> dict[str, str]:
 def contract() -> dict[str, Any]:
     """Exploratory contract: unsealed, one population, claim, tolerance, rule and allowed host."""
     return {
-        "schema": "bettong.contract/1",
+        "schema": "bettong.contract/2",
         "investigation": INVESTIGATION,
         "version": 1,
         "question": "Do the published widget counts agree with the widget records?",
@@ -42,19 +42,43 @@ def contract() -> dict[str, Any]:
             {"id": "widgets", "description": "All synthetic widgets.", "predicate": "kind == 'widget'"}
         ],
         "claims": [
-            {"id": "count", "description": "Published count matches records.", "population_id": "widgets"}
-        ],
-        "tolerances": [
             {
-                "id": "exact",
-                "claim_id": "count",
-                "kind": "absolute",
-                "value": "1/2",
-                "unit": "widgets",
-                "basis": "synthetic basis",
+                "id": "count",
+                "description": "Published count matches records.",
+                "population_id": "widgets",
+                "check": "lab",
+                "fields": ["published.count", "records.kind"],
             }
         ],
-        "rules": [{"id": "WIDGETS-DEMO-VAL-001", "description": "Counts are whole widgets."}],
+        "tables": [
+            {
+                "id": "published",
+                "role": "reported",
+                "description": "The published count.",
+                "key": [],
+                "fields": [
+                    {
+                        "id": "count",
+                        "kind": "number",
+                        "meaning": "published widgets",
+                        "unit": "widgets",
+                        "missing": [""],
+                        "whole": True,
+                    }
+                ],
+            },
+            {
+                "id": "records",
+                "role": "record",
+                "description": "One row per widget.",
+                "row_unit": "widgets",
+                "key": ["n"],
+                "fields": [
+                    {"id": "n", "kind": "text", "meaning": "number of the row", "missing": [""]},
+                    {"id": "kind", "kind": "text", "meaning": "kind of widget", "missing": [""]},
+                ],
+            },
+        ],
         "solver": {
             "engine": "z3",
             "timeout_seconds": 30,
@@ -100,7 +124,7 @@ def evidence() -> dict[str, Any]:
     """Sealed evidence record with one SAT subclaim and an smtlib derivation."""
     payload = "(assert true)"
     record = {
-        "schema": "bettong.evidence/2",
+        "schema": "bettong.evidence/3",
         "investigation": INVESTIGATION,
         "contract": {"version": 1, "content_sha256": DIGEST_A},
         "validator": {
@@ -116,7 +140,6 @@ def evidence() -> dict[str, Any]:
         "verdict": "SAT",
         "subclaims": [{"id": "count", "verdict": "SAT", "detail": "two records"}],
         "assumptions": ["synthetic records"],
-        "tolerances_applied": ["exact"],
         "derivation": {
             "kind": "smtlib",
             "payload_ref": sha256_hex(payload.encode("utf-8")),
@@ -290,7 +313,7 @@ def run_state() -> dict[str, Any]:
 
 
 def rules() -> dict[str, Any]:
-    return {"schema": "bettong.rules/1", "tables": [], "claims": []}
+    return {"schema": "bettong.rules/2", "tables": [], "claims": []}
 
 
 BUILDERS: dict[str, Callable[[], dict[str, Any]]] = {

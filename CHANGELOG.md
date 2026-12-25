@@ -2,27 +2,45 @@
 
 ## Unreleased
 
+- Breaking, with no conversion: a reader hands over text and Bettong reads it. `bettong.contract/2` declares the
+  `tables` of a source and gives each claim a `check` and, for `lab`, its `fields`; `tolerances` and `rules` are gone.
+  `decode` yields rows `{unit_ref, table, ref, values}` of text, and `check(claim_id, unit_ref, rows, contract)` gets
+  the values read from them. `ClaimResult` loses `reported` and `tolerances_applied`: Bettong writes the published
+  values into the evidence, as `reported.<table>.<field>`, so `publication.csv_columns` change with them.
+  `NegativeControl`, `SyntheticCase` and `testing.observations` take text rows, `testing.unit_rows` is new, and
+  `build_evidence` takes `reported`. A published number that is not there makes a unit `UNAVAILABLE`, as does a
+  missing row for a claim that lists a number of its table. A repeated row, a missing or repeated key, or a number or
+  number key outside its field's `whole`, `min` or `max` makes it `UNKNOWN`. That holds whatever the checker says,
+  except `ERROR`. Controls and synthetic cases are judged after the same rules, and a control's result must be a
+  `ClaimResult` that the pipeline would take. Differing population counts now turn
+  only `SAT`, `UNSAT` and `TIMEOUT` into `UNKNOWN`, never `UNAVAILABLE`. A CSV column that a row's claim does not use,
+  or a `reported.` column that no record has, shows `not used`. A `reported.` column must name a reported field that a
+  claim uses. A claim result with an extra key in `derivation` or a subclaim, or with an assumption or a value in them
+  that is not text, is refused. A number longer than 1,000 characters in lowest terms is invalid. `source_mismatch` is
+  gone, `observation_invalid` is raised by `decode_population`, `duplicate_unit` means only a pair listed twice, and
+  `rules_invalid` also covers a repeated claim id. A `linear` claim is refused at `check_population`
+  (`linear_not_wired`). New schema numbers: `bettong.contract/2`, `bettong.evidence/3` and `bettong.rules/2`.
 - `bettong.linear` decides linear systems over exact rationals, some unknowns whole, and problems whose equations
   hold maxima and minima, and returns a solution or a refutation that `check_point`, `check_refutation` and
   `check_answer` verify without Z3. Nothing in the pipeline uses it yet, and it is not part of the public API.
 - `bettong.rules` turns declared tables and claims, with one unit's raw text, into a decision that `check_decision`
-  rebuilds and re-checks. It adds the schema kind `rules`. Nothing in the pipeline uses it yet, and it is not part of the
-  public API.
+  rebuilds and re-checks. It adds the schema kind `rules`. The pipeline reads text with it, and does not yet decide
+  `linear` claims. It is not part of the public API.
 - `lean/` holds a second checker of `bettong.linear` answers, with a proof that it accepts no wrong one. `make lean` builds it and
   compares the two checkers. CI runs that only when one of them changed, and a release needs it.
 - `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.
 - CI runs when a pull request is opened ready for review or marked ready, not on each push.
 - 2.0.0.dev0: several claims can share a unit. Evidence, audit, coverage, the CSV and replay kits have one row per
   pair of claim and unit. Breaking, with no conversion: `expected_units` returns `(claim_id, unit_ref)` tuples,
-  observations have no `claim_id`, `check`, `NegativeControl`, `SyntheticCase` and `RegressionCase` take it,
+  reader rows name no claim, `check`, `NegativeControl`, `SyntheticCase` and `RegressionCase` take it,
   `recompute` returns counts per claim, and `regression.expected` is `{claim_id: {unit_ref: verdict}}`. A contract
   with text outcomes in `regression.expected` is refused.
 - Each claim meets `promotion.min_coverage` on its own (`claim_coverage_below_minimum`, which replaces
   `coverage_below_minimum` and `claim_not_examined`). New refusals: `frame_mismatch`, when the reader later expects other
   pairs than `validate_population` judged, and `unexpected_unit`, which replaces `unexpected_claim`.
-- A claim is decisive only when every `reported` field it names has a value. `publication.csv_columns` needs
+- A claim is decisive only when every reported number field it lists has a value. `publication.csv_columns` needs
   `unit_ref`, and `claim_id` when there are several claims (`contract_invalid`).
-- New schema numbers: `bettong.audit-report/2`, `bettong.evidence/2` and `bettong.manifest/3`. Records, audits,
+- New schema numbers: `bettong.audit-report/2`, `bettong.evidence/3` and `bettong.manifest/3`. Records, audits,
   manifests and kits made by 1.x are refused with their usual schema errors. An investigation with an edition
   promoted by 1.x cannot be corrected: it stays on 1.x, or starts again with a new ledger, data root and
   publication folder.

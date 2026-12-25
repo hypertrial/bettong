@@ -1,4 +1,4 @@
-"""Reader for the __SLUG__ investigation: turns a source file into observations (ReaderAdapter)."""
+"""Reader for the __SLUG__ investigation: turns a source file into rows of text (ReaderAdapter)."""
 
 from collections.abc import Iterable
 from pathlib import Path
@@ -22,13 +22,12 @@ class Reader:
         )
 
     def decode(self, raw_path: Path, contract: dict[str, Any]) -> Iterable[dict[str, Any]]:
-        """Yield the observations of one source file. The file must not be changed.
+        """Yield the rows of one source file. The file must not be changed.
 
-        Each observation has unit_ref, kind ("reported" or "record"), source_sha256, ref and values.
-        A missing or invalid value is null with a status and a reason, never zero. An ok value is a canonical
-        rational in lowest terms: format_rational(parse_rational(raw)), so "5/2" and never "2.5".
-        A unit with no records yields only its reported observation; the checker then reports 0 and 0.
-        Raises BlockedError (domain_adapter_missing) until implemented.
+        Each row has unit_ref, table, ref and values. values maps every field of the contract's table to the text
+        in the source, "" for a cell the source leaves out. Never read a number here: Bettong reads the text, and
+        the contract's "missing" lists say which texts mean no value. Trimming layout padding is all that may
+        change. Raises BlockedError (domain_adapter_missing) until implemented.
         """
         raise BlockedError(
             "Reader.decode is not implemented yet",

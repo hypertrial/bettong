@@ -147,10 +147,18 @@ load_contract(path: Path) -> dict[str, Any]
 
 Reads a contract file, validates it and returns it. Raises `PreconditionError` `file_missing` or
 `file_unreadable`; `ValidationError` `invalid_json`; and the codes of `validate_contract`, such as
-`contract_invalid`, `contract_drift` and `contract_unsealed`. Unless its mode is exploratory, a contract whose
+`contract_invalid`, `rules_invalid`, `contract_drift` and `contract_unsealed`. `tables` and `claims` declare what a
+source holds and what is checked, and have the shapes of the `rules` schema. A claim with `check` `lab` lists in
+`fields` the `table.field` references it uses, each once, at least one of them a number field of a reported table.
+The tables of a claim follow from its fields, or, for a `linear` claim, which gives no `fields`, from its readings.
+An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. Unless its mode is exploratory, a contract whose
 `regression.expected` misses one of its claims is `contract_invalid`. `regression.expected` is
 `{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names. `publication.csv_columns` without
-`unit_ref`, or without `claim_id` when there are several claims, is `contract_invalid`. No side effects.
+`unit_ref`, or without `claim_id` when there are several claims, or with a `reported.` column that is not
+`reported.<table>.<field>` of a reported field that some claim uses, is `contract_invalid`. In the published CSV, a
+`reported.` or `recomputed.` column that the row's claim does not use holds `not used`, as does a `reported.` column that
+no record has. `unavailable` means that there is no value: the source's text is missing or unreadable, or the published
+row is missing or repeated. No side effects.
 
 ### `contract_content_sha256`
 
@@ -431,6 +439,7 @@ build_evidence(
     *,
     contract: Mapping[str, Any],
     claim: ClaimResult,
+    reported: Mapping[str, str | None],
     source: Mapping[str, Any],
     subject: Mapping[str, Any],
     actor: Actor,
@@ -440,13 +449,16 @@ build_evidence(
 ```
 
 Returns a new sealed, schema-valid evidence record for one checked claim. `claim` is a `ClaimResult` (a TypedDict
-with `unit_ref`, `claim_id`, `verdict`, `reported`, `recomputed`, `subclaims`, `assumptions`,
-`tolerances_applied`, `derivation` and `population`). `source` holds `id`, `url`, `sha256` and `ref`. `subject`
+with `unit_ref`, `claim_id`, `verdict`, `recomputed`, `subclaims`, `assumptions`, `derivation` and `population`;
+any other field is `claim_invalid`). `reported` holds the published values, `{"table.field": value or null}`; in the
+pipeline Bettong reads them from the source. `source` holds `id`, `url`, `sha256` and `ref`. `subject`
 holds `ref`, equal to the claim's `unit_ref`, and `grain`. The query and fragment of the URL are dropped.
 
-If the population counts differ, the verdict becomes `UNKNOWN` (except `ERROR`), and a `population` subclaim
-records both counts. Raises `ValidationError` `claim_invalid`, `source_invalid`, `schema_invalid`,
-`not_canonical`, and the codes of `validate_contract`. No side effects. The arguments are not changed.
+If the population counts differ, `SAT`, `UNSAT` and `TIMEOUT` become `UNKNOWN`, and a `population` subclaim records
+both counts. `derivation` holds `kind` and `payload`, and a subclaim `id`, `verdict` and `detail`; any other key is
+`claim_invalid`. `source` names one file: with reported tables from several files it names one of them, a known limit.
+Raises `ValidationError` `claim_invalid`, `source_invalid`, `schema_invalid`, `not_canonical`, and the codes of
+`validate_contract`. No side effects. The arguments are not changed.
 
 ### `replay_evidence`
 
@@ -707,20 +719,20 @@ reading the golden file.
 NegativeControl(
     name: str,
     claim_id: str,
-    observations: list[dict[str, Any]],
-    reported: dict[str, Any],
+    unit_ref: str,
+    rows: dict[str, list[dict[str, Any]]],
     expected: Verdict,
 ) -> None
 ```
 
-One input that a checker must answer with the expected verdict for one claim. Its `claim_id`, `observations` and
-`reported` are what the checker receives.
+One input that a checker must answer with the expected verdict for one claim. `rows` is text in the reader's shape
+without `unit_ref`, `{table: [{"ref", "values"}]}`, and is read as real data is.
 
 ### `run_negative_controls`
 
 ```python
 run_negative_controls(
-    checker: Callable[[str, list[dict[str, Any]], dict[str, Any], Mapping[str, Any]], ClaimResult],
+    checker: Callable[[str, str, dict[str, list[dict[str, Any]]], Mapping[str, Any]], ClaimResult],
     controls: Sequence[NegativeControl],
     contract: Mapping[str, Any],
 ) -> list[dict[str, Any]]
@@ -728,8 +740,11 @@ run_negative_controls(
 
 Runs `checker` on each control and returns `{"name", "claim_id", "expected", "actual", "passed"}` for each. The checker gets
 deep copies, so it cannot change the controls or the contract. A checker that raises a non-Bettong exception fails
-its control with actual `ERROR`. A `BettongError` propagates. Raises `PreconditionError` `no_negative_controls`
-when no control expects UNSAT. No side effects.
+its control with actual `ERROR`, as does one that returns no `ClaimResult`. `actual` is the verdict after the rules
+of `check_population`, without a second method: a control whose rows the data rules forbid cannot reach `SAT` or
+`UNSAT`, so a control that expects one of them fails. A `BettongError` propagates. Raises `PreconditionError` `no_negative_controls`
+when no control expects UNSAT, `ValidationError` `claim_unknown` or `rows_invalid` for a control that the contract
+cannot read, and `BlockedError` `linear_not_wired` for a control of a `linear` claim. No side effects.
 
 ### `qualify`
 
@@ -767,7 +782,8 @@ LeanAdapter.parse(self, stdout: str) -> Verdict
 ```
 
 Lab code that turns a claim into the re-decider's input, and its output into a `Verdict`. In the pipeline, `claim` is
-the checker's `ClaimResult` without `population`, which sealed records do not hold.
+the checker's `ClaimResult` without `population`, which sealed records do not hold, and with `reported`, the
+published values as Bettong read them.
 
 ### `check_agreement`
 
@@ -914,11 +930,15 @@ ReaderAdapter.decode(self, raw_path: Path, contract: dict[str, Any]) -> Iterable
 
 Lab code that knows the units of a population and reads them from a source file. `expected_units` returns a
 `(claim_id, unit_ref)` tuple for every unit that each claim covers, each pair once, whether or not the unit has
-data. A claim may cover only some units. `decode` yields the observations of one file, which it must not change.
-A unit's observations serve every claim that expects it. An observation has `unit_ref`, `kind` (`reported` or `record`), `source_sha256`,
-`ref` and `values`. Each value has `raw`, `value`, `status` (`ok`, `missing`, `invalid`, `clipped` or
-`qualified`) and `reason`. A value is a rational in lowest terms, such as `"5/2"` and never `"2.5"`, so use
-`format_rational(parse_rational(raw))`. A missing or invalid value is null, never zero.
+data. A claim may cover only some units. `decode` yields the rows of one file, which it must not change, and names no
+claim: a unit's rows serve every claim that expects it. A row has exactly `unit_ref`, `table`, `ref` and `values`.
+`ref` tells where in the file the row is. `values` holds every declared field of the table, and no other, as the text
+in the source. A cell that the source leaves out is `""`, which the contract must list as `missing` if it means that.
+Layout padding may be trimmed; nothing else may be changed. A reader never turns text into a number: Bettong does.
+
+A field whose text is one of its `missing` codes has no value. A number is otherwise an optional sign, digits with an
+optional point and exponent, or `a/b`, in ASCII; anything else, such as `<5`, `1,234` or `NaN`, is invalid. Neither
+ever becomes a number.
 
 ### `CheckerAdapter`
 
@@ -926,15 +946,18 @@ A unit's observations serve every claim that expects it. An observation has `uni
 CheckerAdapter.check(
     self,
     claim_id: str,
-    observations: list[dict[str, Any]],
-    reported: dict[str, Any],
+    unit_ref: str,
+    rows: dict[str, list[dict[str, Any]]],
     contract: dict[str, Any],
 ) -> ClaimResult
 ```
 
-Lab code that decides one claim for one unit. `observations` are the unit's records, and `reported` is its reported
-observation. It is called once for each expected pair with a reported observation, with fresh copies each time, and
-returns a `ClaimResult` that names the same claim and unit. The checker has no access to other units.
+Lab code that decides one `lab` claim for one unit. `rows` is `{table: [{"ref", "values"}]}` for the claim's tables,
+each list in the order of its keys. `values` holds only the fields that the claim lists and the keys, each as
+`{"raw", "value", "status", "reason"}`: `status` is `ok` (`value` is a rational in lowest terms such as `"5/2"`, or
+the text of a text field), `missing` or `invalid` (`value` is null). It is called once for each expected pair with a
+reported row, with fresh copies each time, and returns a `ClaimResult` that names the same claim and unit. The checker
+has no access to other units, and cannot state a published value.
 
 ### `IndependentAdapter`
 
@@ -1055,9 +1078,10 @@ and `duplicate_source`, `PolicyDeniedError` `source_not_registered`, and the err
 decode_population(run: Run) -> PhaseResult
 ```
 
-Reads every source file with the lab's reader, and stores the asset `observations`. The observations keep the
-reader's order, file by file. Raises `ValidationError` `source_mismatch` unless each observation names the file it
-was read from, and the errors of the reader, the store and every phase.
+Reads every source file with the lab's reader, and stores the asset `observations`: the reader's text rows, each with
+the `source_sha256` of its file, in the reader's order, file by file. Raises `ValidationError` `observation_invalid`
+for a row of the wrong shape, of an unknown table, or without exactly the table's fields as text, naming positions and
+field numbers only, and the errors of the reader, the store and every phase.
 
 ### `validate_population`
 
@@ -1065,11 +1089,12 @@ was read from, and the errors of the reader, the store and every phase.
 validate_population(run: Run) -> PhaseResult
 ```
 
-Checks the observations against the expected pairs, and stores the assets `units` and `frame`. `frame` lists the
-expected `[claim_id, unit_ref]` pairs, sorted, and `units` holds `missing`: the sorted pairs without a reported
-observation. Those pairs get no evidence but stay in the frame. A unit has at most one reported observation. Raises
-`ValidationError` `expected_units_invalid`, `observation_invalid`, `out_of_frame`, `duplicate_unit` or
-`duplicate_record`, and the errors of the reader and every phase.
+Checks the rows against the expected pairs, and stores the assets `units` and `frame`. `frame` lists the
+expected `[claim_id, unit_ref]` pairs, sorted, and `units` holds `missing`: the sorted pairs without a row of the unit
+in any reported table of the claim. Those pairs get no evidence but stay in the frame. Raises `ValidationError`
+`expected_units_invalid`, `duplicate_unit` (a pair that `expected_units` lists twice), `duplicate_record` (the same
+unit, table, source file and `ref` twice) or `out_of_frame` (a row whose table no expected claim of its unit uses), and
+the errors of the reader and every phase.
 
 ### `check_population`
 
@@ -1077,19 +1102,42 @@ observation. Those pairs get no evidence but stay in the frame. A unit has at mo
 check_population(run: Run) -> PhaseResult
 ```
 
-Checks every expected pair that has a reported observation, and stores the asset `evidence`. Each pair gets one
-sealed evidence record, stored as an asset of its own. The asset lists `claim_id`, `unit_ref`, `evidence_digest` and
-`asset`, sorted by `(claim_id, unit_ref)`. A decisive checker verdict needs a second method to decide the same derivation: the solver for
+Checks every expected pair that is not missing, and stores the asset `evidence`. Each pair gets one sealed evidence
+record, stored as an asset of its own. The asset lists `claim_id`, `unit_ref`, `evidence_digest` and `asset`, sorted
+by `(claim_id, unit_ref)`. Bettong reads the unit's text for the claim, gives the checker the values, and writes
+`reported` into the record itself: `{"table.field": value or null}` for every reported field the claim lists, null
+unless the table has exactly one row for the unit and its text is readable. Published columns are named after these,
+such as `reported.days.mean`.
+
+A decisive checker verdict needs a second method to decide the same derivation: the solver for
 `smtlib`, the re-decider for `lean-input`, or the replay adapter for `exact`. When `solver.independent.engine` is
-`lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`. A claim is
-`UNAVAILABLE` (`ERROR` stays) when a `reported` field it names has no value in the reported observation, or no record
-has a usable value. `SAT` and `UNSAT` are `UNAVAILABLE` too unless the claim gives a value for at least one `reported`
-field, for every one it names, and for one `recomputed` field. Different expected and observed counts then make any
-verdict but `ERROR` `UNKNOWN`. A `reported` field that the observation does not have, or blank text instead of null,
-is `claim_invalid`. Solver and re-decider calls are charged to `solver_calls` before they run. Raises
-`BlockedError` `second_method_missing`, `PolicyDeniedError` `command_not_allowed` or `budget_exceeded`,
-`ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of `build_evidence`, the adapters and every
-phase.
+`lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named
+`method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`.
+
+The checker's verdict then goes through these rules, in this order. Golden units, negative controls and synthetic
+cases go through them too.
+
+1. `ERROR` stays `ERROR`.
+2. The pair is `UNAVAILABLE` when a number the claim needs is not there: a reported number field that it lists is not
+   `ok` in every row of its table, or the table has no row (a field that only another claim lists never helps); a
+   record number field that it lists is `ok` in no row; or one of its record tables has no row for the unit.
+3. Otherwise it is `UNKNOWN`, with a subclaim `data:<reason>`, when the rows cannot be relied on: `no_row` or
+   `repeated_row` (a reported table), `missing_key`, `not_a_number` (a key of kind number), `repeated_key`, or a listed
+   number or number key that breaks its field's `whole` (`not_whole`) or lies outside its `min` and `max` (`outside_range`). The
+   value stays visible in the evidence.
+4. Otherwise, differing expected and observed counts make `SAT`, `UNSAT` and `TIMEOUT` `UNKNOWN`.
+5. A `SAT` or `UNSAT` without any `recomputed` value is `UNAVAILABLE`.
+
+A number whose lowest-terms text is longer than 1,000 characters is `invalid`. Subclaim ids that start with `data:` or
+`method:` are Bettong's. A name in `recomputed` may be `field` or `table.field`. A value is `claim_invalid` when it is
+blank, when it is given for a `table.field` of a record table that is null in every row, or for a `field` that is null
+in every row of every listed record table that has it; null means no value. A record's `source` names one file: with reported tables
+from several files that is a known limit.
+
+Solver and re-decider calls are charged to `solver_calls` before they run. Raises `BlockedError` `linear_not_wired`
+(a claim's `check` is `linear`, which this version cannot yet decide) or `second_method_missing`, `PolicyDeniedError`
+`command_not_allowed` or `budget_exceeded`, `ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of
+`build_evidence`, the adapters and every phase.
 
 ### `replicate_independent`
 
@@ -1164,10 +1212,12 @@ promote_publication(run: Run, *, publication_dir: Path) -> PhaseResult
 
 Records the attested candidate as the current edition in the ledger, then writes it to `publication_dir`, which
 must exist. The ledger event comes first, and it is added only if no other event was added since the gates were
-judged. Raises `ValidationError` `frame_mismatch` when the reader now expects other pairs than the stored frame. The edition is `<slug>-<claim16>.json` and its files are `<slug>-<claim16>-<name>`. A superseded edition
+judged. The edition is `<slug>-<claim16>.json` and its files are `<slug>-<claim16>-<name>`. A superseded edition
 gets `<slug>-<old16>-retired.json`. Files already there must hold the same bytes. Running the call again finishes a
 recorded edition that was cut short. Raises `BlockedError` `not_promotable`, `attestation_outdated` or
-`formatter_missing`; `ValidationError` `attestation_not_recorded`; `PolicyDeniedError` `same_session`; and
+`formatter_missing`; `ValidationError` `attestation_not_recorded`, or `frame_mismatch` when the reader now expects
+other pairs than `validate_population` judged, at a first promotion only, since finishing a recorded edition does not
+ask the reader; `PolicyDeniedError` `same_session`; and
 `PreconditionError` `ledger_moved` (retryable), `correction_not_opened`, `edition_elsewhere`, `edition_missing`,
 `superseded_edition_missing`, `publication_conflict` or `write_failed`. Side effects: appends one event, writes the
 files, and sets the store's `latest` pointer.
@@ -1333,7 +1383,8 @@ Helpers for a lab's offline tests. Each name below is in `testing.__all__`.
 exploratory_contract(**changes: Any) -> dict[str, Any]
 ```
 
-Returns a fresh, valid, unsealed contract with one claim: a widget's published mean equals the mean of its readings.
+Returns a fresh, valid, unsealed contract with one claim, `mean`: a widget's published mean equals the mean of its
+readings. Its tables are `published` (field `mean`) and `readings` (fields `n`, the key, and `reading`).
 Each keyword replaces a whole top-level field, and the result is not validated. The golden digest is a placeholder of
 zeros, so a test that qualifies must replace `regression`. No side effects.
 
@@ -1348,18 +1399,22 @@ Returns `exploratory_contract(**changes)` in frozen mode, unless `changes` sets 
 ### `observations`
 
 ```python
-observations(
-    published: str | None,
-    readings: Sequence[str],
-    *,
-    unit_ref: str = 'widget-1',
-    source_sha256: str = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-) -> list[dict[str, Any]]
+observations(published: str | None, readings: Sequence[str], *, unit_ref: str = 'widget-1') -> list[dict[str, Any]]
 ```
 
-Returns a reader's observations for one unit: the published mean, then one record per reading. `published` and each
-reading are exact rationals as text. A published value of None is missing. Raises `ValidationError`
-`invalid_rational` for any other text. No side effects.
+Returns the rows a reader yields for one unit of `exploratory_contract`: the published mean in the table `published`,
+then one row per reading in `readings`. `published` and each reading are exact rationals as text, kept as written. A
+published value of None is a blank cell. Raises `ValidationError` `invalid_rational` for any other text. No side
+effects.
+
+### `unit_rows`
+
+```python
+unit_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]
+```
+
+Returns one unit's reader rows as `{table: [{"ref", "values"}]}`, the shape of `NegativeControl.rows` and
+`SyntheticCase.rows`. No side effects.
 
 ### `claim_result`
 
@@ -1377,12 +1432,11 @@ when there is no published value or no reading. Raises `ValidationError` `invali
 
 ```python
 SyntheticCase(
-    contract: dict[str, Any], reported: dict[str, Any], records: list[dict[str, Any]], claim_id: str
+    contract: dict[str, Any], claim_id: str, unit_ref: str, rows: dict[str, list[dict[str, Any]]]
 )
 ```
 
-A named tuple: one claim of one synthetic unit for `run_synthetic`, with its contract, its reported observation,
-its records and its claim id.
+A named tuple: one claim of one synthetic unit for `run_synthetic`, with its contract, claim id, unit and text rows.
 
 ### `run_synthetic`
 
@@ -1395,9 +1449,11 @@ run_synthetic(
 ) -> dict[str, str]
 ```
 
-Runs a lab's checker on each case, and returns each case's verdict as `{case name: verdict value}`. Each result goes
-through `build_evidence`, and each decisive verdict is derived again by `replay_evidence`. A decisive verdict that is
-not verified becomes `ERROR`. A result that names another claim or unit than its case is `claim_invalid`. Raises the `BettongError` from the checker, the solver, the adapter or
+Runs a lab's checker on each case, and returns each case's verdict as `{case name: verdict value}`. Each case's text
+rows are read as in the pipeline, and each result goes through `build_evidence` and the rules of `check_population`,
+so a case whose rows the data rules forbid cannot reach `SAT` or `UNSAT`. Each decisive verdict is derived again by
+`replay_evidence`. A decisive verdict that is not verified becomes `ERROR`. A result that names another claim or unit
+than its case is `claim_invalid`. Raises the `BettongError` from the reading, the checker, the solver, the adapter or
 `build_evidence`, unchanged. Writes nothing. Side effects: whatever the checker, solver and adapter do.
 
 ### `StubResponse`

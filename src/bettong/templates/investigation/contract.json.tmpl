@@ -1,5 +1,5 @@
 {
-  "schema": "bettong.contract/1",
+  "schema": "bettong.contract/2",
   "investigation": "__SLUG__",
   "version": 1,
   "question": "TODO: state the question in one sentence.",
@@ -12,10 +12,36 @@
     }
   ],
   "claims": [
-    {"id": "main", "description": "TODO: state what is checked for each unit.", "population_id": "main"}
+    {
+      "id": "main",
+      "description": "TODO: state what is checked for each unit.",
+      "population_id": "main",
+      "check": "lab",
+      "fields": ["published.value", "records.value"]
+    }
   ],
-  "tolerances": [],
-  "rules": [],
+  "tables": [
+    {
+      "id": "published",
+      "role": "reported",
+      "description": "TODO: what the source publishes for one unit.",
+      "key": [],
+      "fields": [
+        {"id": "value", "kind": "number", "meaning": "TODO", "unit": "TODO units", "missing": [""], "whole": false}
+      ]
+    },
+    {
+      "id": "records",
+      "role": "record",
+      "description": "TODO: the rows behind a published value.",
+      "row_unit": "records",
+      "key": ["record_id"],
+      "fields": [
+        {"id": "record_id", "kind": "text", "meaning": "TODO", "missing": [""]},
+        {"id": "value", "kind": "number", "meaning": "TODO", "unit": "TODO units", "missing": [""], "whole": false}
+      ]
+    }
+  ],
   "solver": {
     "engine": "z3",
     "timeout_seconds": 30,

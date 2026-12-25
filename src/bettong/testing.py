@@ -1,16 +1,18 @@
-"""Synthetic builders and stubs for offline tests of adapters: contracts, observations, claims, HTTP."""
+"""Synthetic builders and stubs for offline tests of adapters: contracts, text rows, claims, HTTP."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import partial
 from typing import Any, NamedTuple
 
 from bettong.contracts import contract_content_sha256
-from bettong.evidence import ClaimResult, ReplayAdapter, build_evidence, replay_evidence
+from bettong.evidence import ClaimResult, ReplayAdapter, after_rules, build_evidence, replay_evidence
 from bettong.exact import format_rational, parse_rational, smt_real
 from bettong.ledger import Actor
 from bettong.pipeline import CheckerAdapter
+from bettong.rules import compile_rules, read_unit
 from bettong.solver import DECISIVE, FakeSolver, Solver, Verdict, run_solver
 
 __all__ = [
@@ -29,6 +31,40 @@ __all__ = [
     "frozen_contract",
     "observations",
     "run_synthetic",
+    "unit_rows",
+]
+
+
+def _number(field: str, meaning: str) -> dict[str, Any]:
+    return {
+        "id": field,
+        "kind": "number",
+        "meaning": meaning,
+        "unit": "grams",
+        "missing": [""],
+        "whole": False,
+    }
+
+
+_TABLES: list[dict[str, Any]] = [
+    {
+        "id": "published",
+        "role": "reported",
+        "description": "The published mean of a widget.",
+        "key": [],
+        "fields": [_number("mean", "published mean")],
+    },
+    {
+        "id": "readings",
+        "role": "record",
+        "description": "The readings of a widget.",
+        "row_unit": "readings",
+        "key": ["n"],
+        "fields": [
+            {"id": "n", "kind": "text", "meaning": "number of the reading", "missing": [""]},
+            _number("reading", "one reading"),
+        ],
+    },
 ]
 
 # (published mean, readings) for observations(*case) and claim_result(*case).
@@ -40,24 +76,29 @@ SYNTHETIC_EXPECTED: dict[str, str] = {"feasible": "SAT", "infeasible": "UNSAT", 
 
 
 def exploratory_contract(**changes: Any) -> dict[str, Any]:
-    """Return a fresh, valid, unsealed contract with one claim: a widget's published mean equals the mean
-    of its readings.
+    """Return a fresh, valid, unsealed contract with one lab claim: a widget's published mean (table
+    "published") equals the mean of its readings (table "readings").
 
     changes replace whole top-level fields; the result is not validated. regression.expected lists widget-1 for
     claim "mean", and regression.golden_sha256 is a placeholder of zeros, so a test that qualifies must replace regression.
     """
     contract: dict[str, Any] = {
-        "schema": "bettong.contract/1",
+        "schema": "bettong.contract/2",
         "investigation": "synthetic-widgets",
         "version": 1,
         "question": "Do the published widget means agree with the widget readings?",
         "mode": "exploratory",
         "populations": [{"id": "widgets", "description": "Synthetic widgets.", "predicate": "all"}],
         "claims": [
-            {"id": "mean", "description": "Published mean matches readings.", "population_id": "widgets"}
+            {
+                "id": "mean",
+                "description": "Published mean matches readings.",
+                "population_id": "widgets",
+                "check": "lab",
+                "fields": ["published.mean", "readings.reading"],
+            }
         ],
-        "tolerances": [],
-        "rules": [],
+        "tables": deepcopy(_TABLES),
         "solver": {
             "engine": "z3",
             "timeout_seconds": 10,
@@ -96,35 +137,30 @@ def frozen_contract(**changes: Any) -> dict[str, Any]:
     return {**contract, "content_sha256": contract_content_sha256(contract)}
 
 
-def _value(raw: str | None) -> dict[str, Any]:
-    if raw is None:
-        return {"raw": None, "value": None, "status": "missing", "reason": "not published"}
-    return {"raw": raw, "value": format_rational(parse_rational(raw)), "status": "ok", "reason": ""}
-
-
 def observations(
-    published: str | None,
-    readings: Sequence[str],
-    *,
-    unit_ref: str = "widget-1",
-    source_sha256: str = "a" * 64,
+    published: str | None, readings: Sequence[str], *, unit_ref: str = "widget-1"
 ) -> list[dict[str, Any]]:
-    """Return a reader's observations for one unit: the published mean, then one record per reading.
+    """Return the rows a reader yields for one unit: the published mean, then one row per reading.
 
-    published and readings are exact rationals as text; a published value of None is missing. Raises
-    ValidationError (invalid_rational) on any other text.
+    published and readings are exact rationals as text, kept as they are written; a published value of None is a
+    blank cell, which the contract declares as missing. Raises ValidationError (invalid_rational) on any other text.
     """
-    rows = [("reported", "mean", published), *(("record", "reading", reading) for reading in readings)]
+    for text in (*readings, *([] if published is None else [published])):
+        parse_rational(text)
+    rows = [("published", {"mean": published or ""})]
+    rows += [("readings", {"n": str(number), "reading": text}) for number, text in enumerate(readings, 1)]
     return [
-        {
-            "unit_ref": unit_ref,
-            "kind": kind,
-            "source_sha256": source_sha256,
-            "ref": f"row {number}",
-            "values": {field: _value(raw)},
-        }
-        for number, (kind, field, raw) in enumerate(rows, 1)
+        {"unit_ref": unit_ref, "table": table, "ref": f"row {number}", "values": values}
+        for number, (table, values) in enumerate(rows, 1)
     ]
+
+
+def unit_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Return one unit's reader rows as {table: [{"ref", "values"}]}, the shape of NegativeControl.rows."""
+    tables: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        tables.setdefault(row["table"], []).append({"ref": row["ref"], "values": dict(row["values"])})
+    return tables
 
 
 def claim_result(
@@ -147,11 +183,9 @@ def claim_result(
         "unit_ref": unit_ref,
         "claim_id": claim_id,
         "verdict": verdict.value,
-        "reported": {"mean": None if reported is None else format_rational(reported)},
         "recomputed": {"mean": None if mean is None else format_rational(mean)},
         "subclaims": [{"id": "mean", "verdict": verdict.value, "detail": f"{len(values)} readings"}],
         "assumptions": [],
-        "tolerances_applied": [],
         "derivation": {"kind": "smtlib", "payload": payload},
         "population": {"expected": len(values), "observed": len(values)},
     }
@@ -212,19 +246,19 @@ class StubTransport:
 
 
 class SyntheticCase(NamedTuple):
-    """One synthetic unit for run_synthetic: the contract, the reported observation, the unit's records and the
-    claim to check.
+    """One synthetic unit for run_synthetic: the contract, the lab claim to check, the unit and its text rows,
+    shaped as NegativeControl.rows.
     """
 
     contract: dict[str, Any]
-    reported: dict[str, Any]
-    records: list[dict[str, Any]]
     claim_id: str
+    unit_ref: str
+    rows: dict[str, list[dict[str, Any]]]
 
 
 def _synthetic(published: str | None, readings: Sequence[str]) -> SyntheticCase:
-    rows = observations(published, readings)
-    return SyntheticCase(exploratory_contract(), rows[0], rows[1:], "mean")
+    rows = unit_rows(observations(published, readings))
+    return SyntheticCase(exploratory_contract(), "mean", "widget-1", rows)
 
 
 # The built-in cases, by name; their names are the keys of SYNTHETIC_EXPECTED.
@@ -248,9 +282,11 @@ def run_synthetic(
     its SyntheticCase, and the names are those of SYNTHETIC_EXPECTED, so a lab gives its own claim's shape under the
     same names. SYNTHETIC_CASES holds the built-in mean cases.
 
-    As in the pipeline, each result goes through build_evidence, which refuses a malformed result, or one that
-    names another claim or unit than the case's, and applies the population rule. Each decisive verdict is then derived again by replay_evidence, with the solver and the replay
-    adapter. A decisive verdict that is not verified gives ERROR, so it is never reported as the expected verdict.
+    As in the pipeline, the checker gets what read_unit makes of the case's rows. Each result goes through
+    build_evidence, which refuses a malformed result, or one that names another claim or unit than the case's, and
+    its verdict goes through the rules of the pipeline (evidence.after_rules), so a case whose rows the data rules
+    forbid cannot reach SAT or UNSAT. Each decisive verdict is then derived again by replay_evidence, with the
+    solver and the replay adapter. A decisive verdict that is not verified gives ERROR, so it is never reported as the expected verdict.
     A verdict that replay_evidence refuses (verdict_mismatch, for example) is raised as the BettongError it is.
     Nothing is written.
 
@@ -260,21 +296,27 @@ def run_synthetic(
     actor = Actor("operator", "synthetic-operator", "synthetic-session")
     verdicts: dict[str, str] = {}
     for name, case in cases.items():
-        checked = deepcopy(case)  # the checker may change what it is given
-        claim = checker.check(case.claim_id, checked.records, checked.reported, checked.contract)
-        record = build_evidence(
+        rules = compile_rules(case.contract["tables"], case.contract["claims"])
+        data = read_unit(rules, case.claim_id, case.rows)
+        # The checker may change what it is given.
+        claim = checker.check(case.claim_id, case.unit_ref, data.rows, deepcopy(case.contract))
+        build = partial(
+            build_evidence,
             contract=case.contract,
-            claim=claim,
+            reported=data.reported,
             source={
                 "id": "synthetic-readings",
                 "url": "https://widgets.example/readings",
                 "sha256": "a" * 64,
                 "ref": "row 1",
             },
-            subject={"ref": case.reported["unit_ref"], "grain": {"claim_id": case.claim_id}},
+            subject={"ref": case.unit_ref, "grain": {"claim_id": case.claim_id}},
             actor=actor,
             git_revision="synthetic",
         )
+        record = build(claim=claim)  # refuses a malformed claim
+        if (final := after_rules(claim, data)) != record["verdict"]:
+            record = build(claim={**claim, "verdict": final.value})
         outcome = replay_evidence(
             record,
             solver=solver,

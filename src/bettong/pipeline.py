@@ -48,12 +48,12 @@ from bettong.evidence import (
     ClaimResult,
     ReplayAdapter,
     ReplayResult,
+    after_rules,
     build_evidence,
     check_evidence,
     public_url,
     replay_evidence,
 )
-from bettong.exact import format_rational, parse_rational
 from bettong.fetch import Transport, fetch_url
 from bettong.leanbridge import LeanBridge, check_agreement
 from bettong.ledger import (
@@ -76,6 +76,7 @@ from bettong.publication import (
     validate_manifest,
 )
 from bettong.regression import NegativeControl, check_golden, run_negative_controls
+from bettong.rules import Rules, compile_rules, linear_not_wired, read_unit
 from bettong.schemas import raise_problems, validate_instance
 from bettong.solver import DECISIVE, Solver, SolverResult, Verdict, run_solver
 from bettong.store import Store
@@ -101,9 +102,7 @@ SIDE_PATHS: dict[str, tuple[str, ...]] = {
     "open_correction": ("operator",),
 }
 
-_OBSERVATION_KEYS = {"unit_ref", "kind", "source_sha256", "ref", "values"}
-_VALUE_KEYS = {"raw", "value", "status", "reason"}
-_VALUE_STATUSES = ("ok", "missing", "invalid", "clipped", "qualified")
+_ROW_KEYS = {"unit_ref", "table", "ref", "values"}
 _METHOD_FOR = {"smtlib": "solver", "lean-input": "lean", "exact": "replay"}  # names of Adapters fields
 
 
@@ -117,29 +116,33 @@ class ReaderAdapter(Protocol):
         ...
 
     def decode(self, raw_path: Path, contract: dict[str, Any]) -> Iterable[dict[str, Any]]:
-        """Yield the observations in one source file, which must not be changed.
+        """Yield the rows of one source file, which must not be changed.
 
-        An observation has unit_ref, kind ("reported" or "record"), source_sha256, ref and values. The
-        observations of a unit serve every claim expected for it. ref locates it in the file, and differs between the records of one unit. values maps each field to
-        raw, value, status ("ok", "missing", "invalid", "clipped" or "qualified") and reason. A value is a
-        rational in lowest terms ("5/2", never "2.5"): use format_rational(parse_rational(raw)). A missing or
-        invalid value is null, never zero, and so is one whose raw text is blank.
+        A row has exactly unit_ref, table, ref and values. table is a table of the contract, and ref locates the
+        row in the file: no two rows of one table and unit have the same one. values maps every declared field of
+        the table, no more and no fewer, to the text in the source. A cell the source leaves out is "", which the
+        contract must declare as missing if it means that. Layout padding may be trimmed; nothing else may be
+        changed: Bettong reads the text. The rows of a unit serve every claim expected for it.
         """
         ...
 
 
 class CheckerAdapter(Protocol):
-    """Lab code that compares one unit's published values with its records."""
+    """Lab code that decides one "lab" claim for one unit."""
 
     def check(
         self,
         claim_id: str,
-        observations: list[dict[str, Any]],
-        reported: dict[str, Any],
+        unit_ref: str,
+        rows: dict[str, list[dict[str, Any]]],
         contract: dict[str, Any],
     ) -> ClaimResult:
-        """Return the result of one claim for one unit: observations are the unit's records, reported is its
-        reported observation. The result names this claim_id and the unit of reported.
+        """Return the result of one claim for one unit, naming this claim_id and unit_ref.
+
+        rows maps each table of the claim to its rows of the unit, in key order, as {"ref", "values"}. values
+        holds the fields the claim lists and the keys, each as {"raw", "value", "status", "reason"} with status
+        "ok", "missing" or "invalid": value is a rational in lowest terms, or the text of a text field, and is None
+        unless ok. The published values go into the evidence from the source, not from this result.
         """
         ...
 
@@ -167,9 +170,8 @@ class Adapters:
     unless replaced. replay re-derives lean-input and exact payloads. controls are the negative controls of
     qualification.
 
-    The solver's results must name the contract's solver.engine. A control holds what the checker is given for
-    one claim and unit: claim_id, observations (the unit's records), and reported, a whole reported
-    observation, not only its values.
+    The solver's results must name the contract's solver.engine. A control holds the text rows of one unit for
+    one claim, which are read like real data before the checker gets them.
     """
 
     reader: ReaderAdapter
@@ -760,31 +762,35 @@ def _ingest_local(run: Run, path: Path) -> str:
 def decode_population(run: Run) -> PhaseResult:
     """Read every source file with the lab's reader, and store the asset "observations".
 
-    Observations keep the reader's order, file by file. Raises ValidationError (source_mismatch) unless each
-    one names the file it was read from, and the errors of the reader, Store and every phase.
+    The asset holds the reader's text rows, each with the source_sha256 of its file, in the reader's order, file
+    by file. Raises ValidationError (observation_invalid: a row of the wrong shape, of an unknown table, or
+    without exactly the table's fields as text), and the errors of the reader, Store and every phase.
     """
-    observations: list[dict[str, Any]] = []
+    rules = _rules(run)
+    rows: list[dict[str, Any]] = []
     for source in _load(run, "sources"):
         _time_left(run)
-        observations += _decode_file(run, source["sha256"])
-    outputs = {"observations": run.store.put_asset(observations)}
-    return PhaseResult("decode_population", outputs, {"observations": len(observations)})
+        rows += _decode_file(run, rules, source["sha256"])
+    outputs = {"observations": run.store.put_asset(rows)}
+    return PhaseResult("decode_population", outputs, {"observations": len(rows)})
 
 
-def _decode_file(run: Run, sha256: str) -> list[dict[str, Any]]:
+def _rules(run: Run) -> Rules:
+    return compile_rules(run.contract["tables"], run.contract["claims"])
+
+
+def _decode_file(run: Run, rules: Rules, sha256: str) -> list[dict[str, Any]]:
     path = run.store.raw_path(sha256)
     found = call_adapter("reader", partial(_decoded, run, path))
-    if any(not isinstance(item, dict) or item.get("source_sha256") != sha256 for item in found):
-        raise ValidationError(
-            f"the reader returned an observation that does not name its file: {sha256}",
-            code="source_mismatch",
-            next_action="Have the reader set source_sha256 to the name of the file it was given.",
-        )
     run.store.raw_path(sha256)  # hashed again, in case the reader changed the file
-    return found
+    _refuse(
+        "observation_invalid",
+        (f"$[{at}]{problem}" for at, row in enumerate(found) for problem in _row_problems(rules, row)),
+    )
+    return [{**row, "source_sha256": sha256} for row in found]
 
 
-def _decoded(run: Run, path: Path) -> list[dict[str, Any]]:
+def _decoded(run: Run, path: Path) -> list[Any]:
     # Copied one by one, because a reader may yield one dict again and again. A generator runs in here.
     found = run.adapters.reader.decode(path, deepcopy(run.contract))
     return [loads_strict(canonical_json_bytes(item)) for item in found]
@@ -792,37 +798,36 @@ def _decoded(run: Run, path: Path) -> list[dict[str, Any]]:
 
 @_phase
 def validate_population(run: Run) -> PhaseResult:
-    """Check the observations against the expected pairs, and store the assets "units" and "frame".
+    """Check the rows against the expected pairs, and store the assets "units" and "frame".
 
     frame holds the expected (claim_id, unit_ref) pairs as judged here, sorted; check_population checks
-    those. units holds missing: the pairs without a reported observation, which get no evidence but stay in
-    the frame.
+    those. units holds missing: the pairs without a row of the unit in any reported table of the claim, which
+    get no evidence but stay in the frame.
 
     Raises ValidationError: expected_units_invalid (not a pair of non-empty strings with a claim of the
-    contract), observation_invalid (a malformed or misclassified value), out_of_frame (a unit in no expected
-    pair), duplicate_unit (an expected pair listed twice, or a unit with several reported observations) and
-    duplicate_record (two records of a unit with the same source and ref). Raises the errors of the reader and
-    every phase.
+    contract), duplicate_unit (an expected pair listed twice), duplicate_record (two rows of a unit and table
+    with the same source and ref) and out_of_frame (a row whose table no expected claim of its unit uses).
+    Raises the errors of the reader and every phase.
     """
+    rules = _rules(run)
     expected = _expected_units(run)
-    observations = _load(run, "observations")
-    units = _population(run, observations)
-    outside = units.keys() - {unit for _, unit in expected}
-    _refuse(
-        "out_of_frame",
-        (
-            f"$[{at}]: unit not expected"
-            for at, item in enumerate(observations)
-            if item["unit_ref"] in outside
-        ),
-    )
-    reported = {item["unit_ref"] for item in observations if item["kind"] == "reported"}
-    missing = [pair for pair in expected if pair[1] not in reported]
+    units = _population(rules, _load(run, "observations"), expected)
+    missing = [
+        (claim_id, unit)
+        for claim_id, unit in expected
+        if not _is_published(rules, claim_id, units.get(unit, ()))
+    ]
     outputs = {
         "units": run.store.put_asset({"missing": [list(pair) for pair in missing]}),
         "frame": run.store.put_asset([list(pair) for pair in expected]),
     }
     return PhaseResult("validate_population", outputs, {"expected": len(expected), "missing": len(missing)})
+
+
+def _is_published(rules: Rules, claim_id: str, rows: Iterable[Mapping[str, Any]]) -> bool:
+    """Tell whether one of a unit's rows is of a reported table of the claim."""
+    reported = {table for table in rules.claim_tables(claim_id) if rules.tables[table].reported}
+    return any(row["table"] in reported for row in rows)
 
 
 def _refuse(code: str, problems: Iterable[str]) -> None:
@@ -870,27 +875,27 @@ def _repeats(keys: Iterable[Any]) -> list[int]:
     return repeats
 
 
-def _population(run: Run, observations: Sequence[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """Return the observations by unit, after checking each one and that none is counted twice.
+def _population(
+    rules: Rules, rows: Sequence[dict[str, Any]], expected: Iterable[tuple[str, str]]
+) -> dict[str, list[dict[str, Any]]]:
+    """Return the rows by unit, after checking that none is counted twice or serves no expected claim.
 
-    The problems give positions, never unit refs or field names: errors reach the ledger, those are data.
+    The problems give positions, never unit refs or cell text: errors reach the ledger, those are data.
     """
+    repeats = _repeats((row["unit_ref"], row["table"], row["source_sha256"], row["ref"]) for row in rows)
+    _refuse("duplicate_record", (f"$[{at}]: repeats an earlier row of the unit" for at in repeats))
+    used: dict[str, set[str]] = {}
+    for claim_id, unit in expected:
+        used.setdefault(unit, set()).update(rules.claim_tables(claim_id))
     _refuse(
-        "observation_invalid",
+        "out_of_frame",
         (
-            f"$[{at}]{problem}"
-            for at, item in enumerate(observations)
-            for problem in _observation_problems(item)
+            f"$[{at}]: no expected claim of its unit uses its table"
+            for at, row in enumerate(rows)
+            if row["table"] not in used.get(row["unit_ref"], ())
         ),
     )
-    repeats = _repeats(
-        (item["unit_ref"], *((item["source_sha256"], item["ref"]) if item["kind"] == "record" else ()))
-        for item in observations
-    )
-    for kind, code in (("reported", "duplicate_unit"), ("record", "duplicate_record")):
-        found = (at for at in repeats if observations[at]["kind"] == kind)
-        _refuse(code, (f"$[{at}]: repeats an earlier {kind} observation of the unit" for at in found))
-    return _by_unit(observations)
+    return _by_unit(rows)
 
 
 def _by_unit(observations: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -900,79 +905,65 @@ def _by_unit(observations: Iterable[dict[str, Any]]) -> dict[str, list[dict[str,
     return units
 
 
-def _observation_problems(item: dict[str, Any]) -> Iterator[str]:
-    """Yield what is wrong with an observation, without quoting its values."""
-    if item.keys() != _OBSERVATION_KEYS:
-        yield f": needs exactly {', '.join(sorted(_OBSERVATION_KEYS))}"
+def _row_problems(rules: Rules, row: Any) -> Iterator[str]:
+    """Yield what is wrong with a row of the reader, by field number, without quoting a name or a text."""
+    if not isinstance(row, dict) or row.keys() != _ROW_KEYS:
+        yield f": needs exactly {', '.join(sorted(_ROW_KEYS))}"
         return
     for name in ("unit_ref", "ref"):
-        if not isinstance(item[name], str) or not item[name]:
+        if not isinstance(row[name], str) or not row[name]:
             yield f".{name}: not a non-empty string"
-    if item["kind"] not in ("reported", "record"):
-        yield ".kind: neither reported nor record"
-    if not isinstance(item["values"], dict) or not item["values"]:
-        yield ".values: not a non-empty object"
+    table = rules.tables.get(row["table"]) if isinstance(row["table"], str) else None
+    if table is None:
+        yield ".table: not a table of the contract"
         return
-    for at, (_, value) in enumerate(sorted(item["values"].items())):
-        if problem := _value_problem(value):
-            yield f".values, field {at} in sorted order: {problem}"
-
-
-def _value_problem(entry: Any) -> str:
-    if not isinstance(entry, dict) or entry.keys() != _VALUE_KEYS:
-        return f"needs exactly {', '.join(sorted(_VALUE_KEYS))}"
-    raw, value, status, reason = entry["raw"], entry["value"], entry["status"], entry["reason"]
-    if status not in _VALUE_STATUSES:
-        return f"status is none of {', '.join(_VALUE_STATUSES)}"
-    if not isinstance(raw, str | None) or not isinstance(reason, str):
-        return "raw is not a string or null, or reason is not a string"
-    if value is not None and not _is_rational(value):
-        return "value is not a rational in lowest terms"
-    if status == "ok" and value is None:
-        return "an ok value is null"
-    if status in ("missing", "invalid") and value is not None:
-        return f"a value that is {status} must be null"
-    if value is not None and not (raw and raw.strip()):
-        return "a value was made from a blank raw text"
-    if status != "missing" and raw is None:
-        return "raw is null, but only a missing value has no raw text"
-    if status != "ok" and not reason:
-        return f"a value that is {status} needs a reason"
-    return ""
-
-
-def _is_rational(value: Any) -> bool:
-    try:
-        return isinstance(value, str) and format_rational(parse_rational(value)) == value
-    except ValidationError:
-        return False
+    values = row["values"]
+    if not isinstance(values, dict):
+        yield ".values: not an object"
+        return
+    for at, name in enumerate(table.fields):
+        if not isinstance(values.get(name), str):
+            yield f".values, field {at}: {'not text' if name in values else 'missing'}"
+    if values.keys() - table.fields.keys():
+        yield ".values: has a field that the table does not declare"
 
 
 @_phase
 def check_population(run: Run) -> PhaseResult:
-    """Check every claim of every unit that has a reported observation, and store the asset "evidence".
+    """Check every claim of every unit that is not missing, and store the asset "evidence".
 
-    Each expected (claim_id, unit_ref) pair of a unit with a reported observation gets one sealed evidence
+    Each expected (claim_id, unit_ref) pair that validate_population did not find missing gets one sealed evidence
     record, stored as an asset of its own. "evidence" lists claim_id, unit_ref, evidence_digest (the record's
     seal) and asset (its address in the store), sorted by (claim_id, unit_ref).
+
+    Bettong reads the unit's text for the claim, gives the checker the values, and writes the published ones
+    into the record itself. The record's refs holds the digest of the unit's rows of the claim's tables.
 
     The checker's verdict never stands alone. When it is SAT or UNSAT, a second method decides the same
     derivation: the solver for smtlib, the re-decider for lean-input, the replay adapter for exact. When
     solver.independent.engine is lean or both, the re-decider decides every such pair too. check_agreement
     combines them, so a disagreement is ERROR. Each method's own verdict is a subclaim "method:<name>", with
-    the names checker, solver, lean and replay. A claim is UNAVAILABLE whatever the checker says, except that
-    ERROR stays ERROR, when a reported field it names has no value in the reported observation, or no record has a
-    usable value. SAT and UNSAT are UNAVAILABLE too unless the claim gives a value for at least one reported
-    field, for every reported field it names, and for one recomputed field. Last, build_evidence turns any verdict
-    but ERROR into UNKNOWN when the expected and observed counts differ.
+    the names checker, solver, lean and replay.
+
+    The verdict then goes through the rules in this order (evidence.after_rules). ERROR stays ERROR. A pair is
+    UNAVAILABLE when a number the claim lists is not there: a listed reported number field is not "ok" in every
+    row of its table or the table has no row, a listed record number field is "ok" in no row, or a record table
+    of the claim has no row. Otherwise it is UNKNOWN, with a subclaim "data:<reason>", for no_row,
+    repeated_row, missing_key, not_a_number (a key), repeated_key, or a listed number that is not_whole or
+    outside_range for its field. Otherwise differing expected and observed counts make SAT, UNSAT and TIMEOUT
+    UNKNOWN, and a SAT or UNSAT without a recomputed value is UNAVAILABLE.
 
     Solver and re-decider calls are charged to solver_calls before they run.
 
-    Raises BlockedError (second_method_missing), PolicyDeniedError (command_not_allowed when the re-decider's
+    Raises BlockedError (linear_not_wired, when a claim's check is "linear", and second_method_missing),
+    PolicyDeniedError (command_not_allowed when the re-decider's
     command or timeout is not the contract's, budget_exceeded), ValidationError (engine_mismatch when the solver
     is not the contract's, claim_invalid and the other errors of build_evidence), and the errors of the adapters
     and every phase.
     """
+    rules = _rules(run)
+    if any(claim["check"] == "linear" for claim in run.contract["claims"]):
+        raise linear_not_wired()
     sources = {source["sha256"]: source for source in _load(run, "sources")}
     units = _by_unit(_load(run, "observations"))
     missing = {(claim_id, unit) for claim_id, unit in _load(run, "units")["missing"]}
@@ -982,7 +973,7 @@ def check_population(run: Run) -> PhaseResult:
         if (claim_id, unit) in missing:
             continue
         _time_left(run)
-        record = _check_unit(run, claim_id, units[unit], sources)
+        record = _check_unit(run, rules, claim_id, unit, units[unit], sources)
         asset = run.store.put_asset(record)
         rows.append(
             {"claim_id": claim_id, "unit_ref": unit, "evidence_digest": record["digest"], "asset": asset}
@@ -994,60 +985,69 @@ def check_population(run: Run) -> PhaseResult:
 
 
 def _check_unit(
-    run: Run, claim_id: str, items: Sequence[dict[str, Any]], sources: Mapping[str, dict[str, str]]
+    run: Run,
+    rules: Rules,
+    claim_id: str,
+    unit_ref: str,
+    items: Sequence[dict[str, Any]],
+    sources: Mapping[str, dict[str, str]],
 ) -> dict[str, Any]:
-    """Return the sealed evidence record of one claim of one unit, given the unit's validated observations."""
-    reported = next(item for item in items if item["kind"] == "reported")
-    records = [item for item in items if item["kind"] == "record"]
+    """Return the sealed evidence record of one claim of one unit, given the unit's validated rows."""
+    tables = rules.claim_tables(claim_id)
+    # Ordered by place, so that the reader's order changes nothing.
+    rows = sorted(
+        (item for item in items if item["table"] in tables),
+        key=lambda item: (item["table"], item["source_sha256"], item["ref"]),
+    )
+    data = read_unit(
+        rules,
+        claim_id,
+        {
+            table: [{"ref": row["ref"], "values": row["values"]} for row in rows if row["table"] == table]
+            for table in tables
+        },
+    )
+    # shortcut: a record's source names one file, though reported tables may come from several; until the rows
+    # themselves are stored.
+    published = next(row for row in rows if rules.tables[row["table"]].reported)
     result = call_adapter(
         "checker",
-        lambda: run.adapters.checker.check(
-            claim_id, deepcopy(records), deepcopy(reported), deepcopy(run.contract)
-        ),
+        lambda: run.adapters.checker.check(claim_id, unit_ref, deepcopy(data.rows), deepcopy(run.contract)),
     )
     claim: ClaimResult = loads_strict(canonical_json_bytes(result))  # a copy the checker holds no part of
 
     raise_problems(
         "claim result",
-        _claim_problems(claim, reported, records),
+        _claim_problems(claim, data.null_fields),
         code="claim_invalid",
-        next_action="Correct the checker. A value that is missing or invalid must stay null.",
+        next_action="Correct the checker. A value that is missing or invalid must stay null, never blank.",
     )
 
     def build(claim: ClaimResult) -> dict[str, Any]:
         return build_evidence(
             contract=run.contract,
             claim=claim,
-            source={**sources[reported["source_sha256"]], "ref": reported["ref"]},
-            subject={"ref": reported["unit_ref"], "grain": {"claim_id": claim_id}},  # refuses another claim
+            reported=data.reported,
+            source={**sources[published["source_sha256"]], "ref": published["ref"]},
+            subject={"ref": unit_ref, "grain": {"claim_id": claim_id}},  # refuses another claim or unit
             actor=run.actor,
             git_revision=run.git_revision,
-            refs=[run.state.digests["observations"]],
+            refs=[digest_of(rows)],
         )
 
-    draft = build(claim)  # refuses a malformed claim, and applies the population rule
-    if any(item["id"].startswith("method:") for item in claim["subclaims"]):
+    draft = build(claim)  # refuses a malformed claim
+    if any(item["id"].startswith(("data:", "method:")) for item in claim["subclaims"]):
         raise ValidationError(
-            'claim result is invalid: subclaim ids that start with "method:" are reserved',
+            'claim result is invalid: subclaim ids that start with "data:" or "method:" are reserved',
             code="claim_invalid",
             next_action="Rename those subclaims in the checker.",
         )
-    verdict = Verdict(claim["verdict"])
-    results = {"checker": SolverResult(verdict, engine="checker")}
-    # One observation serves several claims, so only the fields a claim names say whether it has data.
-    named = claim["reported"]
-    has_data = (
-        _usable(reported)
-        and all(reported["values"][name]["value"] is not None for name in named)
-        and any(_usable(item) for item in records)
-    )
-    shows_data = named and None not in named.values() and any(claim["recomputed"].values())
-    if not has_data:
-        if verdict != Verdict.ERROR:
-            verdict = Verdict.UNAVAILABLE
-    elif draft["verdict"] in DECISIVE and not shows_data:
-        verdict = Verdict.UNAVAILABLE  # only a decision needs values to show; UNKNOWN and TIMEOUT stay
-    elif draft["verdict"] in DECISIVE:
+    results = {"checker": SolverResult(Verdict(claim["verdict"]), engine="checker")}
+    verdict = after_rules(claim, data)
+    notes: list[dict[str, str]] = []
+    if data.reason and verdict == Verdict.UNKNOWN:
+        notes = [{"id": f"data:{data.reason}", "verdict": verdict.value, "detail": ""}]
+    if verdict in DECISIVE:
         results |= _second_methods(run, claim, draft)
         verdict = check_agreement({name: found.verdict for name, found in results.items()})
     methods = [
@@ -1058,36 +1058,24 @@ def _check_unit(
         }
         for name, found in results.items()
     ]
-    return build({**claim, "verdict": verdict.value, "subclaims": [*claim["subclaims"], *methods]})
+    return build({**claim, "verdict": verdict.value, "subclaims": [*claim["subclaims"], *notes, *methods]})
 
 
-def _claim_problems(
-    claim: Any, reported: Mapping[str, Any], records: Sequence[Mapping[str, Any]]
-) -> Iterator[str]:
-    """Yield where a claim names a reported field that the observation does not have, or gives a value
-    although every observation of that field was null.
+def _claim_problems(claim: Any, null_fields: frozenset[str]) -> Iterator[str]:
+    """Yield where a claim gives a value although the field has none in any record.
 
     Recomputed fields that only the claim knows are left to the checker. build_evidence checks the rest of
     the claim.
     """
-    for side, observed in (("reported", [reported]), ("recomputed", records)):
-        given = claim.get(side) if isinstance(claim, dict) else None
-        values = [entry for item in observed for entry in item["values"].items()]
-        null = {name for name, _ in values} - {name for name, value in values if value["value"] is not None}
-        for at, (name, value) in enumerate(sorted(given.items()) if isinstance(given, dict) else ()):
-            where = f"$.{side}, field {at} in sorted order"
-            if side == "reported" and name not in reported["values"]:
-                yield f"{where}: not a field of the reported observation"
-            elif not isinstance(value, str | None):
-                yield f"{where}: neither text nor null"
-            elif value is not None and not value.strip():
-                yield f"{where}: blank text; null says that there is no value"
-            elif value is not None and name in null:
-                yield f"{where}: has a value, but the observed value is null"
-
-
-def _usable(observation: Mapping[str, Any]) -> bool:
-    return any(value["value"] is not None for value in observation["values"].values())
+    given = claim.get("recomputed") if isinstance(claim, dict) else None
+    for at, (name, value) in enumerate(sorted(given.items()) if isinstance(given, dict) else ()):
+        where = f"$.recomputed, field {at} in sorted order"
+        if not isinstance(value, str | None):
+            yield f"{where}: neither text nor null"
+        elif value is not None and not value.strip():
+            yield f"{where}: blank, and only null says that there is no value"
+        elif value is not None and name in null_fields:
+            yield f"{where}: has a value, but the observed value is null"
 
 
 def _second_methods(run: Run, claim: ClaimResult, draft: Mapping[str, Any]) -> dict[str, SolverResult]:
@@ -1131,7 +1119,7 @@ def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
     """Charge and make one call of the contract's re-decider. Raises command_not_allowed for any other command.
 
     The audit and every replay give it the same claim, rebuilt from the sealed record: the checker's ClaimResult
-    without population, which a record does not hold.
+    without population, which a record does not hold, and with the published values that Bettong read.
     """
     _require_contract_command(run, lean)
     run.usage.charge(run.policy, solver_calls=1)
@@ -1143,7 +1131,6 @@ def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
         "recomputed": record["recomputed"],
         "subclaims": [item for item in record["subclaims"] if not item["id"].startswith("method:")],
         "assumptions": record["assumptions"],
-        "tolerances_applied": record["tolerances_applied"],
         "derivation": {key: record["derivation"][key] for key in ("kind", "payload")},
     }
     return call_adapter("lean", partial(lean.decide, deepcopy(claim)))
@@ -1322,8 +1309,8 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
     controls = call_adapter(
         "set of negative controls",
         lambda: run_negative_controls(
-            lambda claim_id, records, reported, contract: checker.check(
-                claim_id, records, reported, dict(contract)
+            lambda claim_id, unit_ref, rows, contract: checker.check(
+                claim_id, unit_ref, rows, dict(contract)
             ),
             run.adapters.controls,
             run.contract,
@@ -1368,31 +1355,28 @@ def _stop_on(failures: Sequence[Mapping[str, str]], code: str, next_action: str)
 
 
 def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
-    """Return the verdict of every pair of regression.expected whose unit has a reported observation."""
+    """Return the verdict of every pair of regression.expected that has a row in a reported table."""
     run.store.ingest_file(path)  # the reader is given files by hash
     sha256 = run.contract["regression"]["golden_sha256"]
     source = {"id": "golden", "url": public_url("local:golden"), "sha256": sha256}
-    observations = _decode_file(run, sha256)
-    units = _population(run, observations)
+    rules = _rules(run)
+    rows = _decode_file(run, rules, sha256)
     expected = run.contract["regression"]["expected"]
-    listed = {unit for outcomes in expected.values() for unit in outcomes}
+    pairs = [(claim_id, unit) for claim_id, outcomes in sorted(expected.items()) for unit in sorted(outcomes)]
+    listed = {unit for _, unit in pairs}
     raise_problems(
         "golden file",
-        (
-            f"$[{at}]: a unit no claim lists"
-            for at, item in enumerate(observations)
-            if item["unit_ref"] not in listed
-        ),
+        (f"$[{at}]: a unit no claim lists" for at, row in enumerate(rows) if row["unit_ref"] not in listed),
         code="unexpected_unit",
         next_action="Remove the unit from the golden file, or list it in regression.expected.",
     )
+    units = _population(rules, rows, pairs)
     verdicts: dict[str, dict[str, str]] = {}
-    for claim_id, outcomes in sorted(expected.items()):
-        for unit in sorted(outcomes):
-            items = units.get(unit, [])
-            if any(item["kind"] == "reported" for item in items):
-                record = _check_unit(run, claim_id, items, {sha256: source})
-                verdicts.setdefault(claim_id, {})[unit] = record["verdict"]
+    for claim_id, unit in pairs:
+        items = units.get(unit, [])
+        if _is_published(rules, claim_id, items):
+            record = _check_unit(run, rules, claim_id, unit, items, {sha256: source})
+            verdicts.setdefault(claim_id, {})[unit] = record["verdict"]
     return verdicts
 
 

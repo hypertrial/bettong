@@ -72,9 +72,9 @@ SEMANTIC_EDITS: list[tuple[tuple[str | int, ...], Any]] = [
     (("populations", 0, "predicate"), "kind == 'gadget'"),
     (("claims", 0, "description"), "Another claim."),
     (("claims", 0, "population_id"), "other"),
-    (("tolerances", 0, "value"), "1/3"),
-    (("tolerances", 0, "kind"), "relative"),
-    (("rules", 0, "description"), "Another rule."),
+    (("claims", 0, "fields"), ["published.count"]),
+    (("tables", 0, "fields", 0, "missing"), ["", "-1"]),
+    (("tables", 0, "description"), "Another table."),
     (("solver", "timeout_seconds"), 31),
     (("solver", "independent", "timeout_seconds"), 61),
     (("regression", "golden_sha256"), DIGEST_B),
@@ -144,17 +144,16 @@ def test_exploratory_contract_may_be_unsealed_or_stamped() -> None:
     ("path", "value"),
     [
         (("claims", 0, "population_id"), "no-such-population"),
-        (("tolerances", 0, "claim_id"), "no-such-claim"),
         (("regression", "expected"), {"no-such-claim": {"unit": "SAT"}}),
     ],
-    ids=["claim-population", "tolerance-claim", "regression-claim"],
+    ids=["claim-population", "regression-claim"],
 )
 def test_dangling_reference_is_refused(path: tuple[str | int, ...], value: Any) -> None:
     _assert_rejects(with_value(contract(), path, value), "contract_invalid")
 
 
 def _with_second_claim(document: dict[str, Any]) -> dict[str, Any]:
-    claims = [*document["claims"], {"id": "rate", "description": "Rate.", "population_id": "widgets"}]
+    claims = [*document["claims"], {**document["claims"][0], "id": "rate", "description": "Rate."}]
     return with_value(document, ("claims",), claims)
 
 
@@ -176,11 +175,14 @@ def test_a_sealed_contract_that_names_every_claim_is_valid() -> None:
     validate_contract(stamp(with_value(document, ("mode",), "frozen")))
 
 
-@pytest.mark.parametrize("section", ["populations", "claims", "tolerances", "rules"])
-def test_duplicate_id_within_a_section_is_refused(section: str) -> None:
+@pytest.mark.parametrize(
+    ("section", "code"),
+    [("populations", "contract_invalid"), ("claims", "rules_invalid"), ("tables", "rules_invalid")],
+)
+def test_duplicate_id_within_a_section_is_refused(section: str, code: str) -> None:
     document = contract()
     duplicated = [*document[section], copy.deepcopy(document[section][0])]
-    _assert_rejects(with_value(document, (section,), duplicated), "contract_invalid")
+    _assert_rejects(with_value(document, (section,), duplicated), code)
 
 
 @pytest.mark.parametrize(
@@ -246,10 +248,35 @@ def test_min_coverage_is_between_zero_and_one(value: str, valid: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    ("value", "valid"), [("0", True), ("1/2", True), ("-1/2", False)], ids=["zero", "half", "negative"]
+    ("path", "value", "code"),
+    [
+        (("claims", 0, "fields"), ["published.count", "records.colour"], "rules_invalid"),
+        (("claims", 0, "fields"), ["published.count", "published.count"], "rules_invalid"),
+        (("claims", 0, "fields"), ["records.kind"], "rules_invalid"),
+        (("claims", 0, "fields"), ["published.count"], "rules_invalid"),
+        (("claims", 0, "check"), "linear", "schema_invalid"),
+        (("tables", 0, "role"), "published", "schema_invalid"),
+    ],
+    ids=["unknown-field", "field-twice", "no-reported-number", "unused-table", "linear-with-fields", "role"],
 )
-def test_tolerance_must_not_be_negative(value: str, valid: bool) -> None:
-    document = with_value(contract(), ("tolerances", 0, "value"), value)
+def test_the_tables_and_claims_are_checked_as_rules(
+    path: tuple[str | int, ...], value: Any, code: str
+) -> None:
+    _assert_rejects(with_value(contract(), path, value), code)
+
+
+@pytest.mark.parametrize(
+    ("column", "valid"),
+    [
+        ("reported.published.count", True),
+        ("recomputed.anything", True),
+        ("reported.records.kind", False),
+        ("reported.count", False),
+        ("reported.published.odd", False),
+    ],
+)
+def test_a_reported_column_is_a_reported_field_that_a_claim_uses(column: str, valid: bool) -> None:
+    document = with_value(contract(), ("publication", "csv_columns"), ["claim_id", "unit_ref", column])
     if valid:
         validate_contract(document)
     else:

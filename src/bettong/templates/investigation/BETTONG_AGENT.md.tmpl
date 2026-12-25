@@ -76,6 +76,12 @@ new version. Before you freeze, set and check:
 - `question`, `populations` and `claims`. The reader gets only the contract, so list the units under an `extensions`
   key named `x_...`, for example `"x_stations": ["A", "B", "C"]`. A claim's `id` is the id the checker and the
   synthetic cases use. A unit may have several claims.
+- `tables` and each claim's `fields`. A table is what one kind of row of a source holds: `role` `reported` (one row
+  for each unit, `key` empty) or `record` (rows told apart by `key`, with `row_unit` naming what one row is). Each
+  field is `number` (with `unit` and `whole`) or `text`, and lists in `missing` the exact texts that mean no value.
+  A claim has `check: "lab"` and lists in `fields` every `table.field` it depends on, at least one a number field of a
+  reported table. A table that no claim uses is refused (`rules_invalid`). `check: "linear"` cannot be run yet
+  (`linear_not_wired`).
 - `promotion`. `min_coverage` is the share of units decided (SAT or UNSAT) that publication needs of each claim on its
   own, and each claim needs at least one decided unit. `max_inconclusive` is the most inconclusive results allowed,
   over all claims. A unit without records is UNAVAILABLE and lowers coverage. The scaffold's `4/5` is a placeholder.
@@ -141,8 +147,9 @@ zero.
   derivations, and every decisive result when the engine is `lean` or `both`.
 - `replay`: a callable that takes an evidence record and returns a `Verdict`. It decides `exact` derivations and
   replays `lean-input` records. Without it those replays are inconclusive, and qualify blocks.
-- `controls`: `NegativeControl(name, claim_id, observations, reported, expected)`. Each is a deliberately wrong input,
-  shaped like real input, with the verdict a correct checker must give for that claim. At least one must expect UNSAT,
+- `controls`: `NegativeControl(name, claim_id, unit_ref, rows, expected)`. Each is a deliberately wrong input, as
+  text in the reader's shape without `unit_ref`, `{table: [{"ref", "values"}]}`, with the verdict a correct checker
+  must give for that claim. At least one must expect UNSAT,
   and every claim needs a control or golden unit that expects UNSAT and one that expects SAT. Otherwise `qualify` fails
   (`negative_control_failed`).
 - `formatter`: a `FormatterAdapter` for the publication text. `derive_fields(evidence_rows)` returns any of `subject`,
@@ -158,26 +165,29 @@ zero.
 ### The reader and the checker
 - `Reader.expected_units(contract)` lists a `(claim_id, unit_ref)` tuple for every unit each claim covers, once,
   whether or not the unit has data.
-- `Reader.decode` yields one observation per reported value and per record. It names no claim: a unit's observations
-  serve every claim expected for it. Each value is
-  `{raw, value, status, reason}`. An `ok` value is a canonical rational in lowest terms, the result of
-  `format_rational(parse_rational(raw))`: `"5/2"`, never `"2.5"`. A missing or invalid value is null with a status and
-  a reason, never zero.
-- `Checker.check(claim_id, observations, reported, contract)` returns one ClaimResult per claim and unit, which names
-  that claim and unit. Its `population` holds the expected and observed record counts.
-  A unit without records reports 0 and 0, and its verdict is UNAVAILABLE. A count mismatch turns the verdict into
-  UNKNOWN, unless the checker returned ERROR.
-  `reported` names the claim's own fields of the reported observation. A decisive verdict stands only if each of them
-  has a value, and a `recomputed` field has one.
+- `Reader.decode` yields one row for each row of the source: `unit_ref`, `table`, `ref` and `values`. It names no
+  claim: a unit's rows serve every claim expected for it. `values` holds every field of the table as the text in the
+  source, `""` for a cell the source leaves out. The reader may trim layout padding and change nothing else. It never
+  reads a number: Bettong does, with the contract's `missing` codes, and adds the source's digest.
+- `Checker.check(claim_id, unit_ref, rows, contract)` returns one ClaimResult per claim and unit, which names that
+  claim and unit. `rows` is `{table: [{"ref", "values"}]}` for the claim's tables, holding the listed fields and the
+  keys, each as `{raw, value, status, reason}`; `value` is null unless `status` is `ok`. Its `population` holds the
+  expected and observed record counts. A unit without records reports 0 and 0, and its verdict is UNAVAILABLE. A
+  count mismatch turns SAT, UNSAT and TIMEOUT into UNKNOWN.
+- Bettong writes the published values into the evidence. Then the rules apply, in this order, to real data, golden
+  units, controls and synthetic cases alike: ERROR stays; UNAVAILABLE when a number the claim lists is not there or a
+  record table has no row; UNKNOWN when a reported row is repeated, a key is missing or repeated, or a listed number or
+  number key breaks its field's `whole`, `min` or `max` in any row; then the count mismatch; and a SAT or UNSAT needs a `recomputed` value. A
+  `recomputed` value under the name of a record field that is null in every row is `claim_invalid`.
 - A SAT or UNSAT verdict needs a second method, named by its derivation: `smtlib` goes to the solver, `lean-input` to
   `lean`, and `exact` to `replay`. A missing one blocks (`second_method_missing`). The subclaim ids `population` and
-  any `method:<name>` are reserved.
+  any `data:<reason>` and `method:<name>` are reserved.
 
 ## Synthetic cases and the synthetic test
-- `SYNTHETIC` in `cli.py` holds three `testing.SyntheticCase(contract, reported, records, claim_id)` cases: `feasible` (SAT),
+- `SYNTHETIC` in `cli.py` holds three `testing.SyntheticCase(contract, claim_id, unit_ref, rows)` cases: `feasible` (SAT),
   `infeasible` (UNSAT) and `empty` (UNAVAILABLE). Keep those names and verdicts. The built-in cases are about a mean.
-  For your claim, build each case from the lab's contract (load `contracts/<slug>-contract-vN.json`), a reported
-  observation and records, in the reader's shape, and the claim's id.
+  For your claim, build each case from the lab's contract (load `contracts/<slug>-contract-vN.json`), the claim's id,
+  a unit and its text rows, `{table: [{"ref", "values"}]}`.
 - A decisive case is derived again by its own method: `smtlib` by the solver, and `lean-input` or `exact` by the replay
   adapter (`ADAPTERS.replay`, which the synthetic test passes). A decisive verdict that is not verified gives ERROR.
 - The synthetic test runs the checker on `SYNTHETIC`. `make verify-fast` runs it. It needs no data.
@@ -189,7 +199,7 @@ zero.
   `not_qualified`, naming each failed code.
 - `attest` runs in a fresh verifier session. It runs the checks again with its own adapters: the audit from the
   evidence and the pairs the reader expects now, the replays, the golden file, the controls, the recount, and the
-  manifest. It signs only what it computed. It does not decode raw files, and it does not recheck the observations or
+  manifest. It signs only what it computed. It does not decode raw files, and it does not recheck the rows or
   the checker's results, which rest on the operator.
 - An attestation is outdated when a later event shows trouble. Any later phase event under this contract stops
   promotion, except promotion itself, even one that succeeded. So does a failed phase, or a replay whose verdict
@@ -247,7 +257,7 @@ Run them from the repo root with `make`. With one investigation, `SLUG` is found
 - Attest does not decode the raw files. Without an independent adapter, the link from a raw file to its evidence
   rests on the operator.
 - The golden file is judged at `qualify` and `attest`, not again at `promote`.
-- Nothing checks that the checker's reported values and population counts match its observations.
+- Nothing checks that the checker's recomputed values and population counts match its rows.
 - A data root belongs to one investigation. If it is lost, no other root can correct the edition.
 - `next_action` text from lab errors is written to the ledger, so it must hold no data.
 - A hard kill loses that phase's spend. Deleting a state file resets the budgets.
