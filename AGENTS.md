@@ -75,6 +75,7 @@ Run `make help` for the list. Every target except `help` and `clean` starts with
 | `smoke` | Scaffolds `sample-audit` into a new temporary folder, then runs `bettong check` | leaves the folder |
 | `demo` | Runs the synthetic example into a new temporary folder | leaves the folder behind |
 | `verify` | `check`, `build`, `smoke`, `demo` | as those |
+| `lean` | Builds `lean/`, which checks every proof, then compares that checker with `linear.py`. Needs Lean; not part of `verify` | writes `lean/.lake/` |
 | `ci` | The same as `verify`. CI then fails if `git status` shows any change | as `verify` |
 | `clean` | Removes `build/`, `dist/`, `*.egg-info` and the cache folders; keeps `.venv/` and source | deletes files |
 

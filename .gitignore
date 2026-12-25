@@ -21,3 +21,6 @@ dist/
 # Generated example output
 examples/**/out/
 /demo-out/
+
+# Lean build outputs
+lean/.lake/

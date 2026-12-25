@@ -1,7 +1,7 @@
 # Hypertrial Make v0.1.0: https://github.com/hypertrial/standards/blob/v0.1.0/standards/make.md
 
 .DEFAULT_GOAL := help
-.PHONY: help setup build test lint format format-check typecheck check smoke demo verify ci clean
+.PHONY: help setup build test lint format format-check typecheck check smoke demo verify lean ci clean
 
 PY_SOURCES := src tests $(wildcard examples)
 RUN := uv run --no-sync
@@ -41,6 +41,10 @@ demo: setup ## Runs the synthetic example in a new temp dir; leaves the dir ther
 	@$(RUN) python examples/synthetic-widgets/run_demo.py --out "$$(mktemp -d)" --json
 
 verify: check build smoke demo ## Runs check, build, smoke and demo
+
+lean: setup ## Builds and proves the Lean checker, then compares it with linear.py; needs Lean
+	cd lean && lake build
+	BETTONG_LEAN_REQUIRED=1 $(RUN) pytest -q tests/test_lean_checker.py
 
 ci: verify ## The CI gate; same as verify
 
