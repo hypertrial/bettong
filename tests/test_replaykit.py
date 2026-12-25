@@ -17,13 +17,13 @@ from typing import Any
 import pytest
 from instances import DIGEST_A, FEED_URL, TIMESTAMP, with_value
 
+from bettong import replaykit
 from bettong.audit import FRAME_KIND, build_audit
-from bettong.canonical import digest_of, seal_record, sha256_hex
+from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.errors import BettongError, PolicyDeniedError, PreconditionError
 from bettong.evidence import build_evidence
-from bettong.ledger import Actor
 from bettong.publication import build_manifest, derive_publication, evidence_rows
-from bettong.replaykit import KitResult, build_replay_kit, verify_replay_kit
+from bettong.replaykit import build_replay_kit, verify_replay_kit
 from bettong.solver import Verdict, run_solver
 from bettong.testing import (
     EMPTY,
@@ -45,8 +45,18 @@ THREE = ["evidence_replayed", "regression_passed", "coverage_met"]
 ALL = [*THREE, "independent_replicated"]
 
 
-def make_record(unit: str, contract: dict[str, Any] = CONTRACT, **claim_changes: Any) -> dict[str, Any]:
-    case = CASES[unit]
+MADE_BY = {
+    "package": "bettong",
+    "version": "2.0.0",
+    "git_revision": "synthetic-revision",
+    "actor": {"role": "operator", "agent_id": "agent-operator", "session_id": "session-audit"},
+}
+
+
+def make_record(
+    unit: str, contract: dict[str, Any] = CONTRACT, case: Any = None, **claim_changes: Any
+) -> dict[str, Any]:
+    case = case or CASES[unit]
     source = {
         "id": unit,
         "url": f"{FEED_URL}/{unit}",
@@ -59,9 +69,37 @@ def make_record(unit: str, contract: dict[str, Any] = CONTRACT, **claim_changes:
         reported={"published.mean": case[0]},
         source=source,
         subject={"ref": unit, "grain": {}},
-        actor=Actor("operator", "agent-operator", f"session-{unit}"),
-        git_revision="synthetic-revision",
     )
+
+
+def packed(records: list[Any]) -> list[list[Any]]:
+    """Two packs of up to two records, then the rest."""
+    return [pack for pack in (records[:2], records[2:]) if pack]
+
+
+def flat(parts: Parts) -> list[Any]:
+    return [record for pack in parts["evidence"] for record in pack]
+
+
+def pack_bytes(pack: list[Any]) -> bytes:
+    return b"".join(canonical_json_bytes(record) + b"\n" for record in pack)
+
+
+def entry(pack: list[Any]) -> dict[str, Any]:
+    """What an index says of a pack, without checking it."""
+    return {
+        "claim_id": pack[0]["subject"]["grain"]["claim_id"],
+        "first": pack[0]["subject"]["ref"],
+        "last": pack[-1]["subject"]["ref"],
+        "records": len(pack),
+        "sha256": sha256_hex(pack_bytes(pack)),
+    }
+
+
+def relisted(parts: Parts, evidence: list[list[Any]]) -> Parts:
+    """parts with other packs, listed in the audit as a careful forger would list them."""
+    audit = {**parts["audit"], "packs": [entry(pack) for pack in evidence]}
+    return {**parts, "evidence": evidence, "audit": audit}
 
 
 def attest(manifest: dict[str, Any], **changes: Any) -> dict[str, Any]:
@@ -78,24 +116,25 @@ def attest(manifest: dict[str, Any], **changes: Any) -> dict[str, Any]:
 
 def make_parts(
     contract: dict[str, Any] = CONTRACT,
-    evidence: list[Any] | None = None,
+    records: list[Any] | None = None,
     missing: int = 0,
     status: str = "candidate",
 ) -> Parts:
-    """A promoted investigation: contract, audit, evidence, manifest and attestation that all agree."""
-    records = evidence or [make_record(unit, contract) for unit in CASES]
+    """A promoted investigation: contract, audit, packs of evidence, manifest and attestation that all agree."""
+    records = records or [make_record(unit, contract) for unit in CASES]
+    evidence = packed(records)
     audit = build_audit(
         contract=contract,
         frame={"kind": FRAME_KIND[contract["mode"]], "window": "synthetic window"},
-        evidence=records,
+        evidence=evidence,
         expected_refs=[
             *((r["subject"]["grain"]["claim_id"], r["subject"]["ref"]) for r in records),
             *(("mean", f"absent-{n}") for n in range(missing)),
         ],
         inputs={},
-        actor=Actor("operator", "agent-operator", "session-audit"),
+        made_by=MADE_BY,
     )
-    _, files = derive_publication(evidence_rows(records), contract["publication"]["csv_columns"])
+    _, files = derive_publication(evidence_rows(evidence), contract["publication"]["csv_columns"])
     sources = [{key: r["source"][key] for key in ("id", "url", "sha256")} for r in records]
     manifest = build_manifest(
         contract=contract,
@@ -103,10 +142,9 @@ def make_parts(
         fields={"result": "1 of 3 published means disagree"},
         sources=sources,
         files={"evidence.csv": sha256_hex(files["evidence.csv"]), "figure.svg": DIGEST_A},
-        evidence=records,
         audit=audit,
     )
-    parts = {"contract": contract, "audit": audit, "evidence": records, "manifest": manifest}
+    parts = {"contract": contract, "audit": audit, "evidence": evidence, "manifest": manifest}
     return attested(parts)
 
 
@@ -133,10 +171,12 @@ def write_kit(folder: Path, parts: Parts) -> Path:
     """Write the kit of parts by hand, without a single check."""
     (folder / "evidence").mkdir(parents=True)
     named = {f"{name}.json": document for name, document in parts.items() if name != "evidence"}
-    named |= {f"evidence/{record['digest']}.json": record for record in parts["evidence"]}
     for name, document in named.items():
         text = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         (folder / name).write_text(text, encoding="utf-8")
+    for pack in parts["evidence"]:
+        data = pack_bytes(pack)
+        (folder / "evidence" / f"{sha256_hex(data)}.jsonl").write_bytes(data)
     write_sums(folder)
     return folder
 
@@ -177,23 +217,17 @@ def test_a_kit_round_trips_with_the_real_solver(tmp_path: Path, absent: tuple[st
 
     result = verify_replay_kit(out, solver=run_solver)
     assert (result.verified, result.inconclusive) == (2, 1)
-    want = [("verified", "SAT"), ("verified", "UNSAT"), ("inconclusive", "UNAVAILABLE")]
     assert result.fully_replayed  # the UNAVAILABLE record was never decisive
-    assert [
-        {k: r[k] for k in ("claim_id", "unit_ref", "digest", "recorded", "status", "verdict")}
-        for r in result.records
-    ] == [
+    assert result.claims == parts["audit"]["claims"]
+    assert [{k: v for k, v in item.items() if k != "detail"} for item in result.unverified] == [
         {
             "claim_id": "mean",
-            "unit_ref": unit,
-            "digest": record["digest"],
-            "recorded": verdict,
-            "status": status,
-            "verdict": verdict,
+            "unit_ref": "widget-3",
+            "digest": flat(parts)[2]["digest"],
+            "recorded": "UNAVAILABLE",
+            "status": "inconclusive",
+            "verdict": "UNAVAILABLE",
         }
-        for (unit, record), (status, verdict) in zip(
-            zip(CASES, parts["evidence"], strict=True), want, strict=True
-        )
     ]
 
     bound = parts.get("manifest", {})
@@ -209,10 +243,11 @@ def test_a_kit_round_trips_with_the_real_solver(tmp_path: Path, absent: tuple[st
 def test_without_a_solver_nothing_is_verified(kit: Path) -> None:
     result = verify_replay_kit(kit)
     assert (result.verified, result.inconclusive) == (0, 3)
-    assert {(r["status"], r["verdict"]) for r in result.records} == {("inconclusive", "UNAVAILABLE")}
-    assert [r["recorded"] for r in result.records] == ["SAT", "UNSAT", "UNAVAILABLE"]
+    assert {(r["status"], r["verdict"]) for r in result.unverified} == {("inconclusive", "UNAVAILABLE")}
+    assert [r["recorded"] for r in result.unverified] == ["SAT", "UNSAT", "UNAVAILABLE"]
     assert not result.fully_replayed
-    assert all(r["detail"] for r in result.records)
+    assert result.blocking == result.unverified[0]
+    assert all(r["detail"] for r in result.unverified)
 
 
 def test_an_undecided_replay_verifies_nothing_and_gets_the_contract_timeout(kit: Path) -> None:
@@ -220,7 +255,7 @@ def test_an_undecided_replay_verifies_nothing_and_gets_the_contract_timeout(kit:
     solver = FakeSolver([Verdict.TIMEOUT, Verdict.UNKNOWN])
     result = verify_replay_kit(kit, solver=solver)
     assert (result.verified, result.inconclusive) == (0, 3)
-    assert [r["verdict"] for r in result.records] == ["TIMEOUT", "UNKNOWN", "UNAVAILABLE"]
+    assert [r["verdict"] for r in result.unverified] == ["TIMEOUT", "UNKNOWN", "UNAVAILABLE"]
     assert [timeout for _, timeout in solver.calls] == [CONTRACT["solver"]["timeout_seconds"]] * 2
 
 
@@ -232,20 +267,75 @@ def test_the_labs_adapter_replays_its_own_payloads(tmp_path: Path, kind: str) ->
 
     payloads = {"widget-1": "2 = 2", "widget-2": "5/2 = 2"}
     records = [make_record(u, derivation={"kind": kind, "payload": p}) for u, p in payloads.items()]
-    build_replay_kit(tmp_path / "kit", **make_parts(evidence=[*records, make_record("widget-3")]))
+    build_replay_kit(tmp_path / "kit", **make_parts(records=[*records, make_record("widget-3")]))
     result = verify_replay_kit(tmp_path / "kit", adapter=adapter)
     assert (result.verified, result.inconclusive) == (2, 1)
     assert verify_replay_kit(tmp_path / "kit", solver=run_solver).verified == 0
     refusal(lambda: verify_replay_kit(tmp_path / "kit", adapter=lambda _: Verdict.SAT), "verdict_mismatch")
 
 
-def test_reordered_evidence_gives_identical_bytes_and_results(tmp_path: Path) -> None:
+def test_the_same_packs_give_identical_bytes_and_packs_out_of_order_are_refused(tmp_path: Path) -> None:
     parts = make_parts()
-    kits = [tmp_path / str(number) for number in range(6)]
-    for folder, order in zip(kits, itertools.permutations(parts["evidence"]), strict=True):
-        build_replay_kit(folder, **{**parts, "evidence": order})
-    assert all(content(folder) == content(kits[0]) for folder in kits)
-    assert [r["unit_ref"] for r in verify_replay_kit(kits[-1]).records] == list(CASES)
+    build_replay_kit(tmp_path / "one", **parts)
+    build_replay_kit(tmp_path / "two", **{**parts, "evidence": iter(parts["evidence"])})  # read once
+    assert content(tmp_path / "one") == content(tmp_path / "two")
+    records = flat(parts)
+    for order in list(itertools.permutations(records))[1:]:
+        for forged in ({**parts, "evidence": packed(list(order))}, relisted(parts, packed(list(order)))):
+            refusal(lambda f=forged: build_replay_kit(tmp_path / "built", **f), "kit_audit_mismatch")
+            assert not (tmp_path / "built").exists()
+    swapped = relisted(parts, parts["evidence"][::-1])
+    refusal(lambda: verify_replay_kit(write_kit(tmp_path / "swapped", swapped)), "kit_audit_mismatch")
+
+
+def test_a_pack_given_twice_is_refused(tmp_path: Path) -> None:
+    parts = make_parts()
+    twice = {**parts, "evidence": [*parts["evidence"], parts["evidence"][0]]}
+    refusal(lambda: build_replay_kit(tmp_path / "built", **twice), "kit_audit_mismatch")
+    listed = {**parts["audit"], "packs": [*parts["audit"]["packs"], parts["audit"]["packs"][0]]}
+    by_hand = write_kit(tmp_path / "by-hand", {**parts, "audit": listed})
+    refusal(lambda: verify_replay_kit(by_hand), "kit_audit_mismatch")
+
+
+@pytest.mark.parametrize(
+    "bound, value", [("MAX_LINE_BYTES", 400), ("MAX_PACK_BYTES", 400), ("MAX_PACK_LINES", 1)]
+)
+def test_a_hostile_size_is_refused_before_anything_is_parsed(
+    kit: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: str, value: int
+) -> None:
+    monkeypatch.setattr(replaykit, bound, value)
+    parsed: list[Any] = []
+    monkeypatch.setattr(replaykit, "loads_strict", parsed.append)
+    refusal(lambda: verify_replay_kit(kit), "kit_too_large")
+    assert not parsed
+    monkeypatch.undo()
+    monkeypatch.setattr(replaykit, bound, value)
+    refusal(lambda: build_replay_kit(tmp_path / "built", **make_parts()), "kit_too_large")
+    assert not (tmp_path / "built").exists()
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [lambda data: data[:-1], lambda data: data + b"\n", lambda data: b"\n" + data, lambda data: b""],
+    ids=["no final line break", "blank line at the end", "blank line first", "empty"],
+)
+def test_a_file_that_is_no_pack_is_refused(kit: Path, spoil: Callable[[bytes], bytes]) -> None:
+    path = evidence_file(kit)
+    data = spoil(path.read_bytes())
+    path.unlink()
+    (kit / "evidence" / f"{sha256_hex(data)}.jsonl").write_bytes(data)
+    write_sums(kit)
+    refusal(lambda: verify_replay_kit(kit), "kit_audit_mismatch")
+
+
+def test_a_pack_that_changes_while_it_is_verified_is_refused(kit: Path) -> None:
+    last = kit / "evidence" / f"{make_parts()['audit']['packs'][-1]['sha256']}.jsonl"
+
+    def changing(payload: str, timeout: int) -> Any:
+        last.write_bytes(last.read_bytes().replace(b"widget-3", b"widget-4"))
+        return run_solver(payload, timeout)
+
+    refusal(lambda: verify_replay_kit(kit, solver=changing), "kit_digest_mismatch")
 
 
 # replication
@@ -303,27 +393,24 @@ def counts_with(changes: dict[str, int], expected: int | None = None) -> Callabl
     return edit
 
 
-def rows_with(change: Callable[[list[Any]], list[Any]], **counts: int) -> Callable[[Parts], Parts]:
-    def edit(parts: Parts) -> Parts:
-        edited = counts_with(counts, expected=counts.get("expected", 3))(parts)
-        edited["audit"]["rows"] = change(edited["audit"]["rows"])
-        return edited
+def pack_with(field: str, value: Any) -> Callable[[Parts], Parts]:
+    """Say something else of the first pack in the audit."""
+    return audit_with(["packs", 0, field], value)
 
-    return edit
+
+def listed_with(change: Callable[[list[Any]], list[Any]]) -> Callable[[Parts], Parts]:
+    return lambda parts: {**parts, "audit": {**parts["audit"], "packs": change(parts["audit"]["packs"])}}
 
 
 def record_with(path: list[str], value: Any, *, follow: bool = True) -> Callable[[Parts], Parts]:
-    """Edit widget-2's record and seal it again. With follow the audit row is changed to fit it."""
+    """Edit widget-2's record and seal it again. With follow the audit's packs are changed to fit it."""
 
     def edit(parts: Parts) -> Parts:
-        records, audit = list(parts["evidence"]), copy.deepcopy(parts["audit"])
+        records = flat(parts)
         records[1] = seal_record(with_value(records[1], path, value))
         if follow:
-            audit["rows"][1] |= {
-                "evidence_digest": records[1]["digest"],
-                "source_sha256": records[1]["source"]["sha256"],
-            }
-        return {**bare(parts), "evidence": records, "audit": audit}
+            return relisted(bare(parts), packed(records))
+        return {**bare(parts), "evidence": packed(records)}
 
     return edit
 
@@ -359,17 +446,22 @@ def contract_with(**changes: Any) -> Callable[[Parts], Parts]:
 
 def part_of(name: str, **changes: Any) -> Callable[[Parts], Parts]:
     """Take one part from the same investigation made under another contract."""
-    return lambda parts: {**parts, name: make_parts(frozen_contract(**changes))[name]}
+
+    def edit(parts: Parts) -> Parts:
+        other = make_parts(frozen_contract(**changes))[name]
+        return relisted(parts, other) if name == "evidence" else {**parts, name: other}
+
+    return edit
 
 
-def second_record_for_a_unit(parts: Parts) -> Parts:
-    records = [*parts["evidence"], make_record("widget-1", assumptions=["a second look"])]
-    rows = [
-        *parts["audit"]["rows"],
-        {**parts["audit"]["rows"][0], "evidence_digest": records[-1]["digest"]},
-    ]
-    counts = {"expected": 4, "processed": 4, "compatible": 2}
-    return {**bare(rows_with(lambda _: rows, **counts)(parts)), "evidence": records}
+def second_record_for_a_unit(packs: Callable[[list[Any], Any], list[list[Any]]]) -> Callable[[Parts], Parts]:
+    def edit(parts: Parts) -> Parts:
+        again = make_record("widget-1", assumptions=["a second look"])
+        counts = {"expected": 4, "processed": 4, "compatible": 2}
+        counted = counts_with(counts, expected=4)(bare(parts))
+        return relisted(counted, packs(flat(parts), again))
+
+    return edit
 
 
 def uncited(position: int, **changes: str) -> Callable[[Parts], Parts]:
@@ -386,11 +478,18 @@ def uncited(position: int, **changes: str) -> Callable[[Parts], Parts]:
 OTHER = {"investigation": "other-widgets"}
 RESEALED = frozen_contract(question="Do they agree at all?")
 FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
-    "audit verdict": ("kit_audit_mismatch", audit_with(["rows", 1, "verdict"], "SAT")),
-    "audit source digest": ("kit_audit_mismatch", audit_with(["rows", 1, "source_sha256"], DIGEST_A)),
-    "audit evidence digest": ("kit_audit_mismatch", audit_with(["rows", 1, "evidence_digest"], DIGEST_A)),
+    "audit pack digest": ("kit_audit_mismatch", pack_with("sha256", DIGEST_A)),
+    "audit pack records": ("kit_audit_mismatch", pack_with("records", 3)),
+    "audit pack first unit": ("kit_audit_mismatch", pack_with("first", "widget-0")),
+    "audit pack last unit": ("kit_audit_mismatch", pack_with("last", "widget-9")),
+    "audit pack claim": ("kit_audit_mismatch", pack_with("claim_id", "other")),
+    "audit packs reversed": ("kit_audit_mismatch", listed_with(lambda packs: packs[::-1])),
+    "audit pack dropped": ("kit_audit_mismatch", listed_with(lambda packs: packs[1:])),
+    "audit pack added": (
+        "kit_audit_mismatch",
+        listed_with(lambda packs: [*packs, entry([make_record("widget-1")])]),
+    ),
     "audit with another field": ("schema_invalid", audit_with(["note"], "all agree")),
-    "audit unit": ("kit_audit_mismatch", audit_with(["rows", 1, "unit_ref"], "widget-4")),
     **{
         f"count {name}": ("kit_audit_mismatch", audit_with(["counts", name], 7))
         for name in ("expected", "processed", "compatible", "contradictory")
@@ -398,29 +497,46 @@ FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
     },
     "frame size": ("kit_audit_mismatch", audit_with(["frame", "expected", "mean"], 5)),
     "frame of another claim": ("kit_audit_mismatch", audit_with(["frame", "expected", "other"], 0)),
-    "audit claim": ("kit_audit_mismatch", audit_with(["rows", 1, "claim_id"], "other")),
     **{
         f"claim count {name}": ("kit_audit_mismatch", audit_with(["claims", "mean", name], 7))
         for name in ("expected", "compatible", "contradictory")
     },
-    "frame below rows": (
+    "frame below records": (
         "kit_audit_mismatch",
         counts_with({"expected": 2}, expected=2),
     ),
-    "row dropped": (
+    "record left out of the counts": (
         "kit_audit_mismatch",
-        rows_with(lambda rows: rows[1:], processed=2, compatible=0, missing=1),
+        counts_with({"processed": 2, "compatible": 0, "missing": 1}),
     ),
-    "row repeated": (
+    "record counted twice": (
         "kit_audit_mismatch",
-        rows_with(lambda rows: [*rows, rows[0]], expected=4, processed=4, compatible=2),
+        counts_with({"expected": 4, "processed": 4, "compatible": 2}, expected=4),
     ),
     "evidence dropped": ("kit_audit_mismatch", lambda parts: {**parts, "evidence": parts["evidence"][1:]}),
+    "pack added": (
+        "kit_audit_mismatch",
+        lambda parts: {
+            **parts,
+            "evidence": [*parts["evidence"], [make_record("widget-1", assumptions=["x"])]],
+        },
+    ),
     "evidence resealed": (
         "kit_audit_mismatch",
         record_with(["reported", "published.mean"], "2", follow=False),
     ),
-    "two records for a unit": ("duplicate_unit", second_record_for_a_unit),
+    "two records for a unit in one pack": (
+        "duplicate_unit",
+        second_record_for_a_unit(lambda records, again: [[records[0], again], records[1:]]),
+    ),
+    "two records for a unit in two packs": (
+        "duplicate_unit",
+        second_record_for_a_unit(lambda records, again: [records[:1], [again], records[1:]]),
+    ),
+    "overlapping packs": (
+        "kit_audit_mismatch",
+        second_record_for_a_unit(lambda records, again: [records[:2], [again, records[2]]]),
+    ),
     "contract edited": ("contract_drift", contract_with(question="Do they agree at all?")),
     "contract resealed": ("contract_mismatch", lambda parts: {**parts, "contract": RESEALED}),
     "audit of another version": ("contract_mismatch", part_of("audit", version=2)),
@@ -436,10 +552,9 @@ FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
     "manifest of another investigation": ("contract_mismatch", part_of("manifest", **OTHER)),
     "evidence unsealed": (
         "seal_mismatch",
-        lambda parts: {
-            **parts,
-            "evidence": [with_value(r, ["reported", "published.mean"], "9") for r in parts["evidence"]],
-        },
+        lambda parts: relisted(
+            parts, packed([with_value(r, ["reported", "published.mean"], "9") for r in flat(parts)])
+        ),
     ),
     "evidence payload": ("payload_mismatch", record_with(["derivation", "payload"], "(assert true)")),
     "evidence url": ("source_invalid", record_with(["source", "url"], FEED_URL + "?token=hunter2")),
@@ -462,10 +577,7 @@ FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
         lambda parts: {**parts, "attestation": attest(parts["manifest"], ledger_ref="seq:2")},
     ),
     **{f"attested by {role}": ("not_verifier", actor_with(role=role)) for role in ("operator", "falsifier")},
-    **{
-        f"attested by the maker of {u}": ("same_session", actor_with(session_id=f"session-{u}"))
-        for u in CASES
-    },
+    "attested by the maker of the evidence": ("same_session", actor_with(session_id="session-audit")),
     "statement missing": ("attestation_incomplete", attestation_with(statements=THREE[1:])),
 }
 
@@ -498,11 +610,11 @@ def unqualified(gate: str) -> Parts:
         regression = {**CONTRACT["regression"], "expected": expected}
         contract = frozen_contract(claims=claims, regression=regression)
         return make_parts(
-            contract, evidence=[make_record(unit, contract) for unit in ("widget-1", "widget-2")]
+            contract, records=[make_record(unit, contract) for unit in ("widget-1", "widget-2")]
         )
     verdict = {"blocked_units": "ERROR", "inconclusive_overrun": "UNKNOWN"}[gate]
     return make_parts(
-        evidence=[*map(make_record, ("widget-1", "widget-2")), make_record("widget-3", verdict=verdict)]
+        records=[*map(make_record, ("widget-1", "widget-2")), make_record("widget-3", verdict=verdict)]
     )
 
 
@@ -531,8 +643,8 @@ def test_a_failed_gate_is_refused_whenever_an_attestation_is_supplied_whatever_t
     candidate = {**parts["manifest"], "status": "candidate", "attestation": None}
     build_replay_kit(tmp_path / "candidate", **{**bare(parts), "manifest": candidate})
     build_replay_kit(tmp_path / "bare", **bare(parts))
-    assert len(verify_replay_kit(tmp_path / "candidate").records) == len(parts["evidence"])
-    assert len(verify_replay_kit(tmp_path / "bare").records) == len(parts["evidence"])
+    assert verify_replay_kit(tmp_path / "candidate").inconclusive == len(flat(parts))
+    assert verify_replay_kit(tmp_path / "bare").inconclusive == len(flat(parts))
 
 
 def test_an_exploratory_kit_is_refused_when_attested_and_accepted_without_the_attestation(
@@ -547,7 +659,7 @@ def test_an_exploratory_kit_is_refused_when_attested_and_accepted_without_the_at
     assert error.message.endswith(": exploratory_not_promotable")
     refusal(lambda: verify_replay_kit(write_kit(tmp_path / "by-hand", attested_kit)), "kit_not_qualified")
     build_replay_kit(tmp_path / "bare", **{**bare(parts), "manifest": {**preliminary, "attestation": None}})
-    assert len(verify_replay_kit(tmp_path / "bare").records) == len(parts["evidence"])
+    assert verify_replay_kit(tmp_path / "bare").inconclusive == len(flat(parts))
 
 
 @pytest.mark.parametrize(
@@ -562,7 +674,7 @@ def test_a_payload_that_gives_another_verdict_is_refused(
     tmp_path: Path, unit: str, changes: dict[str, Any]
 ) -> None:
     records = [make_record(name, **(changes if name == unit else {})) for name in CASES]
-    build_replay_kit(tmp_path / "kit", **make_parts(evidence=records))
+    build_replay_kit(tmp_path / "kit", **make_parts(records=records))
     refusal(lambda: verify_replay_kit(tmp_path / "kit", solver=run_solver), "verdict_mismatch")
     assert verify_replay_kit(tmp_path / "kit").verified == 0
 
@@ -628,23 +740,22 @@ RECORD_EDITS: dict[str, list[tuple[list[str | int], Any]]] = {
 
 
 def widget_2_resealed(*edits: tuple[list[str | int], Any]) -> Callable[[Parts], Parts]:
-    """Edit the record of widget-2, seal it again and point its audit row at the new digest."""
+    """Edit the record of widget-2, seal it again and list its pack in the audit."""
 
     def edit(parts: Parts) -> Parts:
-        records, audit = list(parts["evidence"]), copy.deepcopy(parts["audit"])
+        records = flat(parts)
         record = {key: value for key, value in records[1].items() if key != "digest"}
         for path, value in edits:
             record = with_value(record, path, value)
         records[1] = seal_record(record)
-        audit["rows"][1]["evidence_digest"] = records[1]["digest"]
-        return {**parts, "evidence": records, "audit": audit}
+        return relisted(parts, packed(records))
 
     return edit
 
 
 NARROW_FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
     **{
-        f"resealed {name}": ("evidence_mismatch", widget_2_resealed(*edits))
+        f"resealed {name}": ("audit_mismatch", widget_2_resealed(*edits))
         for name, edits in RECORD_EDITS.items()
     },
     "counts and frame, consistently": (
@@ -669,18 +780,15 @@ def test_a_resealed_edit_that_the_csv_cannot_show_is_refused(
 
 
 @pytest.mark.parametrize(
-    "edits",
-    [
-        [(["validator", "actor", "session_id"], "session-other")],
-        [(["validator", "git_revision"], "other-revision")],
-    ],
+    "path, value",
+    [(["made_by", "actor", "session_id"], "session-other"), (["made_by", "git_revision"], "other-revision")],
     ids=["another session", "another revision"],
 )
-def test_another_validator_resealed_is_the_documented_limit_and_is_accepted(
-    tmp_path: Path, edits: list[tuple[list[str | int], Any]]
+def test_another_maker_is_the_documented_limit_and_is_accepted(
+    tmp_path: Path, path: list[str | int], value: str
 ) -> None:
-    """The claim digest leaves out each record's validator, so a session that is not the attester's is accepted."""
-    forged = widget_2_resealed(*edits)(make_parts(NARROW))
+    """The claim digest leaves out audit.made_by, so a session that is not the attester's is accepted."""
+    forged = audit_with(path, value)(make_parts(NARROW))
     result = verify_replay_kit(write_kit(tmp_path / "kit", forged), solver=run_solver)
     assert (result.verified, result.inconclusive) == (2, 1)
 
@@ -712,13 +820,25 @@ def test_a_listed_file_must_exist_and_a_required_one_must_be_listed(kit: Path) -
         "audit2.json",
         "evidence/notes.txt",
         f"evidence/{DIGEST_A}.json",
+        f"evidence/{DIGEST_A}.jsonl",
     ],
 )
 def test_an_added_file_is_refused(kit: Path, name: str) -> None:
     (kit / name).write_bytes(b"{}")
     refusal(lambda: verify_replay_kit(kit), "kit_unlisted_file")
     write_sums(kit)
-    refusal(lambda: verify_replay_kit(kit), "schema_invalid" if DIGEST_A in name else "kit_sums_invalid")
+    refusal(
+        lambda: verify_replay_kit(kit),
+        "kit_audit_mismatch" if name.endswith(".jsonl") else "kit_sums_invalid",
+    )
+
+
+def test_an_added_pack_named_after_itself_is_refused(kit: Path) -> None:
+    data = pack_bytes([make_record("widget-1", assumptions=["not listed"])])
+    (kit / "evidence" / f"{sha256_hex(data)}.jsonl").write_bytes(data)
+    refusal(lambda: verify_replay_kit(kit), "kit_unlisted_file")
+    write_sums(kit)
+    refusal(lambda: verify_replay_kit(kit), "kit_audit_mismatch")
 
 
 @pytest.mark.parametrize("name", ["extra", "evidence/extra", "evidence/evidence"])
@@ -728,7 +848,7 @@ def test_an_added_folder_is_refused(kit: Path, name: str) -> None:
 
 
 def test_a_renamed_evidence_file_is_refused(kit: Path) -> None:
-    evidence_file(kit).rename(kit / "evidence" / f"{DIGEST_A}.json")
+    evidence_file(kit).rename(kit / "evidence" / f"{DIGEST_A}.jsonl")
     refusal(lambda: verify_replay_kit(kit), "kit_missing_file")
     write_sums(kit)
     refusal(lambda: verify_replay_kit(kit), "kit_audit_mismatch")
@@ -872,37 +992,45 @@ def test_an_interrupted_build_leaves_nothing_that_verifies(
 
 
 @pytest.mark.parametrize(
-    ("outcomes", "replayed"),
+    ("units", "answers", "replayed"),
     [
-        pytest.param(
-            [("SAT", "verified"), ("UNSAT", "verified"), ("UNAVAILABLE", "inconclusive")],
-            True,
-            id="every-decisive-record-verified",
-        ),
-        pytest.param([("SAT", "verified")], True, id="one-decisive-record-verified"),
-        pytest.param([("UNAVAILABLE", "inconclusive")], False, id="nothing-decisive"),
-        pytest.param([], False, id="no-records"),
-        pytest.param([("SAT", "verified"), ("UNSAT", "inconclusive")], False, id="one-decisive-undecided"),
-        pytest.param(
-            [("SAT", "inconclusive"), ("UNSAT", "inconclusive")], False, id="all-decisive-undecided"
-        ),
+        pytest.param(list(CASES), ["SAT", "UNSAT"], True, id="every-decisive-record-verified"),
+        pytest.param(["widget-1"], ["SAT"], True, id="one-decisive-record-verified"),
+        pytest.param(["widget-3"], [], False, id="nothing-decisive"),
+        pytest.param([], [], False, id="no-records"),
+        pytest.param(list(CASES), ["SAT", "UNKNOWN"], False, id="one-decisive-undecided"),
+        pytest.param(list(CASES), ["UNKNOWN", "UNKNOWN"], False, id="all-decisive-undecided"),
     ],
 )
 def test_a_kit_is_fully_replayed_only_when_every_decisive_record_is_verified_and_one_is(
-    outcomes: list[tuple[str, str]], replayed: bool
+    tmp_path: Path, units: list[str], answers: list[str], replayed: bool
 ) -> None:
-    records = tuple(
-        {
-            "claim_id": "mean",
-            "unit_ref": f"unit-{index}",
-            "digest": DIGEST_A,
-            "recorded": recorded,
-            "status": status,
-            "verdict": recorded,
-            "detail": "",
-        }
-        for index, (recorded, status) in enumerate(outcomes)
+    parts = bare(make_parts())
+    records = [make_record(unit) for unit in units]
+    evidence = packed(records)
+    audit = build_audit(
+        contract=CONTRACT,
+        frame={"kind": "confirmation", "window": "synthetic window"},
+        evidence=evidence,
+        expected_refs=[("mean", unit) for unit in CASES],
+        inputs={},
+        made_by=MADE_BY,
     )
-    verified = sum(status == "verified" for _, status in outcomes)
-    result = KitResult(None, None, verified, len(outcomes) - verified, records)
+    build_replay_kit(tmp_path / "kit", **{**parts, "evidence": evidence, "audit": audit})
+    solver = FakeSolver([Verdict(answer) for answer in answers])
+    result = verify_replay_kit(tmp_path / "kit", solver=solver)
     assert result.fully_replayed is replayed
+    assert result.verified + result.inconclusive == len(records)
+
+
+def test_a_result_lists_the_first_twenty_unverified_and_still_finds_a_later_decisive_one(
+    tmp_path: Path,
+) -> None:
+    records = [make_record(f"unit-{number:02}", case=EMPTY) for number in range(25)]
+    records.append(make_record("unit-99", case=FEASIBLE))
+    build_replay_kit(tmp_path / "kit", **bare(make_parts(records=records)))
+    result = verify_replay_kit(tmp_path / "kit")
+    assert (result.verified, result.inconclusive) == (0, 26)
+    assert [item["unit_ref"] for item in result.unverified] == [f"unit-{number:02}" for number in range(20)]
+    assert result.blocking is not None and result.blocking["unit_ref"] == "unit-99"
+    assert not result.fully_replayed

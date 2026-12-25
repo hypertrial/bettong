@@ -42,6 +42,7 @@ from lab import (
     claiming,
     control,
     evidence,
+    evidence_packs,
     fake_solver,
     golden_regression,
     kill_at,
@@ -49,6 +50,7 @@ from lab import (
     patched,
     publishable,
     raising,
+    records,
     refused,
     remembered_events,
     saved,
@@ -58,7 +60,7 @@ from lab import (
 )
 
 from bettong import pipeline
-from bettong.canonical import digest_of, sha256_hex
+from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.contracts import load_contract
 from bettong.errors import NOT_JUDGED, BettongError, BlockedError, PolicyDeniedError
 from bettong.exact import format_rational, parse_rational
@@ -188,7 +190,7 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     }
     with lab.open("session-2") as run:
         manifest, audit = asset(run, "edition"), asset(run, "audit")
-        attestation, records = asset(run, "attestation"), list(evidence(run).values())
+        attestation, packs = asset(run, "attestation"), evidence_packs(run)
         attested = {**asset(run, "manifest"), "status": "attested", "attestation": digest_of(attestation)}
         assert asset(run, "attested") == attested
         assert manifest == {**attested, "status": "promoted"}
@@ -227,7 +229,7 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     contract = load_contract(lab.contract_path)
     kit = lab.root / "kit"
     build_replay_kit(
-        kit, contract=contract, audit=audit, evidence=records, manifest=manifest, attestation=attestation
+        kit, contract=contract, audit=audit, evidence=packs, manifest=manifest, attestation=attestation
     )
     result = verify_replay_kit(kit, solver=run_solver)
     assert (result.verified, result.inconclusive, result.fully_replayed) == (2, 1, True)
@@ -510,7 +512,7 @@ def test_the_verifier_needs_a_session_of_its_own(
             elif phase == QUALIFY:
                 lab.phase(run, phase)
             else:
-                lab.phase(run, phase, digest=asset(run, "evidence")[0]["asset"])
+                lab.phase(run, phase, digest=records(run)[0]["digest"])
     lab.reach(CANDIDATE)
     with lab.open(session, role="verifier") as run:
         if allowed:
@@ -596,7 +598,7 @@ def test_a_forged_candidate_is_not_attested(at: At, change: str) -> None:
             parts["sources"] = parts["sources"][:1]
         elif change == "supersedes":
             parts["supersedes"] = "a" * 64
-        parts |= {"evidence": list(evidence(run).values()), "audit": asset(run, "audit")}
+        parts["audit"] = asset(run, "audit")
         forged = build_manifest(contract=run.contract, status="candidate", fields=text, **parts)
         claim = "a" * 64 if change == "claim" else forged["claim_digest"]
         outputs = {"manifest": run.store.put_asset(forged), "claim": claim}
@@ -666,7 +668,7 @@ def test_an_exploratory_run_is_preliminary_at_most(tmp_path: Path, allowed: bool
                 lab.root / "kit",
                 contract=run.contract,
                 audit=asset(run, "audit"),
-                evidence=list(evidence(run).values()),
+                evidence=evidence_packs(run),
                 manifest=manifest,
             )
             assert verify_replay_kit(lab.root / "kit", solver=run.adapters.solver).fully_replayed
@@ -740,7 +742,7 @@ def test_a_solver_that_is_not_the_contracts_engine_is_refused(
         before = run.state.digests
         options = {}
         if phase == "replay_evidence_record":
-            options = {"digest": asset(run, "evidence")[0]["asset"]}
+            options = {"digest": records(run)[0]["digest"]}
         refused("engine_mismatch", lab.phase, run, phase, **options)
         assert run.state.digests == before
 
@@ -1046,7 +1048,7 @@ def test_a_promotion_event_alone_publishes_nothing(at: At, case: str, code: str)
         if case == "another text":  # with digests that fit it
             parts = {name: manifest[name] for name in ("sources", "files", "supersedes")}
             text = {"result": "0 of 3 published means disagree", "figure_alt": manifest["figure_alt"]}
-            parts |= {"evidence": list(evidence(run).values()), "audit": asset(run, "audit")}
+            parts["audit"] = asset(run, "audit")
             manifest = build_manifest(contract=run.contract, status="candidate", fields=text, **parts)
         signed = "a" * 64 if case == "another attestation" else run.state.digests["attestation"]
         edition = run.store.put_asset({**manifest, "status": "promoted", "attestation": signed})
@@ -1185,7 +1187,7 @@ def fails_later(lab: Lab, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
             refused("not_qualified", lab.phase, run, ATTEST)
     elif case == "replay":
         with lab.open(**falsifier, **wrong) as run:
-            digest = asset(run, "evidence")[1]["asset"]
+            digest = records(run)[1]["digest"]
             refused("verdict_mismatch", lab.phase, run, "replay_evidence_record", digest=digest)
     elif case == "ran again":
         with lab.open(**falsifier) as run:
@@ -1257,7 +1259,7 @@ def test_a_lab_error_cannot_pass_for_a_refusal(ready: Lab, error: str) -> None:
 def test_only_a_replay_casts_doubt_under_another_contract(ready: Lab, replayed: bool) -> None:
     contract = ready.contract_path.read_bytes()
     with ready.open() as run:
-        record = asset(run, "evidence")[1]["asset"]
+        record = records(run)[1]["digest"]
     new_version(ready)
     broken = patched(Reader, decode=raising(RuntimeError()))
     with ready.open("session-2", reader=broken, solver=solver_with(Verdict.SAT, "widget-2")) as run:
@@ -1280,7 +1282,7 @@ def test_only_a_replay_casts_doubt_under_another_contract(ready: Lab, replayed: 
 
 def test_a_replay_that_finds_no_fault_does_not(ready: Lab) -> None:
     with ready.open("session-falsifier", role="falsifier") as run:
-        digest = asset(run, "evidence")[0]["asset"]
+        digest = records(run)[0]["digest"]
         ready.phase(run, "replay_evidence_record", digest=digest)
         refused("object_missing", ready.phase, run, "replay_evidence_record", digest="a" * 64)
     ready.reach(PROMOTE)
@@ -1465,13 +1467,12 @@ def test_any_role_replays_a_record_at_any_time(at: At, role: str) -> None:
     lab = at("check_population")
     with lab.open("session-x", role=role) as run:
         before = run.state
-        for row in asset(run, "evidence"):
-            expected = VERDICTS[row["unit_ref"]]
+        for record in records(run):
+            expected = VERDICTS[record["subject"]["ref"]]
             status = "inconclusive" if expected == "UNAVAILABLE" else "verified"
-            for digest in (row["evidence_digest"], row["asset"]):
-                result = lab.phase(run, "replay_evidence_record", digest=digest)
-                assert (result.data["status"], result.data["verdict"]) == (status, expected)
-        assert lab.ledger.events()[-1]["outputs"] == {"replayed": row["asset"]}
+            result = lab.phase(run, "replay_evidence_record", digest=record["digest"])
+            assert (result.data["status"], result.data["verdict"]) == (status, expected)
+        assert lab.ledger.events()[-1]["outputs"] == {"replayed": record["digest"]}
         assert (run.state.phase, run.state.digests) == (before.phase, before.digests)
     lab.reach(CANDIDATE)
 
@@ -1479,19 +1480,21 @@ def test_any_role_replays_a_record_at_any_time(at: At, role: str) -> None:
 def test_a_replay_that_disagrees_or_finds_no_record_fails(at: At) -> None:
     lab = at("check_population")
     with lab.open(solver=lambda payload, timeout: SolverResult(Verdict.UNSAT, engine="z3")) as run:
-        sat, unsat, _ = asset(run, "evidence")
-        refused("verdict_mismatch", lab.phase, run, "replay_evidence_record", digest=sat["asset"])
+        sat, unsat, _ = records(run)
+        refused("verdict_mismatch", lab.phase, run, "replay_evidence_record", digest=sat["digest"])
         assert lab.ledger.events()[-1]["status"] == "failed"
-        lab.phase(run, "replay_evidence_record", digest=unsat["asset"])
+        lab.phase(run, "replay_evidence_record", digest=unsat["digest"])
         refused("object_missing", lab.phase, run, "replay_evidence_record", digest="a" * 64)
-        units = run.state.digests["units"]
-        refused("schema_invalid", lab.phase, run, "replay_evidence_record", digest=units)
+        for other in (run.state.digests["units"], asset(run, "evidence")["packs"][0]["sha256"]):
+            refused("object_missing", lab.phase, run, "replay_evidence_record", digest=other)
+        for junk in ('"', "A" * 64, "a" * 63):
+            refused("invalid_digest", lab.phase, run, "replay_evidence_record", digest=junk)
 
 
 def test_records_of_an_earlier_edition_can_be_replayed(at: At) -> None:
     lab = at(PROMOTE)
     with lab.open() as run:
-        address = asset(run, "evidence")[0]["asset"]
+        address = records(run)[0]["digest"]
         lab.phase(run, "open_correction")
         assert lab.phase(run, "replay_evidence_record", digest=address).data["status"] == "verified"
         assert run.state.phase == "open_correction"
@@ -1521,6 +1524,50 @@ def test_a_claim_whose_only_record_is_unavailable_is_not_covered(tmp_path: Path)
     assert list(lab.publication_dir.iterdir()) == []
 
 
+def test_too_many_golden_pairs_are_refused_before_any_is_read(
+    at: At, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = at("build_audit_report")
+    monkeypatch.setattr(pipeline, "MAX_GOLDEN_PAIRS", 1)
+    with lab.open() as run:
+        refused("golden_too_large", lab.phase, run, QUALIFY)
+        assert "qualification" not in run.state.digests
+
+
+def test_another_maker_written_into_the_audit_is_refused(at: At) -> None:
+    """made_by names the session of the evidence, and the claim digest leaves it out: the rebuild holds it."""
+    lab = at(CANDIDATE)
+    with lab.open() as run:
+        audit = asset(run, "audit")
+        actor = {**audit["made_by"]["actor"], "session_id": "session-other"}
+        forged = {**audit, "made_by": {**audit["made_by"], "actor": actor}}
+        forge(run, CANDIDATE, audit=run.store.put_asset(forged))
+    with lab.open(**VERIFIER) as run:
+        refused("audit_mismatch", lab.phase, run, ATTEST)
+
+
+@pytest.mark.parametrize(
+    "after, phase", [("replicate_independent", "build_audit_report"), (QUALIFY, CANDIDATE)]
+)
+def test_a_resealed_record_of_a_source_the_run_did_not_acquire_is_refused(
+    at: At, after: str, phase: str
+) -> None:
+    lab = at(after)
+    with lab.open() as run:
+        index = asset(run, "evidence")
+        found = run.store.get_pack(index["packs"][0]["sha256"])
+        source = {**found[0]["source"], "sha256": "0" * 64}
+        found[0] = seal_record({**{k: v for k, v in found[0].items() if k != "digest"}, "source": source})
+        sha256 = run.store.put_pack(canonical_json_bytes(record) for record in found)
+        packs = [{**index["packs"][0], "sha256": sha256}, *index["packs"][1:]]
+        forged = {"evidence": run.store.put_asset({**index, "packs": packs})}
+        if after == QUALIFY:  # an audit that lists the same packs, so only the source can tell
+            forged["audit"] = run.store.put_asset({**asset(run, "audit"), "packs": packs})
+        forge(run, after, **forged)
+        error = refused("evidence_mismatch", lab.phase, run, phase)
+        assert "did not acquire" in error.message
+
+
 def test_two_covered_claims_promote(tmp_path: Path) -> None:
     lab = two_claims(tmp_path)
     lab.reach("promote_publication")
@@ -1542,14 +1589,15 @@ def test_attest_and_promote_refuse_a_claim_whose_record_is_gone(
     """
     lab = two_claims(tmp_path)
     lab.reach(stage)
-    records = pipeline._records
-    monkeypatch.setattr(
-        pipeline,
-        "_records",
-        lambda run: [
-            record for record in records(run) if record["subject"]["grain"]["claim_id"] != OTHER_CLAIM
-        ],
-    )
+    load = pipeline._load
+
+    def without_the_claim(run: Run, name: str) -> Any:
+        found = load(run, name)
+        if name != "evidence":
+            return found
+        return {**found, "packs": [pack for pack in found["packs"] if pack["claim_id"] != OTHER_CLAIM]}
+
+    monkeypatch.setattr(pipeline, "_load", without_the_claim)
     refused("audit_mismatch", lab.reach, target)
     assert list(lab.publication_dir.iterdir()) == []
 
@@ -1575,10 +1623,10 @@ def derived_by(lab: Lab, kind: str) -> Lab:
     return lab
 
 
-def decisive_assets(run: Run) -> dict[str, str]:
-    """The asset digest of each decisive evidence record, by unit."""
-    rows = run.store.get_asset(run.state.digests["evidence"])
-    return {row["unit_ref"]: row["asset"] for row in rows if row["unit_ref"] in ("widget-1", "widget-2")}
+def decisive_records(run: Run) -> dict[str, str]:
+    """The digest of each decisive evidence record, by unit."""
+    found = evidence(run)
+    return {unit: found[unit]["digest"] for unit in ("widget-1", "widget-2")}
 
 
 def replay_status(lab: Lab, run: Run, digest: str) -> dict[str, Any]:
@@ -1593,7 +1641,7 @@ def test_a_replay_also_runs_the_re_decider_and_each_failure_is_refused_or_inconc
     lab = derived_by(lean_lab(tmp_path, engine=engine, timeout=2), kind)
     lab.reach("check_population")
     with lab.open() as run:
-        sat = decisive_assets(run)["widget-1"]
+        sat = decisive_records(run)["widget-1"]
         assert replay_status(lab, run, sat)["status"] == "verified"
     for verdict in UNDECIDED:
         answer(tmp_path, {**DECIDED, "widget-1": verdict})
@@ -1623,7 +1671,7 @@ def test_a_lean_input_record_under_engine_none_is_re_decided_at_replay(tmp_path:
     lab.adapters["lean"] = LeanBridge(command, 10, UnitLean())
     lab.reach("check_population")
     with lab.open() as run:
-        sat = decisive_assets(run)["widget-1"]
+        sat = decisive_records(run)["widget-1"]
         assert replay_status(lab, run, sat)["status"] == "verified"
     answer(tmp_path, {**DECIDED, "widget-1": "UNSAT"})
     with lab.open() as run:
@@ -1644,7 +1692,7 @@ def test_a_record_made_under_the_lean_engine_is_re_decided_when_replayed_under_e
     lab.adapters["lean"] = LeanBridge(command, 10, UnitLean())
     lab.reach("check_population")
     with lab.open() as run:
-        address = decisive_assets(run)["widget-1"]
+        address = decisive_records(run)["widget-1"]
     contract = json.loads(lab.contract_path.read_text(encoding="utf-8"))
     contract["solver"]["independent"] = {
         "required": False,
@@ -1717,7 +1765,7 @@ def test_the_re_decider_gets_the_same_claim_at_the_audit_and_at_every_replay(tmp
         assert claim == {key: value for key, value in result.items() if key != "population"} | said
     replayed = len(_claims_seen_by(lab))
     with lab.open() as run:
-        for digest in decisive_assets(run).values():
+        for digest in decisive_records(run).values():
             assert replay_status(lab, run, digest)["status"] == "verified"
     seen = _claims_seen_by(lab)[replayed:]
     assert [claim["unit_ref"] for claim in seen] == ["widget-1", "widget-2"]
@@ -1757,7 +1805,7 @@ def test_solver_calls_double_with_lean_or_both_and_are_plain_otherwise(
     lab.reach("build_publication_candidate")
     attest = spent("attest_publication")
     with lab.open() as run:
-        decisive = list(decisive_assets(run).values())
+        decisive = list(decisive_records(run).values())
         before = run.usage.solver_calls
         for digest in decisive:
             replay_status(lab, run, digest)

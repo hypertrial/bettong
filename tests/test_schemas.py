@@ -51,7 +51,6 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "digest",
         "investigation",
         "contract",
-        "validator",
         "source",
         "subject",
         "reported",
@@ -68,9 +67,10 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "contract_content_sha256",
         "frame",
         "counts",
-        "rows",
+        "claims",
+        "packs",
+        "made_by",
         "inputs",
-        "generated_by",
     ),
     "manifest": (
         "schema",
@@ -87,7 +87,6 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "claim_digest",
         "attestation",
         "supersedes",
-        "evidence_content_sha256",
         "audit_content_sha256",
     ),
     "ledger-event": (
@@ -136,7 +135,8 @@ REQUIRED_NESTED: list[tuple[str, tuple[str | int, ...], str]] = [
     ("contract", ("solver", "independent"), "command"),
     ("contract", ("promotion",), "min_coverage"),
     ("evidence", ("source",), "sha256"),
-    ("evidence", ("validator", "actor"), "session_id"),
+    ("audit-report", ("made_by", "actor"), "session_id"),
+    ("audit-report", ("packs", 0), "sha256"),
     ("audit-report", ("frame",), "window"),
     ("ledger-event", ("actor",), "session_id"),
     ("attestation", ("actor",), "role"),
@@ -152,7 +152,8 @@ CLOSED_NESTED: list[tuple[str, tuple[str | int, ...]]] = [
     ("contract", ("budgets",)),
     ("contract", ("solver", "independent")),
     ("evidence", ("source",)),
-    ("evidence", ("validator", "actor")),
+    ("audit-report", ("made_by", "actor")),
+    ("audit-report", ("packs", 0)),
     ("audit-report", ("counts",)),
     ("manifest", ("sources", 0)),
     ("ledger-event", ("actor",)),
@@ -170,9 +171,9 @@ BAD_ENUM_OR_CONST: list[tuple[str, tuple[str | int, ...], Any]] = [
     ("evidence", ("verdict",), "MAYBE"),
     ("evidence", ("subclaims", 0, "verdict"), "PASS"),
     ("evidence", ("derivation", "kind"), "python"),
-    ("evidence", ("validator", "actor", "role"), "scaffolder"),
+    ("audit-report", ("made_by", "actor", "role"), "scaffolder"),
     ("audit-report", ("frame", "kind"), "exploratory"),
-    ("audit-report", ("rows", 0, "verdict"), "OK"),
+    ("audit-report", ("made_by", "package"), "other"),
     ("manifest", ("status",), "published"),
     ("ledger-event", ("status",), "pending"),
     ("ledger-event", ("actor", "role"), "human"),
@@ -297,7 +298,7 @@ def _assert_code(document: dict[str, Any], kind: str, code: str = "schema_invali
 def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
     schema = load_schema(kind)
     Draft202012Validator.check_schema(schema)
-    version = {"manifest": 3, "audit-report": 2, "evidence": 3, "contract": 2, "rules": 2}.get(kind, 1)
+    version = {"manifest": 4, "audit-report": 3, "evidence": 4, "contract": 2, "rules": 2}.get(kind, 1)
     assert schema["properties"]["schema"]["const"] == f"bettong.{kind}/{version}"
 
 

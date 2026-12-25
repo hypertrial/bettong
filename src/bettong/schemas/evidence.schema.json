@@ -4,11 +4,11 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schema", "digest", "investigation", "contract", "validator", "source", "subject", "reported", "recomputed",
+    "schema", "digest", "investigation", "contract", "source", "subject", "reported", "recomputed",
     "verdict", "subclaims", "assumptions", "derivation", "refs"
   ],
   "properties": {
-    "schema": {"const": "bettong.evidence/3"},
+    "schema": {"const": "bettong.evidence/4"},
     "digest": {"$ref": "#/$defs/sha256"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "contract": {
@@ -18,26 +18,6 @@
       "properties": {
         "version": {"type": "integer", "minimum": 1},
         "content_sha256": {"$ref": "#/$defs/sha256"}
-      }
-    },
-    "validator": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["package", "version", "git_revision", "actor"],
-      "properties": {
-        "package": {"const": "bettong"},
-        "version": {"$ref": "#/$defs/text"},
-        "git_revision": {"$ref": "#/$defs/text"},
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["role", "agent_id", "session_id"],
-          "properties": {
-            "role": {"enum": ["operator", "verifier", "falsifier"]},
-            "agent_id": {"$ref": "#/$defs/text"},
-            "session_id": {"$ref": "#/$defs/text"}
-          }
-        }
       }
     },
     "source": {

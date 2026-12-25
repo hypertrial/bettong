@@ -6,14 +6,13 @@
   "required": [
     "schema", "investigation", "status", "contract_content_sha256", "subject", "result", "example", "figure_alt",
     "limitation", "sources", "files", "claim_digest", "attestation", "supersedes",
-    "evidence_content_sha256", "audit_content_sha256"
+    "audit_content_sha256"
   ],
   "properties": {
-    "schema": {"const": "bettong.manifest/3"},
+    "schema": {"const": "bettong.manifest/4"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "status": {"enum": ["draft", "candidate", "preliminary", "attested", "promoted", "retired"]},
     "contract_content_sha256": {"$ref": "#/$defs/sha256"},
-    "evidence_content_sha256": {"anyOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
     "audit_content_sha256": {"anyOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
     "subject": {"type": ["string", "null"]},
     "result": {"type": ["string", "null"]},
@@ -46,7 +45,6 @@
           "subject": {"type": "null"},
           "result": {"type": "null"},
           "example": {"type": "null"},
-          "evidence_content_sha256": {"type": "null"},
           "audit_content_sha256": {"type": "null"}
         }
       }
@@ -58,7 +56,6 @@
       },
       "then": {
         "properties": {
-          "evidence_content_sha256": {"$ref": "#/$defs/sha256"},
           "audit_content_sha256": {"$ref": "#/$defs/sha256"}
         }
       }

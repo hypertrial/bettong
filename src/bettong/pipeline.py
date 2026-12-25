@@ -4,24 +4,26 @@ A phase stores its assets, appends one ledger event, then saves the run state. T
 a result whose state was never saved is not used, and running the phase again replaces it.
 """
 
+import hashlib
 import math
 import os
 import pickle
+import re
 import time
-from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
-from itertools import batched, chain, count, groupby
+from itertools import batched, chain, count, groupby, pairwise
 from operator import itemgetter
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Concatenate, Protocol, Self, cast
 
-from bettong.audit import FRAME_KIND, build_audit, check_headline, claim_tallies
+import bettong
+from bettong.audit import FRAME_KIND, build_audit, check_headline, recount_frame
 from bettong.canonical import (
     canonical_json_bytes,
     digest_of,
@@ -50,14 +52,18 @@ from bettong.errors import (
     call_adapter,
 )
 from bettong.evidence import (
+    MAX_RECORD_BYTES,
+    SCHEMA_CHECKED,
     ClaimResult,
+    Packs,
     ReplayAdapter,
     ReplayResult,
     after_rules,
     build_checked_evidence,
     check_evidence,
+    checked_packs,
     public_url,
-    replay_evidence,
+    replay_checked,
 )
 from bettong.fetch import Transport, fetch_url
 from bettong.leanbridge import LeanBridge, check_agreement
@@ -109,7 +115,11 @@ SIDE_PATHS: dict[str, tuple[str, ...]] = {
 
 PACK_UNITS = 4_000  # units in a pack of rows, and pairs in a pack of pairs
 PACK_ROWS = 200_000  # a pack of rows also closes after the unit that brings it to this many rows
+# A pack of rows or of records also closes after the unit that brings its lines to this many bytes, far under
+# what the store takes.
+PACK_BYTES = 1 << 28
 MAX_UNIT_ROWS = 1_000_000  # a unit is never split, so one with more could not be read back safely
+MAX_GOLDEN_PAIRS = 10_000  # the golden rows are held in memory
 
 _ROW_KEYS = {"unit_ref", "table", "ref", "values"}
 _END = object()
@@ -775,8 +785,8 @@ def decode_population(run: Run) -> PhaseResult:
 
     A row is stored as [unit_ref, table, source_sha256, ref, values in the order of the table's fields]. Rows are
     ordered by unit_ref, table, key, source and ref, so the order of the reader changes nothing. A pack holds the
-    rows of whole units, and closes at PACK_UNITS units or after the unit that brings it to PACK_ROWS rows,
-    whichever comes first. The asset holds packs, each with sha256, first and last (its
+    rows of whole units, and closes at PACK_UNITS units, or after the unit that brings it to PACK_ROWS rows or
+    PACK_BYTES bytes of lines, whichever comes first. The asset holds packs, each with sha256, first and last (its
     unit_refs at the ends), units, rows, and names: the sha256 of a pack of [unit_ref, tables that have a row].
     Rows are sorted on disk, so only a bounded number is in memory.
 
@@ -848,7 +858,7 @@ def _unit_lines(
     """Yield the lines of one pack, taking units until it is full. Note each unit in found, and each row that
     repeats a place in repeats.
     """
-    before = 0  # rows of the pack before this unit
+    before = size = 0  # rows of the pack before this unit, and bytes of its lines
     for unit, items in units:
         places: set[tuple[bytes, ...]] = set()  # (table, source, ref)
         rows = 0
@@ -865,10 +875,11 @@ def _unit_lines(
                 repeats.add([f"pack {number}, row {before + rows}: repeats an earlier row of the unit"])
             places.add(place)
             rows += 1
+            size += len(line) + 1
             yield line
         before += rows
         found.append((_part(unit), sorted({_part(table) for table, _, _ in places}), rows))
-        if len(found) >= PACK_UNITS or before >= PACK_ROWS:
+        if len(found) >= PACK_UNITS or before >= PACK_ROWS or size >= PACK_BYTES:
             return  # the next unit is still in units
 
 
@@ -960,7 +971,7 @@ def validate_population(run: Run) -> PhaseResult:
     units = {"expected": {claim_id: counts[claim_id] for claim_id in reported}, "packs": packs}
     outputs = {
         "units": run.store.put_asset(units),
-        "frame": run.store.put_asset([list(pair) for pair in expected]),
+        "frame": run.store.put_asset(expected),  # pairs are written as arrays
     }
     return PhaseResult("validate_population", outputs, {"expected": len(expected), "missing": missing})
 
@@ -1015,8 +1026,16 @@ def _expected_units(run: Run) -> list[tuple[str, str]]:
             )
         ),
     )
-    _refuse("duplicate_unit", (f"expected units[{at}]: repeats an earlier one" for at in _repeats(expected)))
-    return sorted(expected)
+    expected.sort()  # in place, and no set of the pairs: either would cost as much again
+    _refuse(
+        "duplicate_unit",
+        (
+            f"expected units, sorted, [{at}]: repeats the one before"
+            for at, (first, second) in enumerate(pairwise(expected), 1)
+            if first == second
+        ),
+    )
+    return expected
 
 
 def _repeats(keys: Iterable[Any]) -> list[int]:
@@ -1089,8 +1108,11 @@ def check_population(run: Run) -> PhaseResult:
     "evidence".
 
     Each expected (claim_id, unit_ref) pair that validate_population did not find missing gets one sealed evidence
-    record, stored as an asset of its own. "evidence" lists claim_id, unit_ref, evidence_digest (the record's
-    seal) and asset (its address in the store), sorted by (claim_id, unit_ref).
+    record. For each pack of rows and each claim with pairs in it, the records are stored as one pack, by unit_ref,
+    as soon as the pack of rows is done. A pack also closes after the record that brings it to PACK_BYTES, so a
+    claim can have several. "evidence" holds made_by (package, version, git_revision and actor),
+    observations (the digest of the rows' asset) and packs, each with claim_id, first, last, records and sha256,
+    sorted by (claim_id, first).
 
     Bettong reads the unit's text for the claim, gives the checker the values, and writes the published ones
     into the record itself. The record's refs holds the digest of the unit's rows of the claim's tables.
@@ -1111,8 +1133,9 @@ def check_population(run: Run) -> PhaseResult:
 
     Solver and re-decider calls are charged to solver_calls before they run.
 
-    Raises ValidationError (frame_mismatch) unless the records and the missing pairs are the pairs of the frame,
-    each once, and each pack's names are those of its rows. contract_drift when run.contract was changed.
+    Raises ValidationError (frame_mismatch) unless the packs of units are the frame, the records and the missing
+    pairs are its pairs, each once, the packs of rows follow each other, and each pack's names are those of its
+    rows. contract_drift when run.contract was changed.
 
     Raises BlockedError (linear_not_wired, when a claim's check is "linear", and second_method_missing),
     PolicyDeniedError (command_not_allowed when the re-decider's
@@ -1124,45 +1147,132 @@ def check_population(run: Run) -> PhaseResult:
     if any(claim["check"] == "linear" for claim in run.contract["claims"]):
         raise linear_not_wired()
     sources = {source["sha256"]: source for source in _load(run, "sources")}
-    present: dict[str, list[str]] = {}  # claim_id to its units with data, sorted
-    missing: list[list[str]] = []  # the pairs without data
-    for digest in _load(run, "units")["packs"]:
-        for claim_id, unit, found in run.store.get_pack(digest):
-            if found:
-                present.setdefault(claim_id, []).append(unit)
-            else:
-                missing.append([claim_id, unit])
-    rows = []
+    listed = _load(run, "units")
+    missing = _check_frame(run, listed["packs"])
+    # For each claim, its units with data still to be checked, and the first of them.
+    waiting = {claim_id: _present(run, listed["packs"], claim_id) for claim_id in sorted(listed["expected"])}
+    ahead = {claim_id: next(units, None) for claim_id, units in waiting.items()}
+    entries: list[dict[str, Any]] = []
     verdicts: Counter[str] = Counter()
+    previous: str | None = None
     for pack in _load(run, "observations")["packs"]:
         packed = run.store.get_pack(pack["sha256"])
         units = {unit: list(found) for unit, found in groupby(packed, key=itemgetter(0))}
         names = [[unit, sorted({line[1] for line in found})] for unit, found in units.items()]
         if names != run.store.get_pack(pack["names"]):  # validate_population judged from these
             raise _packs_disagree("the names of a pack are not those of its rows")
-        for claim_id, listed in present.items():
-            for unit in listed[bisect_left(listed, pack["first"]) : bisect_right(listed, pack["last"])]:
+        # By their rows, not by what the index says of them: a pack listed twice or out of turn goes unseen below.
+        if previous is not None and names[0][0] <= previous:
+            raise _packs_disagree("the packs of rows do not follow each other")
+        previous = names[-1][0]
+        for claim_id, pending in waiting.items():
+            checked: list[str] = []
+            while (unit := ahead[claim_id]) is not None and unit <= previous:
                 if unit not in units:
-                    continue  # the comparison with the frame refuses it
-                _time_left(run)
-                record = _check_unit(run, rules, claim_id, unit, _unpacked(rules, units[unit]), sources)
-                asset = run.store.put_asset(record)
-                rows.append(
+                    raise _packs_disagree("a unit with data has no rows in the packs")
+                checked.append(unit)
+                ahead[claim_id] = next(pending, None)
+            if not checked:
+                continue
+            records = _records(run, rules, claim_id, checked, units, sources, verdicts)
+            while (first := next(records, None)) is not None:
+                taken: list[str] = []  # the units of this pack
+                sha256 = run.store.put_pack(_full_pack(first, records, taken))
+                SCHEMA_CHECKED.add(sha256)  # every record was checked against the schema as it was built
+                entries.append(
                     {
                         "claim_id": claim_id,
-                        "unit_ref": unit,
-                        "evidence_digest": record["digest"],
-                        "asset": asset,
+                        "first": taken[0],
+                        "last": taken[-1],
+                        "records": len(taken),
+                        "sha256": sha256,
                     }
                 )
-                verdicts[record["verdict"]] += 1
-    rows.sort(key=itemgetter("claim_id", "unit_ref"))
-    # An index that lost or repeated a pack must be refused, not give another result.
-    if sorted([[row["claim_id"], row["unit_ref"]] for row in rows] + missing) != _load(run, "frame"):
-        raise _packs_disagree("the packs do not give each pair of the frame exactly once")
-    outputs = {"evidence": run.store.put_asset(rows)}
-    data = {"missing": len(missing), "verdicts": {verdict.value: verdicts[verdict] for verdict in Verdict}}
+    if any(unit is not None for unit in ahead.values()):
+        raise _packs_disagree("a unit with data has no rows in the packs")
+    entries.sort(key=itemgetter("claim_id", "first"))
+    made_by = {
+        "package": "bettong",
+        "version": bettong.__version__,
+        "git_revision": run.git_revision,
+        "actor": run.actor.to_dict(),
+    }
+    index = {"made_by": made_by, "observations": run.state.digests["observations"], "packs": entries}
+    outputs = {"evidence": run.store.put_asset(index)}
+    data = {"missing": missing, "verdicts": {verdict.value: verdicts[verdict] for verdict in Verdict}}
     return PhaseResult("check_population", outputs, data)
+
+
+def _check_frame(run: Run, packs: Sequence[str]) -> int:
+    """Return the number of missing pairs, after checking that the packs of units give each pair of the frame
+    exactly once, in its order. One pack at a time.
+    """
+    missing = 0
+
+    def pairs() -> Iterator[list[list[str]]]:
+        nonlocal missing
+        for digest in packs:
+            lines = run.store.get_pack(digest)
+            missing += sum(not present for _, _, present in lines)
+            yield [line[:2] for line in lines]
+
+    if _pairs_digest(pairs()) != run.state.digests["frame"]:
+        raise _packs_disagree("the packs do not give each pair of the frame exactly once")
+    return missing
+
+
+def _pairs_digest(chunks: Iterable[Sequence[Any]]) -> str:
+    """Return the digest that the chunks, none empty, have as one list, holding the bytes of one at a time."""
+    hasher, separator = hashlib.sha256(b"["), b""
+    for chunk in chunks:
+        hasher.update(separator + canonical_json_bytes(chunk)[1:-1])
+        separator = b","
+    hasher.update(b"]")
+    return hasher.hexdigest()
+
+
+def _present(run: Run, packs: Sequence[str], claim_id: str) -> Iterator[str]:
+    """Yield the units with data of one claim, in order, holding the names of one pack of units."""
+    for digest in packs:
+        yield from [unit for claim, unit, found in run.store.get_pack(digest) if found and claim == claim_id]
+
+
+def _records(
+    run: Run,
+    rules: Rules,
+    claim_id: str,
+    unit_refs: Iterable[str],
+    units: Mapping[str, list[list[Any]]],
+    sources: Mapping[str, dict[str, str]],
+    verdicts: Counter[str],
+) -> Iterator[tuple[str, bytes]]:
+    """Yield each unit with the line of its record, checking one unit at a time, and count the verdicts."""
+    for unit in unit_refs:
+        _time_left(run)
+        record = _check_unit(run, rules, claim_id, unit, _unpacked(rules, units[unit]), sources)
+        verdicts[record["verdict"]] += 1
+        line = canonical_json_bytes(record)
+        if len(line) > MAX_RECORD_BYTES:
+            raise ValidationError(
+                f"an evidence record of claim {claim_id} is larger than {MAX_RECORD_BYTES} bytes, which no "
+                "replay kit takes",
+                code="record_too_large",
+                next_action="Keep less text in the checker's result and in the fields the claim lists.",
+            )
+        yield unit, line
+
+
+def _full_pack(
+    first: tuple[str, bytes], records: Iterator[tuple[str, bytes]], taken: list[str]
+) -> Iterator[bytes]:
+    """Yield the lines of one pack of records, taking them until it is full, and note their units in taken."""
+    size = 0
+    for unit, line in chain([first], records):
+        taken.append(unit)
+        size += len(line) + 1
+        yield line
+        if size >= PACK_BYTES:
+            return  # the next record is still in records
 
 
 def _packs_disagree(problem: str) -> ValidationError:
@@ -1230,7 +1340,7 @@ def _check_unit(
         next_action="Correct the checker. A value that is missing or invalid must stay null, never blank.",
     )
 
-    def build(claim: ClaimResult) -> dict[str, Any]:
+    def build(claim: ClaimResult, *, validate: bool = True) -> dict[str, Any]:
         return build_checked_evidence(
             contract=run.contract,  # validated by Run.open
             content_sha256=run.state.contract_content_sha256,
@@ -1238,12 +1348,15 @@ def _check_unit(
             reported=data.reported,
             source={**sources[published["source_sha256"]], "ref": published["ref"]},
             subject={"ref": unit_ref, "grain": {"claim_id": claim_id}},  # refuses another claim or unit
-            actor=run.actor,
-            git_revision=run.git_revision,
             refs=[digest_of(rows)],
+            validate=validate,
         )
 
-    draft = build(claim)  # refuses a malformed claim
+    draft = build(claim, validate=False)  # refuses a malformed claim; the final record meets the schema
+    if claim["derivation"].get("kind") not in _METHOD_FOR or not all(
+        isinstance(item, dict) and isinstance(item.get("id"), str) for item in claim["subclaims"]
+    ):
+        validate_instance("evidence", draft)  # refuses what the lines below could not read
     if any(item["id"].startswith(("data:", "method:")) for item in claim["subclaims"]):
         raise ValidationError(
             'claim result is invalid: subclaim ids that start with "data:" or "method:" are reserved',
@@ -1383,7 +1496,7 @@ def replicate_independent(run: Run) -> PhaseResult:
     (frame_mismatch when the reader now expects other pairs than validate_population judged,
     replication_mismatch), and the errors of the adapter and every phase.
     """
-    counts = _recount(run, _records(run), _frame_pairs(run))
+    counts = _recount(run, _frame_pairs(run))
     asset = {"required": replication_required(run.contract), "counts": counts}
     return PhaseResult("replicate_independent", {"replication": run.store.put_asset(asset)}, asset)
 
@@ -1391,7 +1504,7 @@ def replicate_independent(run: Run) -> PhaseResult:
 def _frame_pairs(run: Run) -> list[tuple[str, str]]:
     """Return the pairs the reader expects now, which must be those that validate_population judged."""
     expected = _expected_units(run)
-    if [list(pair) for pair in expected] != _load(run, "frame"):
+    if _pairs_digest(batched(expected, PACK_UNITS)) != run.state.digests["frame"]:
         raise ValidationError(
             "the reader now expects other claims and units than validate_population judged",
             code="frame_mismatch",
@@ -1400,13 +1513,38 @@ def _frame_pairs(run: Run) -> list[tuple[str, str]]:
     return expected
 
 
-def _records(run: Run) -> list[dict[str, Any]]:
-    return [run.store.get_asset(row["asset"]) for row in _load(run, "evidence")]
+def _evidence(run: Run, index: Mapping[str, Any]) -> Packs:
+    """The packs of records that an evidence index lists, read one at a time. A record of another source than the
+    run acquired is refused (evidence_mismatch).
+    """
+    acquired = {item["sha256"]: (item["id"], public_url(item["url"])) for item in _load(run, "sources")}
+
+    def load(digest: str) -> list[Any]:
+        _time_left(run)
+        records = run.store.get_pack(digest)
+        for at, record in enumerate(records):  # what is no record at all is for checked_packs to refuse
+            source = record.get("source") if isinstance(record, dict) else None
+            if not isinstance(source, dict) or not isinstance(sha256 := source.get("sha256"), str):
+                continue
+            if acquired.get(sha256) != (source.get("id"), source.get("url")):
+                raise ValidationError(
+                    f"record {at} of a pack names a source that the run did not acquire",
+                    code="evidence_mismatch",
+                    next_action="Run check_population and every phase after it again.",
+                )
+        return records
+
+    return Packs(index["packs"], load)
 
 
-def _recount(
-    run: Run, records: Sequence[Mapping[str, Any]], expected: Sequence[tuple[str, str]]
-) -> dict[str, Any] | None:
+def _checked_evidence(run: Run) -> Iterator[Sequence[Mapping[str, Any]]]:
+    """Yield the records of the state's evidence, one checked pack at a time."""
+    index = _load(run, "evidence")
+    for _, records in checked_packs(_evidence(run, index), contract=run.contract, listed=index["packs"]):
+        yield records
+
+
+def _recount(run: Run, expected: Sequence[tuple[str, str]]) -> dict[str, Any] | None:
     """Return the independent adapter's counts once they equal the evidence's, or None without an adapter."""
     independent = run.adapters.independent
     if independent is None:
@@ -1423,17 +1561,11 @@ def _recount(
     )
     _hash_sources(run)  # in case the adapter changed a file
     counts = loads_strict(canonical_json_bytes(found))
-    rows = [
-        {
-            "claim_id": record["subject"]["grain"]["claim_id"],
-            "unit_ref": record["subject"]["ref"],
-            "verdict": record["verdict"],
-        }
-        for record in records
-    ]
+    index = _load(run, "evidence")
+    packs = checked_packs(_evidence(run, index), contract=run.contract, listed=index["packs"])
     try:
         check_headline(
-            claim_tallies(run.contract, rows, expected), counts if isinstance(counts, dict) else {}
+            recount_frame(run.contract, packs, expected), counts if isinstance(counts, dict) else {}
         )
     except ValidationError as error:
         if error.code == "replication_mismatch":
@@ -1466,21 +1598,31 @@ def build_audit_report(run: Run, *, window: str) -> PhaseResult:
 
 def _audit(run: Run, window: str) -> dict[str, Any]:
     used = ("sources", "observations", "units", "frame", "evidence", "replication")
-    return build_audit(
+    index = _load(run, "evidence")
+    if index["observations"] != run.state.digests["observations"]:
+        raise _packs_disagree("the evidence was made from other observations")
+    audit = build_audit(
         contract=run.contract,
         frame={"kind": FRAME_KIND[run.contract["mode"]], "window": window},
-        evidence=_records(run),
+        evidence=_evidence(run, index),
         expected_refs=_frame_pairs(run),
         inputs={name: run.state.digests[name] for name in used},
-        actor=run.actor,
+        made_by=index["made_by"],
     )
+    if audit["packs"] != index["packs"]:
+        raise ValidationError(
+            "the evidence index does not describe its packs",
+            code="evidence_mismatch",
+            next_action="Run check_population and every phase after it again.",
+        )
+    return audit
 
 
 def _checked_audit(run: Run) -> dict[str, Any]:
     """Return the audit after building it again from the evidence and the pairs the reader expects now."""
     audit = _load(run, "audit")
     again = _audit(run, audit["frame"]["window"])
-    differing = [name for name in audit if name != "generated_by" and audit[name] != again.get(name)]
+    differing = sorted(name for name in audit.keys() | again.keys() if audit.get(name) != again.get(name))
     if differing:
         raise ValidationError(
             f"the audit differs from a rebuild in: {', '.join(differing)}",
@@ -1528,11 +1670,12 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
         "golden": [asdict(case) for case in golden],
         "controls": controls,
     }
-    gate = can_promote(run.contract, audit, results, None, run.policy).failures
+    packs = _evidence(run, audit)
+    gate = can_promote(run.contract, audit, results, None, run.policy, evidence=packs).failures
     failures = [failure for failure in gate if failure["code"] != "attestation_missing"]
     replayed = 0
     try:
-        for record in _records(run):
+        for record in chain.from_iterable(_checked_evidence(run)):
             if record["verdict"] in DECISIVE:
                 found = _replay(run, record)
                 replayed += 1
@@ -1572,6 +1715,12 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
     rows = _unpacked(rules, (loads_strict(line) for _, line in _decode_file(run, rules, sha256)))
     expected = run.contract["regression"]["expected"]
     pairs = [(claim_id, unit) for claim_id, outcomes in sorted(expected.items()) for unit in sorted(outcomes)]
+    if len(pairs) > MAX_GOLDEN_PAIRS:
+        raise ValidationError(
+            f"regression.expected lists more than {MAX_GOLDEN_PAIRS} pairs",
+            code="golden_too_large",
+            next_action="Keep a small golden file, in a new contract version.",
+        )
     listed = {unit for _, unit in pairs}
     raise_problems(
         "golden file",
@@ -1590,16 +1739,16 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
 
 
 def _replay(run: Run, record: Mapping[str, Any]) -> ReplayResult:
-    """Replay a record with replay_evidence, and with the re-decider too when it decided the record or the
-    contract's engine is lean or both.
+    """Replay a record that has passed check_evidence, and run the re-decider too when it decided the record or
+    the contract's engine is lean or both.
 
     The record is verified only when both derive its verdict again. Raises BlockedError (second_method_missing)
     without a re-decider in Adapters, PreconditionError (redecider_missing) without its binary, ValidationError
-    (verdict_mismatch) when it decides otherwise, and the errors of replay_evidence and the adapters.
+    (verdict_mismatch) when it decides otherwise, and the errors of replay_checked and the adapters.
     """
     replay, lean = run.adapters.replay, run.adapters.lean
     timeout = min(run.contract["solver"]["timeout_seconds"], _time_left(run))
-    result = replay_evidence(
+    result = replay_checked(
         record,
         solver=partial(_solve, run),
         adapter=replay and (lambda copy: call_adapter("replay", partial(replay, copy))),
@@ -1626,7 +1775,8 @@ def _replay(run: Run, record: Mapping[str, Any]) -> ReplayResult:
 
 @_phase
 def build_publication_candidate(run: Run) -> PhaseResult:
-    """Build the manifest and its files from the evidence, and store the asset "manifest".
+    """Build the manifest and its files from the evidence, which must be that of the audit, and store the asset
+    "manifest". The CSV is written in pieces.
 
     A frozen or prospective contract needs qualification, and gives a candidate. An exploratory one needs only
     the audit, and gives a preliminary manifest, which can never be attested. The outputs also bind "claim",
@@ -1646,8 +1796,11 @@ def build_publication_candidate(run: Run) -> PhaseResult:
             next_action="Freeze the contract, or set publication.allow_preliminary in a new version.",
         )
     columns = run.contract["publication"]["csv_columns"]
-    fields, files = derive_publication(evidence_rows(_records(run)), columns, run.adapters.formatter)
-    stored = {name: run.store.put_asset_bytes(data) for name, data in files.items()}
+    audit, index = _load(run, "audit"), _load(run, "evidence")
+    rows = evidence_rows(_evidence(run, index), contract=run.contract, listed=audit["packs"])
+    fields, stored = derive_publication(
+        rows, columns, run.adapters.formatter, write=run.store.put_asset_bytes
+    )
     manifest = _manifest(run, "preliminary" if preliminary else "candidate", fields, stored)
     if not preliminary:
         _require_succession(run, manifest["claim_digest"])
@@ -1671,7 +1824,6 @@ def _manifest(
         fields=fields,
         sources=_load(run, "sources"),
         files=files,
-        evidence=_records(run),
         audit=_load(run, "audit"),
         supersedes=superseded,
     )
@@ -1764,13 +1916,13 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
     "attested", the manifest with that status and attestation. independent_replicated is signed only when a
     recount ran. Not computed again: the observations and the checker's results, which rest on the operator.
 
-    Raises PolicyDeniedError: same_session (this session acted in another role, or ran another phase) and
-    exploratory_not_promotable. Raises BlockedError (not_qualified, with the asset kept,
+    Raises PolicyDeniedError: same_session (this session acted in another role, ran another phase, or is the
+    one that the audit says made the evidence) and exploratory_not_promotable. Raises BlockedError (not_qualified, with the asset kept,
     independent_adapter_missing, and formatter_missing when the manifest has text or a figure),
     ValidationError (candidate_mismatch, replication_mismatch), and the errors of qualify_investigation,
     validate_manifest and every phase.
     """
-    if run.actor.session_id in _operating_sessions(run):
+    if run.actor.session_id in _operating_sessions(run) | {_maker_session(run)}:
         raise PolicyDeniedError(
             "this session also took part in another role, or ran another phase",
             code="same_session",
@@ -1786,7 +1938,7 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
         )
     _hash_sources(run)
     _evaluate(run, "verification", golden_path)
-    recounted = _recount(run, _records(run), _frame_pairs(run))
+    recounted = _recount(run, _frame_pairs(run))
     _check_manifest(run, manifest)
     attestation = build_attestation(
         subject_digest=manifest["claim_digest"],
@@ -1802,6 +1954,12 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
         "attested": run.store.put_asset(attested),
     }
     return PhaseResult("attest_publication", outputs, {"attestation": attestation})
+
+
+def _maker_session(run: Run) -> str:
+    """Return the session that the audit says made the evidence. It may not attest, whatever the ledger says."""
+    session: str = _load(run, "audit")["made_by"]["actor"]["session_id"]
+    return session
 
 
 def _operating_sessions(run: Run, attested_at: float = math.inf) -> set[str]:
@@ -1828,7 +1986,7 @@ def _check_manifest(run: Run, manifest: Mapping[str, Any]) -> None:
     validate_manifest(
         manifest,
         contract=run.contract,
-        evidence=_records(run),
+        evidence=_evidence(run, _load(run, "evidence")),
         audit=_load(run, "audit"),
         formatter=run.adapters.formatter,
         read_file=lambda name: run.store.get_asset_bytes(manifest["files"][name]),
@@ -1919,7 +2077,7 @@ def _judged_edition(run: Run) -> dict[str, Any]:
     verify_attestation(
         attestation,
         subject_digest=manifest["claim_digest"],
-        operator_session_ids=_operating_sessions(run, event["seq"]),
+        operator_session_ids=_operating_sessions(run, event["seq"]) | {_maker_session(run)},
         statements=required_statements(run.contract),
     )
     if run.actor.role != "verifier" and run.actor.session_id == attestation["actor"]["session_id"]:
@@ -1931,7 +2089,10 @@ def _judged_edition(run: Run) -> dict[str, Any]:
         )
     _require_no_doubt(run, event["seq"])
     audit, verification = _checked_audit(run), _load(run, "verification")
-    failures = can_promote(run.contract, audit, verification, attestation, run.policy).failures
+    packs = _evidence(run, audit)
+    failures = can_promote(
+        run.contract, audit, verification, attestation, run.policy, evidence=packs
+    ).failures
     _stop_on(failures, "not_promotable", "Fix the failed gates, then qualify and attest again.")
     _check_manifest(run, manifest)
     edition = {**attested, "status": "promoted"}
@@ -2026,23 +2187,55 @@ def _check_target(path: Path, data: bytes) -> None:
 def replay_evidence_record(run: Run, digest: str) -> PhaseResult:
     """Replay one evidence record, at any time and in any role, and leave the state's phase and digests alone.
 
-    digest is the record's own digest, or its address in the store, which also finds records of earlier
-    editions. data holds status, verdict and detail as in ReplayResult; an inconclusive replay is not an
-    error, and the action of the event names the status. The event names the record's asset, also when the
-    replay fails. When the re-decider decided the record, or the contract's engine is lean or both, it must derive
-    the verdict again too.
-    Raises BlockedError (second_method_missing), and the errors of Store.get_asset, replay_evidence, the solver,
-    the re-decider, the replay adapter and every phase.
+    digest is the record's own digest. It is looked for in the packs of every evidence index that an ok
+    check_population event of this investigation names, newest first, so records of earlier editions are found too.
+    data holds status, verdict and detail as in ReplayResult; an inconclusive replay is not an error, and the
+    action of the event names the status. The event's output "replayed" is the digest, also when the replay
+    fails. When the re-decider decided the record, or the contract's engine is lean or both, it must derive the
+    verdict again too.
+    Raises ValidationError (invalid_digest), PreconditionError (object_missing: no pack holds the record), BlockedError
+    (second_method_missing), and the errors of Store.get_pack_bytes, replay_evidence, the solver, the re-decider,
+    the replay adapter and every phase.
     """
-    rows = _load(run, "evidence") if "evidence" in run.state.digests else []
-    asset = next((row["asset"] for row in rows if row["evidence_digest"] == digest), digest)
-    record = run.store.get_asset(asset)
-    check_evidence(record)  # it may be any asset
-    run._aside, run._kept = True, {"replayed": asset}
+    record = _find_record(run, digest)
+    check_evidence(record)
+    run._aside, run._kept = True, {"replayed": digest}
     result = _replay(run, record)
     run._action = f"replay {result.status}"
     data = {"status": result.status, "verdict": result.verdict.value, "detail": result.detail}
-    return PhaseResult("replay_evidence_record", {"replayed": asset}, data)
+    return PhaseResult("replay_evidence_record", {"replayed": digest}, data)
+
+
+def _find_record(run: Run, digest: str) -> dict[str, Any]:
+    """Return the record with this digest from the newest evidence that has it. Each pack is hashed once."""
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValidationError(
+            "digest is not a lowercase hex SHA-256",
+            code="invalid_digest",
+            next_action="Pass the digest that the evidence record holds.",
+        )
+    needle, searched = digest.encode(), set()
+    for event in reversed(_events_of(run.ledger, run.contract["investigation"])):
+        if (event["phase"], event["status"]) != ("check_population", "ok"):
+            continue
+        for pack in run.store.get_asset(event["outputs"]["evidence"])["packs"]:
+            if pack["sha256"] in searched:
+                continue
+            searched.add(pack["sha256"])
+            _time_left(run)
+            data = run.store.get_pack_bytes(pack["sha256"])
+            at = data.find(needle)
+            while at >= 0:  # the digest may also be a value inside another record
+                end = data.find(b"\n", at)
+                record: dict[str, Any] = loads_strict(data[data.rfind(b"\n", 0, at) + 1 : end])
+                if record.get("digest") == digest:
+                    return record
+                at = data.find(needle, end)
+    raise PreconditionError(
+        "no evidence of this investigation holds a record with this digest",
+        code="object_missing",
+        next_action="Correct the digest, or work in the data root that made the record.",
+    )
 
 
 @_phase

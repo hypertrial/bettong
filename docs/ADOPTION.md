@@ -78,7 +78,8 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
 
 7. Set the budgets in the contract. Size them from the expected unit count and the golden unit count, with the
    formulas in `BETTONG_AGENT.md`. Size them from invented data only. A budget of 0 allows nothing, so `fetch`
-   stops with `budget_exceeded`.
+   stops with `budget_exceeded`. `max_objects` and `max_total_bytes` count acquired source files only: Bettong's
+   packs of rows and of evidence are not charged, whatever their number.
 
 8. Freeze, before any real data is read: `python -m <module>.cli freeze --agent-id <id> --session-id <id>`. This
    stamps the contract and pins its hash in the ledger. A frozen version never changes. A change is a new version
@@ -127,7 +128,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
         Path("<kit folder>"),  # absent or empty
         contract=contract,
         audit=store.get_asset(digests["audit"]),
-        evidence=[store.get_asset(row["asset"]) for row in store.get_asset(digests["evidence"])],
+        evidence=(store.get_pack(pack["sha256"]) for pack in store.get_asset(digests["evidence"])["packs"]),
         manifest=store.get_asset(digests["edition"]),
         attestation=store.get_asset(digests["attestation"]),
     )

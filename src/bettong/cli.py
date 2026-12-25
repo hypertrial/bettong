@@ -22,7 +22,7 @@ import bettong
 from bettong.canonical import digest_of, file_sha256, load_json, read_failure, utc_now
 from bettong.contracts import contract_content_sha256, load_contract, load_registry
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
-from bettong.evidence import check_evidence, replay_evidence
+from bettong.evidence import Packs, check_evidence, checked_packs, replay_evidence
 from bettong.ledger import ROLES, Actor, Ledger, RunState
 from bettong.pipeline import (
     Adapters,
@@ -46,7 +46,7 @@ from bettong.pipeline import (
 )
 from bettong.policy import Policy
 from bettong.publication import FormatterAdapter, validate_manifest
-from bettong.replaykit import verify_replay_kit
+from bettong.replaykit import kit_packs, verify_replay_kit
 from bettong.scaffold import init_investigation
 from bettong.schemas import KINDS, load_schema, validate_instance
 from bettong.solver import DECISIVE, Verdict, run_solver
@@ -518,7 +518,7 @@ def _validate(args: argparse.Namespace) -> CommandResult:
 
     Params: kind is one of contract, registry, manifest, evidence; path is the file; formatter (manifest only)
     is module:attribute naming the lab's formatter. With a formatter, path must be the manifest.json of a replay
-    kit: its contract, audit and evidence records are read from that folder, and the manifest is checked against
+    kit: its contract, audit and packs of evidence are read from that folder, and the manifest is checked against
     them and the formatter's text and figure. The import does not change sys.path. A class attribute is instantiated.
     Raises ValidationError (the codes of load_contract, load_registry, check_evidence and validate_manifest;
     usage_invalid when --formatter is given for another kind; formatter_invalid for a bad module:attribute), and
@@ -560,12 +560,13 @@ def _validate_kit_manifest(path: Path, formatter: str) -> None:
             next_action="Pass the manifest.json inside a replay kit folder, or drop --formatter.",
         )
     contract = load_contract(kit / "contract.json")
-    evidence = [load_json(item) for item in sorted((kit / "evidence").glob("*.json"))]
+    audit = load_json(kit / "audit.json")
+    validate_instance("audit-report", audit)  # it says which packs to read
     validate_manifest(
         load_json(path),
         contract=contract,
-        evidence=evidence,
-        audit=load_json(kit / "audit.json"),
+        evidence=kit_packs(kit, audit),
+        audit=audit,
         formatter=_formatter(formatter),
     )
 
@@ -608,7 +609,8 @@ def _replay(args: argparse.Namespace) -> CommandResult:
     Params: path is an evidence record file, or a replay kit folder; solver z3 re-decides smtlib payloads with
     z3-solver, none does not (those records are then inconclusive). Only a verified record, or a kit that is fully
     replayed (every recorded SAT or UNSAT re-derived, and at least one verified), is a success. Otherwise the error
-    is BlockedError (replay_inconclusive, exit 3) with next_action by cause, and the data still holds every record.
+    is BlockedError (replay_inconclusive, exit 3) with next_action by cause. A kit's data holds the counts of each
+    claim, how many records were verified and were not, and the first 20 that were not (unverified).
     Success means that the records replay, not that they are the published claim: compare a kit's claim_digest and
     status, null without a manifest, with the publication or the ledger.
     Raises ValidationError and PreconditionError from the replay (for example solver_missing with z3 absent, and
@@ -626,18 +628,12 @@ def _replay(args: argparse.Namespace) -> CommandResult:
             "verified": kit.verified,
             "inconclusive": kit.inconclusive,
             "fully_replayed": kit.fully_replayed,
-            "records": list(kit.records),
+            "claims": kit.claims,
+            "unverified": list(kit.unverified),
         }
         if kit.fully_replayed:
             return CommandResult(data)
-        pending = next(
-            (
-                item
-                for item in kit.records
-                if Verdict(item["recorded"]) in DECISIVE and item["status"] != "verified"
-            ),
-            None,
-        )
+        pending = kit.blocking
         action = _REPLAY_NEXT[Verdict(pending["verdict"])] if pending is not None else _NOTHING_DECIDED
         blocked = BlockedError(
             "the kit could not be fully replayed", code="replay_inconclusive", next_action=action
@@ -1361,9 +1357,15 @@ def _lab_replay(lab: _Lab, args: argparse.Namespace) -> CommandResult:
                 code="evidence_missing",
                 next_action="Run the audit verb first; it must reach check_population.",
             )
-        rows = run.store.get_asset(run.state.digests["evidence"])
-        decisive = [Verdict(run.store.get_asset(row["asset"])["verdict"]) in DECISIVE for row in rows]
-        result = _finish([partial(replay_evidence_record, run, row["evidence_digest"]) for row in rows])
+        index = run.store.get_asset(run.state.digests["evidence"])
+        packs = Packs(index["packs"], run.store.get_pack)
+        found = [
+            (record["digest"], Verdict(record["verdict"]) in DECISIVE)
+            for _, records in checked_packs(packs, contract=run.contract, listed=index["packs"])
+            for record in records
+        ]
+        decisive = [needed for _, needed in found]
+        result = _finish([partial(replay_evidence_record, run, digest) for digest, _ in found])
     if result.errors:
         return result
     phases = [item["data"] for item in result.data["phases"]]
@@ -1601,7 +1603,7 @@ COMMANDS: dict[str, _Command] = {
                 {"choices": ("z3", "none"), "default": "z3", "help": "solver for smtlib records"},
             ),
         ),
-        outputs=("kind", "claim_digest", "status", "verdict", "fully_replayed", "records"),
+        outputs=("kind", "claim_digest", "status", "verdict", "fully_replayed", "claims", "unverified"),
         exit_codes=(0, 1, 2, 3, 4, 5),
         side_effects=("resets Z3's process-wide parameters while it solves",),
     ),

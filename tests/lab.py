@@ -94,11 +94,14 @@ class Formatter:
 
     figure_name = "figure.svg"
 
-    def derive_fields(self, rows: list[dict[str, str]]) -> dict[str, str]:
-        wrong = sum(row["verdict"] == "UNSAT" for row in rows)
-        return {"result": f"{wrong} of {len(rows)} published means disagree", "figure_alt": "Verdicts"}
+    def derive_fields(self, rows: Iterator[dict[str, str]]) -> dict[str, str]:
+        found = [row["verdict"] for row in rows]
+        return {
+            "result": f"{found.count('UNSAT')} of {len(found)} published means disagree",
+            "figure_alt": "Verdicts",
+        }
 
-    def regenerate_figure(self, out_path: Path, rows: list[dict[str, str]]) -> None:
+    def regenerate_figure(self, out_path: Path, rows: Iterator[dict[str, str]]) -> None:
         lines = "".join(f"<text>{row['unit_ref']} {row['verdict']}</text>" for row in rows)
         out_path.write_text(f"<svg>{lines}</svg>", encoding="utf-8")
 
@@ -458,9 +461,21 @@ def missing_pairs(run: Run) -> list[list[str]]:
     return [[claim_id, unit] for claim_id, unit, present in lines if not present]
 
 
+def records(run: Run) -> list[dict[str, Any]]:
+    """The evidence records in the state, in the order of their packs."""
+    return [
+        record for pack in asset(run, "evidence")["packs"] for record in run.store.get_pack(pack["sha256"])
+    ]
+
+
+def evidence_packs(run: Run) -> list[list[dict[str, Any]]]:
+    """The packs of records in the state."""
+    return [run.store.get_pack(pack["sha256"]) for pack in asset(run, "evidence")["packs"]]
+
+
 def evidence(run: Run) -> dict[str, dict[str, Any]]:
     """The evidence records in the state, by unit."""
-    return {row["unit_ref"]: run.store.get_asset(row["asset"]) for row in asset(run, "evidence")}
+    return {record["subject"]["ref"]: record for record in records(run)}
 
 
 class Killed(BaseException):

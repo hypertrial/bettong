@@ -10,19 +10,19 @@ import io
 import itertools
 import tempfile
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from instances import DIGEST_A, DIGEST_B, DIGEST_C, FEED_URL, with_value
 
+from bettong import publication
 from bettong.audit import FRAME_KIND, build_audit
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.contracts import contract_content_sha256
 from bettong.errors import BettongError, PreconditionError
-from bettong.evidence import build_evidence
-from bettong.ledger import Actor
+from bettong.evidence import Packs, build_evidence
 from bettong.publication import (
     FIELDS,
     build_evidence_csv,
@@ -36,7 +36,12 @@ from bettong.publication import (
 from bettong.testing import EMPTY, FEASIBLE, INFEASIBLE, claim_result, frozen_contract, observations
 
 SECRET = "hunter2"
-OPERATOR = Actor("operator", "agent-operator", "session-operator-1")
+MADE_BY = {
+    "package": "bettong",
+    "version": "2.0.0",
+    "git_revision": "synthetic-revision",
+    "actor": {"role": "operator", "agent_id": "agent-operator", "session_id": "session-operator-1"},
+}
 COLUMNS = ["unit_ref", "verdict", "reported.published.mean", "recomputed.mean"]
 CONTRACT = frozen_contract(publication={"csv_columns": COLUMNS, "allow_preliminary": False})
 STATUSES = ["draft", "candidate", "preliminary", "attested", "promoted", "retired"]
@@ -60,7 +65,6 @@ def record(
     unit: str,
     case: tuple[str | None, tuple[str, ...]],
     *,
-    actor: Actor = OPERATOR,
     reported: dict[str, Any] | None = None,
     **claim_changes: Any,
 ) -> dict[str, Any]:
@@ -71,23 +75,22 @@ def record(
         reported={"published.mean": case[0]} if reported is None else reported,
         source=source,
         subject={"ref": unit, "grain": {}},
-        actor=actor,
-        git_revision="synthetic-revision",
     )
 
 
 EVIDENCE = [record("widget-1", FEASIBLE), record("widget-2", INFEASIBLE), record("widget-3", EMPTY)]
-ROWS = evidence_rows(EVIDENCE)
+PACKS = [EVIDENCE]
+ROWS = list(evidence_rows(PACKS))
 
 
 def audit_of(contract: dict[str, Any], evidence: list[dict[str, Any]]) -> dict[str, Any]:
     return build_audit(
         contract=contract,
         frame={"kind": FRAME_KIND[contract["mode"]], "window": "synthetic window"},
-        evidence=evidence,
+        evidence=[evidence] if evidence else [],
         expected_refs=[(item["subject"]["grain"]["claim_id"], item["subject"]["ref"]) for item in evidence],
         inputs={},
-        actor=OPERATOR,
+        made_by=MADE_BY,
     )
 
 
@@ -97,7 +100,8 @@ AUDIT = audit_of(CONTRACT, EVIDENCE)
 class Formatter:
     figure_name: Any = "figure.svg"
 
-    def derive_fields(self, rows: list[dict[str, str]]) -> Any:
+    def derive_fields(self, found: Iterator[dict[str, str]]) -> Any:
+        rows = list(found)
         wrong = [row for row in rows if row["verdict"] == "UNSAT"]
         return {
             "subject": f"{len(rows)} widgets",
@@ -107,7 +111,7 @@ class Formatter:
             "limitation": f"{sum(row['verdict'] == 'UNAVAILABLE' for row in rows)} widget has no mean",
         }
 
-    def regenerate_figure(self, out_path: Path, rows: list[dict[str, str]]) -> None:
+    def regenerate_figure(self, out_path: Path, rows: Iterator[dict[str, str]]) -> None:
         out_path.write_text("".join(f"<g>{row['recomputed.mean']}</g>" for row in rows), encoding="utf-8")
 
 
@@ -144,7 +148,6 @@ def manifest(lab: Any = None, **changes: Any) -> dict[str, Any]:
         "fields": fields,
         "sources": [{"id": "feed", "url": FEED_URL, "sha256": DIGEST_B}],
         "files": {name: sha256_hex(data) for name, data in files.items()},
-        "evidence": EVIDENCE,
         "audit": AUDIT,
     }
     return build_manifest(**{**arguments, **changes})
@@ -162,7 +165,7 @@ def check(document: dict[str, Any], lab: Any = None, **changes: Any) -> None:
         document,
         **{
             "contract": CONTRACT,
-            "evidence": EVIDENCE,
+            "evidence": PACKS,
             "audit": AUDIT,
             "formatter": lab or Formatter(),
             **changes,
@@ -185,19 +188,11 @@ def test_a_built_manifest_has_the_specified_form_and_validates() -> None:
     assert all(document == built[0] for document in built)
     assert sorted(map(digest_of, built[0]["sources"])) == sorted(map(digest_of, sources))
     assert {**built[0], "sources": []} == {
-        "schema": "bettong.manifest/3",
+        "schema": "bettong.manifest/4",
         "investigation": "synthetic-widgets",
         "status": "candidate",
         "contract_content_sha256": contract_content_sha256(CONTRACT),
-        "evidence_content_sha256": digest_of(
-            sorted(
-                ({k: v for k, v in item.items() if k not in ("digest", "validator")} for item in EVIDENCE),
-                key=digest_of,
-            )
-        ),
-        "audit_content_sha256": digest_of(
-            {k: AUDIT[k] for k in ("investigation", "contract_content_sha256", "frame", "counts", "claims")}
-        ),
+        "audit_content_sha256": digest_of({k: v for k, v in AUDIT.items() if k not in ("made_by", "inputs")}),
         "subject": "3 widgets",
         "result": "1 of 3 published means disagree",
         "example": "widget-2 publishes 5/2",
@@ -224,7 +219,7 @@ def test_a_built_manifest_has_the_specified_form_and_validates() -> None:
     ids=lambda value: next(iter(value)) if isinstance(value, dict) else "",
 )
 def test_a_draft_with_claims_figure_text_or_files_is_refused(changes: dict[str, Any], code: str) -> None:
-    empty: dict[str, Any] = {"status": "draft", "fields": {}, "files": {}, "evidence": None, "audit": None}
+    empty: dict[str, Any] = {"status": "draft", "fields": {}, "files": {}, "audit": None}
     draft = manifest(**empty)
     check(draft)  # nothing is derived for a draft
     refusal(lambda: check(resealed(draft, **changes)), code)
@@ -237,9 +232,9 @@ def test_a_draft_with_claims_figure_text_or_files_is_refused(changes: dict[str, 
 def test_the_contract_mode_limits_the_status(mode: str, status: str) -> None:
     contract = frozen_contract(mode=mode)
     arguments: dict[str, Any] = {"contract": contract, "status": status, "attestation": DIGEST_A}
-    arguments |= {"evidence": [], "audit": audit_of(contract, [])}
+    arguments |= {"audit": audit_of(contract, [])}
     if status == "draft":
-        arguments |= {"fields": {}, "files": {}, "evidence": None, "audit": None}
+        arguments |= {"fields": {}, "files": {}, "audit": None}
     allowed = {"draft", "preliminary"} if mode == "exploratory" else set(STATUSES) - {"preliminary"}
     if status in allowed:
         validate_manifest(manifest(**arguments), contract=contract)
@@ -255,41 +250,39 @@ def test_attested_and_promoted_need_an_attestation_digest() -> None:
 @pytest.mark.parametrize(
     ("status", "attestation"), [("candidate", None), ("promoted", DIGEST_A)], ids=["candidate", "promoted"]
 )
-@pytest.mark.parametrize("missing", ["evidence", "audit"])
-def test_a_manifest_that_is_not_a_draft_names_both_the_evidence_and_the_audit(
-    missing: str, status: str, attestation: str | None
-) -> None:
-    refusal(lambda: manifest(**{missing: None}, status=status, attestation=attestation), "schema_invalid")
+def test_a_manifest_that_is_not_a_draft_names_the_audit(status: str, attestation: str | None) -> None:
+    refusal(lambda: manifest(audit=None, status=status, attestation=attestation), "schema_invalid")
+
+
+def test_a_draft_names_no_audit() -> None:
+    refusal(lambda: manifest(status="draft", fields={}, files={}), "schema_invalid")
+
+
+def test_the_claim_digest_ignores_who_made_the_evidence_and_what_it_stored() -> None:
+    actor = {"role": "operator", "agent_id": "agent-other", "session_id": "session-other"}
+    other = {**AUDIT, "made_by": {**MADE_BY, "git_revision": "other", "actor": actor}}
+    other["inputs"] = {"observations": DIGEST_A}
+    want = manifest()
+    assert manifest(audit=other)["claim_digest"] == want["claim_digest"]
+    check(want, audit=other)
 
 
 @pytest.mark.parametrize(
-    "given",
-    [{"evidence": EVIDENCE}, {"audit": AUDIT}, {"evidence": EVIDENCE, "audit": AUDIT}],
-    ids=["evidence", "audit", "both"],
+    "changes",
+    [
+        {"sha256": DIGEST_A},
+        {"records": 4},
+        {"first": "widget-0"},
+        {"last": "widget-9"},
+        {"claim_id": "other"},
+    ],
+    ids=lambda changes: next(iter(changes)),
 )
-def test_a_draft_names_no_evidence_and_no_audit(given: dict[str, Any]) -> None:
-    empty: dict[str, Any] = {"status": "draft", "fields": {}, "files": {}, "evidence": None, "audit": None}
-    refusal(lambda: manifest(**{**empty, **given}), "schema_invalid")
-
-
-def test_the_claim_digest_ignores_the_order_and_the_session_of_the_evidence() -> None:
-    other = Actor("operator", "agent-other", "session-other")
-    cases = (("widget-1", FEASIBLE), ("widget-2", INFEASIBLE), ("widget-3", EMPTY))
-    records = [record(unit, case, actor=other) for unit, case in cases]
-    assert {item["digest"] for item in records}.isdisjoint(item["digest"] for item in EVIDENCE)
-    audit = build_audit(
-        contract=CONTRACT,
-        frame={"kind": "confirmation", "window": "synthetic window"},
-        evidence=records,
-        expected_refs=[("mean", unit) for unit, _ in cases],
-        inputs={},
-        actor=other,
-    )
-    want = manifest()
-    for order in itertools.permutations(records):
-        built = manifest(evidence=list(order), audit=audit)
-        assert built["claim_digest"] == want["claim_digest"]
-        validate_manifest(built, contract=CONTRACT, evidence=list(order), audit=audit, formatter=Formatter())
+def test_the_claim_digest_covers_the_packs(changes: dict[str, Any]) -> None:
+    audit = {**AUDIT, "packs": [{**AUDIT["packs"][0], **changes}]}
+    assert manifest(audit=audit)["claim_digest"] != manifest()["claim_digest"]
+    refusal(lambda: check(manifest(), audit=audit), "audit_mismatch")
+    refusal(lambda: check(manifest(audit=audit), audit=audit), "evidence_mismatch")
 
 
 def test_status_and_attestation_leave_the_claim_digest_unchanged() -> None:
@@ -304,7 +297,6 @@ def test_status_and_attestation_leave_the_claim_digest_unchanged() -> None:
         ("schema", "bettong.manifest/2"),
         ("investigation", "other-widgets"),
         ("contract_content_sha256", DIGEST_A),
-        ("evidence_content_sha256", DIGEST_A),
         ("audit_content_sha256", DIGEST_A),
         *((field, "altered 4") for field in FIELDS),
         ("sources", []),
@@ -330,15 +322,15 @@ def test_a_manifest_of_another_contract_is_refused(field: str) -> None:
 
 def test_evidence_or_an_audit_of_another_contract_or_shape_is_refused() -> None:
     other = {"content_sha256": DIGEST_A, "version": 1}
-    foreign = [EVIDENCE[0], seal_record({**EVIDENCE[1], "contract": other})]
-    for changes, code in (
-        ({"evidence": foreign}, "contract_mismatch"),
-        ({"audit": {**AUDIT, "contract_content_sha256": DIGEST_A}}, "contract_mismatch"),
-        ({"evidence": [{}]}, "schema_invalid"),
-        ({"audit": {}}, "schema_invalid"),
+    foreign = [[EVIDENCE[0], seal_record({**EVIDENCE[1], "contract": other})]]
+    refusal(lambda: check(manifest(), evidence=foreign), "contract_mismatch")
+    refusal(lambda: check(manifest(), evidence=[[{}]]), "schema_invalid")
+    for audit, code in (
+        ({**AUDIT, "contract_content_sha256": DIGEST_A}, "contract_mismatch"),
+        ({}, "schema_invalid"),
     ):
-        refusal(lambda changes=changes: manifest(**changes), code)
-        refusal(lambda changes=changes: check(manifest(), **changes), code)
+        refusal(lambda audit=audit: manifest(audit=audit), code)
+        refusal(lambda audit=audit: check(manifest(), audit=audit), code)
 
 
 def test_a_contract_altered_after_the_freeze_is_refused() -> None:
@@ -379,7 +371,9 @@ def test_text_changed_by_hand_is_caught_when_the_formatter_is_given(field: str) 
     number = next(char for char in document[field] if char.isdigit())
     for text in (document[field].replace(number, "9", 1), document[field] + " ", None):
         altered = resealed(document, **{field: text})
-        validate_manifest(altered, contract=CONTRACT, evidence=EVIDENCE)  # only the formatter can tell
+        validate_manifest(
+            altered, contract=CONTRACT, evidence=PACKS, audit=AUDIT
+        )  # only the formatter can tell
         refusal(lambda altered=altered: check(altered), "derivation_mismatch")
 
 
@@ -404,14 +398,15 @@ def test_an_evidence_csv_changed_by_one_byte_or_left_out_is_caught() -> None:
         for tools in ({}, {"formatter": Formatter()}):
             refusal(
                 lambda forged=forged, tools=tools: validate_manifest(
-                    forged, contract=CONTRACT, evidence=EVIDENCE, **tools
+                    forged, contract=CONTRACT, evidence=PACKS, audit=AUDIT, **tools
                 ),
                 "csv_mismatch",
             )
 
 
 def test_other_evidence_than_the_published_is_caught() -> None:
-    refusal(lambda: check(manifest(), evidence=EVIDENCE[:2]), "evidence_mismatch")
+    for packs in ([EVIDENCE[:2]], [], [EVIDENCE, EVIDENCE[:1]], [EVIDENCE[:1], EVIDENCE[1:]]):
+        refusal(lambda packs=packs: check(manifest(), evidence=packs), "evidence_mismatch")
 
 
 @pytest.mark.parametrize("name", ["evidence.csv", "figure.svg"])
@@ -455,7 +450,9 @@ def test_rederivation_needs_its_inputs() -> None:
     for given in (
         {"formatter": Formatter()},
         {"formatter": Formatter(), "contract": CONTRACT},
-        {"evidence": EVIDENCE},
+        {"evidence": PACKS},
+        {"evidence": PACKS, "contract": CONTRACT},
+        {"evidence": PACKS, "audit": AUDIT},
     ):
         error = refusal(lambda given=given: validate_manifest(document, **given), "validation_input_missing")
         assert isinstance(error, PreconditionError)
@@ -464,13 +461,11 @@ def test_rederivation_needs_its_inputs() -> None:
 # rows and CSV
 
 
-def test_rows_and_csv_have_the_exact_specified_content_in_any_evidence_order() -> None:
-    twin = record("widget-1", ("3", ("3",)))  # the same unit twice, so unit_ref alone does not order them
-    want = evidence_rows([*EVIDENCE, twin])
-    for order in itertools.permutations([*EVIDENCE, twin]):
-        assert evidence_rows(order) == want
-    for order in itertools.permutations(EVIDENCE):
-        assert build_evidence_csv(evidence_rows(order), COLUMNS) == CSV
+def test_rows_and_csv_have_the_exact_specified_content() -> None:
+    for packs in (PACKS, [EVIDENCE[:1], EVIDENCE[1:]], iter(PACKS)):
+        rows = evidence_rows(packs)
+        assert list(rows) == list(rows) == ROWS  # as often as asked
+        assert build_evidence_csv(rows, COLUMNS) == CSV
     assert ROWS[1] == {
         "unit_ref": "widget-2",
         "claim_id": "mean",
@@ -479,11 +474,59 @@ def test_rows_and_csv_have_the_exact_specified_content_in_any_evidence_order() -
         "recomputed.mean": "2",
     }
     assert derive_publication(ROWS, COLUMNS) == (dict.fromkeys(FIELDS), {"evidence.csv": CSV})
+    assert derive_publication(evidence_rows(PACKS), COLUMNS) == (dict.fromkeys(FIELDS), {"evidence.csv": CSV})
+
+
+def test_evidence_out_of_order_gives_no_rows() -> None:
+    for order in list(itertools.permutations(EVIDENCE))[1:]:
+        refusal(lambda order=order: evidence_rows([list(order)]), "evidence_mismatch")
+    refusal(lambda: evidence_rows([EVIDENCE[1:], EVIDENCE[:1]]), "evidence_mismatch")
+    twin = record("widget-1", ("3", ("3",)))  # the same unit and claim twice
+    refusal(lambda: evidence_rows([[EVIDENCE[0], twin]]), "duplicate_unit")
+
+
+def test_the_csv_is_written_in_pieces(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(publication, "_PIECE", 2)
+    seen: list[list[bytes]] = []
+    fields, files = derive_publication(
+        evidence_rows(PACKS), COLUMNS, write=lambda pieces: seen.append(list(pieces))
+    )
+    assert [len(pieces) for pieces in seen] == [3]  # the header, two rows, one row
+    assert b"".join(seen[0]) == CSV
+
+
+@pytest.mark.parametrize("swallowed", [False, True], ids=["raised", "swallowed"])
+@pytest.mark.parametrize("method", ["derive_fields", "regenerate_figure"])
+def test_a_pack_that_changes_between_reads_stops_the_formatter(method: str, swallowed: bool) -> None:
+    changed = [False]
+
+    def load(digest: str) -> list[dict[str, Any]]:
+        if not changed[0]:
+            return EVIDENCE
+        return [with_value(EVIDENCE[0], ["reported", "published.mean"], "9"), *EVIDENCE[1:]]
+
+    rows = evidence_rows(Packs(AUDIT["packs"], load), listed=AUDIT["packs"])
+
+    def read(self: Any, *given: Any) -> Any:
+        changed[0] = True
+        try:
+            list(given[-1])
+        except BettongError:
+            if not swallowed:
+                raise
+        return {}
+
+    if method == "regenerate_figure":  # derive_fields has to be done with the pack as it was
+        refused_by = formatter(regenerate_figure=lambda self, path, found: read(self, path, found) and None)
+    else:
+        refused_by = formatter(derive_fields=read)
+    changed[0] = False
+    refusal(lambda: derive_publication(rows, ["unit_ref"], refused_by, write=list), "seal_mismatch")
 
 
 def test_an_altered_evidence_record_gives_no_rows() -> None:
     altered = with_value(EVIDENCE[1], ["reported", "published.mean"], "2")
-    refusal(lambda: evidence_rows([EVIDENCE[0], altered]), "seal_mismatch")
+    refusal(lambda: evidence_rows([[EVIDENCE[0], altered]]), "seal_mismatch")
 
 
 @pytest.mark.parametrize(
@@ -493,7 +536,7 @@ def test_an_altered_evidence_record_gives_no_rows() -> None:
 def test_no_value_is_unavailable_and_a_real_zero_stays(value: str | None, shown: str) -> None:
     zero = record("widget-0", ("0", ("0",)), reported={"published.mean": value}, recomputed={"mean": value})
     other = record("widget-1", FEASIBLE, reported={"count": "7"})  # has no reported.published.mean at all
-    rows = evidence_rows([other, zero])
+    rows = list(evidence_rows([[zero, other]]))
     assert [row["reported.published.mean"] for row in rows] == [shown, "unavailable"]
     assert [row["reported.count"] for row in rows] == ["unavailable", "7"]
     assert rows[0]["recomputed.mean"] == shown
@@ -639,18 +682,22 @@ def test_an_unreadable_figure_is_reported(temporary: Path) -> None:
 
 
 def test_a_formatter_that_alters_its_rows_changes_nothing(temporary: Path) -> None:
+    def spoil(rows: list[dict[str, str]]) -> None:
+        rows[0]["recomputed.mean"] = "9"
+        rows[1].clear()
+
     class Greedy(Formatter):
-        def derive_fields(self, rows: list[dict[str, str]]) -> Any:
-            fields = super().derive_fields(rows)
-            rows[0]["recomputed.mean"] = "9"
-            rows.clear()
+        def derive_fields(self, found: Iterator[dict[str, str]]) -> Any:
+            rows = list(found)
+            fields = super().derive_fields(iter(rows))
+            spoil(rows)
             return fields
 
-        def regenerate_figure(self, out_path: Path, rows: list[dict[str, str]]) -> None:
-            super().regenerate_figure(out_path, rows)
+        def regenerate_figure(self, out_path: Path, found: Iterator[dict[str, str]]) -> None:
+            rows = list(found)
+            super().regenerate_figure(out_path, iter(rows))
             (out_path.parent / "scratch.txt").write_text("left over", encoding="utf-8")
-            rows[0]["recomputed.mean"] = "9"
-            rows.clear()
+            spoil(rows)
 
     before = copy.deepcopy(ROWS)
     assert derived(Greedy()) == derived()

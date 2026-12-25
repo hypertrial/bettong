@@ -4,10 +4,10 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schema", "investigation", "contract_content_sha256", "frame", "counts", "claims", "rows", "inputs", "generated_by"
+    "schema", "investigation", "contract_content_sha256", "frame", "counts", "claims", "packs", "made_by", "inputs"
   ],
   "properties": {
-    "schema": {"const": "bettong.audit-report/2"},
+    "schema": {"const": "bettong.audit-report/3"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "contract_content_sha256": {"$ref": "#/$defs/sha256"},
     "frame": {
@@ -22,31 +22,42 @@
     },
     "counts": {"$ref": "#/$defs/counts"},
     "claims": {"type": "object", "additionalProperties": {"$ref": "#/$defs/counts"}},
-    "rows": {
+    "packs": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["claim_id", "unit_ref", "source_sha256", "verdict", "evidence_digest"],
+        "required": ["claim_id", "first", "last", "records", "sha256"],
         "properties": {
           "claim_id": {"type": "string", "minLength": 1},
-          "unit_ref": {"type": "string", "minLength": 1},
-          "source_sha256": {"$ref": "#/$defs/sha256"},
-          "verdict": {"enum": ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR", "UNAVAILABLE"]},
-          "evidence_digest": {"$ref": "#/$defs/sha256"}
+          "first": {"type": "string", "minLength": 1},
+          "last": {"type": "string", "minLength": 1},
+          "records": {"type": "integer", "minimum": 1},
+          "sha256": {"$ref": "#/$defs/sha256"}
         }
       }
     },
-    "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}},
-    "generated_by": {
+    "made_by": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["actor", "bettong_version"],
+      "required": ["package", "version", "git_revision", "actor"],
       "properties": {
-        "actor": {"type": "string", "minLength": 1},
-        "bettong_version": {"type": "string", "minLength": 1}
+        "package": {"const": "bettong"},
+        "version": {"type": "string", "minLength": 1},
+        "git_revision": {"type": "string", "minLength": 1},
+        "actor": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["role", "agent_id", "session_id"],
+          "properties": {
+            "role": {"enum": ["operator", "verifier", "falsifier"]},
+            "agent_id": {"type": "string", "minLength": 1},
+            "session_id": {"type": "string", "minLength": 1}
+          }
+        }
       }
-    }
+    },
+    "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}}
   },
   "$defs": {
     "counts": {

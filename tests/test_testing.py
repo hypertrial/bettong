@@ -14,7 +14,6 @@ from bettong.errors import BlockedError, ValidationError
 from bettong.evidence import build_evidence, replay_evidence
 from bettong.exact import parse_rational
 from bettong.fetch import fetch_url
-from bettong.ledger import Actor
 from bettong.policy import Policy
 from bettong.schemas import validate_instance
 from bettong.solver import FakeSolver, Verdict, run_solver
@@ -97,8 +96,6 @@ def test_cases_give_their_verdict_through_evidence_and_replay(verdict: str) -> N
         reported={"published.mean": published},
         source={"id": "readings", "url": URL, "sha256": "a" * 64, "ref": "row 1"},
         subject={"ref": claim["unit_ref"], "grain": {}},
-        actor=Actor("operator", "agent-operator", "session-operator-1"),
-        git_revision="synthetic",
     )
     validate_instance("evidence", record)
     assert record["verdict"] == verdict

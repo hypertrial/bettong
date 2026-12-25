@@ -1,7 +1,7 @@
 """Contract policy: allowed hosts, budgets, usage counters and gate results."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Self
 
@@ -120,11 +120,14 @@ def can_promote(
     regression_results: Mapping[str, Any],
     attestation: Mapping[str, Any] | None,
     policy: Policy,
+    *,
+    evidence: Iterable[Sequence[Mapping[str, Any]]],
 ) -> GateResult:
     """Return the last gate before publishing: everything not proven by the arguments is a failure.
 
     Params: regression_results is {"golden": [{claim_id, unit_ref, expected, actual}], "controls": [{name,
-    claim_id, expected, actual, passed}]}. Failures are collected, never raised, malformed arguments included. Codes:
+    claim_id, expected, actual, passed}]}; evidence gives the packs that audit.packs lists, from which every count
+    is taken. Failures are collected, never raised, malformed arguments included. Codes:
     - those of Policy.from_contract, when the contract is invalid; the audit gates are then skipped
     - contract_mismatch: policy is not the contract's
     - publish_disabled, exploratory_not_promotable
@@ -161,7 +164,7 @@ def can_promote(
     valid_contract = None if declared is None else contract
     try:
         validate_instance("audit-report", audit)
-        failures += [] if declared is None else audit_failures(audit, contract)
+        failures += [] if declared is None else audit_failures(audit, contract, evidence)
     except BettongError as error:
         failures.append(failure_from(error))
     failures += _regression_failures(regression_results, valid_contract)
