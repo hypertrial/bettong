@@ -304,7 +304,7 @@ def _assert_code(document: dict[str, Any], kind: str, code: str = "schema_invali
     with pytest.raises(BettongError) as info:
         validate_instance(kind, document)
     assert info.value.code == code
-    assert info.value.next_action
+    assert BUILDERS[kind]()["schema"] in info.value.next_action
 
 
 @pytest.mark.parametrize("kind", KINDS)

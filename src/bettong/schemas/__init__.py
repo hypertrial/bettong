@@ -51,8 +51,9 @@ def validate_instance(kind: str, instance: Any) -> None:
     the instance do not leak into the message. An instance nested too deeply to check is also schema_invalid.
     """
     problems: set[str] = set()
+    schema = load_schema(kind)
     try:
-        validator = Draft202012Validator(load_schema(kind))
+        validator = Draft202012Validator(schema)
         problems.update(_describe(error) for error in validator.iter_errors(instance))
     except RecursionError:
         problems.add("$: nested too deeply to check")
@@ -65,7 +66,7 @@ def validate_instance(kind: str, instance: Any) -> None:
         kind,
         problems,
         code="schema_invalid",
-        next_action=f"Correct the listed fields to match the bettong.{kind}/1 schema.",
+        next_action=f"Correct the listed fields to match the {schema['properties']['schema']['const']} schema.",
     )
 
 
