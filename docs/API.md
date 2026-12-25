@@ -270,12 +270,12 @@ meet `promotion.min_coverage`, so one claim never makes up for another. A golden
 Store(root: Path, *, max_total_bytes: int | None = None, readonly: bool = False) -> None
 ```
 
-A content-addressed data root with `raw/`, `cache/`, `assets/` and two pointer files. It is a context manager. A
+A content-addressed data root with `raw/`, `cache/`, `assets/`, `scratch/` and two pointer files. It is a context manager. A
 writer holds an advisory lock on `root/.lock` until `close()`. A reader takes no lock and creates nothing. The
 constructor requires an absolute path that is not a symlink. Raises `PreconditionError` `data_root_not_absolute`,
 `data_root_unsafe`, `data_root_missing` (for a reader), `platform_unsupported` or `write_failed`, and
 `BlockedError` `store_locked` (retryable). A writer creates the folders, takes the lock and deletes temporary
-files that a crashed writer left. The class is not thread-safe.
+and scratch files that a crashed writer left. The class is not thread-safe.
 
 ```python
 Store.close(self) -> None
@@ -287,6 +287,9 @@ Store.put_asset(self, payload: Any) -> str
 Store.get_asset(self, digest: str) -> Any
 Store.put_asset_bytes(self, data: bytes) -> str
 Store.get_asset_bytes(self, digest: str) -> bytes
+Store.put_pack(self, lines: Iterable[bytes]) -> str
+Store.get_pack(self, digest: str) -> list[Any]
+Store.sorted_lines(self, items: Iterable[tuple[bytes, bytes]]) -> Iterator[tuple[bytes, bytes]]
 Store.parser_key(files: Sequence[Path], extra: Mapping[str, str] = {}) -> str
 Store.cache_put(self, key: str, data: bytes) -> str
 Store.cache_get(self, key: str, digest: str) -> bytes | None
@@ -314,6 +317,18 @@ Store.get_pointer(self, name: Literal['latest', 'candidate']) -> str | None
 - `get_asset` returns the JSON asset with that digest. Raises `PreconditionError` `object_missing` and
   `ValidationError` `object_corrupt` or `invalid_json`.
 - `put_asset_bytes` and `get_asset_bytes` do the same for zip assets, with bytes in and out.
+- `put_pack` stores a pack, `assets/<digest>.jsonl`: the lines, each the canonical JSON of one value, each followed
+  by a newline. The caller makes the lines canonical. Raises `ValidationError` `pack_invalid` for no lines, an empty
+  line or a line with a line break, and `PolicyDeniedError` `object_too_large` past `MAX_PACK_BYTES` (1 GiB).
+- `get_pack` hashes the whole pack, then parses it and returns one value per line. Raises `PreconditionError`
+  `object_missing`, `PolicyDeniedError` `object_too_large` for a file over `MAX_PACK_BYTES`, which is not read, and
+  `ValidationError` `object_corrupt`, `invalid_json` or `not_canonical`. An empty line, a missing last newline and a
+  line that is not canonical JSON are `object_corrupt`.
+- `sorted_lines` yields `(key, line)` items ordered by key, then line, as bytes, and keeps equal items. It holds at
+  most `MAX_HELD` items (200,000) or `MAX_HELD_BYTES` (128 MiB of keys and lines) and writes the rest to sorted runs
+  in `scratch/`, merging at most `MAX_MERGE` (64) at once. Runs count against `max_total_bytes` and are removed when
+  the iterator ends, is closed or fails. It needs a writer. It raises only when iterated: `object_corrupt` for a
+  changed run and the write errors below. Errors raised by the items pass through.
 - `parser_key` returns the cache key of a parser: a digest of the interpreter version, the files' contents in
   order, and the extra hashes. Raises `PreconditionError` `file_missing` or `file_unreadable`.
 - `cache_put` stores bytes under a key and returns their digest. `cache_get` returns None when the entry is
@@ -326,6 +341,15 @@ Store.get_pointer(self, name: Literal['latest', 'candidate']) -> str | None
 Every write raises `PolicyDeniedError` `store_readonly` on a read-only store, `PreconditionError` `store_closed`
 after `close()`, `PreconditionError` `write_failed` when the disk refuses, and `PolicyDeniedError`
 `store_cap_exceeded` before the store would pass `max_total_bytes`.
+
+### `sort_key`
+
+```python
+sort_key(*parts: str) -> bytes
+```
+
+A key for `sorted_lines`: the bytes sort as the tuple of `parts` does, text by code points. No part can imitate a
+boundary between parts.
 
 ## bettong.fetch
 

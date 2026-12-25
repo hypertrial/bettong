@@ -94,7 +94,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | exact rationals | `tests/test_exact.py` |
 | schemas | `tests/test_schemas.py`, with builders in `tests/instances.py` |
 | contracts and registries | `tests/test_contracts.py` |
-| store | `tests/test_store.py` |
+| store | `tests/test_store.py`, `tests/test_packs.py` |
 | policy and fetch | `tests/test_policy.py`, `tests/test_fetch.py` |
 | solver and re-decider | `tests/test_solver.py`, `tests/test_leanbridge.py` |
 | linear systems and certificates | `tests/test_linear.py`, `tests/test_problems.py` |

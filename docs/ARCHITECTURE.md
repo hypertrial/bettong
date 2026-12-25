@@ -39,7 +39,8 @@ One line each, in `src/bettong/`:
 - `rules`: the tables and claims of a contract, and the one place that reads a unit's text into numbers.
 - `contracts`: loading, validating and hashing contracts and source registries.
 - `policy`: the policy and budgets of a contract, the usage counters and the gate result.
-- `store`: the content-addressed store: originals, parser cache, assets and the latest and candidate pointers.
+- `store`: the content-addressed store: originals, parser cache, assets (JSON, zip and packs of JSON lines), the latest
+  and candidate pointers, and an external merge sort in a scratch folder.
 - `fetch`: HTTPS downloads into the store, through the host allowlist.
 - `ledger`: actors, the hash-chained ledger, the run state and attestations.
 - `solver`: verdicts, and the Z3 runner for SMT-LIB payloads.

@@ -1,13 +1,16 @@
 """Content-addressed private store: originals, parser cache, assets and publication pointers."""
 
 import hashlib
+import heapq
 import os
 import re
 import secrets
 import stat
+import struct
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from itertools import islice
 from pathlib import Path
 from types import TracebackType
 from typing import IO, Any, Literal, Self
@@ -32,12 +35,26 @@ except ImportError:  # not a POSIX platform: opening a writer reports it
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _TEMPORARY = re.compile(r"\.[0-9a-f]{32}\.tmp")
-_FOLDERS = ("raw", "cache", "assets")
+_FOLDERS = ("raw", "cache", "assets", "scratch")
 _CHUNK = 1 << 20
+_FRAME = struct.Struct("<II")  # the key and line lengths before each item of a sorted run
+_BATCH = 256  # lines joined per write
+
+MAX_PACK_BYTES = 1 << 30
+MAX_HELD = 200_000  # items sorted_lines holds in memory
+MAX_HELD_BYTES = 1 << 27  # bytes of their keys and lines
+MAX_MERGE = 64  # sorted runs read at once, one file handle each
+
+
+def sort_key(*parts: str) -> bytes:
+    """Return bytes that sort as the tuple of parts does, text by code points."""
+    # NUL NUL ends a part and sorts below the escaped NUL, so no part can imitate a boundary.
+    return "".join([part.replace("\0", "\0\1") + "\0\0" for part in parts]).encode("utf-8", "surrogatepass")
 
 
 class Store:
-    """A data root holding raw/<sha256>, cache/<parser_key>/<digest>, assets/<digest>.json|zip and two pointers.
+    """A data root holding raw/<sha256>, cache/<parser_key>/<digest>, assets/<digest>.json|jsonl|zip and two
+    pointers, plus scratch/ for the sorted runs of sorted_lines.
 
     An instance is not thread-safe and must not be shared between threads.
 
@@ -52,10 +69,10 @@ class Store:
     def __init__(self, root: Path, *, max_total_bytes: int | None = None, readonly: bool = False) -> None:
         """Open the store at root, an absolute path that is not a symlink.
 
-        Params: max_total_bytes caps the bytes in raw, cache, assets and the pointers (None: no cap);
+        Params: max_total_bytes caps the bytes in raw, cache, assets, scratch and the pointers (None: no cap);
         readonly takes no lock and creates nothing.
         Side effects of a writer: creates root and its folders when missing, takes the lock, and deletes
-        temporary files a crashed writer left in the folders.
+        temporary and scratch files a crashed writer left in the folders.
         Raises PreconditionError (data_root_not_absolute, data_root_unsafe, data_root_missing for a reader,
         file_unreadable, platform_unsupported, write_failed) and BlockedError (store_locked, retryable).
         """
@@ -174,6 +191,72 @@ class Store:
         """
         return loads_strict(self._read_asset(digest, ".json"))
 
+    def put_pack(self, lines: Iterable[bytes]) -> str:
+        """Store lines, each ending in a newline, in assets/<digest>.jsonl and return the digest.
+
+        Each line is the canonical JSON of one value; that is not checked here.
+        Raises ValidationError (pack_invalid: no lines, an empty line or one with a line break),
+        PolicyDeniedError (object_too_large past MAX_PACK_BYTES) and the write errors of the class.
+        """
+        return self._install(_pack_chunks(lines), "assets", suffix=".jsonl", max_bytes=MAX_PACK_BYTES)[0]
+
+    def get_pack(self, digest: str) -> list[Any]:
+        """Return the values of the pack with this digest, after hashing all of it.
+
+        Raises PreconditionError (object_missing), PolicyDeniedError (object_too_large: a file over
+        MAX_PACK_BYTES, which is not read) and ValidationError (object_corrupt, also for an empty line, a
+        missing last newline or a line that is not canonical; invalid_json, not_canonical).
+        """
+        path = self._object("assets", _checked_digest(digest) + ".jsonl")
+        if _size(path) > MAX_PACK_BYTES:
+            raise PolicyDeniedError(
+                f"file is too large to be a pack: {path}",
+                code="object_too_large",
+                next_action="Store the pack again to repair the object.",
+            )
+        data = self._read_asset(digest, ".jsonl")
+        lines = data.split(b"\n")
+        if lines.pop() or not lines or not all(lines):
+            raise _corrupt(path)
+        values = [loads_strict(line) for line in lines]
+        # One encode of the whole list equals the joined lines only when every line is canonical.
+        if canonical_json_bytes(values) != b"[" + b",".join(lines) + b"]":
+            raise _corrupt(path)
+        return values
+
+    def sorted_lines(self, items: Iterable[tuple[bytes, bytes]]) -> Iterator[tuple[bytes, bytes]]:
+        """Yield the (key, line) items ordered by key, then line, as bytes. Equal items are all kept.
+
+        Holds at most MAX_HELD items or MAX_HELD_BYTES; the rest goes to sorted runs in scratch/, which count
+        against the byte cap and are removed when the iterator ends, is closed or fails.
+        Raises, when iterated, ValidationError (object_corrupt for a changed run), PreconditionError
+        (file_missing, file_unreadable) and the write errors of the class. Errors raised by items pass through.
+        """
+        self.require_writer()
+        runs: list[tuple[Path, str, int]] = []
+        held: list[tuple[bytes, bytes]] = []
+        size = 0
+        try:
+            for item in items:
+                held.append(item)
+                size += len(item[0]) + len(item[1])
+                if len(held) >= MAX_HELD or size >= MAX_HELD_BYTES:
+                    held.sort()
+                    runs.append(self._write_run(held))
+                    held.clear()
+                    size = 0
+            held.sort()
+            while len(runs) > MAX_MERGE:
+                merged = runs[:MAX_MERGE]
+                runs.append(self._write_run(heapq.merge(*map(self._read_run, merged))))
+                for run in merged:
+                    self._drop_run(run)
+                del runs[:MAX_MERGE]
+            yield from heapq.merge(*map(self._read_run, runs), held)
+        finally:
+            for run in runs:
+                self._drop_run(run)
+
     def put_asset_bytes(self, data: bytes) -> str:
         """Store data in assets/<digest>.zip and return the digest. Raises the write errors of the class."""
         return self._install([data], "assets", suffix=".zip", known=sha256_hex(data))[0]
@@ -247,6 +330,33 @@ class Store:
             )
         return str(payload["digest"])
 
+    def _write_run(self, items: Iterable[tuple[bytes, bytes]]) -> tuple[Path, str, int]:
+        """Write sorted items to a new file in scratch/ and return (path, digest, size)."""
+        suffix = f".{secrets.token_hex(16)}"  # equal runs must not share a file
+        digest, size = self._install(_frames(items), "scratch", suffix=suffix)
+        return self.root / "scratch" / (digest + suffix), digest, size
+
+    def _read_run(self, run: tuple[Path, str, int]) -> Iterator[tuple[bytes, bytes]]:
+        path, digest, _ = run
+        if file_sha256(self._object("scratch", path.name)) != digest:
+            raise _corrupt(path)
+        try:
+            with open(path, "rb", 1 << 16, opener=_open_no_follow) as handle:
+                read, unpack = handle.read, _FRAME.unpack
+                while header := read(_FRAME.size):
+                    key_size, line_size = unpack(header)
+                    yield read(key_size), read(line_size)
+        except OSError as error:
+            raise read_failure(path, error) from error
+
+    def _drop_run(self, run: tuple[Path, str, int]) -> None:
+        path, _, size = run
+        with _writing(path):
+            path = self._entry("scratch", path.name)
+            if path.exists():  # already gone when a failed merge round is cleaned up
+                path.unlink()
+                self._used -= size
+
     def _take_lock(self, handle: IO[bytes]) -> None:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -261,12 +371,12 @@ class Store:
             raise _unsupported(f"the data root does not support file locks: {error.strerror}") from error
 
     def _sweep(self) -> int:
-        """Create missing folders, delete leftover temporary files and return the bytes held."""
+        """Create missing folders, delete leftover temporary and scratch files and return the bytes held."""
         total = sum(_size(self._pointer(name)) for name in ("latest", "candidate"))
         for name in _FOLDERS:
             for parent, _, files in self._folder(name).walk(on_error=_raise):
                 for file in files:
-                    if _TEMPORARY.fullmatch(file):
+                    if name == "scratch" or _TEMPORARY.fullmatch(file):
                         (parent / file).unlink()
                     else:
                         total += (parent / file).lstat().st_size
@@ -406,6 +516,25 @@ class Store:
             )
 
 
+def _pack_chunks(lines: Iterable[bytes]) -> Iterator[bytes]:
+    lines = iter(lines)
+    empty = True
+    while batch := list(islice(lines, _BATCH)):
+        chunk = b"\n".join(batch) + b"\n"
+        if not all(batch) or chunk.count(b"\n") != len(batch) or b"\r" in chunk:
+            raise _pack_invalid("a pack line is empty or holds a line break")
+        empty = False
+        yield chunk
+    if empty:
+        raise _pack_invalid("a pack has no lines")
+
+
+def _frames(items: Iterable[tuple[bytes, bytes]]) -> Iterator[bytes]:
+    items, frame = iter(items), _FRAME.pack
+    while batch := list(islice(items, _BATCH)):
+        yield b"".join([part for key, line in batch for part in (frame(len(key), len(line)), key, line)])
+
+
 @contextmanager
 def _writing(path: Path) -> Iterator[None]:
     try:
@@ -461,6 +590,14 @@ def _corrupt(path: Path) -> ValidationError:
         f"object does not match its digest: {path}",
         code="object_corrupt",
         next_action="Store the original bytes again to repair the object.",
+    )
+
+
+def _pack_invalid(message: str) -> ValidationError:
+    return ValidationError(
+        message,
+        code="pack_invalid",
+        next_action="Pass one or more lines of canonical JSON without line breaks.",
     )
 
 
