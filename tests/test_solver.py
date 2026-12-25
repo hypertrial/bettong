@@ -18,7 +18,7 @@ import z3
 
 from bettong.errors import PreconditionError, ValidationError
 from bettong.exact import smt_real
-from bettong.solver import DECISIVE, FakeSolver, Verdict, run_solver
+from bettong.solver import DECISIVE, FakeSolver, SolverResult, Verdict, run_solver
 
 SAT, UNSAT, UNKNOWN = Verdict.SAT, Verdict.UNSAT, Verdict.UNKNOWN
 TIMEOUT, ERROR, UNAVAILABLE = Verdict.TIMEOUT, Verdict.ERROR, Verdict.UNAVAILABLE
@@ -76,6 +76,11 @@ def test_verdict_vocabulary() -> None:
         "UNAVAILABLE",
     ]
     assert DECISIVE == {SAT, UNSAT}
+
+
+def test_a_result_names_its_engine() -> None:
+    assert SolverResult(SAT).engine == "unnamed"
+    assert run_solver(TRUE, LIMIT).engine == run_solver("(", LIMIT).engine == "z3"
 
 
 # FakeSolver

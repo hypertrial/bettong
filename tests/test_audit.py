@@ -7,7 +7,6 @@ Evidence records are the synthetic instance builder, sealed with seal_record. As
 import copy
 import random
 from collections.abc import Callable
-from fractions import Fraction
 from typing import Any
 
 import pytest
@@ -268,6 +267,14 @@ def test_frame_kind_outside_the_schema_is_refused() -> None:
     )
 
 
+def test_each_contract_mode_has_its_own_frame_kind() -> None:
+    assert audit.FRAME_KIND == {
+        "exploratory": "discovery",
+        "frozen": "confirmation",
+        "prospective": "prospective",
+    }
+
+
 def test_build_audit_does_not_mutate_its_arguments() -> None:
     doc = contract_at("2/3")
     records = [
@@ -287,10 +294,9 @@ def test_build_audit_does_not_mutate_its_arguments() -> None:
 # check_coverage
 
 
-def test_untouched_audit_passes_and_coverage_is_exact(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
+def test_untouched_audit_passes(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
     doc, report = base
     audit.check_coverage(report, doc, REFS)
-    assert audit.coverage_of(report) == Fraction(2, 3)
 
 
 @pytest.mark.parametrize("name", COUNT_NAMES)
@@ -373,10 +379,10 @@ def test_repeated_expected_unit_is_refused(base: tuple[dict[str, Any], dict[str,
 
 
 def test_gap_lowers_coverage_below_the_minimum() -> None:
-    doc = contract_at("2/3")
-    report = build(doc, {"u1": "SAT"}, refs=REFS)  # u2 and u3 have no row: coverage 1/3
-    assert audit.coverage_of(report) == Fraction(1, 3)
-    refused("coverage_below_minimum", lambda: audit.check_coverage(report, doc, REFS))
+    one = {"u1": "SAT"}  # u2 and u3 have no row: coverage 1/3
+    exact, above = contract_at("1/3"), contract_at("34/100")
+    audit.check_coverage(build(exact, one, refs=REFS), exact, REFS)
+    refused("coverage_below_minimum", lambda: audit.check_coverage(build(above, one, refs=REFS), above, REFS))
 
 
 def test_audit_made_under_another_contract_is_refused(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
@@ -414,7 +420,8 @@ def test_tampered_contract_hash_in_the_audit_is_refused(base: tuple[dict[str, An
 def test_minimum_is_compared_exactly(minimum: str, passes: bool) -> None:
     doc = contract_at(minimum)
     report = build(doc, BASE_VERDICTS)
-    assert audit.coverage_of(report) == Fraction(2, 3)
+    frozen = frozen_at(minimum, max_inconclusive=1)
+    assert failed(build(frozen, BASE_VERDICTS), frozen) == ([] if passes else ["coverage_below_minimum"])
     if passes:
         audit.check_coverage(report, doc, REFS)
     else:
@@ -422,19 +429,24 @@ def test_minimum_is_compared_exactly(minimum: str, passes: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    ("verdict", "coverage"),
+    ("verdict", "counts"),
     [
-        pytest.param("SAT", Fraction(1), id="compatible"),
-        pytest.param("UNSAT", Fraction(1), id="contradictory"),
-        pytest.param("UNAVAILABLE", Fraction(2, 3), id="unavailable"),
-        pytest.param("UNKNOWN", Fraction(2, 3), id="unknown"),
-        pytest.param("TIMEOUT", Fraction(2, 3), id="timeout"),
-        pytest.param("ERROR", Fraction(2, 3), id="error"),
+        pytest.param("SAT", True, id="compatible"),
+        pytest.param("UNSAT", True, id="contradictory"),
+        pytest.param("UNAVAILABLE", False, id="unavailable"),
+        pytest.param("UNKNOWN", False, id="unknown"),
+        pytest.param("TIMEOUT", False, id="timeout"),
+        pytest.param("ERROR", False, id="error"),
     ],
 )
-def test_only_compatible_and_contradictory_units_count(verdict: str, coverage: Fraction) -> None:
-    report = build(contract_at("2/3"), {"u1": "SAT", "u2": "UNSAT", "u3": verdict})
-    assert audit.coverage_of(report) == coverage
+def test_only_compatible_and_contradictory_units_count(verdict: str, counts: bool) -> None:
+    for minimum, passes in (("2/3", True), ("67/100", counts), ("1", counts)):
+        doc = contract_at(minimum)
+        report = build(doc, {"u1": "SAT", "u2": "UNSAT", "u3": verdict})
+        if passes:
+            audit.check_coverage(report, doc, REFS)
+        else:
+            refused("coverage_below_minimum", lambda d=doc, r=report: audit.check_coverage(r, d, REFS))
 
 
 def test_contradictions_never_lower_coverage() -> None:
@@ -452,7 +464,6 @@ def test_unavailable_unit_lowers_coverage_below_a_full_minimum() -> None:
 def test_empty_frame_with_a_positive_minimum_is_refused() -> None:
     doc = contract_at("2/3")
     report = build(doc, {}, refs=[])
-    assert audit.coverage_of(report) == 0
     refused("coverage_below_minimum", lambda: audit.check_coverage(report, doc, []))
 
 
@@ -485,3 +496,90 @@ def test_headline_mismatch_is_refused(
     base: tuple[dict[str, Any], dict[str, Any]], independent: dict[str, Any]
 ) -> None:
     refused("replication_mismatch", lambda: audit.check_headline(base[1]["counts"], independent))
+
+
+def test_a_headline_refusal_does_not_quote_unknown_names(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
+    counts = {"expected": 3, "compatible": 2, "contradictory": 1, "hunter2": 0}
+    with pytest.raises(BettongError) as caught:
+        audit.check_headline(base[1]["counts"], counts)
+    assert "compatible" in caught.value.message
+    assert "hunter2" not in str(vars(caught.value))
+
+
+# audit_failures
+
+
+def frozen_at(minimum: str, max_inconclusive: int = 0) -> dict[str, Any]:
+    document = with_value(contract_at(minimum), ["promotion", "max_inconclusive"], max_inconclusive)
+    document["mode"] = "frozen"  # FRAME is the frame of a frozen contract
+    return {**document, "content_sha256": contract_content_sha256(document)}
+
+
+def failed(report: dict[str, Any], doc: dict[str, Any]) -> list[str]:
+    before = copy.deepcopy((report, doc))
+    failures = audit.audit_failures(report, doc)
+    assert (report, doc) == before
+    assert all(set(failure) == {"code", "next_action"} and failure["next_action"] for failure in failures)
+    return sorted(failure["code"] for failure in failures)
+
+
+@pytest.mark.parametrize(
+    ("minimum", "verdicts", "refs", "codes"),
+    [
+        ("2/3", {"u1": "SAT", "u2": "UNSAT", "u3": "UNAVAILABLE"}, REFS, []),
+        ("1", {"u1": "UNSAT", "u2": "UNSAT", "u3": "UNSAT"}, REFS, []),
+        ("2/3", {"u1": "SAT", "u2": "SAT"}, REFS, ["missing_units"]),
+        ("2/3", {"u1": "SAT", "u2": "SAT", "u3": "ERROR"}, REFS, ["blocked_units"]),
+        ("2/3", {"u1": "SAT", "u2": "SAT", "u3": "TIMEOUT"}, REFS, ["inconclusive_overrun"]),
+        ("1", {"u1": "SAT", "u2": "SAT", "u3": "UNAVAILABLE"}, REFS, ["coverage_below_minimum"]),
+        ("0", {}, [], ["missing_units"]),
+        (
+            "1",
+            {"u1": "ERROR", "u2": "UNKNOWN"},
+            REFS,
+            ["blocked_units", "coverage_below_minimum", "inconclusive_overrun", "missing_units"],
+        ),
+    ],
+)
+def test_every_failed_gate_is_listed(
+    minimum: str, verdicts: dict[str, str], refs: list[str], codes: list[str]
+) -> None:
+    doc = frozen_at(minimum)
+    assert failed(build(doc, verdicts, refs), doc) == codes
+
+
+def test_inconclusive_units_are_allowed_up_to_the_maximum() -> None:
+    for allowed, codes in ((1, []), (0, ["inconclusive_overrun"])):
+        doc = frozen_at("2/3", allowed)
+        assert failed(build(doc, BASE_VERDICTS), doc) == codes
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "codes"),
+    [
+        (["counts", "compatible"], 2, ["count_mismatch"]),
+        (["counts", "blocked"], 1, ["count_mismatch"]),  # the stored counts are never what is judged
+        (["frame", "expected_units"], 2, ["count_mismatch"]),
+        (
+            ["frame", "expected_units"],
+            10**5000,
+            ["count_mismatch", "coverage_below_minimum", "missing_units"],
+        ),
+        (["frame", "kind"], "discovery", ["contract_mismatch"]),
+        (["investigation"], "other-widgets", ["contract_mismatch"]),
+        (["contract_content_sha256"], DIGEST_B, ["contract_mismatch"]),
+        (["rows", 1, "unit_ref"], "u1", ["duplicate_unit"]),
+    ],
+    ids=lambda value: str(value)[:40] if not isinstance(value, int) else "number",
+)
+def test_an_edited_audit_is_recounted_and_never_raises(
+    path: list[str | int], value: Any, codes: list[str]
+) -> None:
+    doc = frozen_at("2/3", 1)
+    assert failed(with_value(build(doc, BASE_VERDICTS), path, value), doc) == codes
+
+
+def test_a_frame_shrunk_to_hide_a_row_does_not_pass() -> None:
+    doc = frozen_at("2/3", 1)
+    report = with_value(build(doc, BASE_VERDICTS), ["frame", "expected_units"], 2)
+    assert "count_mismatch" in failed(with_value(report, ["counts", "expected"], 2), doc)

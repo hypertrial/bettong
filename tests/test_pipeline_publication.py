@@ -1,0 +1,1443 @@
+"""The pipeline from replicate_independent to promote_publication, replays and corrections (SPEC 2, 7, 10 to 12).
+
+Expectations come from the spec text and the interface sheet. The lab is publishable() in lab.py: one SAT, one
+UNSAT and one UNAVAILABLE unit at a minimum coverage of 2/3. forge() plays a dishonest or broken session that
+writes the ledger and the state by hand; it uses only public calls.
+"""
+
+import copy
+import errno
+import json
+import os
+import shutil
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from itertools import count
+from pathlib import Path
+from typing import Any
+
+import pytest
+from lab import (
+    CASES,
+    CONTROLS,
+    FEED_URL,
+    GOLDEN,
+    VERDICTS,
+    VERIFIER,
+    Clock,
+    Formatter,
+    Killed,
+    Lab,
+    Reader,
+    Recount,
+    Scripted,
+    asset,
+    budgets,
+    claiming,
+    control,
+    evidence,
+    fake_solver,
+    golden_regression,
+    kill_at,
+    patched,
+    publishable,
+    raising,
+    refused,
+    remembered_events,
+    saved,
+    write_json,
+)
+
+from bettong.canonical import digest_of, sha256_hex
+from bettong.contracts import load_contract
+from bettong.errors import NOT_JUDGED, BettongError, BlockedError, PolicyDeniedError
+from bettong.ledger import ROLES, STATEMENTS, Actor, Ledger, build_attestation
+from bettong.pipeline import PHASES, SIDE_PATHS, Run
+from bettong.publication import build_manifest, validate_manifest
+from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.solver import SolverResult, Verdict, run_solver
+from bettong.testing import FEASIBLE, claim_result, exploratory_contract
+
+HERE = list(PHASES)[list(PHASES).index("replicate_independent") :]
+CANDIDATE, ATTEST, PROMOTE = "build_publication_candidate", "attest_publication", "promote_publication"
+QUALIFY = "qualify_investigation"
+THREE = tuple(name for name in STATEMENTS if name != "independent_replicated")
+Changes = dict[str, Any]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def quick_ledger() -> Iterator[None]:
+    with remembered_events():
+        yield
+
+
+@pytest.fixture
+def lab(tmp_path: Path) -> Lab:
+    return publishable(tmp_path)
+
+
+At = Callable[[str], Lab]
+
+
+@pytest.fixture(scope="module")
+def stages(tmp_path_factory: pytest.TempPathFactory) -> At:
+    """Gives the lab after a phase, each made once. Only copies of these labs may be used."""
+    made: dict[str, Lab] = {}
+
+    def stage(last: str) -> Lab:
+        if last not in made:
+            made[last] = publishable(tmp_path_factory.mktemp("stage"))
+            made[last].reach(last)
+        return made[last]
+
+    return stage
+
+
+@pytest.fixture
+def at(stages: At, tmp_path: Path) -> At:
+    """Gives a fresh lab in which every phase up to the named one has run."""
+    return lambda last: stages(last).copy(tmp_path / "lab")
+
+
+@pytest.fixture
+def ready(at: At) -> Lab:
+    return at(ATTEST)
+
+
+def published(lab: Lab) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in lab.publication_dir.iterdir() if path.name[0] != "."}
+
+
+def promotion(**changes: Any) -> Changes:
+    return {"promotion": {**exploratory_contract()["promotion"], **changes}}
+
+
+def names(run: Run) -> dict[str, str]:
+    """The published names that the candidate in the state will have, by ending."""
+    start = f"synthetic-widgets-{run.state.digests['claim'][:16]}"
+    return {end: start + end for end in (".json", "-evidence.csv", "-figure.svg")}
+
+
+def promotions(lab: Lab) -> list[dict[str, Any]]:
+    """The outputs of every recorded promotion."""
+    ok = (PROMOTE, "ok")
+    return [e["outputs"] for e in lab.ledger.events() if (e["phase"], e["status"]) == ok]
+
+
+def check_complete(lab: Lab) -> None:
+    """The last recorded edition is current and whole, every other one is whole and retired, nothing else is out."""
+    files, expected = published(lab), {}
+    with lab.open("session-check") as run:
+        digests = list(dict.fromkeys(outputs["edition"] for outputs in promotions(lab)))
+        editions = [run.store.get_asset(digest) for digest in digests]
+        assert run.store.get_pointer("latest") == digests[-1]
+    for edition, newer in zip(editions, [*editions[1:], None], strict=True):
+        stem = f"synthetic-widgets-{edition['claim_digest'][:16]}"
+        expected[f"{stem}.json"] = digest_of(edition)
+        expected |= {f"{stem}-{name}": digest for name, digest in edition["files"].items()}
+        if newer:
+            assert newer["supersedes"] == edition["claim_digest"]
+            expected[f"{stem}-retired.json"] = digest_of({**edition, "status": "retired"})
+    assert {name: sha256_hex(data) for name, data in files.items()} == expected
+
+
+def forge(run: Run, phase: str, **outputs: str) -> dict[str, Any]:
+    """Write an ok event of phase by the run's actor, and a state that fits it. Returns the event."""
+    kept = {name: digest for name, digest in run.state.digests.items() if name not in outputs}
+    event = run.ledger.append(
+        {
+            "investigation": run.contract["investigation"],
+            "phase": phase,
+            "actor": run.actor.to_dict(),
+            "action": "run frozen",
+            "status": "ok",
+            "inputs": {"contract": run.state.contract_content_sha256, **kept},
+            "outputs": outputs,
+        }
+    )
+    head = {"seq": event["seq"], "hash": event["hash"]}
+    run.state = replace(run.state, phase=phase, digests={**kept, **outputs}, ledger_head=head)
+    run.state.save(run.state_path)
+    return event
+
+
+# Clean runs
+
+
+def test_clean_run_to_a_promoted_edition(at: At) -> None:
+    lab = at(PROMOTE)
+    events = lab.ledger.events()
+    assert [(event["phase"], event["status"]) for event in events] == [(name, "ok") for name in PHASES]
+    by_phase = {event["phase"]: event for event in events}
+    assert by_phase[ATTEST]["actor"]["session_id"] == VERIFIER["session"]
+    assert {event["actor"]["session_id"] for event in events if event["phase"] != ATTEST} == {
+        "session-freeze",
+        "session-1",
+    }
+    with lab.open("session-2") as run:
+        manifest, audit = asset(run, "edition"), asset(run, "audit")
+        attestation, records = asset(run, "attestation"), list(evidence(run).values())
+        attested = {**asset(run, "manifest"), "status": "attested", "attestation": digest_of(attestation)}
+        assert asset(run, "attested") == attested
+        assert manifest == {**attested, "status": "promoted"}
+        assert run.store.get_pointer("latest") == run.state.digests["edition"]
+        assert run.store.get_pointer("candidate") == run.state.digests["manifest"]
+        assert asset(run, "replication") == {"required": False, "counts": None}
+        endings = names(run)
+    lab.ledger.verify(saved(run)["ledger_head"])
+
+    assert audit["frame"] == {"kind": "confirmation", "expected_units": 3, "window": "synthetic window"}
+    counted = {name: number for name, number in audit["counts"].items() if number}
+    assert counted == {"expected": 3, "processed": 3, "compatible": 1, "contradictory": 1, "unavailable": 1}
+    assert attestation["statements"] == list(THREE)
+    assert attestation["subject_digest"] == manifest["claim_digest"]
+    assert attestation["ledger_ref"] == by_phase[CANDIDATE]["hash"]
+    assert attestation["actor"] == by_phase[ATTEST]["actor"]
+    assert by_phase[CANDIDATE]["outputs"]["claim"] == manifest["claim_digest"]
+    assert by_phase[CANDIDATE]["outputs"]["audit"] == digest_of(audit)
+
+    files = published(lab)
+    assert files.keys() == set(endings.values())
+    assert json.loads(files[endings[".json"]]) == manifest
+    assert files[endings["-evidence.csv"]] == (
+        b"unit_ref,verdict\nwidget-1,SAT\nwidget-2,UNSAT\nwidget-3,UNAVAILABLE\n"
+    )
+    assert b"widget-2 UNSAT" in files[endings["-figure.svg"]]
+    assert manifest["files"] == {
+        name: sha256_hex(files[endings[f"-{name}"]]) for name in ("evidence.csv", "figure.svg")
+    }
+    assert (manifest["status"], manifest["supersedes"]) == ("promoted", None)
+    assert manifest["attestation"] == digest_of(attestation)
+    assert manifest["result"] == "1 of 3 published means disagree"
+    assert {source["url"] for source in manifest["sources"]} == {FEED_URL, "local:archive"}
+
+    contract = load_contract(lab.contract_path)
+    kit = lab.root / "kit"
+    build_replay_kit(
+        kit, contract=contract, audit=audit, evidence=records, manifest=manifest, attestation=attestation
+    )
+    result = verify_replay_kit(kit, solver=run_solver)
+    assert (result.verified, result.inconclusive, result.fully_replayed) == (2, 1, True)
+
+
+REQUIRED = promotion(require_independent_replication=True)
+
+
+@pytest.mark.parametrize(
+    ("contract", "operator", "verifier", "statements"),
+    [
+        ({}, None, None, THREE),
+        ({}, Recount(), Recount(), STATEMENTS),
+        ({}, Recount(), None, THREE),  # the operator's recount is not the verifier's
+        ({}, None, Recount(), STATEMENTS),
+        (REQUIRED, Recount(), Recount(), STATEMENTS),
+    ],
+    ids=["none", "both", "operator only", "verifier only", "required"],
+)
+def test_a_recount_is_signed_only_when_the_verifier_ran_one(
+    tmp_path: Path, contract: Changes, operator: Any, verifier: Any, statements: tuple[str, ...]
+) -> None:
+    lab = publishable(tmp_path, **contract)
+    lab.reach(CANDIDATE, independent=operator)
+    lab.reach(ATTEST, independent=verifier)
+    with lab.open() as run:
+        recounted = {"expected": 3, "compatible": 1, "contradictory": 1} if operator else None
+        assert asset(run, "replication") == {"required": bool(contract), "counts": recounted}
+        assert sorted(asset(run, "attestation")["statements"]) == sorted(statements)
+        lab.phase(run, PROMOTE)
+    assert len(published(lab)) == 3
+
+
+def test_order_and_roles(lab: Lab) -> None:
+    assert SIDE_PATHS == {"replay_evidence_record": ROLES, "open_correction": ("operator",)}
+    with lab.open() as run:
+        lab.advance(run, "check_population")
+        operator = run.actor
+        for done, name in enumerate(HERE):
+            for later in HERE[done + 1 :]:
+                run.actor = Actor(PHASES[later][0], "agent-other", "session-other")
+                refused("phase_out_of_order", lab.phase, run, later)
+            for role in set(ROLES) - set(PHASES[name]):
+                run.actor = Actor(role, "agent-other", "session-other")
+                assert isinstance(refused("role_not_allowed", lab.phase, run, name), PolicyDeniedError)
+            # The last role that is allowed: a falsifier replicates and qualifies, the verifier promotes.
+            role = PHASES[name][-1]
+            run.actor = operator if role == "operator" else Actor(role, f"agent-{role}", f"session-{role}")
+            assert published(lab) == {}
+            lab.phase(run, name)
+        done = published(lab)
+        lab.phase(run, PROMOTE)  # by the verifier again: its own promotion does not spoil the attestation
+    assert published(lab) == done and len(done) == 3
+
+
+# Gates
+
+
+def solver_with(verdict: Verdict, unit: str) -> Scripted:
+    """A correct solver, except that it answers verdict for one unit."""
+    script = dict(fake_solver().script)  # type: ignore[call-overload]
+    return Scripted(script | {claim_result(*CASES[unit])["derivation"]["payload"]: verdict})
+
+
+def deciding(verdict: str) -> Changes:
+    """A checker that gives verdict for widget-2."""
+    return {
+        "checker": claiming(lambda result: {"verdict": verdict} if result["unit_ref"] == "widget-2" else {})
+    }
+
+
+WRONG_CONTROL = (*CONTROLS, control("wrong", FEASIBLE, Verdict.UNSAT))
+NOT_PUBLIC = {"policy": {**exploratory_contract()["policy"], "publish": False}}
+# Name: contract changes, adapter changes, failed gates. Each run passes every phase before qualification.
+GATES: dict[str, tuple[Changes, Changes, set[str]]] = {
+    "coverage": (promotion(min_coverage="5/7"), {}, {"coverage_below_minimum"}),
+    "missing": (promotion(min_coverage="1/2"), {"reader": Reader()}, {"missing_units"}),
+    "inconclusive": (promotion(min_coverage="1/3"), deciding("UNKNOWN"), {"inconclusive_overrun"}),
+    "blocked": (promotion(min_coverage="1/3"), deciding("ERROR"), {"blocked_units"}),
+    "control": ({}, {"controls": WRONG_CONTROL}, {"negative_control_failed"}),
+    "publish": (NOT_PUBLIC, {}, {"publish_disabled"}),
+    "several": (
+        {**promotion(min_coverage="1"), **NOT_PUBLIC},
+        {"controls": WRONG_CONTROL, **deciding("TIMEOUT")},
+        {"coverage_below_minimum", "publish_disabled", "negative_control_failed", "inconclusive_overrun"},
+    ),
+}
+
+
+def gated(root: Path, gate: str) -> tuple[Lab, set[str]]:
+    contract, changes, codes = GATES[gate]
+    lab = publishable(root, **contract)
+    lab.adapters |= changes
+    lab.reach("build_audit_report")
+    return lab, codes
+
+
+def kept_results(lab: Lab, run: Run, error: BettongError, name: str, codes: set[str]) -> str:
+    """Check the blocked event of a failed gate, and return the digest of the results it kept."""
+    event = lab.ledger.events()[-1]
+    assert isinstance(error, BlockedError)
+    assert (event["status"], event["error"]) == ("blocked", error.to_dict())
+    assert all(code in error.message for code in codes)
+    digest = event["outputs"][name]
+    assert {failure["code"] for failure in run.store.get_asset(digest)["failures"]} == codes
+    assert name not in run.state.digests
+    return digest
+
+
+@pytest.mark.parametrize("gate", GATES)
+def test_each_gate_stops_qualify_attest_and_promote(tmp_path: Path, gate: str) -> None:
+    lab, codes = gated(tmp_path, gate)
+    with lab.open() as run:
+        error = refused("not_qualified", lab.phase, run, QUALIFY)
+        results = kept_results(lab, run, error, "qualification", codes)
+        refused("phase_out_of_order", lab.phase, run, CANDIDATE)
+        clean = {**run.store.get_asset(results), "failures": []}
+        forge(run, QUALIFY, qualification=run.store.put_asset(clean))
+        lab.phase(run, CANDIDATE)
+    with lab.open(**VERIFIER) as run:
+        error = refused("not_qualified", lab.phase, run, ATTEST)
+        kept_results(lab, run, error, "verification", codes)
+        sign(run, run.store.put_asset(clean))
+    with lab.open() as run:
+        error = refused("not_promotable", lab.phase, run, PROMOTE)
+        assert isinstance(error, BlockedError)
+        assert all(code in error.message for code in codes)
+    assert published(lab) == {}
+
+
+def sign(
+    run: Run,
+    verification: str,
+    event_actor: Actor | None = None,
+    other_manifest: bool = False,
+    **changes: Any,
+) -> None:
+    """Attest by hand, without checking anything. changes replace fields of the attestation."""
+    candidate = next(event for event in reversed(run.ledger.events()) if event["phase"] == CANDIDATE)
+    attestation = build_attestation(
+        subject_digest=run.state.digests["claim"],
+        actor=run.actor,
+        statements=STATEMENTS,
+        ledger_ref=candidate["hash"],
+    )
+    attestation |= changes
+    attested = {**asset(run, "manifest"), "status": "attested", "attestation": digest_of(attestation)}
+    outputs = {"attestation": run.store.put_asset(attestation), "attested": run.store.put_asset(attested)}
+    if other_manifest:
+        outputs["attested"] = run.store.put_asset({**attested, "result": "0 of 3 published means disagree"})
+    run.actor = event_actor or run.actor
+    forge(run, ATTEST, verification=verification, **outputs)
+
+
+def test_gates_at_their_limits_pass(tmp_path: Path) -> None:
+    lab = publishable(tmp_path, **promotion(min_coverage="1/3", max_inconclusive=1))
+    lab.reach(PROMOTE, **deciding("UNKNOWN"))
+    assert len(published(lab)) == 3
+
+
+def change_golden(lab: Lab) -> None:
+    lab.golden_path.write_bytes(lab.golden_path.read_bytes() + b" ")
+
+
+def recounting(**counts: int) -> Any:
+    return patched(
+        Recount, recompute=lambda self, refs, contract: Recount.recompute(self, refs, contract) | counts
+    )
+
+
+OTHER_TEXT = patched(Formatter, derive_fields=lambda self, rows: {"result": "0 of 3 disagree"})
+OTHER_FIGURE = patched(Formatter, regenerate_figure=lambda self, path, rows: path.write_text("<svg/>"))
+# Name: what happens to the lab, then to the adapters, after the audit or the candidate, and the refusal.
+LATER: dict[str, tuple[Callable[[Lab], None] | None, Changes, str]] = {
+    "golden file": (change_golden, {}, "golden_drift"),
+    "expected units": (None, {"reader": Reader()}, "audit_mismatch"),
+    "opposite replay": (None, {"solver": solver_with(Verdict.SAT, "widget-2")}, "verdict_mismatch"),
+    "no controls": (None, {"controls": ()}, "no_negative_controls"),
+}
+LATER_CANDIDATE: dict[str, tuple[Callable[[Lab], None] | None, Changes, str]] = {
+    **LATER,
+    "recount": (None, {"independent": recounting(compatible=2)}, "replication_mismatch"),
+    "text": (None, {"formatter": OTHER_TEXT}, "derivation_mismatch"),
+    "figure": (None, {"formatter": OTHER_FIGURE}, "figure_mismatch"),
+}
+
+
+@pytest.mark.parametrize(
+    ("last", "phase", "change"),
+    [
+        *(("build_audit_report", QUALIFY, name) for name in LATER),
+        *((CANDIDATE, ATTEST, name) for name in LATER_CANDIDATE),
+        *((ATTEST, PROMOTE, name) for name in ("expected units", "text", "figure")),
+    ],
+)
+def test_what_changed_since_is_caught(at: At, last: str, phase: str, change: str) -> None:
+    alter, changes, code = LATER_CANDIDATE[change]
+    lab = at(last)
+    if alter:
+        alter(lab)
+    with lab.open(**(VERIFIER if phase == ATTEST else {}), **changes) as run:
+        before = run.state.digests
+        refused(code, lab.phase, run, phase)
+        assert run.state.digests == before
+    assert published(lab) == {}
+
+
+@pytest.mark.parametrize(("last", "phase"), [("build_audit_report", QUALIFY), (CANDIDATE, ATTEST)])
+def test_an_inconclusive_replay_stops_the_gate(at: At, last: str, phase: str) -> None:
+    lab = at(last)
+    solver = solver_with(Verdict.UNKNOWN, "widget-2")
+    with lab.open(**(VERIFIER if phase == ATTEST else {}), solver=solver) as run:
+        error = refused("not_qualified", lab.phase, run, phase)
+        name = "verification" if phase == ATTEST else "qualification"
+        kept_results(lab, run, error, name, {"replay_inconclusive"})
+
+
+def test_another_golden_outcome_stops_the_gate(tmp_path: Path) -> None:
+    lab = publishable(tmp_path, regression=golden_regression("SAT"))
+    lab.reach("build_audit_report")
+    with lab.open() as run:
+        error = refused("not_qualified", lab.phase, run, QUALIFY)
+        kept_results(lab, run, error, "qualification", {"golden_regression"})
+
+
+@pytest.mark.parametrize(
+    ("independent", "code"),
+    [
+        (None, "independent_adapter_missing"),
+        (recounting(contradictory=0), "replication_mismatch"),
+        (recounting(expected=4), "replication_mismatch"),
+        (patched(Recount, recompute=lambda self, refs, contract: {}), "replication_mismatch"),
+        (patched(Recount, recompute=lambda self, refs, contract: None), "replication_mismatch"),
+    ],
+    ids=["absent", "verdicts", "units", "empty", "nothing"],
+)
+def test_a_required_recount_must_run_and_agree(tmp_path: Path, independent: Any, code: str) -> None:
+    lab = publishable(tmp_path, **REQUIRED)
+    with lab.open(independent=independent) as run:
+        lab.advance(run, "check_population")
+        refused(code, lab.phase, run, "replicate_independent")
+        refused("phase_out_of_order", lab.phase, run, "build_audit_report")
+    lab.reach(CANDIDATE, independent=Recount())
+    with lab.open(**VERIFIER, independent=independent) as run:
+        refused(code, lab.phase, run, ATTEST)
+        assert "attestation" not in run.state.digests
+
+
+# Separation of duties and the attestation
+
+
+@pytest.mark.parametrize(
+    ("session", "earlier", "allowed"),
+    [
+        ("session-1", None, False),
+        ("session-freeze", None, False),
+        ("session-x", ("falsifier", QUALIFY), False),
+        ("session-x", ("falsifier", "replay_evidence_record"), False),
+        ("session-x", ("verifier", "register_sources"), False),  # only tried: the role is not allowed
+        ("session-x", ("verifier", "replay_evidence_record"), True),
+        ("session-x", None, True),
+    ],
+    ids=["operator", "freezer", "falsifier", "falsifier replay", "attempt", "own replay", "fresh"],
+)
+def test_the_verifier_needs_a_session_of_its_own(
+    at: At, session: str, earlier: tuple[str, str] | None, allowed: bool
+) -> None:
+    lab = at("build_audit_report")
+    if earlier:
+        role, phase = earlier
+        with lab.open(session, role=role) as run:
+            if phase == "register_sources":
+                refused("role_not_allowed", lab.phase, run, phase)
+            elif phase == QUALIFY:
+                lab.phase(run, phase)
+            else:
+                lab.phase(run, phase, digest=asset(run, "evidence")[0]["asset"])
+    lab.reach(CANDIDATE)
+    with lab.open(session, role="verifier") as run:
+        if allowed:
+            lab.phase(run, ATTEST)
+        else:
+            assert isinstance(refused("same_session", lab.phase, run, ATTEST), PolicyDeniedError)
+            assert "attestation" not in run.state.digests
+
+
+def test_the_attesting_session_may_not_promote_as_operator(ready: Lab) -> None:
+    with ready.open(VERIFIER["session"]) as run:
+        refused("same_session", ready.phase, run, PROMOTE)
+    with ready.open() as run:  # by taking part in another role, the session spoiled its attestation for good
+        refused("same_session", ready.phase, run, PROMOTE)
+    assert published(ready) == {}
+    attest_again(ready)
+    ready.reach(PROMOTE)
+    check_complete(ready)
+
+
+def attest_again(lab: Lab, session: str = "session-verifier-2") -> None:
+    with lab.open(session, role="verifier") as run:
+        lab.phase(run, ATTEST)
+
+
+OPERATOR = Actor("operator", "agent-operator", "session-1")
+
+
+@pytest.mark.parametrize(
+    ("session", "event_actor", "changes", "code"),
+    [
+        (VERIFIER["session"], None, {"statements": ["evidence_replayed"]}, "attestation_incomplete"),
+        (VERIFIER["session"], None, {"subject_digest": "a" * 64}, "attestation_subject_mismatch"),
+        (VERIFIER["session"], None, {"ledger_ref": "a" * 64}, "attestation_not_recorded"),
+        (VERIFIER["session"], OPERATOR, {}, "attestation_not_recorded"),
+        (VERIFIER["session"], None, {"other_manifest": True}, "attestation_not_recorded"),
+        (VERIFIER["session"], OPERATOR, {"actor": OPERATOR.to_dict()}, "not_verifier"),
+        ("session-1", None, {}, "same_session"),
+    ],
+    ids=[
+        "incomplete",
+        "subject",
+        "candidate",
+        "event actor",
+        "attested manifest",
+        "operator",
+        "same session",
+    ],
+)
+def test_a_bad_attestation_does_not_promote(
+    at: At, session: str, event_actor: Actor | None, changes: Changes, code: str
+) -> None:
+    lab = at(CANDIDATE)
+    with lab.open(session, role="verifier") as run:
+        sign(run, run.state.digests["qualification"], event_actor, **changes)
+    with lab.open() as run:
+        refused(code, lab.phase, run, PROMOTE)
+    assert published(lab) == {}
+
+
+def test_an_attestation_outside_the_ledger_does_not_promote(ready: Lab) -> None:
+    with ready.open() as run:
+        state = saved(run)
+        state["digests"]["attestation"] = run.store.put_asset(
+            {**asset(run, "attestation"), "statements": list(STATEMENTS)}
+        )
+    write_json(run.state_path, state)
+    with ready.open() as run:
+        refused("phase_out_of_order", ready.phase, run, PROMOTE)
+    assert published(ready) == {}
+
+
+@pytest.mark.parametrize("change", ["text", "sources", "supersedes", "claim"])
+def test_a_forged_candidate_is_not_attested(at: At, change: str) -> None:
+    lab = at(CANDIDATE)
+    with lab.open() as run:
+        manifest = asset(run, "manifest")
+        parts = {name: manifest[name] for name in ("sources", "files", "supersedes")}
+        text = {"result": manifest["result"], "figure_alt": manifest["figure_alt"]}
+        if change == "text":
+            text["result"] = "0 of 3 published means disagree"
+        elif change == "sources":
+            parts["sources"] = parts["sources"][:1]
+        elif change == "supersedes":
+            parts["supersedes"] = "a" * 64
+        forged = build_manifest(contract=run.contract, status="candidate", fields=text, **parts)
+        claim = "a" * 64 if change == "claim" else forged["claim_digest"]
+        outputs = {"manifest": run.store.put_asset(forged), "claim": claim}
+        forge(run, CANDIDATE, **outputs, audit=run.state.digests["audit"])
+    with lab.open(**VERIFIER) as run:
+        code = "derivation_mismatch" if change == "text" else "candidate_mismatch"
+        refused(code, lab.phase, run, ATTEST)
+
+
+@pytest.mark.parametrize("phase", [ATTEST, PROMOTE])
+@pytest.mark.parametrize("name", ["audit", "manifest", "evidence", "csv"])
+def test_a_damaged_asset_is_refused(at: At, phase: str, name: str) -> None:
+    lab = at(CANDIDATE if phase == ATTEST else ATTEST)
+    with lab.open(**(VERIFIER if phase == ATTEST else {})) as run:
+        digest = asset(run, "manifest")["files"]["evidence.csv"] if name == "csv" else run.state.digests[name]
+        (path,) = (lab.data_root / "assets").glob(f"{digest}*")
+        path.chmod(0o600)
+        path.write_bytes(path.read_bytes().replace(b"widget", b"gadget") + b" ")
+        refused("object_corrupt", lab.phase, run, phase)
+    assert published(lab) == {}
+
+
+@pytest.mark.parametrize(
+    ("changes", "phase"),
+    [
+        (
+            {"independent": patched(Recount, recompute=raising(RuntimeError("hunter2")))},
+            "replicate_independent",
+        ),
+        ({"checker": patched(Reader, check=raising(RuntimeError("hunter2")))}, QUALIFY),
+        ({"formatter": patched(Formatter, derive_fields=raising(RuntimeError("hunter2")))}, CANDIDATE),
+        ({"formatter": patched(Formatter, regenerate_figure=raising(RuntimeError("hunter2")))}, CANDIDATE),
+    ],
+    ids=["recount", "golden", "text", "figure"],
+)
+def test_a_lab_exception_is_recorded_without_its_text(at: At, changes: Changes, phase: str) -> None:
+    lab = at(list(PHASES)[list(PHASES).index(phase) - 1])
+    with lab.open(**changes) as run:
+        error = refused("adapter_failed", lab.phase, run, phase)
+    assert error.__context__ is None and "hunter2" not in str(vars(error))
+    assert lab.ledger.events()[-1]["error"] == error.to_dict()
+    assert not any(b"hunter2" in path.read_bytes() for path in lab.root.rglob("*") if path.is_file())
+
+
+# Exploratory runs
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_an_exploratory_run_is_preliminary_at_most(tmp_path: Path, allowed: bool) -> None:
+    publication = {**exploratory_contract()["publication"], "allow_preliminary": allowed}
+    lab = publishable(tmp_path, freeze=False, publication=publication)
+    with lab.open() as run:
+        lab.advance(run, "build_audit_report")
+        assert asset(run, "audit")["frame"]["kind"] == "discovery"
+        error = refused("not_qualified", lab.phase, run, QUALIFY)
+        kept_results(lab, run, error, "qualification", {"exploratory_not_promotable"})
+        if not allowed:
+            refused("preliminary_not_allowed", lab.phase, run, CANDIDATE)
+        else:
+            lab.phase(run, CANDIDATE)
+            manifest = asset(run, "manifest")
+            assert manifest["status"] == "preliminary"
+            assert run.store.get_pointer("latest") is None
+            run.actor = Actor("verifier", "agent-verifier", "session-verifier")
+            refused("exploratory_not_promotable", lab.phase, run, ATTEST)
+            build_replay_kit(
+                lab.root / "kit",
+                contract=run.contract,
+                audit=asset(run, "audit"),
+                evidence=list(evidence(run).values()),
+                manifest=manifest,
+            )
+            assert verify_replay_kit(lab.root / "kit", solver=run.adapters.solver).fully_replayed
+            run.actor = OPERATOR
+        refused("phase_out_of_order", lab.phase, run, PROMOTE)
+    assert published(lab) == {}
+
+
+def test_a_prospective_contract_is_promoted(lab: Lab) -> None:
+    changes = {"mode": "prospective", "version": 2, "regression": golden_regression()}
+    write_json(lab.contract_path, exploratory_contract(**changes))
+    lab.freeze()
+    lab.reach(PROMOTE)
+    check_complete(lab)
+    with lab.open() as run:
+        assert run.contract["mode"] == "prospective"
+        assert asset(run, "audit")["frame"]["kind"] == "prospective"
+
+
+# Adapters that are absent, or not what the contract names
+
+
+@pytest.mark.parametrize("phase", [ATTEST, PROMOTE])
+@pytest.mark.parametrize(
+    ("formatter", "blocks"),
+    [
+        (Formatter(), True),
+        (patched(Formatter, derive_fields=lambda self, rows: {}), True),
+        (patched(Formatter, regenerate_figure=None), True),
+        (None, False),
+    ],
+    ids=["text and figure", "figure", "text", "neither"],
+)
+def test_text_and_figures_need_their_formatter(lab: Lab, phase: str, formatter: Any, blocks: bool) -> None:
+    if formatter and formatter.regenerate_figure is None:
+        formatter.figure_name = None
+    lab.adapters["formatter"] = formatter
+    lab.reach(CANDIDATE if phase == ATTEST else ATTEST)
+    with lab.open(**(VERIFIER if phase == ATTEST else {}), formatter=None) as run:
+        if blocks:
+            assert isinstance(refused("formatter_missing", lab.phase, run, phase), BlockedError)
+        else:
+            lab.phase(run, phase)
+    lab.reach(PROMOTE)
+    check_complete(lab)
+
+
+@pytest.mark.parametrize(
+    ("last", "phase", "cases"),
+    [
+        ("validate_population", "check_population", CASES),
+        ("build_audit_report", QUALIFY, GOLDEN),
+        ("build_audit_report", QUALIFY, CASES),
+        (CANDIDATE, ATTEST, GOLDEN),
+        (CANDIDATE, ATTEST, CASES),
+        (CANDIDATE, "replay_evidence_record", CASES),
+    ],
+    ids=["check", "golden", "qualify replay", "attest golden", "attest replay", "replay"],
+)
+def test_a_solver_that_is_not_the_contracts_engine_is_refused(
+    at: At, last: str, phase: str, cases: Changes
+) -> None:
+    payloads = {claim_result(*case)["derivation"]["payload"] for case in cases.values()}
+
+    def solver(payload: str, timeout: float) -> SolverResult:
+        found = fake_solver()(payload, timeout)
+        return replace(found, engine="fake") if payload in payloads else found
+
+    lab = at(last)
+    with lab.open(**(VERIFIER if phase == ATTEST else {}), solver=solver) as run:
+        before = run.state.digests
+        options = {}
+        if phase == "replay_evidence_record":
+            options = {"digest": asset(run, "evidence")[0]["asset"]}
+        refused("engine_mismatch", lab.phase, run, phase, **options)
+        assert run.state.digests == before
+
+
+# Budgets, crashes and what is already published
+
+
+def test_every_solver_call_is_paid_for(tmp_path: Path) -> None:
+    (tmp_path / "enough").mkdir()
+    lab, solver = publishable(tmp_path / "enough"), fake_solver()
+    lab.reach(ATTEST, solver=solver)
+    with lab.open() as run:
+        total = run.usage.solver_calls
+    assert total == len(solver.calls)
+    lab, solver = publishable(tmp_path, budgets=budgets(max_solver_calls=total - 1)), fake_solver()
+    lab.reach(CANDIDATE, solver=solver)
+    with lab.open(**VERIFIER, solver=solver) as run:
+        refused("budget_exceeded", lab.phase, run, ATTEST)
+        assert "attestation" not in run.state.digests
+    assert len(solver.calls) == total - 1
+
+
+def test_promote_out_of_time_publishes_nothing_but_records_what_is_out(
+    ready: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    monkeypatch.setattr(time, "monotonic", clock)
+    late = exploratory_contract()["budgets"]["max_runtime_seconds"] + 100
+    before = saved_state(ready)
+    slow = patched(Formatter, derive_fields=clock.slow(late, Formatter.derive_fields))
+    with ready.open(formatter=slow) as run:
+        refused("budget_exceeded", ready.phase, run, PROMOTE)
+    assert published(ready) == {}
+
+    write_json(
+        run.state_path, {**before, "ledger_head": ready.ledger.head()}
+    )  # as if that time was not spent
+    original = os.replace
+
+    def slow_replace(source: Any, target: Any) -> None:
+        clock.now += late if Path(target).parent == ready.publication_dir else 0
+        original(source, target)
+
+    monkeypatch.setattr(os, "replace", slow_replace)
+    with ready.open() as run:
+        ready.phase(run, PROMOTE)
+    assert len(published(ready)) == 3
+    assert ready.ledger.events()[-1]["status"] == "ok"
+
+
+def saved_state(lab: Lab) -> dict[str, Any]:
+    with lab.open() as run:
+        return saved(run)
+
+
+SECOND = patched(Formatter, derive_fields=lambda self, rows: {"result": "corrected text"})
+
+
+@pytest.mark.parametrize(("owner", "name"), [(os, "replace"), (Ledger, "append")])
+def test_a_crash_in_promote_leaves_no_partial_edition(
+    ready: Lab, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: Any, name: str
+) -> None:
+    corrected(ready)
+    first = published(ready)
+    crashes = 0
+    for after in count():
+        lab = ready.copy(tmp_path / str(after))
+        with lab.open() as run, monkeypatch.context() as patch:
+            kill_at(patch, owner, name, after)
+            try:
+                lab.phase(run, PROMOTE)
+            except Killed:
+                crashes += 1
+            else:
+                break
+        visible = published(lab)
+        assert first.items() <= visible.items()
+        assert visible == first or len(promotions(lab)) == 2  # the ledger comes first
+        for file, data in visible.items():  # a manifest shows up only after its files
+            if file.endswith(".json") and not file.endswith("-retired.json"):
+                stem, manifest = file.removesuffix(".json"), json.loads(data)
+                assert {f"{stem}-{part}": digest for part, digest in manifest["files"].items()} == {
+                    other: sha256_hex(visible[other])
+                    for other in visible
+                    if other.startswith(f"{stem}-") and not other.endswith("-retired.json")
+                }
+        with lab.open("session-2") as run:
+            lab.phase(run, PROMOTE)
+            done = published(lab)
+            assert visible.items() <= done.items() and len(done) == 7
+            assert run.store.get_pointer("latest") == run.state.digests["edition"]
+            lab.phase(run, PROMOTE)
+        assert published(lab) == done
+        check_complete(lab)
+    assert crashes >= (5 if owner is os else 1)  # four files, then at least the state
+
+
+@pytest.mark.parametrize("ending", [".json", "-evidence.csv", "-figure.svg"])
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+def test_a_published_file_is_never_overwritten(ready: Lab, ending: str, kind: str) -> None:
+    elsewhere = ready.root / "elsewhere"
+    with ready.open() as run:
+        path, data = ready.publication_dir / names(run)[ending], b"other bytes"
+        if kind == "file":
+            path.write_bytes(data)
+        else:
+            if ending != ".json":  # even the right bytes, which someone could change later
+                data = run.store.get_asset_bytes(asset(run, "manifest")["files"][ending[1:]])
+            elsewhere.write_bytes(data)
+            path.symlink_to(elsewhere)
+        refused("publication_conflict", ready.phase, run, PROMOTE)
+        assert path.read_bytes() == data
+        assert path.is_symlink() == (kind == "symlink")
+        assert published(ready).keys() == {path.name}  # found before anything was written
+        assert promotions(ready) == []
+        assert run.store.get_pointer("latest") is None
+        assert "edition" not in run.state.digests
+
+
+def test_a_file_that_appears_while_publishing_is_kept(ready: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = os.replace
+    with ready.open() as run, monkeypatch.context() as patch:
+        path = ready.publication_dir / names(run)[".json"]
+
+        def replace_and_intrude(source: Any, target: Any) -> None:
+            original(source, target)
+            if Path(target).name == names(run)["-evidence.csv"]:
+                path.write_bytes(b"other bytes")
+
+        patch.setattr(os, "replace", replace_and_intrude)
+        refused("publication_conflict", ready.phase, run, PROMOTE)
+        assert path.read_bytes() == b"other bytes"
+        assert run.store.get_pointer("latest") is None
+    path.unlink()
+    ready.reach(PROMOTE)
+    check_complete(ready)
+
+
+def test_promote_needs_an_existing_directory(ready: Lab) -> None:
+    ready.publication_dir.rmdir()
+    with ready.open() as run:
+        refused("write_failed", ready.phase, run, PROMOTE)
+    assert not ready.publication_dir.exists()
+
+
+# A promotion that was cut short
+
+
+def change_data(lab: Lab) -> None:
+    write_json(lab.archive_path, {"widget-3": GOLDEN["golden-2"]})
+
+
+def new_version(lab: Lab, version: int = 2) -> None:
+    write_json(lab.contract_path, exploratory_contract(version=version, regression=golden_regression()))
+    lab.freeze()
+
+
+def run_again(lab: Lab) -> None:
+    """Every phase from register_sources, whatever the state holds, in new sessions."""
+    order = list(PHASES)
+    with lab.open("session-2") as run:
+        for name in order[1 : order.index(ATTEST)]:
+            lab.phase(run, name)
+    attest_again(lab)
+    with lab.open("session-2") as run:
+        lab.phase(run, PROMOTE)
+
+
+def correct(lab: Lab, recorded: bool) -> None:
+    with lab.open("session-2") as run:
+        if recorded:
+            lab.phase(run, "open_correction")
+        else:
+            refused("no_promoted_edition", lab.phase, run, "open_correction")
+
+
+def resume_promote(lab: Lab, recorded: bool) -> None:
+    lab.reach(PROMOTE)
+
+
+def resume_attest(lab: Lab, recorded: bool) -> None:
+    attest_again(lab)
+    lab.reach(PROMOTE)
+
+
+def resume_same_data(lab: Lab, recorded: bool) -> None:
+    run_again(lab)
+
+
+def resume_changed_data(lab: Lab, recorded: bool) -> None:
+    change_data(lab)
+    if recorded:
+        refused("correction_not_opened", run_again, lab)
+        correct(lab, recorded)
+    run_again(lab)
+
+
+def resume_correction(lab: Lab, recorded: bool) -> None:
+    correct(lab, recorded)
+    change_data(lab)
+    run_again(lab)
+
+
+def resume_new_version(lab: Lab, recorded: bool) -> None:
+    new_version(lab)
+    correct(lab, recorded)
+    run_again(lab)
+
+
+RESUMES = [
+    (resume_promote, 1),
+    (resume_attest, 1),
+    (resume_same_data, 1),
+    (resume_changed_data, 2),
+    (resume_correction, 2),
+    (resume_new_version, 2),
+]
+
+
+@pytest.mark.parametrize(
+    ("kind", "resume", "editions"),
+    [
+        *(("killed", *item) for item in RESUMES),
+        ("disk full", resume_promote, 1),
+    ],
+    ids=lambda value: getattr(value, "__name__", str(value)),
+)
+def test_a_promotion_cut_short_at_any_write_can_be_finished(
+    stages: At,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    resume: Callable[[Lab, bool], None],
+    editions: int,
+) -> None:
+    recorded = []
+    for after in count():
+        lab = stages(ATTEST).copy(tmp_path / str(after))
+        with lab.open() as run, monkeypatch.context() as patch:
+            if kind == "killed":
+                kill_at(patch, os, "replace", after)
+            else:
+                fail_once(patch, after)
+            try:
+                lab.phase(run, PROMOTE)
+            except (Killed, BettongError):
+                pass
+            else:
+                break
+        recorded.append(len(promotions(lab)) == 1)
+        assert recorded[-1] or published(lab) == {}
+        visible = published(lab)
+        resume(lab, recorded[-1])
+        check_complete(lab)
+        assert visible.items() <= published(lab).items()
+        assert len({outputs["claim"] for outputs in promotions(lab)}) == (editions if recorded[-1] else 1)
+    # The edition asset, then the event, then two files, the manifest, the pointer and the state.
+    assert recorded == [False, True, True, True, True, True]
+
+
+@pytest.mark.parametrize("since", [QUALIFY, "open_correction"])
+def test_a_recorded_edition_is_finished_whatever_ran_since(
+    ready: Lab, monkeypatch: pytest.MonkeyPatch, since: str
+) -> None:
+    with ready.open() as run, monkeypatch.context() as patch:
+        kill_at(patch, os, "replace", 1)  # the edition asset is stored, and nothing is out
+        with pytest.raises(Killed):
+            ready.phase(run, PROMOTE)
+    assert len(promotions(ready)) == 1
+    contract = ready.contract_path.read_bytes()
+    new_version(ready)
+    with ready.open("session-2") as run:
+        refused("phase_out_of_order", ready.phase, run, PROMOTE)  # it was made under the first version
+    assert published(ready) == {}
+    ready.contract_path.write_bytes(contract)
+    with ready.open("session-2") as run:
+        ready.phase(run, since)
+        before = run.state
+        assert "attestation" not in before.digests
+        ready.phase(run, PROMOTE)
+        assert (run.state.phase, run.state.digests) == (before.phase, before.digests)
+    check_complete(ready)
+    if since == "open_correction":  # which is still open
+        ready.adapters["formatter"] = SECOND
+        ready.reach(PROMOTE)
+        check_complete(ready)
+    assert len({outputs["edition"] for outputs in promotions(ready)}) == 1 + (since == "open_correction")
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("unknown edition", "edition_elsewhere"),
+        ("another claim", "correction_not_opened"),
+        ("another attestation", "attestation_not_recorded"),
+        ("another text", "correction_not_opened"),
+    ],
+)
+def test_a_promotion_event_alone_publishes_nothing(at: At, case: str, code: str) -> None:
+    lab = at(ATTEST)
+    with lab.open() as run:
+        untouched, manifest = run.state_path.read_bytes(), asset(run, "manifest")
+        if case == "another text":  # with digests that fit it
+            parts = {name: manifest[name] for name in ("sources", "files", "supersedes")}
+            text = {"result": "0 of 3 published means disagree", "figure_alt": manifest["figure_alt"]}
+            manifest = build_manifest(contract=run.contract, status="candidate", fields=text, **parts)
+        signed = "a" * 64 if case == "another attestation" else run.state.digests["attestation"]
+        edition = run.store.put_asset({**manifest, "status": "promoted", "attestation": signed})
+        claim = "a" * 64 if case == "another claim" else manifest["claim_digest"]
+        forge(run, PROMOTE, edition="a" * 64 if case == "unknown edition" else edition, claim=claim)
+        run.state_path.write_bytes(untouched)
+    unattested = "edition_elsewhere" if case == "unknown edition" else "attestation_not_recorded"
+    with lab.open() as run:
+        refused(code, lab.phase, run, PROMOTE)
+        refused(unattested, lab.phase, run, "open_correction")
+        lab.phase(run, QUALIFY)  # the state has no attestation now, so promote would finish the edition
+        refused(unattested, lab.phase, run, PROMOTE)
+        if case == "another text":  # as the edition that a real one supersedes
+            run.state = replace(run.state, digests={})
+            forge(run, "open_correction", supersedes=edition)
+    if case == "another text":
+        refused(unattested, lab.reach, PROMOTE)
+        assert lab.ledger.events()[-1]["phase"] == PROMOTE
+    assert published(lab) == {}
+
+
+def test_a_complete_edition_is_not_published_in_another_folder(at: At) -> None:
+    lab = at(PROMOTE)
+    other = lab.root / "other-publication"
+    other.mkdir()
+    with lab.open() as run:
+        manifest = lab.publication_dir / names(run)[".json"]
+        error = refused("edition_missing", lab.phase, run, PROMOTE, publication_dir=other)
+        assert list(other.iterdir()) == []
+        kept = manifest.read_bytes()
+        manifest.unlink()
+        before = published(lab)
+        assert str(refused("edition_missing", lab.phase, run, PROMOTE)) == str(error)
+        assert published(lab) == before
+        manifest.write_bytes(kept)
+        lab.phase(run, PROMOTE)
+    check_complete(lab)
+
+
+def fail_once(patch: pytest.MonkeyPatch, after: int) -> None:
+    """One replacement fails like a full disk, the others work."""
+    original, calls = os.replace, count()
+
+    def replace_or_fail(source: Any, target: Any) -> None:
+        if next(calls) == after:
+            raise OSError(errno.ENOSPC, "no space")
+        original(source, target)
+
+    patch.setattr(os, "replace", replace_or_fail)
+
+
+def elsewhere(lab: Lab, name: str) -> Lab:
+    """The same lab, ledger and publication folder with another data root, copied from the first."""
+    twin = copy.copy(lab)
+    twin.data_root = lab.root / name
+    shutil.copytree(lab.data_root, twin.data_root)
+    return twin
+
+
+def test_two_data_roots_promote_once(ready: Lab) -> None:
+    other, idle = elsewhere(ready, "other-data"), elsewhere(ready, "idle-data")
+
+    def overtaken(self: Any, rows: Any) -> dict[str, str]:  # runs while the gates are judged
+        if not promotions(ready):
+            with other.open("session-other") as winner:
+                other.phase(winner, PROMOTE)
+        return Formatter.derive_fields(self, rows)
+
+    with ready.open(formatter=patched(Formatter, derive_fields=overtaken)) as run:
+        assert refused("ledger_moved", ready.phase, run, PROMOTE).retryable
+    assert len(promotions(ready)) == 1
+    check_complete(other)
+    with idle.open() as run:  # it never held the edition that the ledger records
+        refused("edition_elsewhere", idle.phase, run, PROMOTE)
+        refused("edition_elsewhere", idle.phase, run, "open_correction")
+    ready.reach(PROMOTE)  # the same edition, so trying again only confirms it
+    check_complete(ready)
+    assert len({outputs["edition"] for outputs in promotions(ready)}) == 1
+
+
+def corrected(lab: Lab) -> None:
+    """Promote, then take a corrected edition up to its attestation."""
+    lab.reach(PROMOTE)
+    correct(lab, True)
+    lab.adapters["formatter"] = SECOND
+    lab.reach(CANDIDATE)
+    attest_again(lab)
+
+
+@pytest.mark.parametrize(
+    ("ending", "data", "code"),
+    [
+        ("-retired.json", b"other", "publication_conflict"),
+        (".json", b"other", "publication_conflict"),
+        (".json", None, "superseded_edition_missing"),
+    ],
+    ids=["retired notice", "old manifest", "old manifest missing"],
+)
+def test_the_old_edition_is_checked_before_the_event(
+    ready: Lab, ending: str, data: bytes | None, code: str
+) -> None:
+    corrected(ready)
+    path = ready.publication_dir / f"synthetic-widgets-{promotions(ready)[0]['claim'][:16]}{ending}"
+    good = path.read_bytes() if path.exists() else None
+    path.unlink(missing_ok=True)
+    if data is not None:
+        path.write_bytes(data)
+    before = published(ready)
+    with ready.open() as run:
+        refused(code, ready.phase, run, PROMOTE)
+        assert published(ready) == before
+        assert len(promotions(ready)) == 1
+        path.unlink(missing_ok=True)
+        if good is not None:
+            path.write_bytes(good)
+        ready.phase(run, PROMOTE)
+    check_complete(ready)
+
+
+# Doubts after the attestation
+
+
+def fails_later(lab: Lab, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Something that happens between a valid attestation and its promotion."""
+    falsifier = {"session": "session-falsifier", "role": "falsifier"}
+    second = {"session": "session-verifier-x", "role": "verifier"}
+    wrong = {"solver": solver_with(Verdict.SAT, "widget-2")}
+    if case == "failed qualify":
+        with lab.open(**falsifier, controls=WRONG_CONTROL) as run:
+            refused("not_qualified", lab.phase, run, QUALIFY)
+    elif case == "recount":
+        with lab.open(**falsifier, independent=recounting(compatible=2)) as run:
+            refused("replication_mismatch", lab.phase, run, "replicate_independent")
+    elif case == "second verifier":
+        with lab.open(**second, controls=WRONG_CONTROL) as run:
+            refused("not_qualified", lab.phase, run, ATTEST)
+    elif case == "replay":
+        with lab.open(**falsifier, **wrong) as run:
+            digest = asset(run, "evidence")[1]["asset"]
+            refused("verdict_mismatch", lab.phase, run, "replay_evidence_record", digest=digest)
+    elif case == "ran again":
+        with lab.open(**falsifier) as run:
+            before = run.state_path.read_bytes()
+            lab.phase(run, QUALIFY)
+            refused("role_not_allowed", lab.phase, run, PROMOTE)
+        run.state_path.write_bytes(before)  # otherwise the state has lost the attestation, and that stops it
+    elif case == "role_not_allowed":
+        with lab.open(**falsifier) as run:
+            refused(case, lab.phase, run, CANDIDATE)
+    elif case == "same_session":
+        with lab.open(role="verifier") as run:
+            refused(case, lab.phase, run, ATTEST)
+    elif case == "phase_out_of_order":
+        fresh = copy.copy(lab)
+        fresh.data_root = lab.root / "fresh-data"
+        with fresh.open() as run:
+            refused(case, lab.phase, run, "decode_population")
+    elif case == "budget_exceeded":
+        fresh, ticks = copy.copy(lab), count(step=1000)
+        fresh.data_root = lab.root / "fresh-data"
+        with fresh.open() as run, monkeypatch.context() as patch:
+            patch.setattr(time, "monotonic", lambda: next(ticks))
+            refused(case, lab.phase, run, "register_sources")
+    elif case == "interrupted":
+        with lab.open(**falsifier, checker=patched(Reader, check=raising(KeyboardInterrupt()))) as run:
+            with pytest.raises(KeyboardInterrupt):
+                lab.phase(run, QUALIFY)
+        assert lab.ledger.events()[-1]["error"]["code"] == case
+
+
+@pytest.mark.parametrize("case", ["failed qualify", "recount", "second verifier", "replay", "ran again"])
+def test_a_doubt_after_the_attestation_stops_promote(
+    ready: Lab, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    fails_later(ready, case, monkeypatch)
+    with ready.open() as run:
+        assert isinstance(refused("attestation_outdated", ready.phase, run, PROMOTE), BlockedError)
+    assert published(ready) == {} and promotions(ready) == []
+    attest_again(ready)
+    ready.reach(PROMOTE)
+    check_complete(ready)
+
+
+@pytest.mark.parametrize(
+    "case", ["role_not_allowed", "same_session", "phase_out_of_order", "budget_exceeded", "interrupted"]
+)
+def test_a_refusal_that_judged_nothing_does_not(
+    ready: Lab, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    fails_later(ready, case, monkeypatch)
+    assert ready.ledger.events()[-1]["error"]["code"] == case
+    ready.reach(PROMOTE)
+    check_complete(ready)
+
+
+@pytest.mark.parametrize("error", [*sorted(NOT_JUDGED), "SystemExit"])
+def test_a_lab_error_cannot_pass_for_a_refusal(ready: Lab, error: str) -> None:
+    raised = SystemExit(0) if error == "SystemExit" else BlockedError("hunter2", code=error)
+    checker = patched(Reader, check=raising(raised))
+    with ready.open("session-falsifier", role="falsifier", checker=checker) as run:
+        refused("adapter_failed", ready.phase, run, QUALIFY)
+    with ready.open() as run:
+        refused("attestation_outdated", ready.phase, run, PROMOTE)
+    assert published(ready) == {} and promotions(ready) == []
+
+
+@pytest.mark.parametrize("replayed", [True, False])
+def test_only_a_replay_casts_doubt_under_another_contract(ready: Lab, replayed: bool) -> None:
+    contract = ready.contract_path.read_bytes()
+    with ready.open() as run:
+        record = asset(run, "evidence")[1]["asset"]
+    new_version(ready)
+    broken = patched(Reader, decode=raising(RuntimeError()))
+    with ready.open("session-2", reader=broken, solver=solver_with(Verdict.SAT, "widget-2")) as run:
+        if replayed:
+            refused("verdict_mismatch", ready.phase, run, "replay_evidence_record", digest=record)
+            doubt = ready.ledger.events()[-1]
+            assert doubt["outputs"] == {"replayed": record}
+        else:
+            refused("adapter_failed", ready.advance, run, "decode_population")
+    ready.contract_path.write_bytes(contract)
+    if replayed:
+        with ready.open() as run:
+            error = refused("attestation_outdated", ready.phase, run, PROMOTE)
+            assert f"event {doubt['seq']} " in error.message
+        assert published(ready) == {}
+    else:
+        ready.reach(PROMOTE)
+        check_complete(ready)
+
+
+def test_a_replay_that_finds_no_fault_does_not(ready: Lab) -> None:
+    with ready.open("session-falsifier", role="falsifier") as run:
+        digest = asset(run, "evidence")[0]["asset"]
+        ready.phase(run, "replay_evidence_record", digest=digest)
+        refused("object_missing", ready.phase, run, "replay_evidence_record", digest="a" * 64)
+    ready.reach(PROMOTE)
+    check_complete(ready)
+
+
+def damage(path: Path) -> None:
+    path.chmod(0o600)
+    path.write_bytes(path.read_bytes() + b" ")
+
+
+def test_a_damaged_raw_file_is_not_attested(at: At) -> None:
+    lab = at(CANDIDATE)
+    damage(next((lab.data_root / "raw").glob(sha256_hex(lab.archive_path.read_bytes()))))
+    with lab.open(**VERIFIER) as run:
+        refused("object_corrupt", lab.phase, run, ATTEST)
+        assert "attestation" not in run.state.digests
+
+
+@pytest.mark.parametrize("phase", ["replicate_independent", ATTEST])
+def test_an_independent_adapter_may_not_change_the_files(at: At, phase: str) -> None:
+    def recompute(self: Any, refs: Any, contract: Any) -> dict[str, int]:
+        counts = Recount.recompute(self, refs, contract)
+        damage(Path(refs[0]["path"]))
+        return counts
+
+    lab = at("check_population" if phase != ATTEST else CANDIDATE)
+    with lab.open(
+        **(VERIFIER if phase == ATTEST else {}), independent=patched(Recount, recompute=recompute)
+    ) as run:
+        refused("object_corrupt", lab.phase, run, phase)
+
+
+def test_the_candidate_pointer_moves_only_with_its_event(at: At, monkeypatch: pytest.MonkeyPatch) -> None:
+    lab = at(CANDIDATE)
+    clock = Clock()
+    monkeypatch.setattr(time, "monotonic", clock)
+    late = clock.slow(10_000, lambda self, rows: {"result": "corrected text"})
+    with lab.open(formatter=patched(Formatter, derive_fields=late)) as run:
+        before = run.store.get_pointer("candidate")
+        assert before == run.state.digests["manifest"]
+        refused("budget_exceeded", lab.phase, run, CANDIDATE)
+        assert run.store.get_pointer("candidate") == before
+
+
+# Corrections and replays
+
+
+def test_a_newer_edition_is_not_corrected_under_an_older_contract(lab: Lab) -> None:
+    older = lab.contract_path.read_bytes()
+    new_version(lab)
+    lab.reach(PROMOTE)
+    lab.contract_path.write_bytes(older)
+    with lab.open("session-2") as run:
+        refused("contract_version_older", lab.phase, run, "open_correction")
+        refused("correction_not_opened", lab.phase, run, "register_sources")
+    check_complete(lab)
+
+
+def test_a_new_version_needs_a_correction_from_its_first_phase(ready: Lab) -> None:
+    ready.reach(PROMOTE)
+    with ready.open("session-2") as run:
+        ready.phase(run, "register_sources")  # under the edition's own contract, to run it again
+    write_json(ready.contract_path, exploratory_contract(version=2, regression=golden_regression()))
+    with ready.open("session-2") as run:
+        ready.phase(run, "register_sources")  # exploring publishes nothing
+    ready.freeze()
+    with ready.open("session-2") as run:
+        refused("correction_not_opened", ready.phase, run, "register_sources")
+        ready.phase(run, "open_correction")
+        ready.phase(run, "register_sources")
+
+
+@pytest.mark.parametrize("version", [1, 2], ids=["same contract", "new version"])
+def test_a_correction_supersedes_the_edition(at: At, version: int) -> None:
+    lab = at(PROMOTE)
+    first, spent = published(lab), saved_state(lab)["counters"]
+    if version == 2:
+        write_json(lab.contract_path, exploratory_contract(version=2, regression=golden_regression()))
+        lab.freeze()
+    with lab.open("session-correction") as run:
+        lab.phase(run, "open_correction", reason="the figure was mislabelled")
+        assert run.state.digests.keys() == {"supersedes"}
+        assert "the figure was mislabelled" in lab.ledger.events()[-1]["action"]
+        old = asset(run, "supersedes")
+        after = saved(run)["counters"]
+        if version == 1:
+            assert all(after[name] >= spent[name] for name in spent)
+        else:
+            assert after["solver_calls"] == after["objects"] == 0
+        refused("phase_out_of_order", lab.phase, run, PROMOTE)
+    assert published(lab) == first
+
+    lab.adapters["formatter"] = SECOND
+    lab.reach(PROMOTE)  # in other sessions, from the ledger and the state
+    with lab.open() as run:
+        new = asset(run, "edition")
+        assert run.store.get_pointer("latest") == run.state.digests["edition"]
+        assert (new["supersedes"], new["result"]) == (old["claim_digest"], "corrected text")
+        added = {name: data for name, data in published(lab).items() if name not in first}
+        assert first.items() <= published(lab).items()
+        retired_name = f"synthetic-widgets-{old['claim_digest'][:16]}-retired.json"
+        assert added.keys() == {*names(run).values(), retired_name}
+    retired = json.loads(added[retired_name])
+    validate_manifest(retired)
+    assert retired == {**old, "status": "retired"}
+
+
+def test_another_edition_needs_a_correction(at: At) -> None:
+    lab = at(PROMOTE)
+    first = published(lab)
+    with lab.open("session-x", role="falsifier") as run:
+        refused("role_not_allowed", lab.phase, run, PROMOTE)  # a failed promotion changes nothing
+    with lab.open(formatter=SECOND) as run:
+        refused("correction_not_opened", lab.phase, run, CANDIDATE)
+    assert published(lab) == first
+
+
+def test_an_attested_edition_cannot_replace_one_promoted_since(ready: Lab) -> None:
+    contract = ready.contract_path.read_bytes()
+    write_json(ready.contract_path, exploratory_contract(version=2, regression=golden_regression()))
+    ready.freeze()
+    ready.reach(PROMOTE)
+    first = published(ready)
+    ready.contract_path.write_bytes(contract)
+    with ready.open() as run:
+        refused("correction_not_opened", ready.phase, run, PROMOTE)
+    assert published(ready) == first
+
+
+def test_a_correction_needs_an_edition_a_reason_and_an_operator(ready: Lab) -> None:
+    with ready.open() as run:
+        before = run.state.digests
+        refused("no_promoted_edition", ready.phase, run, "open_correction")
+        ready.phase(run, PROMOTE)
+        for reason in ("", " ", None):
+            refused("reason_missing", ready.phase, run, "open_correction", reason=reason)
+        for role in set(ROLES) - {"operator"}:
+            run.actor = Actor(role, "agent-other", "session-other")
+            refused("role_not_allowed", ready.phase, run, "open_correction")
+        assert before.items() <= run.state.digests.items()
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_any_role_replays_a_record_at_any_time(at: At, role: str) -> None:
+    lab = at("check_population")
+    with lab.open("session-x", role=role) as run:
+        before = run.state
+        for row in asset(run, "evidence"):
+            expected = VERDICTS[row["unit_ref"]]
+            status = "inconclusive" if expected == "UNAVAILABLE" else "verified"
+            for digest in (row["evidence_digest"], row["asset"]):
+                result = lab.phase(run, "replay_evidence_record", digest=digest)
+                assert (result.data["status"], result.data["verdict"]) == (status, expected)
+        assert lab.ledger.events()[-1]["outputs"] == {"replayed": row["asset"]}
+        assert (run.state.phase, run.state.digests) == (before.phase, before.digests)
+    lab.reach(CANDIDATE)
+
+
+def test_a_replay_that_disagrees_or_finds_no_record_fails(at: At) -> None:
+    lab = at("check_population")
+    with lab.open(solver=lambda payload, timeout: SolverResult(Verdict.UNSAT, engine="z3")) as run:
+        sat, unsat, _ = asset(run, "evidence")
+        refused("verdict_mismatch", lab.phase, run, "replay_evidence_record", digest=sat["asset"])
+        assert lab.ledger.events()[-1]["status"] == "failed"
+        lab.phase(run, "replay_evidence_record", digest=unsat["asset"])
+        refused("object_missing", lab.phase, run, "replay_evidence_record", digest="a" * 64)
+        units = run.state.digests["units"]
+        refused("schema_invalid", lab.phase, run, "replay_evidence_record", digest=units)
+
+
+def test_records_of_an_earlier_edition_can_be_replayed(at: At) -> None:
+    lab = at(PROMOTE)
+    with lab.open() as run:
+        address = asset(run, "evidence")[0]["asset"]
+        lab.phase(run, "open_correction")
+        assert lab.phase(run, "replay_evidence_record", digest=address).data["status"] == "verified"
+        assert run.state.phase == "open_correction"
+    lab.adapters["formatter"] = SECOND
+    lab.reach(PROMOTE)

@@ -31,7 +31,11 @@ class RegressionCase:
 
 @dataclass(frozen=True)
 class NegativeControl:
-    """A deliberately wrong input and the verdict a correct checker must return for it."""
+    """A deliberately wrong input and the verdict a correct checker must return for it.
+
+    observations and reported have the shapes the checker receives for one unit: its records, and its whole
+    reported observation, not only the values.
+    """
 
     name: str
     observations: list[dict[str, Any]]

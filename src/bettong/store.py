@@ -124,7 +124,7 @@ class Store:
         Raises PreconditionError (file_missing, or file_unreadable for a symlink, a file that is not regular
         or a read failure) and the write errors of the class.
         """
-        self._require_writer()
+        self.require_writer()
         try:
             with open(path, "rb", opener=_open_no_follow) as handle:
                 if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
@@ -215,7 +215,7 @@ class Store:
         Raises ValidationError (invalid_pointer, pointer_refused), the errors of get_asset and the write
         errors of the class.
         """
-        self._require_writer()
+        self.require_writer()
         path = self._pointer(name)
         if validate(self.get_asset(digest)) is False:
             raise ValidationError(
@@ -283,7 +283,7 @@ class Store:
 
         known is the expected digest: when an intact object already has it, nothing is written.
         """
-        self._require_writer()
+        self.require_writer()
         if known is not None:
             path = self._entry(*folder, known + suffix)
             if _is_intact(path, known):
@@ -388,7 +388,10 @@ class Store:
                 next_action="Free space in the store, or raise the cap in the committed config.",
             )
 
-    def _require_writer(self) -> None:
+    def require_writer(self) -> None:
+        """Raise unless this store is open for writing: PolicyDeniedError (store_readonly), PreconditionError
+        (store_closed). No side effects.
+        """
         if self.readonly:
             raise PolicyDeniedError(
                 "the store is open read-only",

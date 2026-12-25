@@ -17,6 +17,7 @@ from bettong.canonical import (
     utc_now,
     write_atomic,
 )
+from bettong.contracts import replication_required
 from bettong.errors import PolicyDeniedError, PreconditionError, ValidationError
 from bettong.schemas import validate_instance
 
@@ -79,12 +80,16 @@ class Ledger:
         """Remember path. The file is not opened or created."""
         self.path = path
 
-    def append(self, event: Mapping[str, Any]) -> dict[str, Any]:
+    def append(
+        self, event: Mapping[str, Any], *, expected_head: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Verify the existing chain, then add event to the end and return the stored record.
 
         Params: event has investigation, phase, actor (a dict), action and status, and optionally inputs,
-        outputs and error. The ledger sets schema, seq, id, at, prev_hash and hash.
-        Raises the errors listed on the class, and ValidationError: event_field_reserved when event sets a
+        outputs and error. The ledger sets schema, seq, id, at, prev_hash and hash. expected_head is what
+        head() returned when the caller decided to append; None appends after whatever is there.
+        Raises the errors listed on the class, PreconditionError (ledger_moved, retryable) when the last event
+        is no longer expected_head, and ValidationError: event_field_reserved when event sets a
         chain field, schema_invalid or not_canonical when it is malformed.
         Side effects: creates the file when missing (even if event is then refused), writes one line and
         fsyncs. A failed write is truncated away, so the ledger is left as it was.
@@ -98,6 +103,13 @@ class Ledger:
             )
         with self._locked(write=True) as descriptor:
             events = self._read(descriptor)
+            if expected_head is not None and _head_of(events) != expected_head:
+                raise PreconditionError(
+                    f"another event was added to ledger {self.path} in the meantime",
+                    code="ledger_moved",
+                    next_action="Run the same call again, so that it takes the new events into account.",
+                    retryable=True,
+                )
             body = {
                 "schema": "bettong.ledger-event/1",
                 "inputs": {},
@@ -150,8 +162,7 @@ class Ledger:
 
         Verifies the chain. Raises the errors listed on the class. No side effects.
         """
-        events = self.events()
-        return {"seq": events[-1]["seq"], "hash": events[-1]["hash"]} if events else None
+        return _head_of(self.events())
 
     @contextmanager
     def _locked(self, *, write: bool) -> Iterator[int]:
@@ -231,6 +242,10 @@ class Ledger:
             next_action="Stop using this ledger. Restore the last committed or backed-up copy that verifies. "
             "Do not edit or re-hash events.",
         )
+
+
+def _head_of(events: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    return {"seq": events[-1]["seq"], "hash": events[-1]["hash"]} if events else None
 
 
 def _without(event: Mapping[str, Any], *names: str) -> dict[str, Any]:
@@ -314,12 +329,27 @@ def build_attestation(
     return attestation
 
 
-def verify_attestation(
-    attestation: Mapping[str, Any], *, subject_digest: str, operator_session_ids: Collection[str]
-) -> None:
-    """Check that a verifier, in a session no operator used, attested all of STATEMENTS about subject_digest.
+def required_statements(contract: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the STATEMENTS an attestation under a valid contract must make.
 
-    Params: operator_session_ids are the sessions that operated on the subject, taken from the ledger.
+    independent_replicated is left out unless replication_required(contract). No side effects.
+    """
+    if replication_required(contract):
+        return STATEMENTS
+    return tuple(name for name in STATEMENTS if name != "independent_replicated")
+
+
+def verify_attestation(
+    attestation: Mapping[str, Any],
+    *,
+    subject_digest: str,
+    operator_session_ids: Collection[str],
+    statements: Collection[str] = STATEMENTS,
+) -> None:
+    """Check that a verifier, in a session no operator used, attested statements about subject_digest.
+
+    Params: operator_session_ids are the sessions that operated on the subject, taken from the ledger;
+    statements are those needed, from required_statements(contract), and extra ones attested are accepted.
     Raises ValidationError: schema_invalid, attestation_subject_mismatch, attestation_incomplete.
     Raises PolicyDeniedError: not_verifier, same_session, and operator_unknown when operator_session_ids is
     empty, a bare string, or has an entry that is not a non-empty string, because separation cannot then be
@@ -347,9 +377,10 @@ def verify_attestation(
         raise PolicyDeniedError(
             "the attesting session also operated on this subject",
             code="same_session",
-            next_action="Have a verifier agent in a different session re-run the checks and attest.",
+            next_action="Have a verifier run attest_publication again in a fresh session, one that does nothing "
+            "else in this investigation.",
         )
-    missing = [name for name in STATEMENTS if name not in attestation["statements"]]
+    missing = [name for name in statements if name not in attestation["statements"]]
     if missing:
         raise ValidationError(
             f"the attestation lacks statements: {', '.join(missing)}",

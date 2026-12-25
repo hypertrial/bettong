@@ -17,9 +17,10 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     tolerances cite known claims and are non-negative; 0 <= min_coverage <= 1; regression.expected keys are
     claim ids; independent.required with engine "none" is invalid; engine lean or both needs a command.
     A present content_sha256 must equal contract_content_sha256. Frozen and prospective contracts must carry one.
+    The content hash is always computed, so a valid contract always has one.
 
     Raises ValidationError: schema_invalid (from the schema), contract_invalid (cross-field problems, bounded
-    to 20), contract_drift (hash mismatch) and contract_unsealed (frozen or prospective without a hash).
+    to 20), not_canonical (the content cannot be hashed), contract_drift (hash mismatch) and contract_unsealed (frozen or prospective without a hash).
     No side effects.
     """
     validate_instance("contract", contract)
@@ -53,8 +54,8 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
         code="contract_invalid",
         next_action="Correct the listed fields so that ids, references and tolerances are consistent.",
     )
-    stamped = contract.get("content_sha256")
-    if stamped is not None and stamped != contract_content_sha256(contract):
+    content_hash, stamped = contract_content_sha256(contract), contract.get("content_sha256")
+    if stamped is not None and stamped != content_hash:
         raise ValidationError(
             "content_sha256 does not match the contract content",
             code="contract_drift",
@@ -71,8 +72,8 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
 def load_contract(path: Path) -> dict[str, Any]:
     """Read a contract file, validate it with validate_contract and return it.
 
-    Raises PreconditionError (file_missing, file_unreadable), ValidationError (invalid_json, schema_invalid,
-    contract_invalid, contract_drift, contract_unsealed). No side effects.
+    Raises PreconditionError (file_missing, file_unreadable), ValidationError (invalid_json) and the codes of
+    validate_contract. No side effects.
     """
     contract = load_json(path)
     validate_contract(contract)
@@ -85,6 +86,18 @@ def contract_content_sha256(contract: Mapping[str, Any]) -> str:
     Raises ValidationError (not_canonical) when the contract cannot be encoded canonically.
     """
     return digest_of({key: value for key, value in contract.items() if key != "content_sha256"})
+
+
+def replication_required(contract: Mapping[str, Any]) -> bool:
+    """Return whether a valid contract demands an independent recount of its results.
+
+    True when promotion.require_independent_replication is set, or when solver.independent is required with
+    engine second-implementation or both. No side effects.
+    """
+    independent = contract["solver"]["independent"]
+    return contract["promotion"]["require_independent_replication"] or (
+        independent["required"] and independent["engine"] in ("second-implementation", "both")
+    )
 
 
 def validate_registry(registry: Mapping[str, Any]) -> None:

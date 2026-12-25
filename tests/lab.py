@@ -1,0 +1,383 @@
+"""A small synthetic lab for pipeline tests: adapters, controls, registry, and a Lab that opens runs.
+
+Two sources hold three widgets: "feed" is downloaded through a stub, "archive" is a local file. Together they
+give one SAT, one UNSAT and one UNAVAILABLE unit. widget-4 is expected but has no data, except in a publishable
+lab, which also pins a golden file and has a formatter.
+"""
+
+import contextlib
+import copy
+import json
+import os
+import shutil
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bettong import ledger, pipeline
+from bettong.canonical import sha256_hex
+from bettong.errors import BettongError
+from bettong.ledger import Actor, Ledger, RunState
+from bettong.pipeline import Adapters, PhaseResult, Run
+from bettong.regression import NegativeControl
+from bettong.solver import SolverResult, Verdict
+from bettong.testing import (
+    EMPTY,
+    FEASIBLE,
+    INFEASIBLE,
+    FakeSolver,
+    StubResponse,
+    StubTransport,
+    claim_result,
+    exploratory_contract,
+    observations,
+)
+
+CASES = {"widget-1": FEASIBLE, "widget-2": INFEASIBLE, "widget-3": EMPTY}
+UNITS = [*CASES, "widget-4"]
+VERDICTS = {"widget-1": "SAT", "widget-2": "UNSAT", "widget-3": "UNAVAILABLE"}
+SOURCES = {"feed": ("widget-1", "widget-2"), "archive": ("widget-3",)}
+FEED_URL = "https://widgets.example/feed.json"
+GOLDEN = {"golden-1": ("1", ("1",)), "golden-2": ("2", ("1",))}
+Rows = list[dict[str, Any]]
+
+
+class Reader:
+    """Reads a source file: a JSON object that maps each unit to its published mean and readings."""
+
+    def expected_units(self, contract: dict[str, Any]) -> list[str]:
+        return list(UNITS)
+
+    def decode(self, raw_path: Path, contract: dict[str, Any]) -> Any:
+        for unit, case in json.loads(raw_path.read_text(encoding="utf-8")).items():
+            yield from observations(*case, unit_ref=unit, source_sha256=raw_path.name)
+
+
+class Checker:
+    """A correct checker for the observations of Reader. It skips readings without a value."""
+
+    def check(
+        self, records: list[dict[str, Any]], reported: dict[str, Any], contract: dict[str, Any]
+    ) -> dict[str, Any]:
+        readings = [item["values"]["reading"]["value"] for item in records]
+        return dict(
+            claim_result(
+                reported["values"]["mean"]["value"],
+                [value for value in readings if value is not None],
+                unit_ref=reported["unit_ref"],
+            )
+        )
+
+
+class Recount:
+    """An independent adapter: counts straight from the source files, without Reader or Checker."""
+
+    def recompute(self, source_refs: Rows, contract: dict[str, Any]) -> dict[str, int]:
+        cases = [case for ref in source_refs for case in json.loads(Path(ref["path"]).read_text()).values()]
+        same = [
+            Fraction(published) * len(readings) == sum(map(Fraction, readings))
+            for published, readings in cases
+            if published is not None and readings
+        ]
+        return {"expected": len(cases), "compatible": sum(same), "contradictory": len(same) - sum(same)}
+
+
+class Formatter:
+    """Counts contradictions in the text, and draws one line of text per unit."""
+
+    figure_name = "figure.svg"
+
+    def derive_fields(self, rows: list[dict[str, str]]) -> dict[str, str]:
+        wrong = sum(row["verdict"] == "UNSAT" for row in rows)
+        return {"result": f"{wrong} of {len(rows)} published means disagree", "figure_alt": "Verdicts"}
+
+    def regenerate_figure(self, out_path: Path, rows: list[dict[str, str]]) -> None:
+        lines = "".join(f"<text>{row['unit_ref']} {row['verdict']}</text>" for row in rows)
+        out_path.write_text(f"<svg>{lines}</svg>", encoding="utf-8")
+
+
+def patched(base: type, **methods: Any) -> Any:
+    """An instance of base with some methods replaced. Each replacement takes self first."""
+    return type(base.__name__, (base,), methods)()
+
+
+def reading(change: Callable[[Rows], Rows]) -> Any:
+    """A reader that applies change to the observations of each file."""
+    return patched(
+        Reader, decode=lambda self, path, contract: change(list(Reader.decode(self, path, contract)))
+    )
+
+
+def claiming(change: Callable[[dict[str, Any]], dict[str, Any]]) -> Any:
+    """A checker that merges change(result) into each correct result."""
+
+    def check(self: Any, *args: Any) -> dict[str, Any]:
+        result = Checker.check(self, *args)
+        return {**result, **change(result)}
+
+    return patched(Checker, check=check)
+
+
+class Scripted(FakeSolver):
+    """A FakeSolver that claims to be the contract's engine. The pipeline refuses the honest one."""
+
+    def __call__(self, smtlib: str, timeout_seconds: float) -> SolverResult:
+        return replace(super().__call__(smtlib, timeout_seconds), engine="z3")
+
+
+def fake_solver() -> Scripted:
+    """A solver that knows the right verdict of every case, and answers ERROR to any other payload."""
+    claims = [claim_result(*case) for case in (CASES | GOLDEN).values()]
+    return Scripted({claim["derivation"]["payload"]: Verdict(claim["verdict"]) for claim in claims})
+
+
+def control(name: str, case: tuple[str | None, Sequence[str]], expected: Verdict) -> NegativeControl:
+    """A control whose inputs have the shapes that check_population gives the checker."""
+    reported, *records = observations(*case)
+    return NegativeControl(name, records, reported, expected)
+
+
+CONTROLS = (
+    control("contradiction", INFEASIBLE, Verdict.UNSAT),
+    control("consistent", FEASIBLE, Verdict.SAT),
+)
+
+
+def adapters(**changes: Any) -> Adapters:
+    """The lab's adapters. changes replace fields."""
+    defaults = {"reader": Reader(), "checker": Checker(), "solver": fake_solver(), "controls": CONTROLS}
+    return Adapters(**{**defaults, **changes})
+
+
+def registry(**endpoint_hosts: list[str]) -> dict[str, Any]:
+    """A data-sources registry of SOURCES. endpoint_hosts replace the hosts of a source."""
+    hosts = {"feed": ["widgets.example"], "archive": [], **endpoint_hosts}
+    return {
+        "schema": "bettong.data-sources/1",
+        "sources": [
+            {
+                "id": source_id,
+                "owner": "synthetic owner",
+                "endpoint_hosts": names,
+                "terms_url": "https://widgets.example/terms",
+                "attribution": "Synthetic widgets",
+                "credentials": {"type": "none", "ref": ""},
+                "freshness": "static",
+                "last_reviewed": {"actor": "agent-operator", "at": "2026-01-01T00:00:00Z"},
+            }
+            for source_id, names in hosts.items()
+        ],
+    }
+
+
+def source_bytes(source_id: str) -> bytes:
+    """The content of one of SOURCES."""
+    return json.dumps({unit: CASES[unit] for unit in SOURCES[source_id]}).encode()
+
+
+def write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+class Lab:
+    """One investigation in a folder: contract, registry, a local source file, ledger and data root.
+
+    The contract is exploratory_contract(**changes), frozen in place and in the ledger unless freeze is False.
+    """
+
+    def __init__(self, root: Path, *, freeze: bool = True, **changes: Any) -> None:
+        self._place(root)
+        self.publication_dir.mkdir()
+        self.adapters: dict[str, Any] = {}  # what replaces the default adapters in every run
+        write_json(self.contract_path, exploratory_contract(**changes))
+        write_json(self.registry_path, registry())
+        self.archive_path.write_bytes(source_bytes("archive"))
+        if freeze:
+            self.freeze()
+
+    def _place(self, root: Path) -> None:
+        self.root = root
+        self.contract_path = root / "contract.json"
+        self.registry_path = root / "data-sources.json"
+        self.archive_path = root / "archive.json"
+        self.golden_path = root / "golden.json"
+        self.data_root = root / "data"
+        self.publication_dir = root / "publication"
+        self.ledger = Ledger(root / "ledger.jsonl")
+        self.requests: list[dict[str, Any]] = [
+            {"source_id": "feed", "url": FEED_URL},
+            {"source_id": "archive", "path": str(self.archive_path)},
+        ]
+
+    def copy(self, root: Path) -> "Lab":
+        """This lab with everything it has done so far, in a new folder."""
+        shutil.copytree(self.root, root)
+        twin = copy.copy(self)
+        twin._place(root)
+        twin.adapters = dict(self.adapters)
+        return twin
+
+    def freeze(self, role: str = "operator") -> PhaseResult:
+        actor = Actor(role, f"agent-{role}", "session-freeze")
+        return pipeline.freeze_contract(self.contract_path, ledger=self.ledger, actor=actor)
+
+    def open(self, session: str = "session-1", *, role: str = "operator", **changes: Any) -> Run:
+        """Open a run in the given session. changes replace adapters. Use it in a with statement."""
+        return Run.open(
+            self.contract_path,
+            data_root=self.data_root,
+            ledger_path=self.ledger.path,
+            actor=Actor(role, f"agent-{role}", session),
+            adapters=adapters(**{**self.adapters, **changes}),
+            git_revision="synthetic-revision",
+        )
+
+    def phase(self, run: Run, name: str, **options: Any) -> PhaseResult:
+        """Run one phase with the lab's inputs. options replace its keyword arguments."""
+        arguments: dict[str, tuple[Any, ...]] = {
+            "register_sources": (self.registry_path,),
+            "acquire_sources": (self.requests,),
+        }
+        defaults: dict[str, dict[str, Any]] = {
+            "acquire_sources": {"transport": StubTransport(StubResponse(source_bytes("feed")))},
+            "build_audit_report": {"window": "synthetic window"},
+            "qualify_investigation": {"golden_path": self.golden_path},
+            "attest_publication": {"golden_path": self.golden_path},
+            "promote_publication": {"publication_dir": self.publication_dir},
+            "open_correction": {"reason": "synthetic reason"},
+        }
+        phase = getattr(pipeline, name)
+        return phase(run, *arguments.get(name, ()), **{**defaults.get(name, {}), **options})
+
+    def advance(self, run: Run, last: str) -> PhaseResult:
+        """Run every phase after the one in the state, up to and including last. Returns the last result."""
+        order = list(pipeline.PHASES)
+        done = order.index(run.state.phase) if run.state.phase in order else 0
+        for name in order[done + 1 : order.index(last) + 1]:
+            result = self.phase(run, name)
+        return result
+
+    def reach(self, last: str, **changes: Any) -> None:
+        """Run the phases left up to last: a verifier's session attests, session-1 does the rest."""
+        order = list(pipeline.PHASES)
+        for stop in ("build_publication_candidate", "attest_publication", "promote_publication"):
+            stop = min(stop, last, key=order.index)
+            with self.open(**(VERIFIER if stop == "attest_publication" else {}), **changes) as run:
+                if run.state.phase not in order[order.index(stop) :]:
+                    self.advance(run, stop)
+            if stop == last:
+                return
+
+
+VERIFIER = {"session": "session-verifier", "role": "verifier"}
+
+
+def golden_regression(outcome: str = "SAT,UNSAT") -> dict[str, Any]:
+    """The contract's regression section for GOLDEN, expecting outcome."""
+    sha256 = sha256_hex(json.dumps(GOLDEN).encode())
+    return {"golden_ref": "golden.json", "golden_sha256": sha256, "expected": {"mean": outcome}}
+
+
+def publishable(root: Path, **changes: Any) -> Lab:
+    """A frozen Lab that can be promoted: every unit has data, a golden file is pinned, a formatter is set."""
+    lab = Lab(root, **{"regression": golden_regression(), **changes})
+    write_json(lab.golden_path, GOLDEN)
+    reader = patched(Reader, expected_units=lambda self, contract: list(CASES))
+    lab.adapters = {"reader": reader, "formatter": Formatter()}
+    return lab
+
+
+def refused(code: str, call: Callable[..., Any], *args: Any, **options: Any) -> BettongError:
+    """Return the error of a call that must fail with code."""
+    with pytest.raises(BettongError) as caught:
+        call(*args, **options)
+    assert caught.value.code == code, caught.value
+    return caught.value
+
+
+def raising(error: BaseException) -> Callable[..., Any]:
+    """A function that raises error, whatever its arguments."""
+
+    def fail(*_args: Any, **_options: Any) -> Any:
+        raise error
+
+    return fail
+
+
+@contextlib.contextmanager
+def remembered_events() -> Iterator[None]:
+    """Let the ledger check each distinct event against its schema once. It reads all of them at every step."""
+    check, seen = ledger.validate_instance, set()
+
+    def once(kind: str, instance: Any) -> None:
+        key = (kind, repr(instance))
+        if key not in seen:
+            check(kind, instance)
+            seen.add(key)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ledger, "validate_instance", once)
+        yield
+
+
+def budgets(**changes: int) -> dict[str, int]:
+    return {**exploratory_contract()["budgets"], **changes}
+
+
+def saved(run: Run) -> dict[str, Any]:
+    """The state file of a run, open or closed."""
+    return json.loads(run.state_path.read_text(encoding="utf-8"))
+
+
+def asset(run: Run, name: str) -> Any:
+    return run.store.get_asset(run.state.digests[name])
+
+
+def evidence(run: Run) -> dict[str, dict[str, Any]]:
+    """The evidence records in the state, by unit."""
+    return {row["unit_ref"]: run.store.get_asset(row["asset"]) for row in asset(run, "evidence")}
+
+
+class Killed(BaseException):
+    """Stands in for the death of the process."""
+
+
+def kill_at(patch: pytest.MonkeyPatch, owner: Any, name: str, after: int = 0) -> None:
+    """Die at a call of owner.name, the first unless after says how many go through.
+
+    After that no event, state or file replacement is written.
+    """
+    original, calls = getattr(owner, name), iter(range(after))
+
+    def die(*_args: Any, **_options: Any) -> None:
+        for target, method in ((Ledger, "append"), (RunState, "save"), (os, "replace")):
+            patch.setattr(target, method, die)
+        raise Killed
+
+    def count(*args: Any, **options: Any) -> Any:
+        return die() if next(calls, None) is None else original(*args, **options)
+
+    patch.setattr(owner, name, count)
+
+
+class Clock:
+    """Stands in for time.monotonic; only the test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def slow(self, seconds: float, call: Callable[..., Any]) -> Callable[..., Any]:
+        """call, but each time it takes that long."""
+
+        def wait(*args: Any) -> Any:
+            self.now += seconds
+            return call(*args)
+
+        return wait

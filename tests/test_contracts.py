@@ -16,6 +16,7 @@ from bettong.contracts import (
     contract_content_sha256,
     load_contract,
     load_registry,
+    replication_required,
     validate_contract,
     validate_registry,
 )
@@ -121,6 +122,19 @@ def test_correctly_stamped_frozen_or_prospective_contract_is_valid(mode: str) ->
     validate_contract(stamp(with_value(contract(), ("mode",), mode)))
 
 
+@pytest.mark.parametrize(
+    ("path", "value"), [(("question",), "\ud800"), (("extensions",), {"x_lab": float("nan")})]
+)
+@pytest.mark.parametrize("mode", ["exploratory", "frozen"])
+def test_contract_without_a_canonical_form_is_refused(
+    mode: str, path: tuple[str | int, ...], value: Any
+) -> None:
+    document = with_value(with_value(contract(), ("mode",), mode), path, value)
+    with pytest.raises(BettongError) as error:
+        validate_contract(document)
+    assert error.value.code == "not_canonical"
+
+
 def test_exploratory_contract_may_be_unsealed_or_stamped() -> None:
     validate_contract(contract())
     validate_contract(stamp(contract()))
@@ -171,6 +185,28 @@ def test_independent_engine_rules(fields: dict[str, Any], valid: bool) -> None:
         validate_contract(document)
     else:
         _assert_rejects(document, "contract_invalid")
+
+
+@pytest.mark.parametrize("promotion", [False, True])
+@pytest.mark.parametrize(
+    ("required", "engine", "by_engine"),
+    [
+        (False, "none", False),
+        (False, "lean", False),
+        (False, "second-implementation", False),
+        (False, "both", False),
+        (True, "lean", False),
+        (True, "second-implementation", True),
+        (True, "both", True),
+    ],
+)
+def test_replication_is_required_by_the_promotion_rule_or_the_engine(
+    promotion: bool, required: bool, engine: str, by_engine: bool
+) -> None:
+    document = _independent(required=required, engine=engine, command=["recheck"])
+    document = with_value(document, ("promotion", "require_independent_replication"), promotion)
+    validate_contract(document)
+    assert replication_required(document) is (promotion or by_engine)
 
 
 @pytest.mark.parametrize(

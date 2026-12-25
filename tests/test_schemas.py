@@ -406,7 +406,7 @@ def test_candidate_manifest_may_carry_claim_fields() -> None:
     validate_instance("manifest", manifest)
 
 
-@pytest.mark.parametrize("status", ["attested", "promoted"])
+@pytest.mark.parametrize("status", ["attested", "promoted", "retired"])
 @pytest.mark.parametrize(
     "attestation", [None, "not-a-digest", DIGEST_A.upper()], ids=["null", "text", "upper"]
 )
@@ -415,7 +415,7 @@ def test_attested_or_promoted_without_digest_fails(status: str, attestation: str
     _assert_code(with_value(manifest, ("attestation",), attestation), "manifest")
 
 
-@pytest.mark.parametrize("status", ["attested", "promoted"])
+@pytest.mark.parametrize("status", ["attested", "promoted", "retired"])
 def test_attested_or_promoted_with_digest_passes(status: str) -> None:
     manifest = with_value(BUILDERS["manifest"](), ("status",), status)
     validate_instance("manifest", with_value(manifest, ("attestation",), DIGEST_A))
