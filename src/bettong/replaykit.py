@@ -37,8 +37,8 @@ class KitResult:
 
     records holds one dict per evidence record, sorted by unit_ref: unit_ref, digest, recorded (the verdict in
     the record), status ("verified" or "inconclusive"), verdict and detail, the last three as in ReplayResult.
-    A kit is fully replayed only when every record with a recorded SAT or UNSAT is "verified". The other
-    recorded verdicts decide nothing and are always inconclusive.
+    A kit is fully replayed only when at least one record is "verified" and every record with a recorded SAT or UNSAT
+    is. The other recorded verdicts decide nothing and are always inconclusive.
     """
 
     verified: int
@@ -47,8 +47,10 @@ class KitResult:
 
     @property
     def fully_replayed(self) -> bool:
-        """Return whether every record with a recorded SAT or UNSAT was verified."""
-        return all(item["status"] == "verified" for item in self.records if item["recorded"] in DECISIVE)
+        """Return whether every record with a recorded SAT or UNSAT was verified, and at least one was."""
+        return self.verified > 0 and all(
+            item["status"] == "verified" for item in self.records if item["recorded"] in DECISIVE
+        )
 
 
 def build_replay_kit(

@@ -1,0 +1,34 @@
+{
+  "schema": "bettong.contract/1",
+  "investigation": "__SLUG__",
+  "version": 1,
+  "question": "TODO: state the question in one sentence.",
+  "mode": "exploratory",
+  "populations": [
+    {
+      "id": "main",
+      "description": "TODO: describe the units this investigation covers.",
+      "predicate": "TODO: a rule the adapter can read to select those units."
+    }
+  ],
+  "claims": [
+    {"id": "main", "description": "TODO: state what is checked for each unit.", "population_id": "main"}
+  ],
+  "tolerances": [],
+  "rules": [],
+  "solver": {
+    "engine": "z3",
+    "timeout_seconds": 30,
+    "independent": {"required": true, "engine": "second-implementation", "command": [], "timeout_seconds": 60}
+  },
+  "regression": {
+    "golden_ref": "investigations/__SLUG__/golden.json",
+    "golden_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "expected": {}
+  },
+  "budgets": {"max_total_bytes": 0, "max_objects": 0, "max_runtime_seconds": 0, "max_solver_calls": 0},
+  "policy": {"allowed_hosts": [], "publish": true, "requires_verifier_attestation": true},
+  "promotion": {"min_coverage": "4/5", "max_inconclusive": 0, "require_independent_replication": true},
+  "publication": {"csv_columns": ["unit_ref", "claim_id", "verdict"], "allow_preliminary": false},
+  "extensions": {}
+}

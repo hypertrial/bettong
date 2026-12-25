@@ -1,0 +1,37 @@
+"""Reader for the __SLUG__ investigation: turns a source file into observations (ReaderAdapter)."""
+
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+from bettong.errors import BlockedError
+
+
+class Reader:
+    """Lab reader. Both methods are stubs that block until they are implemented."""
+
+    def expected_units(self, contract: dict[str, Any]) -> list[str]:
+        """Return the unit_ref of every unit the contract covers, each once, with or without data.
+
+        Raises BlockedError (domain_adapter_missing) until implemented. No side effects.
+        """
+        raise BlockedError(
+            "Reader.expected_units is not implemented yet",
+            code="domain_adapter_missing",
+            next_action="Implement Reader.expected_units in src/__MODULE__/reader.py.",
+        )
+
+    def decode(self, raw_path: Path, contract: dict[str, Any]) -> Iterable[dict[str, Any]]:
+        """Yield the observations of one source file. The file must not be changed.
+
+        Each observation has unit_ref, claim_id, kind ("reported" or "record"), source_sha256, ref and values.
+        A missing or invalid value is null with a status and a reason, never zero. An ok value is a canonical
+        rational in lowest terms: format_rational(parse_rational(raw)), so "5/2" and never "2.5".
+        A unit with no records yields only its reported observation; the checker then reports 0 and 0.
+        Raises BlockedError (domain_adapter_missing) until implemented.
+        """
+        raise BlockedError(
+            "Reader.decode is not implemented yet",
+            code="domain_adapter_missing",
+            next_action="Implement Reader.decode in src/__MODULE__/reader.py.",
+        )

@@ -237,7 +237,7 @@ class Run:
         try:
             state_path = _state_folder(store.root) / f"{sha256}.json"
             events = _events_of(ledger, investigation)
-            if contract["mode"] == "exploratory" and _frozen_as(events, contract["version"]) is not None:
+            if contract["mode"] == "exploratory" and frozen_as(events, contract["version"]) is not None:
                 raise PolicyDeniedError(
                     f"version {contract['version']} of this contract is frozen in the ledger",
                     code="contract_version_frozen",
@@ -467,7 +467,7 @@ def _established(run: Run, phase: str) -> dict[str, str]:
     ready = True
     if previous == "freeze_contract":
         events = _events_of(run.ledger, run.contract["investigation"])
-        pinned = _frozen_as(events, run.contract["version"])
+        pinned = frozen_as(events, run.contract["version"])
         ready = exploratory or pinned == run.state.contract_content_sha256
         if ready and "supersedes" not in run.state.digests:
             return {}
@@ -550,7 +550,7 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
         sealed["content_sha256"] = sha256 = contract_content_sha256(sealed)
         validate_contract(sealed)
         if sealed["mode"] == "prospective":
-            before = _frozen_as(events, version - 1)
+            before = frozen_as(events, version - 1)
             if before is None:
                 raise PreconditionError(
                     f"prospective version {version} needs version {version - 1} to be frozen in the ledger",
@@ -558,7 +558,7 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
                     next_action="Freeze the version before it, or correct the version number.",
                 )
             inputs["previous"] = before
-        pinned = _frozen_as(events, version)
+        pinned = frozen_as(events, version)
         if pinned not in (None, sha256):
             raise PolicyDeniedError(
                 f"the ledger pins other content for version {version} of this contract",
@@ -582,7 +582,7 @@ def _freeze_action(version: int) -> str:
     return f"freeze version {version}"
 
 
-def _frozen_as(events: Iterable[Mapping[str, Any]], version: int) -> str | None:
+def frozen_as(events: Iterable[Mapping[str, Any]], version: int) -> str | None:
     """Return the content hash that the first freeze of version pinned, or None."""
     wanted = ("freeze_contract", _freeze_action(version), "ok")
     return next(
