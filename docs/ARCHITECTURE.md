@@ -65,9 +65,10 @@ The pipeline runs twelve phases in this order. Each phase appends one ledger eve
 1. `freeze_contract` (operator): seals the contract in place and pins its hash in the ledger.
 2. `register_sources` (operator): reads the source registry.
 3. `acquire_sources` (operator): downloads or copies the raw files into the store.
-4. `decode_population` (operator): runs the reader over each raw file.
-5. `validate_population` (operator): checks the rows against the expected pairs: no row twice, and none outside
-   the frame.
+4. `decode_population` (operator): runs the reader over each raw file, sorts the rows on disk and stores them in
+   packs of whole units, so that they are never all in memory. It refuses a row that is there twice.
+5. `validate_population` (operator): checks the units of the packs against the expected pairs: no row outside the
+   frame.
 6. `check_population` (operator): runs the checker on each pair of claim and unit, and a second method for each
    decisive verdict.
 7. `replicate_independent` (operator or falsifier): runs the recount and compares its totals.

@@ -1102,10 +1102,18 @@ and `duplicate_source`, `PolicyDeniedError` `source_not_registered`, and the err
 decode_population(run: Run) -> PhaseResult
 ```
 
-Reads every source file with the lab's reader, and stores the asset `observations`: the reader's text rows, each with
-the `source_sha256` of its file, in the reader's order, file by file. Raises `ValidationError` `observation_invalid`
-for a row of the wrong shape, of an unknown table, or without exactly the table's fields as text, naming positions and
-field numbers only, and the errors of the reader, the store and every phase.
+Reads every source file with the lab's reader, and stores its rows in packs, listed by the asset `observations`:
+`{"packs": [{"sha256", "first", "last", "units", "rows", "names"}]}`. A line of the pack `sha256` is one row,
+`[unit_ref, table, source_sha256, ref, values]`, with `values` the texts in the order of the table's fields. Rows are
+ordered by unit, table, key, source and `ref`, so the order of the reader changes nothing. A pack holds the rows of
+4,000 units, the last one fewer, and no unit is split; `first` and `last` are the unit_refs at its ends. `names` is a
+pack of `[unit_ref, tables that have a row]`, one line for each unit. Rows are sorted on disk, in the store's scratch
+folder, so only a bounded number of them is in memory.
+
+Raises `ValidationError` `observation_invalid` for a row of the wrong shape, of an unknown table, or without exactly
+the table's fields as text, `duplicate_record` (the same unit, table, source file and `ref` twice) or `unit_too_large`
+(a unit with more than 1,000,000 rows), naming positions and field numbers only, and the errors of the reader, the
+store and every phase.
 
 ### `validate_population`
 
@@ -1113,12 +1121,13 @@ field numbers only, and the errors of the reader, the store and every phase.
 validate_population(run: Run) -> PhaseResult
 ```
 
-Checks the rows against the expected pairs, and stores the assets `units` and `frame`. `frame` lists the
-expected `[claim_id, unit_ref]` pairs, sorted, and `units` holds `missing`: the sorted pairs without a row of the unit
-in any reported table of the claim. Those pairs get no evidence but stay in the frame. Raises `ValidationError`
-`expected_units_invalid`, `duplicate_unit` (a pair that `expected_units` lists twice), `duplicate_record` (the same
-unit, table, source file and `ref` twice) or `out_of_frame` (a row whose table no expected claim of its unit uses), and
-the errors of the reader and every phase.
+Checks the units of the packs against the expected pairs, and stores the assets `units` and `frame`. `frame` lists
+the expected `[claim_id, unit_ref]` pairs, sorted. `units` is `{"expected": {claim_id: number of pairs}, "packs":
+[sha256]}`: packs of at most 4,000 lines `[claim_id, unit_ref, present]`, in pair order. A pair is missing, `present`
+false, when its unit has no row in any reported table of the claim. Missing pairs get no evidence but stay in the
+frame. Raises `ValidationError` `expected_units_invalid`, `duplicate_unit` (a pair that `expected_units` lists twice)
+or `out_of_frame` (a row whose table no expected claim of its unit uses), and the errors of the reader, the store and
+every phase.
 
 ### `check_population`
 
@@ -1126,8 +1135,9 @@ the errors of the reader and every phase.
 check_population(run: Run) -> PhaseResult
 ```
 
-Checks every expected pair that is not missing, and stores the asset `evidence`. Each pair gets one sealed evidence
-record, stored as an asset of its own. The asset lists `claim_id`, `unit_ref`, `evidence_digest` and `asset`, sorted
+Checks every expected pair that is not missing, a pack of units at a time, and stores the asset `evidence`. Each
+pair gets one sealed evidence record, stored as an asset of its own. Raises `ValidationError` `frame_mismatch` unless
+the records and the missing pairs are the pairs of `frame`, each once. The asset lists `claim_id`, `unit_ref`, `evidence_digest` and `asset`, sorted
 by `(claim_id, unit_ref)`. Bettong reads the unit's text for the claim, gives the checker the values, and writes
 `reported` into the record itself: `{"table.field": value or null}` for every reported field the claim lists, null
 unless the table has exactly one row for the unit and its text is readable. Published columns are named after these,

@@ -6,15 +6,20 @@ a result whose state was never saved is not used, and running the phase again re
 
 import math
 import os
+import pickle
 import time
+from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
+from itertools import batched, count, groupby
+from operator import itemgetter
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Concatenate, Protocol, Self
+from typing import Any, Concatenate, Protocol, Self, cast
 
 from bettong.audit import FRAME_KIND, build_audit, check_headline, claim_tallies
 from bettong.canonical import (
@@ -49,7 +54,7 @@ from bettong.evidence import (
     ReplayAdapter,
     ReplayResult,
     after_rules,
-    build_evidence,
+    build_checked_evidence,
     check_evidence,
     public_url,
     replay_evidence,
@@ -79,7 +84,7 @@ from bettong.regression import NegativeControl, check_golden, run_negative_contr
 from bettong.rules import Rules, compile_rules, linear_not_wired, read_unit
 from bettong.schemas import raise_problems, validate_instance
 from bettong.solver import DECISIVE, Solver, SolverResult, Verdict, run_solver
-from bettong.store import Store
+from bettong.store import Store, sort_key
 
 # The canonical order, and the roles that may run each phase.
 PHASES: dict[str, tuple[str, ...]] = {
@@ -102,7 +107,11 @@ SIDE_PATHS: dict[str, tuple[str, ...]] = {
     "open_correction": ("operator",),
 }
 
+PACK_UNITS = 4_000  # units in a pack of rows, and pairs in a pack of pairs
+MAX_UNIT_ROWS = 1_000_000  # a unit is never split, so one with more could not be read back safely
+
 _ROW_KEYS = {"unit_ref", "table", "ref", "values"}
+_END = object()
 _METHOD_FOR = {"smtlib": "solver", "lean-input": "lean", "exact": "replay"}  # names of Adapters fields
 
 
@@ -760,68 +769,182 @@ def _ingest_local(run: Run, path: Path) -> str:
 
 @_phase
 def decode_population(run: Run) -> PhaseResult:
-    """Read every source file with the lab's reader, and store the asset "observations".
+    """Read every source file with the lab's reader, and store its rows in packs, listed by the asset
+    "observations".
 
-    The asset holds the reader's text rows, each with the source_sha256 of its file, in the reader's order, file
-    by file. Raises ValidationError (observation_invalid: a row of the wrong shape, of an unknown table, or
-    without exactly the table's fields as text), and the errors of the reader, Store and every phase.
+    A row is stored as [unit_ref, table, source_sha256, ref, values in the order of the table's fields]. Rows are
+    ordered by unit_ref, table, key, source and ref, so the order of the reader changes nothing. A pack holds the
+    rows of PACK_UNITS units, the last one fewer. The asset holds packs, each with sha256, first and last (its
+    unit_refs at the ends), units, rows, and names: the sha256 of a pack of [unit_ref, tables that have a row].
+    Rows are sorted on disk, so only a bounded number is in memory.
+
+    Raises ValidationError: observation_invalid (a row of the wrong shape, of an unknown table, or without exactly
+    the table's fields as text), duplicate_record (two rows of a unit and table with the same source and ref) and
+    unit_too_large (a unit with more than MAX_UNIT_ROWS rows). Raises the errors of the reader, Store and every
+    phase.
     """
     rules = _rules(run)
-    rows: list[dict[str, Any]] = []
-    for source in _load(run, "sources"):
-        _time_left(run)
-        rows += _decode_file(run, rules, source["sha256"])
-    outputs = {"observations": run.store.put_asset(rows)}
-    return PhaseResult("decode_population", outputs, {"observations": len(rows)})
+    merged = run.store.sorted_lines(_population_lines(run, rules))
+    with closing(cast(Generator[tuple[bytes, bytes]], merged)):  # removes its scratch files, on failure too
+        packs = _write_packs(run, merged)
+    outputs = {"observations": run.store.put_asset({"packs": packs})}
+    return PhaseResult("decode_population", outputs, {"observations": sum(pack["rows"] for pack in packs)})
 
 
 def _rules(run: Run) -> Rules:
     return compile_rules(run.contract["tables"], run.contract["claims"])
 
 
-def _decode_file(run: Run, rules: Rules, sha256: str) -> list[dict[str, Any]]:
+def _population_lines(run: Run, rules: Rules) -> Iterator[tuple[bytes, bytes]]:
+    """Yield every row of every source as its sort key and its line in a pack."""
+    for source in _load(run, "sources"):
+        _time_left(run)
+        for row, line in _decode_file(run, rules, source["sha256"]):
+            unit, table, values = row["unit_ref"], row["table"], row["values"]
+            key = [values[name] for name in rules.tables[table].key]
+            yield sort_key(unit, table, *key, source["sha256"], row["ref"]), line
+
+
+def _write_packs(run: Run, merged: Iterable[tuple[bytes, bytes]]) -> list[dict[str, Any]]:
+    """Store the sorted rows in packs and return their entries in the asset "observations"."""
+    packs: list[dict[str, Any]] = []
+    repeats = _Problems()
+    units = groupby(merged, key=lambda item: item[0].split(b"\0\0", 1)[0])  # sort_key ends each part so
+    for number, (_, pack) in enumerate(groupby(enumerate(units), key=lambda item: item[0] // PACK_UNITS)):
+        found: list[tuple[str, list[str], int]] = []  # per unit: its name, its tables and its number of rows
+        sha256 = run.store.put_pack(_unit_lines((unit for _, unit in pack), number, found, repeats))
+        names = run.store.put_pack(canonical_json_bytes([unit, tables]) for unit, tables, _ in found)
+        packs.append(
+            {
+                "sha256": sha256,
+                "first": found[0][0],
+                "last": found[-1][0],
+                "units": len(found),
+                "rows": sum(rows for _, _, rows in found),
+                "names": names,
+            }
+        )
+    _refuse("duplicate_record", repeats)
+    return packs
+
+
+def _unit_lines(
+    units: Iterable[tuple[bytes, Iterator[tuple[bytes, bytes]]]],
+    number: int,
+    found: list[tuple[str, list[str], int]],
+    repeats: "_Problems",
+) -> Iterator[bytes]:
+    """Yield the lines of one pack, noting each unit in found and each row that repeats a place in repeats."""
+    before = 0  # rows of the pack before this unit
+    for unit, items in units:
+        places: set[tuple[bytes, ...]] = set()  # (table, source, ref)
+        rows = 0
+        for key, line in items:
+            if rows == MAX_UNIT_ROWS:
+                raise ValidationError(
+                    f"population is invalid: pack {number}, unit {len(found)}: more than {MAX_UNIT_ROWS} rows",
+                    code="unit_too_large",
+                    next_action="Have the reader name smaller units, then run the phase again.",
+                )
+            parts = key.split(b"\0\0")
+            place = (parts[1], parts[-3], parts[-2])
+            if place in places:
+                repeats.add([f"pack {number}, row {before + rows}: repeats an earlier row of the unit"])
+            places.add(place)
+            rows += 1
+            yield line
+        before += rows
+        found.append((_part(unit), sorted({_part(table) for table, _, _ in places}), rows))
+
+
+def _part(encoded: bytes) -> str:
+    """Return one text of a sort_key."""
+    return encoded.replace(b"\0\1", b"\0").decode()
+
+
+def _decode_file(run: Run, rules: Rules, sha256: str) -> Iterator[tuple[dict[str, Any], bytes]]:
+    """Yield each valid row of one source file with its line in a pack. Refuse the others at the end."""
     path = run.store.raw_path(sha256)
-    found = call_adapter("reader", partial(_decoded, run, path))
+    found = call_adapter("reader", lambda: iter(run.adapters.reader.decode(path, deepcopy(run.contract))))
+    problems = _Problems()
+    for at in count():
+        pulled = call_adapter("reader", partial(_pull, rules, found, sha256))  # a generator runs in here
+        if pulled is None:
+            break
+        if isinstance(pulled, tuple):
+            yield pulled
+        else:
+            problems.add(f"$[{at}]{problem}" for problem in pulled)
     run.store.raw_path(sha256)  # hashed again, in case the reader changed the file
-    _refuse(
-        "observation_invalid",
-        (f"$[{at}]{problem}" for at, row in enumerate(found) for problem in _row_problems(rules, row)),
-    )
-    return [{**row, "source_sha256": sha256} for row in found]
+    _refuse("observation_invalid", problems)
 
 
-def _decoded(run: Run, path: Path) -> list[Any]:
-    # Copied one by one, because a reader may yield one dict again and again. A generator runs in here.
-    found = run.adapters.reader.decode(path, deepcopy(run.contract))
-    return [loads_strict(canonical_json_bytes(item)) for item in found]
+def _pull(rules: Rules, found: Iterator[Any], sha256: str) -> tuple[dict[str, Any], bytes] | list[str] | None:
+    """Return the next row of the reader with its line, or what is wrong with it, or None at the end.
+
+    The row is copied, because a reader may yield one dict again and again.
+    """
+    item: Any = next(found, _END)
+    if item is _END:
+        return None
+    problems = list(_row_problems(rules, item))
+    if problems:  # what has no canonical form at all is refused as that first
+        return list(_row_problems(rules, loads_strict(canonical_json_bytes(item))))
+    row = {**item, "values": dict(item["values"]), "source_sha256": sha256}
+    values = [row["values"][name] for name in rules.tables[row["table"]].fields]
+    return row, canonical_json_bytes([row["unit_ref"], row["table"], sha256, row["ref"], values])
 
 
 @_phase
 def validate_population(run: Run) -> PhaseResult:
-    """Check the rows against the expected pairs, and store the assets "units" and "frame".
+    """Check the units of the packs against the expected pairs, and store the assets "units" and "frame".
 
-    frame holds the expected (claim_id, unit_ref) pairs as judged here, sorted; check_population checks
-    those. units holds missing: the pairs without a row of the unit in any reported table of the claim, which
-    get no evidence but stay in the frame.
+    frame holds the expected (claim_id, unit_ref) pairs as judged here, sorted. units holds expected, the number
+    of pairs of each claim, and packs: packs of [claim_id, unit_ref, present] in pair order, PACK_UNITS to a
+    pack; check_population checks the present ones. A pair is missing, not present, when its unit has no row in
+    any reported table of the claim: it gets no evidence but stays in the frame. Only names are read, no rows.
 
     Raises ValidationError: expected_units_invalid (not a pair of non-empty strings with a claim of the
-    contract), duplicate_unit (an expected pair listed twice), duplicate_record (two rows of a unit and table
-    with the same source and ref) and out_of_frame (a row whose table no expected claim of its unit uses).
-    Raises the errors of the reader and every phase.
+    contract), duplicate_unit (an expected pair listed twice) and out_of_frame (a row whose table no expected
+    claim of its unit uses). Raises the errors of the reader, Store and every phase.
     """
     rules = _rules(run)
     expected = _expected_units(run)
-    units = _population(rules, _load(run, "observations"), expected)
-    missing = [
-        (claim_id, unit)
-        for claim_id, unit in expected
-        if not _is_published(rules, claim_id, units.get(unit, ()))
-    ]
+    shared: dict[frozenset[str], frozenset[str]] = {}  # one set of tables for all the units that have it
+    used: dict[str, frozenset[str]] = {}
+    for claim_id, unit in expected:
+        tables = used.get(unit, frozenset()).union(rules.claim_tables(claim_id))
+        used[unit] = shared.setdefault(tables, tables)
+    has: dict[str, frozenset[str]] = {}
+    outside = _Problems()
+    order = list(rules.tables)
+    for number, pack in enumerate(_load(run, "observations")["packs"]):
+        for at, (unit, names) in enumerate(run.store.get_pack(pack["names"])):
+            tables = frozenset(names)
+            has[unit] = shared.setdefault(tables, tables)
+            outside.add(
+                f"pack {number}, unit {at}, table {order.index(table)}: no expected claim of the unit uses it"
+                for table in tables - used.get(unit, frozenset())
+            )
+    _refuse("out_of_frame", outside)
+    reported = {
+        claim["id"]: {table for table in rules.claim_tables(claim["id"]) if rules.tables[table].reported}
+        for claim in run.contract["claims"]
+    }
+    packs, missing = [], 0
+    for batch in batched(expected, PACK_UNITS):
+        lines = [
+            [claim_id, unit, not reported[claim_id].isdisjoint(has.get(unit, ()))] for claim_id, unit in batch
+        ]
+        missing += sum(not present for _, _, present in lines)
+        packs.append(run.store.put_pack(map(canonical_json_bytes, lines)))
+    counts = Counter(claim_id for claim_id, _ in expected)
+    units = {"expected": {claim_id: counts[claim_id] for claim_id in reported}, "packs": packs}
     outputs = {
-        "units": run.store.put_asset({"missing": [list(pair) for pair in missing]}),
+        "units": run.store.put_asset(units),
         "frame": run.store.put_asset([list(pair) for pair in expected]),
     }
-    return PhaseResult("validate_population", outputs, {"expected": len(expected), "missing": len(missing)})
+    return PhaseResult("validate_population", outputs, {"expected": len(expected), "missing": missing})
 
 
 def _is_published(rules: Rules, claim_id: str, rows: Iterable[Mapping[str, Any]]) -> bool:
@@ -830,12 +953,26 @@ def _is_published(rules: Rules, claim_id: str, rows: Iterable[Mapping[str, Any]]
     return any(row["table"] in reported for row in rows)
 
 
+class _Problems(list[str]):
+    """Problems found row by row. Only the first in sorted order are kept: a broken reader has one per row."""
+
+    dropped = 0
+
+    def add(self, problems: Iterable[str]) -> None:
+        self.extend(problems)
+        if len(self) > 1000:
+            self.sort()
+            self.dropped += len(self) - 100
+            del self[100:]
+
+
 def _refuse(code: str, problems: Iterable[str]) -> None:
     raise_problems(
         "population",
         problems,
         code=code,
         next_action="Correct the reader, then decode and validate the population again.",
+        more=problems.dropped if isinstance(problems, _Problems) else 0,
     )
 
 
@@ -930,7 +1067,8 @@ def _row_problems(rules: Rules, row: Any) -> Iterator[str]:
 
 @_phase
 def check_population(run: Run) -> PhaseResult:
-    """Check every claim of every unit that is not missing, and store the asset "evidence".
+    """Check every claim of every unit that is not missing, a pack of units at a time, and store the asset
+    "evidence".
 
     Each expected (claim_id, unit_ref) pair that validate_population did not find missing gets one sealed evidence
     record, stored as an asset of its own. "evidence" lists claim_id, unit_ref, evidence_digest (the record's
@@ -955,6 +1093,9 @@ def check_population(run: Run) -> PhaseResult:
 
     Solver and re-decider calls are charged to solver_calls before they run.
 
+    Raises ValidationError (frame_mismatch) unless the records and the missing pairs are the pairs of the frame,
+    each once.
+
     Raises BlockedError (linear_not_wired, when a claim's check is "linear", and second_method_missing),
     PolicyDeniedError (command_not_allowed when the re-decider's
     command or timeout is not the contract's, budget_exceeded), ValidationError (engine_mismatch when the solver
@@ -965,23 +1106,66 @@ def check_population(run: Run) -> PhaseResult:
     if any(claim["check"] == "linear" for claim in run.contract["claims"]):
         raise linear_not_wired()
     sources = {source["sha256"]: source for source in _load(run, "sources")}
-    units = _by_unit(_load(run, "observations"))
-    missing = {(claim_id, unit) for claim_id, unit in _load(run, "units")["missing"]}
+    present: dict[str, list[str]] = {}  # claim_id to its units with data, sorted
+    missing: list[list[str]] = []  # the pairs without data
+    for digest in _load(run, "units")["packs"]:
+        for claim_id, unit, found in run.store.get_pack(digest):
+            if found:
+                present.setdefault(claim_id, []).append(unit)
+            else:
+                missing.append([claim_id, unit])
     rows = []
     verdicts: Counter[str] = Counter()
-    for claim_id, unit in _load(run, "frame"):
-        if (claim_id, unit) in missing:
-            continue
-        _time_left(run)
-        record = _check_unit(run, rules, claim_id, unit, units[unit], sources)
-        asset = run.store.put_asset(record)
-        rows.append(
-            {"claim_id": claim_id, "unit_ref": unit, "evidence_digest": record["digest"], "asset": asset}
+    for pack in _load(run, "observations")["packs"]:
+        packed = run.store.get_pack(pack["sha256"])
+        units = {unit: list(found) for unit, found in groupby(packed, key=itemgetter(0))}
+        for claim_id, names in present.items():
+            for unit in names[bisect_left(names, pack["first"]) : bisect_right(names, pack["last"])]:
+                if unit not in units:
+                    continue  # the comparison with the frame refuses it
+                _time_left(run)
+                record = _check_unit(run, rules, claim_id, unit, _unpacked(rules, units[unit]), sources)
+                asset = run.store.put_asset(record)
+                rows.append(
+                    {
+                        "claim_id": claim_id,
+                        "unit_ref": unit,
+                        "evidence_digest": record["digest"],
+                        "asset": asset,
+                    }
+                )
+                verdicts[record["verdict"]] += 1
+    rows.sort(key=itemgetter("claim_id", "unit_ref"))
+    # An index that lost or repeated a pack must be refused, not give another result.
+    if sorted([[row["claim_id"], row["unit_ref"]] for row in rows] + missing) != _load(run, "frame"):
+        raise ValidationError(
+            "the packs do not give each pair of the frame exactly once",
+            code="frame_mismatch",
+            next_action="Run decode_population and every phase after it again.",
         )
-        verdicts[record["verdict"]] += 1
     outputs = {"evidence": run.store.put_asset(rows)}
     data = {"missing": len(missing), "verdicts": {verdict.value: verdicts[verdict] for verdict in Verdict}}
     return PhaseResult("check_population", outputs, data)
+
+
+def _unpacked(rules: Rules, lines: Iterable[list[Any]]) -> list[dict[str, Any]]:
+    """Return the rows of a pack's lines."""
+    return [
+        {
+            "unit_ref": unit,
+            "table": table,
+            "source_sha256": sha256,
+            "ref": ref,
+            "values": dict(zip(rules.tables[table].fields, values, strict=True)),
+        }
+        for unit, table, sha256, ref, values in lines
+    ]
+
+
+def _copy[T](value: T) -> T:
+    """Return a fresh copy of plain data for lab code. Much cheaper than deepcopy, which every unit would pay."""
+    copy: T = pickle.loads(pickle.dumps(value))  # noqa: S301 (its own bytes)
+    return copy
 
 
 def _check_unit(
@@ -1012,7 +1196,7 @@ def _check_unit(
     published = next(row for row in rows if rules.tables[row["table"]].reported)
     result = call_adapter(
         "checker",
-        lambda: run.adapters.checker.check(claim_id, unit_ref, deepcopy(data.rows), deepcopy(run.contract)),
+        lambda: run.adapters.checker.check(claim_id, unit_ref, _copy(data.rows), _copy(run.contract)),
     )
     claim: ClaimResult = loads_strict(canonical_json_bytes(result))  # a copy the checker holds no part of
 
@@ -1024,8 +1208,9 @@ def _check_unit(
     )
 
     def build(claim: ClaimResult) -> dict[str, Any]:
-        return build_evidence(
-            contract=run.contract,
+        return build_checked_evidence(
+            contract=run.contract,  # validated by Run.open
+            content_sha256=run.state.contract_content_sha256,
             claim=claim,
             reported=data.reported,
             source={**sources[published["source_sha256"]], "ref": published["ref"]},
@@ -1096,7 +1281,7 @@ def _second_methods(run: Run, claim: ClaimResult, draft: Mapping[str, Any]) -> d
         if name == "lean" and adapters.lean is not None:
             results[name] = _redecide(run, adapters.lean, draft)
         elif adapters.replay is not None:
-            found = call_adapter(name, partial(adapters.replay, deepcopy(draft)))
+            found = call_adapter(name, partial(adapters.replay, _copy(draft)))
             results[name] = SolverResult(found, engine=name)
     return {name: _with_verdict(name, found) for name, found in results.items()}
 
@@ -1133,7 +1318,7 @@ def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
         "assumptions": record["assumptions"],
         "derivation": {key: record["derivation"][key] for key in ("kind", "payload")},
     }
-    return call_adapter("lean", partial(lean.decide, deepcopy(claim)))
+    return call_adapter("lean", partial(lean.decide, _copy(claim)))
 
 
 def _solve(run: Run, payload: str, timeout_seconds: float) -> SolverResult:
@@ -1360,7 +1545,7 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
     sha256 = run.contract["regression"]["golden_sha256"]
     source = {"id": "golden", "url": public_url("local:golden"), "sha256": sha256}
     rules = _rules(run)
-    rows = _decode_file(run, rules, sha256)
+    rows = [row for row, _ in _decode_file(run, rules, sha256)]
     expected = run.contract["regression"]["expected"]
     pairs = [(claim_id, unit) for claim_id, outcomes in sorted(expected.items()) for unit in sorted(outcomes)]
     listed = {unit for _, unit in pairs}

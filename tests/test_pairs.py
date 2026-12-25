@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lab import VERIFIER, Lab, asset, refused, remembered_events, write_json
+from lab import VERIFIER, Lab, asset, missing_pairs, refused, remembered_events, write_json
 
 from bettong.audit import audit_failures, check_coverage, tally
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
@@ -323,7 +323,7 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
     lab = two(tmp_path / "lab", checker=checker)
     with lab.open() as run:
         lab.advance(run, "validate_population")
-        assert asset(run, "units") == {"missing": []}
+        assert missing_pairs(run) == []
         lab.advance(run, "check_population")
     assert sorted(checker.calls) == list(VERDICTS)  # once for each expected pair, and for no other
 
@@ -498,8 +498,8 @@ def test_expected_pairs_are_checked(tmp_path: Path, extra: Any, code: str) -> No
     ("change", "phase", "code"),
     [
         (lambda rows: [{**rows[0], "claim_id": AVG}, *rows[1:]], "decode_population", "observation_invalid"),
-        (lambda rows: [*rows, rows[0]], "validate_population", "duplicate_record"),
-        (lambda rows: [*rows, rows[1]], "validate_population", "duplicate_record"),
+        (lambda rows: [*rows, rows[0]], "decode_population", "duplicate_record"),
+        (lambda rows: [*rows, rows[1]], "decode_population", "duplicate_record"),
         (lambda rows: rows + observe("w5", DATA["w1"]), "validate_population", "out_of_frame"),
     ],
 )
@@ -518,7 +518,7 @@ def test_missing_is_counted_by_pair(tmp_path: Path) -> None:
     lab = two(tmp_path, data=data, checker=checker)
     with lab.open() as run:
         lab.advance(run, "validate_population")
-        assert [list(item) for item in asset(run, "units")["missing"]] == [
+        assert missing_pairs(run) == [
             [AVG, "w2"],
             [TOP, "w2"],
             [TOP, "w4"],
