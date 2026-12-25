@@ -1,0 +1,157 @@
+<!-- bettong-scaffold: BETTONG_AGENT.md/1 -->
+# Bettong investigations: agent instructions
+
+Bettong is a shared library and command line for data-consistency investigations. It runs the checks, records
+every step in a hash-chained ledger, and blocks publication until the gates pass. Bettong holds no investigation.
+This repo holds the investigations. Bettong is the version pinned in the repo's dependencies.
+
+In this file, `<slug>` is an investigation's name, and `<module>` is its slug with `-` replaced by `_`. Its lab
+package is `src/<module>/`. For example, the slug `my-audit` has the module `my_audit`.
+
+## Where things are
+- A repo may hold several investigations. Each has its own contract, ledger and data root, and shares only the
+  shared files below.
+- `contracts/<slug>-contract-vN.json`: the contract. The highest N is the current version.
+- `investigations/<slug>/ledger.jsonl`: the ledger, the record of every phase.
+- `investigations/<slug>/REPORT.md` and `replay.md`: the question, the results, the replay and the reproduction
+  for that investigation. Read them for slug-specific facts.
+- `src/<module>/`: `reader.py`, `checker.py` and `cli.py`. `cli.py` names the data root variable in `DATA_ENV`.
+- `investigations/<slug>/golden.json`: the golden witness that the contract points to (see Contract).
+- `docs/<MODULE>_VERIFICATION.md`: the verification report, with one row per gate.
+- Shared, for every investigation: this file, `bettong.mk`, `publication/README.md`, `contracts/data-sources.json`,
+  `config/exceptions.json` and `.gitignore.bettong-snippet`.
+- Each investigation's data root is the absolute path in its `DATA_ENV` variable. Two investigations must never
+  share one: `Run.open` refuses it (`data_root_shared`).
+
+## Rules
+- No human steps. Agents run every command. Nothing waits for an approval, and nothing reads from stdin.
+- Freeze before outcomes. Freeze the contract before you look at results. A change to a frozen contract is a new
+  version, never an edit.
+- Keep verdicts apart: SAT, UNSAT, UNKNOWN, TIMEOUT, ERROR and UNAVAILABLE are different results. Missing is never
+  zero. A contradiction is a successful audit, not a failure.
+- Fail closed. A missing adapter or second method blocks the phase. Nothing is skipped silently.
+- Do not edit `investigations/`, `publication/`, or any ledger, state or evidence file by hand. A ledger whose
+  hash chain does not verify is refused.
+- Keep data out of code, tests and logs. Use only data you may publish. Test fixtures are synthetic. Secrets never
+  go into the repo, the ledger or an error message.
+
+## Roles and sessions
+- Roles: `operator`, `falsifier`, `verifier`, `scaffolder`. The scaffold records one `scaffolder` event.
+- `attest` needs the `verifier` role, in a session that no operator session used for the investigation. A session
+  that acted in another role, or attempted a phase, cannot attest. Replays do not disqualify a session. Start a fresh
+  session for each attestation.
+
+## Phase order
+`freeze_contract` → `register_sources` → `acquire_sources` → `decode_population` → `validate_population` →
+`check_population` → `replicate_independent` → `build_audit_report` → `qualify_investigation` →
+`build_publication_candidate` → `attest_publication` → `promote_publication`
+
+- Roles: freeze, register, acquire, decode, validate, check, audit and candidate are `operator`. Replicate and
+  qualify are `operator` or `falsifier`. Attest is `verifier`. Promote is `operator` or `verifier`.
+- Side paths: `replay` runs at any time, in any role. `correct` needs a promoted edition and the `operator` role.
+- A phase needs the one before it recorded under this contract. Otherwise it is refused (`phase_out_of_order`).
+- Each phase writes its assets, appends one ledger event, then saves the run state. A result whose state was never
+  saved is not used. Running a completed phase again clears the results of every later phase.
+- A blocked or failed phase is resumable. Fix the cause and run the phase again.
+- Exploratory contracts stop at a preliminary candidate, and only when `publication.allow_preliminary` is true. A
+  preliminary manifest can never be attested or promoted.
+
+## Contract
+- It starts as exploratory. `freeze_contract` makes it frozen in place and pins its hash in the ledger. A version
+  that the ledger has frozen cannot run as exploratory again.
+- Budgets (`max_total_bytes`, `max_objects`, `max_runtime_seconds`, `max_solver_calls`) start at 0, which allows
+  nothing. Set them before you freeze: a frozen contract cannot change them, only a new version can. Spending is
+  kept per contract hash, so a new hash starts at zero.
+- Golden: `regression.golden_ref` is a path from the repo root, normally `investigations/<slug>/golden.json`. Its
+  file's SHA-256 must equal `regression.golden_sha256`. The all-zero placeholder blocks until you set the real
+  digest. The reader decodes the golden file, and its units go through the checker and the second methods. A
+  claim's outcome is its unit's verdict. For several units, it is their verdicts in unit_ref order, joined by commas.
+  A changed file is refused (`golden_drift`).
+- `regression.expected` gives the expected outcome of each golden claim.
+- `solver.engine` is `z3`. A solver result must name that engine (`engine_mismatch`). `testing.FakeSolver` reports
+  the engine `fake`, so it cannot serve a pipeline run.
+
+## Adapters
+`Adapters` in `cli.py` holds the lab code. The fields are:
+- `reader` and `checker`: the stubs in `src/<module>/`.
+- `independent`: `IndependentAdapter.recompute(source_refs, contract)`, a second implementation that reads the raw
+  files without the reader. The contract requires it, so until it is supplied `replicate_independent` is blocked
+  (`independent_adapter_missing`). The audit compares only totals, not units.
+- `lean`: a `LeanBridge`, the external re-decider. Its command must be the contract's `solver.independent.command`.
+  Needed for `lean-input` evidence, and for an engine of `lean` or `both`.
+- `replay`: a callable that takes an evidence record and returns a `Verdict`. Needed for `exact` evidence, and to
+  replay `lean-input` evidence.
+- `controls`: `NegativeControl(name, observations, reported, expected)`, deliberately wrong inputs with the verdict
+  a correct checker must give. `qualify` needs at least one control that expects UNSAT (`no_negative_controls`
+  otherwise). Its inputs have the same shapes as real ones.
+- `formatter`: a `FormatterAdapter` for the publication text. `derive_fields(evidence_rows)` returns any of
+  subject, result, example, figure_alt and limitation, and a missing one is published as null. If the formatter sets
+  `figure_name` to `figure.<extension>`, `regenerate_figure(out_path, evidence_rows)` writes the figure. It must be
+  deterministic, because the output is derived again and compared. `attest` and `promote` block with
+  `formatter_missing` when the manifest has text or a figure and no formatter is supplied.
+- Use `bettong.exact` for all arithmetic. The solver refuses division by a non-constant, so multiply out variable
+  denominators first.
+- Adapters must not print or read stdin. The CLI prints one envelope.
+
+## Qualify and attest
+- `qualify` runs every gate that needs no attestation: the golden file, the controls, a replay of every decisive
+  record, coverage, the inconclusive count, and missing or blocked units. On failure it stops with `not_qualified`,
+  naming every failed code.
+- `attest` is for a verifier in a fresh session. It runs the checks again with its own adapters: the audit from the
+  evidence and the units the reader expects now, the replays, the golden file, the controls, the recount from the
+  raw files, and the manifest. It signs only what it computed, so the operator's qualification is not used. It does
+  not decode the raw files or recheck the observations and the checker's results, which rest on the operator.
+- An attestation is outdated when a later event shows trouble. Any later phase event under this contract, except
+  promotion, stops promotion, even one that succeeded. So does a failed check, or a replay whose verdict
+  contradicts its record. Then a fresh verifier session must run `attest` again.
+
+## Promote and correct
+- Promotion counts from its ledger event. The event is written first, and that makes the edition current.
+  Then come the files, the manifest, the retired notice of the edition it supersedes, the latest pointer and the
+  state. If that was cut short, run `promote` again: it writes what is missing of the recorded edition.
+- A promotion refuses a file that is already there with different bytes (`publication_conflict`).
+- A later doubt about a promoted edition is answered with `correct --reason R`. The reason is recorded as the
+  ledger's action, so it must hold no data. It opens a new state that supersedes the edition. Run every phase from
+  `register_sources` again, then attest and promote the new edition. Promoting it retires the old one, and the old
+  edition stays as it is until then.
+
+## Commands
+Run the lab CLI from the repo root: `uv run --no-sync python -m <module>.cli <verb> [flags]`.
+
+- Verbs: `doctor`, `freeze`, `fetch`, `audit --window W`, `qualify`, `candidate`, `attest`, `promote`,
+  `correct --reason R`, `replay`, `demo`.
+- `fetch` registers the sources and acquires the requests in `REQUESTS` in `src/<module>/cli.py`. A download host
+  must be allowed by both the contract's `policy.allowed_hosts` and the source's `endpoint_hosts`.
+- Flags: `--data-dir` (default: the investigation's `DATA_ENV` variable; the path must be absolute), `--contract`
+  (default: the highest `contracts/<slug>-contract-vN.json`), `--agent-id`, `--session-id` (required by every verb
+  that records), `--role`, `--git-revision` (required by verbs that open a run), `--json`, `--debug`.
+- Exit codes: 0 ok; 2 validation failed; 3 blocked; 4 policy denied; 5 precondition failed; 1 anything else. Every
+  error gives a `next_action`. Follow it.
+
+## Verify tiers
+Run them from the repo root with `make`. With one investigation, SLUG is found on its own. With several, add
+`SLUG=<slug>`.
+- `make verify-fast`: the synthetic test of the checker. Needs no data. Run it after every change to the checker.
+- `make verify`: also `bettong check` on the repo, which covers contracts, ledgers, publication, hosts and relative
+  data paths. Needs the data root: set the investigation's `DATA_ENV` variable, or pass `DATA_DIR=<absolute path>`.
+- `make verify-release LAB_ARGS="--agent-id ... --session-id ... --git-revision ..."`: also the lab's replay of every
+  evidence record.
+
+## Setup
+- Add `bettong==<version>` to the repo's dependencies, and `bettong[solver]` too: the contract uses Z3.
+- Make `src/<module>` importable for the tests, in the repo's `pyproject.toml`.
+- Include `bettong.mk` from the Makefile. Merge `.gitignore.bettong-snippet` into `.gitignore`.
+- Leave the shared files as the scaffold wrote them, so that every investigation can use them.
+
+## Limits, to repeat in every report
+- The independent recount compares totals, not units. Two opposite errors can cancel out.
+- Attest hashes the raw files again, but it does not decode them. Without an independent adapter, the link from a raw
+  file to its evidence rests on the operator.
+- The golden file is judged at `attest`, not again at `promote`.
+- Nothing checks that the checker's reported values and population counts match its observations.
+- A data root belongs to one investigation. If it is lost, no other root can correct the edition.
+- `next_action` text from lab errors is written to the ledger, so it must hold no data.
+- A hard kill loses that phase's spend. Deleting a state file resets the budgets.
+- Ledger verification cannot see a dropped last event. Check against the saved ledger head as well.
+- Session ids are compared as plain text.
+- `check` ignores hidden `.tmp` files left by a crash. Do not treat them as results.

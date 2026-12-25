@@ -1,0 +1,43 @@
+# __SLUG__: replay and reproduction
+
+Data root: the variable `__DATA_ENV__`, an absolute path. Lab package: `src/__MODULE__/`. Rules and the
+verify tiers are in `BETTONG_AGENT.md`.
+
+Two different checks. Do not mix them up.
+
+- Replay re-checks sealed records offline. It shows that the saved evidence has not changed. It does not read the
+  source files.
+- Reproduction runs the reader and the checker again on the original source files. It shows that the records still
+  give the same verdicts.
+
+## Replay
+
+Replay one evidence record, or a replay kit folder, with no data root:
+
+    uv run --no-sync bettong replay <evidence.json | kit-folder> --solver z3
+
+`--solver z3` needs the `bettong[solver]` extra. Replay the whole state with the lab's adapters:
+
+    uv run --no-sync python -m __MODULE__.cli replay --data-dir <absolute path> \
+        --agent-id <id> --session-id <id> --git-revision <sha>
+
+The lab's replay needs the adapters of the lab. A record that cannot be decided offline is reported as inconclusive,
+with the reason.
+
+## Reproduction
+
+Run these in order, against the same contract version, with the data root in `__DATA_ENV__`:
+
+1. `fetch`: registers the sources and acquires the raw files. Each download host must be allowed.
+2. `audit --window W`: decodes, validates, checks and replicates the population, then builds the audit report.
+3. `qualify`, then `candidate`.
+
+Then compare the verdicts and digests with the promoted manifest in `publication/` and with `REPORT.md`.
+
+## Inputs manifest
+
+- Register each source in `contracts/data-sources.json` before you acquire it: its id, owner, endpoint hosts, terms,
+  attribution, credentials type, freshness and last review.
+- The publication manifest cites every source it used by id, URL and SHA-256. A URL is a public https address, or
+  `local:<source id>` for a file supplied from disk.
+- Record the SHA-256 of every raw file. Keep the raw files in the data root, not in the repo.

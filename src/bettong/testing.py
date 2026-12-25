@@ -7,14 +7,18 @@ from fractions import Fraction
 from typing import Any
 
 from bettong.contracts import contract_content_sha256
-from bettong.evidence import ClaimResult
+from bettong.evidence import ClaimResult, build_evidence
 from bettong.exact import format_rational, parse_rational, smt_real
-from bettong.solver import FakeSolver, Verdict
+from bettong.leanbridge import check_agreement
+from bettong.ledger import Actor
+from bettong.pipeline import CheckerAdapter
+from bettong.solver import DECISIVE, FakeSolver, Solver, Verdict, run_solver
 
 __all__ = [
     "EMPTY",
     "FEASIBLE",
     "INFEASIBLE",
+    "SYNTHETIC_EXPECTED",
     "FakeSolver",
     "StubRequest",
     "StubResponse",
@@ -23,12 +27,16 @@ __all__ = [
     "exploratory_contract",
     "frozen_contract",
     "observations",
+    "run_synthetic",
 ]
 
 # (published mean, readings) for observations(*case) and claim_result(*case).
 FEASIBLE: tuple[str | None, tuple[str, ...]] = ("2", ("1", "3"))
 INFEASIBLE: tuple[str | None, tuple[str, ...]] = ("5/2", ("2",))
 EMPTY: tuple[str | None, tuple[str, ...]] = (None, ())
+# The verdict a correct checker gives each case through run_synthetic.
+SYNTHETIC_EXPECTED: dict[str, str] = {"feasible": "SAT", "infeasible": "UNSAT", "empty": "UNAVAILABLE"}
+_SYNTHETIC_CASES = {"feasible": FEASIBLE, "infeasible": INFEASIBLE, "empty": EMPTY}
 
 
 def exploratory_contract(**changes: Any) -> dict[str, Any]:
@@ -202,3 +210,45 @@ class StubTransport:
         if isinstance(item, Exception):
             raise item
         return item
+
+
+def run_synthetic(checker: CheckerAdapter, solver: Solver = run_solver) -> dict[str, str]:
+    """Run a lab's checker on the synthetic cases and return each case's verdict.
+
+    Params: checker is the lab's CheckerAdapter; solver re-decides the SMT-LIB payload of a decisive verdict
+    (run_solver by default). The cases are the feasible, infeasible and empty fixtures; SYNTHETIC_EXPECTED
+    holds the verdicts a correct checker gives.
+
+    As in the pipeline, each result goes through build_evidence, which refuses a malformed result and applies
+    the population rule. A decisive verdict stands only when the solver agrees (check_agreement), so a
+    disagreement gives ERROR. The contract is an exploratory_contract(); nothing is written.
+
+    Returns {case name: verdict value}. A BettongError from the checker, the solver or build_evidence passes
+    through unchanged. Side effects: whatever the checker and solver do.
+    """
+    contract = exploratory_contract()
+    timeout = contract["solver"]["timeout_seconds"]
+    actor = Actor("operator", "synthetic-operator", "synthetic-session")
+    verdicts: dict[str, str] = {}
+    for name, case in _SYNTHETIC_CASES.items():
+        rows = observations(*case)
+        claim = checker.check(rows[1:], rows[0], deepcopy(contract))
+        record = build_evidence(
+            contract=contract,
+            claim=claim,
+            source={
+                "id": "synthetic-readings",
+                "url": "https://widgets.example/readings",
+                "sha256": "a" * 64,
+                "ref": "row 1",
+            },
+            subject={"ref": claim["unit_ref"], "grain": {}},
+            actor=actor,
+            git_revision="synthetic",
+        )
+        verdict = Verdict(record["verdict"])
+        if verdict in DECISIVE:
+            found = solver(record["derivation"]["payload"], timeout)
+            verdict = check_agreement({"checker": verdict, "solver": found.verdict})
+        verdicts[name] = verdict.value
+    return verdicts

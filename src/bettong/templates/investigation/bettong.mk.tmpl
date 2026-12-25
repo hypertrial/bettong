@@ -1,0 +1,23 @@
+# bettong-scaffold: bettong.mk/1
+# Include from the repo Makefile with: include bettong.mk
+# Targets: verify-fast, verify, verify-release. Nothing here runs at include time: each variable is expanded only
+# when a recipe uses it. With one investigation in the repo, SLUG is found on its own. With several, pass SLUG=<slug>.
+RUN ?= uv run --no-sync
+BETTONG_INVESTIGATIONS = $(notdir $(patsubst %/,%,$(dir $(wildcard investigations/*/ledger.jsonl))))
+SLUG ?= $(if $(filter 1,$(words $(BETTONG_INVESTIGATIONS))),$(BETTONG_INVESTIGATIONS),$(error bettong: set SLUG=<slug>; investigations found: $(or $(BETTONG_INVESTIGATIONS),none)))
+MODULE = $(subst -,_,$(SLUG))
+DATA_ENV = $(shell sed -n 's/^DATA_ENV = "\([A-Z0-9_]*\)"$$/\1/p' src/$(MODULE)/cli.py 2>/dev/null)
+DATA_DIR ?= $($(DATA_ENV))
+LAB_ARGS ?=
+
+.PHONY: verify-fast verify verify-release
+
+verify-fast:
+	$(RUN) pytest tests/test_$(MODULE)_synthetic.py
+
+verify: verify-fast
+	@test -n "$(DATA_DIR)" || { echo "bettong: DATA_DIR is empty; set $(DATA_ENV) to the data root, or pass DATA_DIR=<absolute path>" >&2; exit 1; }
+	$(RUN) bettong check --repo . --data-dir "$(DATA_DIR)"
+
+verify-release: verify
+	$(RUN) python -m $(MODULE).cli replay --data-dir "$(DATA_DIR)" $(LAB_ARGS)

@@ -1,0 +1,29 @@
+"""Command line of the __SLUG__ investigation: a thin call to bettong.cli.lab_main. See BETTONG_AGENT.md."""
+
+import sys
+from pathlib import Path
+
+from bettong.cli import lab_main
+from bettong.pipeline import Adapters
+
+from __MODULE__.checker import Checker
+from __MODULE__.reader import Reader
+
+SLUG = "__SLUG__"
+DATA_ENV = "__DATA_ENV__"
+REPO = Path(__file__).resolve().parents[2]
+ADAPTERS = Adapters(reader=Reader(), checker=Checker())
+# Source requests for `fetch`, each {"source_id": ..., "url": ...} or {"source_id": ..., "path": ...}.
+REQUESTS: list[dict[str, str]] = []
+
+if __name__ == "__main__":
+    raise SystemExit(
+        lab_main(
+            sys.argv[1:],
+            slug=SLUG,
+            data_env=DATA_ENV,
+            repo=REPO,
+            adapters=ADAPTERS,
+            requests=REQUESTS,
+        )
+    )
