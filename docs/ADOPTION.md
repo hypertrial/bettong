@@ -49,7 +49,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    - `formatter`: only when the publication has text or a figure. Its methods must be deterministic. Set
      `figure_name` to `figure.<extension>` if it writes a figure.
    - `controls`: `NegativeControl` items with input shaped like real input. At least one must expect UNSAT,
-     and one must expect SAT, unless a golden claim's whole outcome is `SAT`. Otherwise qualify fails.
+     and one must expect SAT, unless a golden claim's outcome includes a `SAT`, as `SAT,UNSAT` does. Otherwise qualify fails.
 
 5. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the
    reader, the checker and the second methods, so they spend solver calls. Set `regression.golden_sha256` to its
@@ -96,11 +96,33 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
     again finishes a promotion that was cut short. If it stops with `attestation_outdated`, a later event doubts the
     attestation. Fix the cause, run steps 10 and 11 again, then attest again in step 12.
 
-14. Build the replay kit. No lab verb writes one. In lab code, call `build_replay_kit(out_dir, contract=...,
-    audit=..., evidence=..., manifest=..., attestation=...)` from `bettong.replaykit`, with the stored assets.
-    `out_dir` must be absent or empty. The bettong repository's `examples/synthetic-widgets/run_demo.py` shows the
-    call in `_build_kit`.
+14. Build the replay kit, after `promote` and before any `correct`. No verb writes one or prints stored assets. The
+    saved run state names each asset by digest, and a read-only `Store` loads them. This needs no adapters and no
+    session, and records nothing. Run it from the repo root with `<VAR>` set:
+
+    ```python
+    import os
+    from pathlib import Path
+
+    from bettong import RunState, Store, build_replay_kit, load_contract
+
+    contract = load_contract(Path("contracts/<slug>-contract-v1.json"))  # the version that was promoted
+    store = Store(Path(os.environ["<VAR>"]), readonly=True)
+    digests = RunState.load(store.root / "state" / f"{contract['content_sha256']}.json").digests
+    build_replay_kit(
+        Path("<kit folder>"),  # absent or empty
+        contract=contract,
+        audit=store.get_asset(digests["audit"]),
+        evidence=[store.get_asset(row["asset"]) for row in store.get_asset(digests["evidence"])],
+        manifest=store.get_asset(digests["edition"]),
+        attestation=store.get_asset(digests["attestation"]),
+    )
+    ```
+
     Then run `bettong replay <kit folder> --solver z3`. It exits 0 only when every decisive record is verified.
+    That says the records replay, not that they are the published claim: also compare `claim_digest` and `status` in
+    its data with the manifest in `publication/`. Both are null in a kit without a manifest.
+    An edition that was corrected since also has a `<slug>-<claim16>-retired.json` there.
     It never runs the re-decider: an `smtlib` record is verified by the solver alone.
     `bettong replay` has no lab adapter, so records that need one are inconclusive (exit 3). Replay those with the
     lab's own `replay` verb.

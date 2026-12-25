@@ -119,7 +119,7 @@ def qualify(*, golden: Sequence[RegressionCase], controls: Sequence[Mapping[str,
 
     Failures are collected, never raised. Codes: golden_regression (a failed golden case, or no golden
     cases at all) and negative_control_failed (a failed control, no control that expects UNSAT, or no golden
-    case or control that expects SAT, which a checker answering only UNSAT would otherwise pass). Each
+    case or control that expects a SAT, which a checker answering only UNSAT would otherwise pass). Each
     failure is {"code", "next_action"}. No side effects.
     """
     failures: list[dict[str, str]] = []
@@ -139,7 +139,8 @@ def qualify(*, golden: Sequence[RegressionCase], controls: Sequence[Mapping[str,
                     "or make a new contract version.",
                 }
             )
-    if not any(case.expected == Verdict.SAT for case in golden) and not any(
+    # An outcome is the verdicts of a claim's units, joined by commas.
+    if not any(Verdict.SAT in case.expected.split(",") for case in golden) and not any(
         control["expected"] == Verdict.SAT for control in controls
     ):
         failures.append(

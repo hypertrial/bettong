@@ -45,7 +45,8 @@ One line each, in `src/bettong/`:
 - `evidence`: sealed evidence records built from a checker's result, and their offline replay.
 - `audit`: verdict tallies, coverage checks and the comparison with an independent recount.
 - `regression`: the golden-file comparison, negative controls and the qualify gate.
-- `publication`: manifests, evidence rows and CSV, derived text and figure, and the claim digest.
+- `publication`: manifests, evidence rows and CSV, derived text and figure, and the claim digest. The claim digest
+  covers the evidence records and the audit's frame and counts, through two digests in the manifest.
 - `replaykit`: replay kits, folders that anyone can check offline.
 - `pipeline`: the adapter protocols, `Run` and the twelve phase functions.
 - `testing`: synthetic cases, a fake solver and a stub transport for offline tests.
@@ -211,6 +212,18 @@ Replay kits, publication and budgets:
 - A kit cannot check the manifest's text or figure without the lab's formatter, nor the ledger event that the
   attestation names.
 - `SHA256SUMS` shows integrity, not authorship.
+- The claim digest leaves out what names a session: each record's `validator` (package version, git revision, role,
+  agent and session), the audit's `inputs` and `generated_by`, and the manifest's `status` and `attestation`. A kit
+  cannot show that these were altered. So its check that the attesting session made no evidence rests on ids that
+  could be edited.
+- The ledger can show it. `build_replay_kit` writes canonical bytes, so the `SHA256SUMS` entries of `audit.json`,
+  `attestation.json` and `manifest.json` equal their digests in the store. Compare them with the ledger's events:
+  `audit.json` with the input `audit` of the `attest_publication` event, `attestation.json` with its output
+  `attestation`, and the promoted `manifest.json` with the output `edition` of the `promote_publication` event. The
+  audit's rows hold the full seal of each record, `validator` included, so a matching `audit.json` pins those too.
+- `bettong replay` exits 0 for any kit whose records replay. Compare the `claim_digest` and `status` it reports with
+  the publication or the ledger to know that the kit is the published claim.
+- A kit without a manifest, or with a draft, binds its evidence and audit to no claim.
 - A hidden file such as `.DS_Store` makes a kit fail (`kit_unlisted_file`).
 - A CSV cell that a spreadsheet could read as a formula gets one leading apostrophe. Remove it to recover the value.
 - The runtime budget is not a hard stop: a stalled download can overrun it by one read timeout.

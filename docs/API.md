@@ -29,7 +29,7 @@ match `inspect.signature`, with module prefixes removed from the annotations.
 
 ### `__version__`
 
-The package version, `"1.0.0"`. It matches the version in `pyproject.toml`.
+The package version, `"1.1.0"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -275,7 +275,7 @@ files that a crashed writer left. The class is not thread-safe.
 ```python
 Store.close(self) -> None
 Store.require_writer(self) -> None
-Store.ingest_file(self, path: Path) -> str
+Store.ingest_file(self, path: Path, *, max_bytes: int | None = None) -> str
 Store.ingest_stream(self, chunks: Iterable[bytes], *, max_bytes: int | None = None) -> tuple[str, int]
 Store.raw_path(self, sha256: str) -> Path
 Store.put_asset(self, payload: Any) -> str
@@ -297,7 +297,8 @@ Store.get_pointer(self, name: Literal['latest', 'candidate']) -> str | None
 - `close` releases the lock. It is safe to call twice. Reads still work afterwards.
 - `require_writer` raises `PolicyDeniedError` `store_readonly` or `PreconditionError` `store_closed`.
 - `ingest_file` copies a regular file into `raw/` and returns its SHA-256. Raises `PreconditionError`
-  `file_missing` or `file_unreadable`, and the write errors below.
+  `file_missing` or `file_unreadable`, `PolicyDeniedError` `object_too_large` past `max_bytes`, and the write errors
+  below.
 - `ingest_stream` copies the chunks into `raw/` and returns `(sha256, size)`. Both caps are checked before each
   chunk. Raises `PolicyDeniedError` `object_too_large` or `store_cap_exceeded`. Errors raised by the chunks pass
   through.
@@ -539,6 +540,8 @@ build_manifest(
     fields: Mapping[str, str | None],
     sources: Sequence[Mapping[str, Any]],
     files: Mapping[str, str],
+    evidence: Sequence[Mapping[str, Any]] | None = None,
+    audit: Mapping[str, Any] | None = None,
     attestation: str | None = None,
     supersedes: str | None = None,
 ) -> dict[str, Any]
@@ -546,9 +549,20 @@ build_manifest(
 
 Returns a manifest that `validate_manifest(manifest, contract=contract)` accepts. `fields` gives text for any of
 `FIELDS`; the rest are null. `sources` holds `id`, `url` and `sha256` for each file, stored sorted with the query
-and fragment of each URL dropped. `files` maps published names to SHA-256 digests. `attestation` is the digest of
-the attestation. `supersedes` is the claim digest of the edition it replaces. Raises `ValidationError`
-`field_unknown`, `source_invalid`, and the codes of `validate_manifest` and `validate_contract`. No side effects.
+and fragment of each URL dropped. `files` maps published names to SHA-256 digests. `evidence` and `audit` are the
+records and the audit report that the manifest is about. Every status but `draft` needs both, and a draft may have
+neither (`schema_invalid`). Both must be made under `contract` (`contract_mismatch`). That the audit's rows and
+counts agree with the evidence is not checked here; the pipeline and `verify_replay_kit` do. `attestation` is the digest of the attestation. `supersedes` is the claim digest of the edition it replaces. Raises `ValidationError`
+`field_unknown`, `source_invalid`, and the codes of `validate_manifest`, `check_evidence` and `validate_contract`. No side effects.
+
+Two fields bind the evidence and the audit to the claim digest. Both are null in a draft.
+
+- `evidence_content_sha256` is the SHA-256 of the canonical JSON list of the evidence records, each without
+  `digest` and `validator`, sorted by the SHA-256 of their canonical JSON. The order of `evidence` does not matter.
+- `audit_content_sha256` is the SHA-256 of the canonical JSON of the audit's `investigation`,
+  `contract_content_sha256`, `frame` and `counts`.
+
+What they leave out names the session that made it, so two sessions over the same inputs give the same claim.
 
 ### `validate_manifest`
 
@@ -557,7 +571,8 @@ validate_manifest(
     manifest: Mapping[str, Any],
     *,
     contract: Mapping[str, Any] | None = None,
-    rows: Sequence[Mapping[str, str]] | None = None,
+    evidence: Sequence[Mapping[str, Any]] | None = None,
+    audit: Mapping[str, Any] | None = None,
     formatter: FormatterAdapter | None = None,
     read_file: Callable[[str], bytes] | None = None,
 ) -> None
@@ -566,13 +581,16 @@ validate_manifest(
 Checks the manifest, and derives again whatever the other arguments allow. It always checks the schema, the
 draft rule, the file names, the source URLs and the claim digest. With `contract`, it checks the contract's
 validity, hash and investigation, and the status its mode allows. With `read_file`, it checks the bytes of every
-listed file. With `rows` (from `evidence_rows`, and needing `contract`), it rebuilds `evidence.csv`. With
-`formatter` (needing `rows`), it checks every field and the figure against the formatter's output.
+listed file. With `audit`, it checks the audit's schema, its contract hash and `audit_content_sha256`. With `evidence` (sealed records,
+needing `contract`), it checks each record and its contract hash, checks `evidence_content_sha256`, and rebuilds `evidence.csv`. With
+`formatter` (needing `evidence`), it checks every field and the figure against the formatter's output. Nothing is
+derived for a draft.
 
 Raises `ValidationError` `schema_invalid`, `draft_has_claims`, `file_name_invalid`, `source_invalid`,
-`claim_digest_mismatch`, `contract_mismatch`, `status_not_allowed`, `file_mismatch`, `csv_mismatch`,
-`derivation_mismatch` or `figure_mismatch`, and the codes of `validate_contract`. Raises `PreconditionError`
-`validation_input_missing` when `formatter` is given without `rows`, or `rows` without `contract`. Exceptions
+`claim_digest_mismatch`, `contract_mismatch`, `status_not_allowed`, `file_mismatch`, `audit_mismatch`,
+`evidence_mismatch`, `csv_mismatch`, `derivation_mismatch` or `figure_mismatch`, and the codes of
+`validate_contract` and `check_evidence`. Raises `PreconditionError` `validation_input_missing` when `formatter` is
+given without `evidence`, or `evidence` without `contract`. Exceptions
 from `read_file` pass through. No lasting side effects.
 
 ### `claim_digest_for`
@@ -621,8 +639,8 @@ verify_replay_kit(
 
 Checks the kit from its folder alone, then replays every evidence record. A record whose solver or adapter is
 absent is inconclusive. The checks include regular files only, `SHA256SUMS` digests, one contract throughout,
-audit rows that match the evidence one to one, the audit's counts, public source URLs, the manifest's citations
-and the attestation. With an attestation, or a manifest that is attested, promoted or retired, a failed audit gate,
+audit rows that match the evidence one to one, the audit's counts, public source URLs, the manifest's digests of
+the evidence and the audit, its citations, and the attestation. A kit without a manifest binds nothing to a claim. With an attestation, or a manifest that is attested, promoted or retired, a failed audit gate,
 an exploratory contract or a claim without evidence is `kit_not_qualified`. Raises `ValidationError`
 `kit_path_unsafe`, `kit_sums_invalid`, `kit_missing_file`,
 `kit_unlisted_file`, `kit_digest_mismatch`, `invalid_json`, `contract_mismatch`, `kit_audit_mismatch`,
@@ -632,13 +650,24 @@ codes of the validators it calls. Raises `PreconditionError` `file_missing` or `
 ### `KitResult`
 
 ```python
-KitResult(verified: int, inconclusive: int, records: tuple[dict[str, str], ...]) -> None
+KitResult(
+    claim_digest: str | None,
+    status: str | None,
+    verified: int,
+    inconclusive: int,
+    records: tuple[dict[str, str], ...],
+) -> None
 KitResult.fully_replayed -> bool   # property
 ```
 
 `records` holds one dict per evidence record, sorted by `unit_ref`, with `unit_ref`, `digest`, `recorded`
 (the verdict the record holds), `status`, `verdict` and `detail`. `fully_replayed` is True only when at least one
 record was verified, and every record that holds SAT or UNSAT was verified.
+
+`claim_digest` and `status` are those of the kit's manifest, and None without one. A full replay shows that the
+records replay, not that they are the published claim, because anyone can make a kit that replays. Compare both
+values with the publication or the ledger to know that. An edition that was corrected since also has a
+`<slug>-<claim16>-retired.json` in the publication folder.
 
 ## bettong.regression
 
@@ -768,7 +797,8 @@ Every read verifies the whole chain. Reads share a lock on the file, and appends
 
 - `append` verifies the chain, then adds `event` and returns the stored record. The caller gives `investigation`,
   `phase`, `actor`, `action`, `status`, and optionally `inputs`, `outputs` and `error`. The ledger sets the other
-  fields. `expected_head` is what `head()` returned, and the append is refused when the ledger has moved since.
+  fields. `expected_head` is what `head()` returned, or `{}` for an empty ledger, and the append is refused when the ledger
+  has moved since.
   Raises `PreconditionError` `ledger_moved` (retryable), `ValidationError` `event_field_reserved`, `schema_invalid`
   or `not_canonical`. Side effects: creates the file if missing, and writes and fsyncs one line. A failed write
   is truncated away.
@@ -969,7 +999,8 @@ freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> PhaseRe
 Freezes a contract file in place, and pins its version and content hash in the ledger. An exploratory contract
 becomes frozen. A prospective one needs the previous version frozen first. The result's output is `contract`, the
 content hash. Raises `PolicyDeniedError` `role_not_allowed` or `contract_version_frozen`, `PreconditionError`
-`previous_version_not_frozen`, `ValidationError` `investigation_mismatch`, and the errors of `load_json`,
+`previous_version_not_frozen` or `ledger_moved` (retryable: another event was added in the meantime),
+`ValidationError` `investigation_mismatch`, and the errors of `load_json`,
 `validate_contract`, `Ledger` and `write_atomic`. Side effects: appends one freeze event, also for a failure, and
 replaces the file. A draft that would not be valid once frozen is refused before either is touched.
 
@@ -1071,7 +1102,7 @@ qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult
 Runs every gate that needs no attestation, and stores the asset `qualification`. The gates are those of
 `can_promote`, applied to an audit rebuilt from the evidence, plus a replay of every decisive record, and
 `claim_not_examined` for a claim without any evidence record. The same gates apply again in `attest_publication`
-and, except the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError` `not_qualified`, naming every failed code. The asset is
+and, except the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError` `not_qualified`, naming every failed code. That is also the code when the budget or an interrupt cuts the replay short after a failure was found. The asset is
 kept, and its digest is in the blocked event. Raises `PreconditionError` `golden_drift` or `no_negative_controls`,
 `ValidationError` `audit_mismatch` or `verdict_mismatch`, and the errors of `check_population` and every phase.
 
@@ -1181,7 +1212,9 @@ left untouched. `next_action` tells the agent what to do next.
 
 ## bettong.cli
 
-The `bettong` command. Every command also takes `--json` and `--debug`.
+The `bettong` command. Every command also takes `--json` and `--debug`. An empty path argument is a usage error
+(`usage_invalid`, exit 2), in a lab's own command line too. When stdout does not take the envelope, for example
+because its pipe is closed or it was closed at start, the log line has the code `write_failed`, and the exit code is not 0.
 
 - `capabilities`: prints the capability manifest.
 - `doctor --data-dir PATH [--contract PATH]`: checks Python, the data directory, the store lock and a contract.
@@ -1191,7 +1224,9 @@ The `bettong` command. Every command also takes `--json` and `--debug`.
 - `validate {contract,registry,manifest,evidence} PATH [--formatter MODULE:ATTRIBUTE]`: validates one file.
 - `check --repo PATH --data-dir PATH`: collects every problem in a consumer repository and one data root. Changes
   nothing.
-- `replay PATH [--solver {z3,none}]`: replays one evidence record, or a replay kit. Exit 0 only when verified.
+- `replay PATH [--solver {z3,none}]`: replays one evidence record, or a replay kit. Exit 0 only when verified,
+  which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
+  in the data (null without a manifest) with the publication or the ledger.
 
 A lab's own command line, from `lab_main`, has these verbs: `doctor`, `freeze`, `fetch`, `audit --window W`,
 `qualify`, `candidate`, `attest`, `promote`, `correct --reason R`, `replay` and `demo`.

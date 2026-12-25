@@ -160,10 +160,12 @@ def audit_report() -> dict[str, Any]:
 def manifest() -> dict[str, Any]:
     """Draft manifest: no claim fields, no attestation."""
     return {
-        "schema": "bettong.manifest/1",
+        "schema": "bettong.manifest/2",
         "investigation": INVESTIGATION,
         "status": "draft",
         "contract_content_sha256": DIGEST_A,
+        "evidence_content_sha256": None,
+        "audit_content_sha256": None,
         "subject": None,
         "result": None,
         "example": None,
@@ -174,6 +176,16 @@ def manifest() -> dict[str, Any]:
         "claim_digest": DIGEST_A,
         "attestation": None,
         "supersedes": None,
+    }
+
+
+def claiming_manifest(status: str) -> dict[str, Any]:
+    """The manifest in a status other than draft, which must name the evidence and the audit it is about."""
+    return {
+        **manifest(),
+        "status": status,
+        "evidence_content_sha256": DIGEST_B,
+        "audit_content_sha256": DIGEST_C,
     }
 
 

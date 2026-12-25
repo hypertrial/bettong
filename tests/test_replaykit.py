@@ -99,6 +99,8 @@ def make_parts(
         fields={"result": "1 of 3 published means disagree"},
         sources=sources,
         files={"evidence.csv": sha256_hex(files["evidence.csv"]), "figure.svg": DIGEST_A},
+        evidence=records,
+        audit=audit,
     )
     parts = {"contract": contract, "audit": audit, "evidence": records, "manifest": manifest}
     return attested(parts)
@@ -187,6 +189,9 @@ def test_a_kit_round_trips_with_the_real_solver(tmp_path: Path, absent: tuple[st
             zip(CASES, parts["evidence"], strict=True), want, strict=True
         )
     ]
+
+    bound = parts.get("manifest", {})
+    assert (result.claim_digest, result.status) == (bound.get("claim_digest"), bound.get("status"))
 
     # The check any reader can make with hashlib alone.
     listed = [line.split("  ") for line in (out / SUMS).read_text(encoding="utf-8").splitlines()]
@@ -581,6 +586,87 @@ def test_a_removed_file_is_refused_even_when_the_sums_forget_it(kit: Path, name:
     refusal(lambda: verify_replay_kit(kit), code)
 
 
+# A kit whose csv shows no value: only the claim digest, which covers the evidence and the audit's frame and
+# counts, can notice an edit that is sealed again. The manifest and the attestation are left as they were.
+
+NARROW = frozen_contract(
+    publication={"csv_columns": ["unit_ref", "claim_id", "verdict"], "allow_preliminary": False}
+)
+PAYLOAD = "(assert false)"
+RECORD_EDITS: dict[str, list[tuple[list[str | int], Any]]] = {
+    "reported": [(["reported", "mean"], "3")],
+    "recomputed": [(["recomputed", "mean"], "3")],
+    "subclaims": [(["subclaims", 0, "detail"], "three readings")],
+    "assumptions": [(["assumptions"], ["a second look"])],
+    "tolerances applied": [(["tolerances_applied"], ["exact"])],
+    "derivation payload": [
+        (["derivation", "payload"], PAYLOAD),
+        (["derivation", "payload_ref"], sha256_hex(PAYLOAD.encode("utf-8"))),
+    ],
+    "refs": [(["refs"], [DIGEST_A])],
+    "source ref": [(["source", "ref"], "row 2")],
+    "subject grain": [(["subject", "grain", "day"], "2026-01-01")],
+}
+
+
+def widget_2_resealed(*edits: tuple[list[str | int], Any]) -> Callable[[Parts], Parts]:
+    """Edit the record of widget-2, seal it again and point its audit row at the new digest."""
+
+    def edit(parts: Parts) -> Parts:
+        records, audit = list(parts["evidence"]), copy.deepcopy(parts["audit"])
+        record = {key: value for key, value in records[1].items() if key != "digest"}
+        for path, value in edits:
+            record = with_value(record, path, value)
+        records[1] = seal_record(record)
+        audit["rows"][1]["evidence_digest"] = records[1]["digest"]
+        return {**parts, "evidence": records, "audit": audit}
+
+    return edit
+
+
+NARROW_FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
+    **{
+        f"resealed {name}": ("evidence_mismatch", widget_2_resealed(*edits))
+        for name, edits in RECORD_EDITS.items()
+    },
+    "counts and frame, consistently": (
+        "audit_mismatch",
+        counts_with({"expected": 4, "missing": 1}, expected_units=4),
+    ),
+    "frame window": ("audit_mismatch", audit_with(["frame", "window"], "another window")),
+}
+
+
+@pytest.mark.parametrize(("code", "forge"), NARROW_FORGERIES.values(), ids=NARROW_FORGERIES)
+def test_a_resealed_edit_that_the_csv_cannot_show_is_refused(
+    tmp_path: Path, code: str, forge: Callable[[Parts], Parts]
+) -> None:
+    parts = make_parts(NARROW)
+    verify_replay_kit(write_kit(tmp_path / "intact", parts))
+    forged = forge(parts)
+    by_hand = write_kit(tmp_path / "by-hand", forged)
+    refusal(lambda: verify_replay_kit(by_hand, solver=run_solver), code)
+    refusal(lambda: build_replay_kit(tmp_path / "built", **forged), code)
+    assert not (tmp_path / "built").exists()
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [
+        [(["validator", "actor", "session_id"], "session-other")],
+        [(["validator", "git_revision"], "other-revision")],
+    ],
+    ids=["another session", "another revision"],
+)
+def test_another_validator_resealed_is_the_documented_limit_and_is_accepted(
+    tmp_path: Path, edits: list[tuple[list[str | int], Any]]
+) -> None:
+    """The claim digest leaves out each record's validator, so a session that is not the attester's is accepted."""
+    forged = widget_2_resealed(*edits)(make_parts(NARROW))
+    result = verify_replay_kit(write_kit(tmp_path / "kit", forged), solver=run_solver)
+    assert (result.verified, result.inconclusive) == (2, 1)
+
+
 def test_a_kit_without_usable_sums_is_refused(kit: Path) -> None:
     (kit / SUMS).write_bytes(b"\xff\n")
     refusal(lambda: verify_replay_kit(kit), "kit_sums_invalid")
@@ -799,5 +885,5 @@ def test_a_kit_is_fully_replayed_only_when_every_decisive_record_is_verified_and
         for index, (recorded, status) in enumerate(outcomes)
     )
     verified = sum(status == "verified" for _, status in outcomes)
-    result = KitResult(verified, len(outcomes) - verified, records)
+    result = KitResult(None, None, verified, len(outcomes) - verified, records)
     assert result.fully_replayed is replayed

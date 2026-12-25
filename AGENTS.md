@@ -139,7 +139,8 @@ most of them, and it reports a banned word only by its hash.
 ## 8. Changing a schema
 
 1. Edit `src/bettong/schemas/<kind>.schema.json`. Keep `additionalProperties: false`, except in
-   `contract.extensions` and the free maps. Keep the `"schema"` constant as `bettong.<kind>/1`.
+   `contract.extensions` and the free maps. The `"schema"` constant is `bettong.<kind>/<number>`: raise the number when
+   the change makes records of the kind that were valid before invalid.
 2. Update the minimal builder for that kind in `tests/instances.py`, so that it still validates.
 3. Add cases to `tests/test_schemas.py` for each new rule: one that passes and one that fails.
 4. Update every producer of the kind. Search `src` for the kind's name. The modules that build or read records are

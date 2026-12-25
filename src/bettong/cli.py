@@ -45,7 +45,7 @@ from bettong.pipeline import (
     validate_population,
 )
 from bettong.policy import Policy
-from bettong.publication import FormatterAdapter, evidence_rows, validate_manifest
+from bettong.publication import FormatterAdapter, validate_manifest
 from bettong.replaykit import verify_replay_kit
 from bettong.scaffold import init_investigation
 from bettong.schemas import KINDS, load_schema, validate_instance
@@ -136,6 +136,15 @@ def _stdout_discarded() -> Iterator[None]:
     The file descriptor is redirected too, so a child process an adapter starts cannot write into the document.
     """
     real = sys.stdout
+    if (
+        real is None
+    ):  # descriptor 1 was closed at start: a file opened since may have its number, so leave it alone
+        with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
+            os.set_inheritable(
+                sink.fileno(), True
+            )  # if it got the number 1, a child has a stdout to write to
+            yield
+        return
     real.flush()
     saved = os.dup(1)
     with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
@@ -165,6 +174,7 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
     BettongError becomes its entry in errors. Any other exception becomes code "internal" with the type name only,
     and its text never leaves the process. KeyboardInterrupt becomes "interrupted". Data that is not strict JSON
     (unserialisable values, NaN or infinity) becomes "internal" with empty data, so stdout still holds one document.
+    An envelope that stdout does not take, because its pipe or the stream itself is closed, adds the error write_failed (exit 5).
     Exit code: 0 with no errors; otherwise the first of 2, 5, 3, 4 that an error carries, else 1.
 
     Side effects: prints the envelope on stdout; writes one JSON line on stderr, the event command_finished, with
@@ -217,7 +227,23 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
         ]
         code = _exit_code(errors)
         text = _envelope(name, artifacts, errors, {}, pretty)
-    print(text)
+    try:
+        if sys.stdout is None:  # print would drop the text without an error
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        print(text, flush=True)
+    except OSError as error:
+        if sys.stdout is not None:
+            with open(os.devnull, "w") as sink:
+                os.dup2(sink.fileno(), 1)  # or the interpreter fails at exit, on what is still buffered
+        errors = [
+            *errors,
+            PreconditionError(
+                f"the envelope could not be written to stdout: {error.strerror}",
+                code="write_failed",
+                next_action="Check what the command did, then run it again and read stdout to its end.",
+            ),
+        ]
+        code = _exit_code(errors)
     log: dict[str, Any] = {
         "at": utc_now(),
         "level": "info" if code == 0 else "error",
@@ -228,7 +254,8 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
     }
     if trace is not None:
         log["traceback"] = trace
-    print(json.dumps(log), file=sys.stderr)
+    if sys.stderr is not None:  # closed at start: print would add the line to the envelope on stdout
+        print(json.dumps(log), file=sys.stderr)
     return code
 
 
@@ -315,7 +342,7 @@ def _dispatch(
     argparse's message. Raises nothing; --help raises SystemExit(0) from argparse, which is not the envelope.
     """
     arguments = list(argv)
-    pretty = sys.stdout.isatty() and "--json" not in arguments
+    pretty = sys.stdout is not None and sys.stdout.isatty() and "--json" not in arguments
     try:
         args = _parser(commands, prog=prog, shared=shared).parse_args(arguments)
     except ValidationError as error:  # raised by _Parser.error, so argparse writes nothing
@@ -326,6 +353,13 @@ def _dispatch(
 
 def _reraise(error: BaseException) -> CommandResult:
     raise error
+
+
+def _path(text: str) -> str:
+    """Return a path argument as it is. An empty one is a usage error, because Path("") is the current folder."""
+    if not text:
+        raise argparse.ArgumentTypeError("the path is empty")
+    return text
 
 
 def _parser(
@@ -484,8 +518,8 @@ def _validate(args: argparse.Namespace) -> CommandResult:
 
     Params: kind is one of contract, registry, manifest, evidence; path is the file; formatter (manifest only)
     is module:attribute naming the lab's formatter. With a formatter, path must be the manifest.json of a replay
-    kit: its contract and evidence records are read from that folder, and the manifest is checked against them
-    and the formatter's text and figure. The import does not change sys.path. A class attribute is instantiated.
+    kit: its contract, audit and evidence records are read from that folder, and the manifest is checked against
+    them and the formatter's text and figure. The import does not change sys.path. A class attribute is instantiated.
     Raises ValidationError (the codes of load_contract, load_registry, check_evidence and validate_manifest;
     usage_invalid when --formatter is given for another kind; formatter_invalid for a bad module:attribute), and
     PreconditionError (validation_input_missing, formatter_unavailable with the type name only, file_missing).
@@ -512,24 +546,27 @@ def _validate(args: argparse.Namespace) -> CommandResult:
 
 
 def _validate_kit_manifest(path: Path, formatter: str) -> None:
-    """Check the manifest of a replay kit against the kit's contract, evidence and the formatter.
+    """Check the manifest of a replay kit against the kit's contract, audit, evidence and the formatter.
 
-    Raises PreconditionError (validation_input_missing) when path is not manifest.json of a kit with a contract.json,
-    and the errors of _formatter, load_contract, check_evidence and validate_manifest. No side effects.
+    Raises PreconditionError (validation_input_missing) when path is not manifest.json of a kit with a contract.json
+    and an audit.json, and the errors of _formatter, load_contract and validate_manifest. No side effects.
     """
     kit = path.parent
-    if path.name != "manifest.json" or not (kit / "contract.json").is_file():
+    needed = (kit / "contract.json", kit / "audit.json")
+    if path.name != "manifest.json" or not all(item.is_file() for item in needed):
         raise PreconditionError(
-            "the formatter needs the manifest.json of a replay kit, with its contract and evidence",
+            "the formatter needs the manifest.json of a replay kit, with its contract, audit and evidence",
             code="validation_input_missing",
             next_action="Pass the manifest.json inside a replay kit folder, or drop --formatter.",
         )
     contract = load_contract(kit / "contract.json")
     evidence = [load_json(item) for item in sorted((kit / "evidence").glob("*.json"))]
-    for record in evidence:
-        check_evidence(record)
     validate_manifest(
-        load_json(path), contract=contract, rows=evidence_rows(evidence), formatter=_formatter(formatter)
+        load_json(path),
+        contract=contract,
+        evidence=evidence,
+        audit=load_json(kit / "audit.json"),
+        formatter=_formatter(formatter),
     )
 
 
@@ -572,6 +609,8 @@ def _replay(args: argparse.Namespace) -> CommandResult:
     z3-solver, none does not (those records are then inconclusive). Only a verified record, or a kit that is fully
     replayed (every recorded SAT or UNSAT re-derived, and at least one verified), is a success. Otherwise the error
     is BlockedError (replay_inconclusive, exit 3) with next_action by cause, and the data still holds every record.
+    Success means that the records replay, not that they are the published claim: compare a kit's claim_digest and
+    status, null without a manifest, with the publication or the ledger.
     Raises ValidationError and PreconditionError from the replay (for example solver_missing with z3 absent, and
     verdict_mismatch for a record whose verdict is wrong). Side effects: a solver run resets Z3's process-wide
     parameters.
@@ -582,6 +621,8 @@ def _replay(args: argparse.Namespace) -> CommandResult:
         kit = verify_replay_kit(path, solver=solver)
         data: dict[str, Any] = {
             "kind": "kit",
+            "claim_digest": kit.claim_digest,
+            "status": kit.status,
             "verified": kit.verified,
             "inconclusive": kit.inconclusive,
             "fully_replayed": kit.fully_replayed,
@@ -1177,8 +1218,8 @@ def _lab_contract(lab: _Lab, args: argparse.Namespace) -> Path:
 
 
 def _lab_data_dir(lab: _Lab, args: argparse.Namespace) -> Path:
-    """Return --data-dir when it is given, even empty, else the lab's data variable. Raises PreconditionError
-    (data_root_missing) when the value is empty. Never falls back to the variable when --data-dir is given."""
+    """Return --data-dir when it is given, else the lab's data variable. Raises PreconditionError
+    (data_root_missing) when that is unset or empty."""
     value = os.environ.get(lab.data_env, "") if args.data_dir is None else args.data_dir
     if not value:
         raise PreconditionError(
@@ -1444,14 +1485,26 @@ _DEBUG = (
 _SHARED = (_JSON, _DEBUG)
 _DATA_DIR = (
     ("--data-dir",),
-    {"required": True, "metavar": "PATH", "help": "the investigation's data root, an absolute path"},
+    {
+        "required": True,
+        "type": _path,
+        "metavar": "PATH",
+        "help": "the investigation's data root, an absolute path",
+    },
 )
 _LAB_FLAGS = (
     (
         ("--data-dir",),
-        {"metavar": "PATH", "help": "the data root, an absolute path; default: the data variable"},
+        {
+            "type": _path,
+            "metavar": "PATH",
+            "help": "the data root, an absolute path; default: the data variable",
+        },
     ),
-    (("--contract",), {"metavar": "PATH", "help": "the contract; default: the highest contract version"}),
+    (
+        ("--contract",),
+        {"type": _path, "metavar": "PATH", "help": "the contract; default: the highest contract version"},
+    ),
     (("--agent-id",), {"metavar": "ID", "help": "the agent that acts; required by verbs that record"}),
     (("--session-id",), {"metavar": "ID", "help": "the session that acts; required by verbs that record"}),
     (("--role",), {"choices": ROLES, "help": "role of this session; default operator, attest: verifier"}),
@@ -1471,14 +1524,17 @@ COMMANDS: dict[str, _Command] = {
         run=_capabilities,
         arguments=(),
         outputs=("capability manifest",),
-        exit_codes=(0, 1, 2),
+        exit_codes=(0, 1, 2, 5),
     ),
     "doctor": _Command(
         purpose="Check Python, the data dir, the store lock and optionally a contract. Changes nothing.",
         run=_doctor,
         arguments=(
             _DATA_DIR,
-            (("--contract",), {"metavar": "PATH", "help": "a contract file to check as well"}),
+            (
+                ("--contract",),
+                {"type": _path, "metavar": "PATH", "help": "a contract file to check as well"},
+            ),
         ),
         outputs=("checks",),
         exit_codes=(0, 1, 2, 3, 5),
@@ -1488,7 +1544,10 @@ COMMANDS: dict[str, _Command] = {
         run=_init,
         arguments=(
             (("slug",), {"help": "the investigation's slug"}),
-            (("--into",), {"required": True, "metavar": "PATH", "help": "the consumer repository"}),
+            (
+                ("--into",),
+                {"required": True, "type": _path, "metavar": "PATH", "help": "the consumer repository"},
+            ),
             (
                 ("--data-env",),
                 {"metavar": "VAR_NAME", "help": "environment variable that names the data root"},
@@ -1506,7 +1565,7 @@ COMMANDS: dict[str, _Command] = {
                 ("kind",),
                 {"choices": ("contract", "registry", "manifest", "evidence"), "help": "what to validate"},
             ),
-            (("path",), {"help": "the file to validate"}),
+            (("path",), {"type": _path, "help": "the file to validate"}),
             (
                 ("--formatter",),
                 {
@@ -1522,23 +1581,27 @@ COMMANDS: dict[str, _Command] = {
         purpose="Check a consumer repo and one investigation's data root, collecting every problem. Changes nothing.",
         run=_check,
         arguments=(
-            (("--repo",), {"required": True, "metavar": "PATH", "help": "the consumer repository"}),
+            (
+                ("--repo",),
+                {"required": True, "type": _path, "metavar": "PATH", "help": "the consumer repository"},
+            ),
             _DATA_DIR,
         ),
         outputs=("checks",),
         exit_codes=(0, 1, 2, 5),
     ),
     "replay": _Command(
-        purpose="Re-derive the verdict of an evidence record or a replay kit. Exit 0 only when verified.",
+        purpose="Re-derive the verdict of an evidence record or a replay kit. Exit 0 only when verified. "
+        "Compare a kit's claim_digest and status with the publication to know it is the published claim.",
         run=_replay,
         arguments=(
-            (("path",), {"help": "an evidence record file, or a replay kit folder"}),
+            (("path",), {"type": _path, "help": "an evidence record file, or a replay kit folder"}),
             (
                 ("--solver",),
                 {"choices": ("z3", "none"), "default": "z3", "help": "solver for smtlib records"},
             ),
         ),
-        outputs=("kind", "status", "verdict", "fully_replayed", "records"),
+        outputs=("kind", "claim_digest", "status", "verdict", "fully_replayed", "records"),
         exit_codes=(0, 1, 2, 3, 4, 5),
         side_effects=("resets Z3's process-wide parameters while it solves",),
     ),

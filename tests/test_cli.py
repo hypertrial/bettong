@@ -16,7 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -25,6 +25,7 @@ import pytest
 from instances import data_sources, evidence, with_value, without
 from lab import Formatter
 from test_lab_cli import FREEZE, OPERATOR, SLUG, Lab, make_lab, publish, snapshot, verb
+from test_lab_cli import run as run_lab
 
 import bettong
 from bettong import cli
@@ -232,6 +233,8 @@ def _attested_kit(base: Path) -> Path:
         fields={"result": "1 of 3 published means disagree"},
         sources=sources,
         files={"evidence.csv": sha256_hex(files["evidence.csv"])},
+        evidence=records,
+        audit=_audit(contract, records),
     )
     attestation = {
         "schema": "bettong.attestation/1",
@@ -497,6 +500,67 @@ def test_usage_errors_carry_argparse_message_and_exit_2(
     assert run.envelope["errors"][0]["code"] == "usage_invalid"
     assert message in run.envelope["errors"][0]["message"]
     assert run.envelope["data"] == {}
+
+
+def _tables() -> dict[str, tuple[Mapping[str, Any], tuple[Any, ...]]]:
+    """The command tables with their shared flags: bettong's, and a lab's (its verbs only bind the lab)."""
+    return {
+        "bettong": (COMMANDS, cli._SHARED),
+        "lab": (cli._lab_commands(None), (*cli._LAB_FLAGS, *cli._SHARED)),
+    }
+
+
+def _argv(verb: str, arguments: Sequence[Any], target: str, value: str) -> list[str]:
+    """The argv of verb with every required argument filled in, and the argument named target given value."""
+    argv = [verb]
+    for names, options in arguments:
+        flag = names[0]
+        if flag == target:
+            given = [value]
+        elif not flag.startswith("-"):
+            given = [(options.get("choices") or ("placeholder",))[0]]
+        elif options.get("required"):
+            given = ["placeholder"]
+        else:
+            continue
+        argv += given if not flag.startswith("-") else [flag, *given]
+    return argv
+
+
+# Found by walking the tables, so a new PATH argument is covered without an edit here.
+EMPTY_PATH_CASES = [
+    (table, verb, names[0])
+    for table, (commands, shared) in _tables().items()
+    for verb, command in commands.items()
+    for names, options in (*shared, *command.arguments)
+    if options.get("metavar") == "PATH" or options.get("type") is cli._path
+]
+
+
+@pytest.mark.parametrize(
+    ("table", "verb", "name"), EMPTY_PATH_CASES, ids=["-".join(c) for c in EMPTY_PATH_CASES]
+)
+def test_an_empty_path_argument_is_a_usage_error_and_creates_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+    verb: str,
+    name: str,
+) -> None:
+    lab = make_lab(tmp_path / "lab")
+    monkeypatch.chdir(tmp_path)  # an empty path would otherwise mean the current folder
+    commands, shared = _tables()[table]
+    arguments = (*shared, *commands[verb].arguments)
+    # The same argv with a value in place of the empty one must parse, so the empty string is the only problem.
+    parser = cli._parser(commands, prog=table, shared=shared)
+    parser.parse_args(_argv(verb, arguments, name, "widgets"))
+    before = snapshot(tmp_path)
+    argv = _argv(verb, arguments, name, "")
+    run = invoke(capsys, argv) if table == "bettong" else run_lab(lab, argv)
+    assert run.code == 2
+    assert [error["code"] for error in run.envelope["errors"]] == ["usage_invalid"]
+    assert snapshot(tmp_path) == before
 
 
 def test_help_prints_argparse_text_on_stdout_and_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1006,8 +1070,14 @@ def _formatted_kit(base: Path, result: str | None = None) -> Path:
             "evidence.csv": sha256_hex(files["evidence.csv"]),
             "figure.svg": sha256_hex(figure.read_bytes()),
         },
+        evidence=records,
+        audit=_audit(contract, records),
     )
-    documents = {"contract.json": contract, "manifest.json": document}
+    documents = {
+        "contract.json": contract,
+        "audit.json": _audit(contract, records),
+        "manifest.json": document,
+    }
     documents |= {f"evidence/{record['digest']}.json": record for record in records}
     return _write_kit(base / "kit", documents)
 
@@ -1037,11 +1107,12 @@ def test_a_formatter_given_an_instance_is_used_as_it_is(
     assert run.code == 0
 
 
-def test_a_kit_folder_without_its_contract_is_missing_input(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("name", ["contract.json", "audit.json"])
+def test_a_kit_folder_without_its_contract_or_audit_is_missing_input(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     kit = _formatted_kit(tmp_path)
-    (kit / "contract.json").unlink()
+    (kit / name).unlink()
     run = invoke(capsys, ["validate", "manifest", str(kit / "manifest.json"), "--formatter", "lab:Formatter"])
     assert (run.code, [error["code"] for error in run.envelope["errors"]]) == (
         5,
@@ -1546,6 +1617,20 @@ def test_a_kit_of_decisive_and_undecided_records_replays_fully(
     )
 
 
+def test_replay_reports_the_claim_a_kit_is_bound_to(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bound = _formatted_kit(tmp_path)
+    manifest = json.loads((bound / "manifest.json").read_text(encoding="utf-8"))
+    for kit, claim in (
+        (bound, (manifest["claim_digest"], "candidate")),
+        (_kit(tmp_path / "bare"), (None, None)),
+    ):
+        run = invoke(capsys, ["replay", str(kit)])
+        assert run.code == 0
+        assert (run.envelope["data"]["claim_digest"], run.envelope["data"]["status"]) == claim
+
+
 def test_a_kit_without_a_solver_verifies_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     kit = _kit(tmp_path)
     run = invoke(capsys, ["replay", str(kit), "--solver", "none"])
@@ -1694,12 +1779,15 @@ def _hand_made(lab: Lab, status: str) -> None:
     contract = json.loads((lab.repo / f"contracts/{SLUG}-contract-v1.json").read_text(encoding="utf-8"))
     fields = {key: promoted_manifest[key] for key in ("limitation", "figure_alt", "example")}
     fields["result"] = "1 of 3 published means disagree (hand made)"
+    records = [_evidence(unit, contract) for unit in UNITS]
     document = build_manifest(
         contract=contract,
         status=status,
         fields=fields,
         sources=promoted_manifest["sources"],
         files={},
+        evidence=records,
+        audit=_audit(contract, records),
         attestation=promoted_manifest["attestation"] if status == "promoted" else None,
     )
     name = f"{SLUG}-{document['claim_digest'][:16]}.json"
@@ -2094,24 +2182,23 @@ def test_an_allowed_host_is_covered_by_an_endpoint_either_way_round_and_without_
     assert (run.code, _codes(run)) == ((0, set()) if covered else (2, {"host_not_registered"}))
 
 
-# Empty values: an empty --data-dir never becomes the current folder, and an empty --contract is a path.
+# Empty values: an empty path never becomes the current folder.
 
 
 def test_an_empty_data_dir_is_refused_and_is_not_the_current_folder(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
 ) -> None:
     run = invoke(capsys, ["doctor", "--data-dir", ""])
-    assert (run.code, _codes(run)) == (5, {"data_root_not_absolute"})
+    assert (run.code, _codes(run)) == (2, {"usage_invalid"})
     run = invoke(capsys, ["check", "--repo", str(promoted.repo), "--data-dir", ""])
-    assert run.code == 5
-    assert "data_root_not_absolute" in _codes(run)
+    assert (run.code, _codes(run)) == (2, {"usage_invalid"})
 
 
-def test_an_empty_contract_path_is_a_path_and_is_not_the_default(
+def test_an_empty_contract_path_is_refused_and_is_not_the_default(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     run = invoke(capsys, ["doctor", "--data-dir", str(_data(tmp_path)), "--contract", ""])
-    assert (run.code, _codes(run)) == (5, {"file_unreadable"})
+    assert (run.code, _codes(run)) == (2, {"usage_invalid"})
 
 
 # Output at the file descriptor: an adapter's child process, and the restore of stdout after a command.
@@ -2216,6 +2303,117 @@ def test_work_that_keeps_or_closes_stdout_still_gives_one_document_on_a_pipe(mod
     assert "kept reference" not in done.stdout and "dunder" not in done.stdout
     for line in done.stderr.splitlines():
         json.loads(line)  # stderr holds only the log line
+
+
+def test_an_envelope_that_stdout_refuses_exits_5_and_logs_write_failed(tmp_path: Path) -> None:
+    """The read end of stdout is closed before the command starts, so its one envelope cannot be written."""
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from bettong.cli import main; sys.exit(main(['capabilities']))",
+            ],
+            stdout=write,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_script_env(),
+            timeout=60,
+            check=False,
+        )
+    finally:
+        os.close(write)
+    assert done.returncode == 5
+    (line,) = done.stderr.splitlines()  # no traceback: stderr holds only the log line
+    log = json.loads(line)
+    assert (log["event"], log["command"], log["exit_code"], log["codes"]) == (
+        "command_finished",
+        "capabilities",
+        5,
+        ["write_failed"],
+    )
+
+
+NO_STDOUT_SCRIPT = r"""
+import os
+import sys
+
+from bettong.cli import CommandResult, lab_main, main, run_command
+
+os.close(1)  # as a shell's >&- leaves it
+sys.stdout = None
+path, mode = sys.argv[1:]
+taken = open(path, "w") if mode == "before" else None  # a lab's file, which gets the number 1
+
+
+def work():
+    file = taken or open(path, "w")
+    file.write("the lab's line")
+    file.flush()
+    print("an adapter's print")
+    return CommandResult({})
+
+
+codes = [
+    run_command("probe", work, debug=False, pretty=False),
+    main(["capabilities"]),
+    lab_main(["demo"], slug="lab", data_env="LAB_DATA_DIR", repo=".", adapters=None),
+]
+sys.exit(codes != [5, 5, 5])
+"""
+
+
+@pytest.mark.parametrize("mode", ["before", "during"])
+def test_a_stdout_closed_at_start_ends_like_a_closed_pipe_and_no_lab_file_gets_the_envelope(
+    tmp_path: Path, mode: str
+) -> None:
+    done = subprocess.run(
+        [sys.executable, "-c", NO_STDOUT_SCRIPT, str(tmp_path / "lab.txt"), mode],
+        capture_output=True,
+        text=True,
+        env=_script_env(),
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout) == (0, ""), done.stderr
+    logs = [json.loads(line) for line in done.stderr.splitlines()]
+    assert [(log["command"], log["exit_code"], log["codes"][-1]) for log in logs] == [
+        (command, 5, "write_failed") for command in ("probe", "capabilities", "lab demo")
+    ]
+    assert (tmp_path / "lab.txt").read_text(encoding="utf-8") == "the lab's line"
+
+
+def test_the_console_script_without_a_stdout_logs_one_line() -> None:
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; from bettong.cli import main; sys.exit(main(['capabilities']))",
+    ]
+    done = subprocess.run(
+        ["/bin/sh", "-c", 'exec "$@" >&-', "sh", *command],
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_script_env(),
+        timeout=60,
+        check=False,
+    )
+    (line,) = done.stderr.splitlines()
+    assert (done.returncode, json.loads(line)["codes"]) == (5, ["write_failed"])
+
+
+def test_a_stderr_closed_at_start_leaves_one_document_on_stdout() -> None:
+    script = "import sys; from bettong.cli import main; sys.exit(main(['capabilities']))"
+    done = subprocess.run(
+        ["/bin/sh", "-c", 'exec "$@" 2>&-', "sh", sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_script_env(),
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, json.loads(done.stdout)["command"]) == (0, "capabilities")
 
 
 # init, validate and formatters: the data env name and the formatter's own refusals.

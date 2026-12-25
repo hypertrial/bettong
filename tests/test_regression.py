@@ -290,6 +290,18 @@ def test_qualify_failures_carry_a_code_and_a_next_action() -> None:
             ["negative_control_failed"],
             id="control-flag-contradicts-its-verdicts",
         ),
+        pytest.param(
+            [RegressionCase("count", "SAT,UNSAT", "SAT,UNSAT")],
+            [{"name": "u", "expected": "UNSAT", "actual": "UNSAT", "passed": True}],
+            [],
+            id="several-units-with-a-sat-outcome",
+        ),
+        pytest.param(
+            [RegressionCase("count", "UNSAT,UNSAT", "UNSAT,UNSAT")],
+            [{"name": "u", "expected": "UNSAT", "actual": "UNSAT", "passed": True}],
+            ["negative_control_failed"],
+            id="several-units-without-a-sat-outcome",
+        ),
     ],
 )
 def test_each_gate_condition_fails_on_its_own(

@@ -53,7 +53,7 @@ class _Parser(argparse.ArgumentParser):
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the demo and print its envelope. Returns the exit code of run_command."""
     arguments = sys.argv[1:] if argv is None else list(argv)
-    pretty = sys.stdout.isatty() and "--json" not in arguments
+    pretty = sys.stdout is not None and sys.stdout.isatty() and "--json" not in arguments
     parser = _Parser(description="Run the synthetic widgets demo into a new or empty folder.")
     parser.add_argument("--out", required=True, metavar="DIR", help="the folder to write into")
     parser.add_argument("--json", action="store_true", help="print the envelope on one line")

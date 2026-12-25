@@ -17,7 +17,8 @@ from typing import Any
 import pytest
 from instances import DIGEST_A, DIGEST_B, DIGEST_C, FEED_URL, with_value
 
-from bettong.canonical import canonical_json_bytes, digest_of, sha256_hex
+from bettong.audit import FRAME_KIND, build_audit
+from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.contracts import contract_content_sha256
 from bettong.errors import BettongError, PreconditionError
 from bettong.evidence import build_evidence
@@ -55,20 +56,36 @@ def temporary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return folder
 
 
-def record(unit: str, case: tuple[str | None, tuple[str, ...]], **claim_changes: Any) -> dict[str, Any]:
+def record(
+    unit: str, case: tuple[str | None, tuple[str, ...]], *, actor: Actor = OPERATOR, **claim_changes: Any
+) -> dict[str, Any]:
     source = {"id": "feed", "url": FEED_URL, "sha256": digest_of(observations(*case)), "ref": "row 1"}
     return build_evidence(
         contract=CONTRACT,
         claim={**claim_result(*case, unit_ref=unit), **claim_changes},
         source=source,
         subject={"ref": unit, "grain": {}},
-        actor=OPERATOR,
+        actor=actor,
         git_revision="synthetic-revision",
     )
 
 
 EVIDENCE = [record("widget-1", FEASIBLE), record("widget-2", INFEASIBLE), record("widget-3", EMPTY)]
 ROWS = evidence_rows(EVIDENCE)
+
+
+def audit_of(contract: dict[str, Any], evidence: list[dict[str, Any]]) -> dict[str, Any]:
+    return build_audit(
+        contract=contract,
+        frame={"kind": FRAME_KIND[contract["mode"]], "window": "synthetic window"},
+        evidence=evidence,
+        expected_refs=[item["subject"]["ref"] for item in evidence],
+        inputs={},
+        actor=OPERATOR,
+    )
+
+
+AUDIT = audit_of(CONTRACT, EVIDENCE)
 
 
 class Formatter:
@@ -121,6 +138,8 @@ def manifest(lab: Any = None, **changes: Any) -> dict[str, Any]:
         "fields": fields,
         "sources": [{"id": "feed", "url": FEED_URL, "sha256": DIGEST_B}],
         "files": {name: sha256_hex(data) for name, data in files.items()},
+        "evidence": EVIDENCE,
+        "audit": AUDIT,
     }
     return build_manifest(**{**arguments, **changes})
 
@@ -134,7 +153,14 @@ def resealed(document: dict[str, Any], **changes: Any) -> dict[str, Any]:
 
 def check(document: dict[str, Any], lab: Any = None, **changes: Any) -> None:
     validate_manifest(
-        document, **{"contract": CONTRACT, "rows": ROWS, "formatter": lab or Formatter(), **changes}
+        document,
+        **{
+            "contract": CONTRACT,
+            "evidence": EVIDENCE,
+            "audit": AUDIT,
+            "formatter": lab or Formatter(),
+            **changes,
+        },
     )
 
 
@@ -153,10 +179,19 @@ def test_a_built_manifest_has_the_specified_form_and_validates() -> None:
     assert all(document == built[0] for document in built)
     assert sorted(map(digest_of, built[0]["sources"])) == sorted(map(digest_of, sources))
     assert {**built[0], "sources": []} == {
-        "schema": "bettong.manifest/1",
+        "schema": "bettong.manifest/2",
         "investigation": "synthetic-widgets",
         "status": "candidate",
         "contract_content_sha256": contract_content_sha256(CONTRACT),
+        "evidence_content_sha256": digest_of(
+            sorted(
+                ({k: v for k, v in item.items() if k not in ("digest", "validator")} for item in EVIDENCE),
+                key=digest_of,
+            )
+        ),
+        "audit_content_sha256": digest_of(
+            {k: AUDIT[k] for k in ("investigation", "contract_content_sha256", "frame", "counts")}
+        ),
         "subject": "3 widgets",
         "result": "1 of 3 published means disagree",
         "example": "widget-2 publishes 5/2",
@@ -183,7 +218,7 @@ def test_a_built_manifest_has_the_specified_form_and_validates() -> None:
     ids=lambda value: next(iter(value)) if isinstance(value, dict) else "",
 )
 def test_a_draft_with_claims_figure_text_or_files_is_refused(changes: dict[str, Any], code: str) -> None:
-    empty: dict[str, Any] = {"status": "draft", "fields": {}, "files": {}}
+    empty: dict[str, Any] = {"status": "draft", "fields": {}, "files": {}, "evidence": None, "audit": None}
     draft = manifest(**empty)
     check(draft)  # nothing is derived for a draft
     refusal(lambda: check(resealed(draft, **changes)), code)
@@ -196,8 +231,9 @@ def test_a_draft_with_claims_figure_text_or_files_is_refused(changes: dict[str, 
 def test_the_contract_mode_limits_the_status(mode: str, status: str) -> None:
     contract = frozen_contract(mode=mode)
     arguments: dict[str, Any] = {"contract": contract, "status": status, "attestation": DIGEST_A}
+    arguments |= {"evidence": [], "audit": audit_of(contract, [])}
     if status == "draft":
-        arguments |= {"fields": {}, "files": {}}
+        arguments |= {"fields": {}, "files": {}, "evidence": None, "audit": None}
     allowed = {"draft", "preliminary"} if mode == "exploratory" else set(STATUSES) - {"preliminary"}
     if status in allowed:
         validate_manifest(manifest(**arguments), contract=contract)
@@ -210,6 +246,46 @@ def test_attested_and_promoted_need_an_attestation_digest() -> None:
         refusal(lambda status=status: manifest(status=status), "schema_invalid")
 
 
+@pytest.mark.parametrize(
+    ("status", "attestation"), [("candidate", None), ("promoted", DIGEST_A)], ids=["candidate", "promoted"]
+)
+@pytest.mark.parametrize("missing", ["evidence", "audit"])
+def test_a_manifest_that_is_not_a_draft_names_both_the_evidence_and_the_audit(
+    missing: str, status: str, attestation: str | None
+) -> None:
+    refusal(lambda: manifest(**{missing: None}, status=status, attestation=attestation), "schema_invalid")
+
+
+@pytest.mark.parametrize(
+    "given",
+    [{"evidence": EVIDENCE}, {"audit": AUDIT}, {"evidence": EVIDENCE, "audit": AUDIT}],
+    ids=["evidence", "audit", "both"],
+)
+def test_a_draft_names_no_evidence_and_no_audit(given: dict[str, Any]) -> None:
+    empty: dict[str, Any] = {"status": "draft", "fields": {}, "files": {}, "evidence": None, "audit": None}
+    refusal(lambda: manifest(**{**empty, **given}), "schema_invalid")
+
+
+def test_the_claim_digest_ignores_the_order_and_the_session_of_the_evidence() -> None:
+    other = Actor("operator", "agent-other", "session-other")
+    cases = (("widget-1", FEASIBLE), ("widget-2", INFEASIBLE), ("widget-3", EMPTY))
+    records = [record(unit, case, actor=other) for unit, case in cases]
+    assert {item["digest"] for item in records}.isdisjoint(item["digest"] for item in EVIDENCE)
+    audit = build_audit(
+        contract=CONTRACT,
+        frame={"kind": "confirmation", "window": "synthetic window"},
+        evidence=records,
+        expected_refs=[unit for unit, _ in cases],
+        inputs={},
+        actor=other,
+    )
+    want = manifest()
+    for order in itertools.permutations(records):
+        built = manifest(evidence=list(order), audit=audit)
+        assert built["claim_digest"] == want["claim_digest"]
+        validate_manifest(built, contract=CONTRACT, evidence=list(order), audit=audit, formatter=Formatter())
+
+
 def test_status_and_attestation_leave_the_claim_digest_unchanged() -> None:
     candidate, promoted = manifest(), manifest(status="promoted", attestation=DIGEST_A)
     assert candidate["claim_digest"] == promoted["claim_digest"] == claim_digest_for(promoted)
@@ -219,9 +295,11 @@ def test_status_and_attestation_leave_the_claim_digest_unchanged() -> None:
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("schema", "bettong.manifest/2"),
+        ("schema", "bettong.manifest/3"),
         ("investigation", "other-widgets"),
         ("contract_content_sha256", DIGEST_A),
+        ("evidence_content_sha256", DIGEST_A),
+        ("audit_content_sha256", DIGEST_A),
         *((field, "altered 4") for field in FIELDS),
         ("sources", []),
         ("files", {}),
@@ -242,6 +320,19 @@ def test_a_manifest_of_another_contract_is_refused(field: str) -> None:
     altered = resealed(manifest(), **{field: "other-widgets" if field == "investigation" else DIGEST_A})
     validate_manifest(altered)
     refusal(lambda: validate_manifest(altered, contract=CONTRACT), "contract_mismatch")
+
+
+def test_evidence_or_an_audit_of_another_contract_or_shape_is_refused() -> None:
+    other = {"content_sha256": DIGEST_A, "version": 1}
+    foreign = [EVIDENCE[0], seal_record({**EVIDENCE[1], "contract": other})]
+    for changes, code in (
+        ({"evidence": foreign}, "contract_mismatch"),
+        ({"audit": {**AUDIT, "contract_content_sha256": DIGEST_A}}, "contract_mismatch"),
+        ({"evidence": [{}]}, "schema_invalid"),
+        ({"audit": {}}, "schema_invalid"),
+    ):
+        refusal(lambda changes=changes: manifest(**changes), code)
+        refusal(lambda changes=changes: check(manifest(), **changes), code)
 
 
 def test_a_contract_altered_after_the_freeze_is_refused() -> None:
@@ -282,7 +373,7 @@ def test_text_changed_by_hand_is_caught_when_the_formatter_is_given(field: str) 
     number = next(char for char in document[field] if char.isdigit())
     for text in (document[field].replace(number, "9", 1), document[field] + " ", None):
         altered = resealed(document, **{field: text})
-        validate_manifest(altered, contract=CONTRACT, rows=ROWS)  # only the formatter can tell
+        validate_manifest(altered, contract=CONTRACT, evidence=EVIDENCE)  # only the formatter can tell
         refusal(lambda altered=altered: check(altered), "derivation_mismatch")
 
 
@@ -307,14 +398,14 @@ def test_an_evidence_csv_changed_by_one_byte_or_left_out_is_caught() -> None:
         for tools in ({}, {"formatter": Formatter()}):
             refusal(
                 lambda forged=forged, tools=tools: validate_manifest(
-                    forged, contract=CONTRACT, rows=ROWS, **tools
+                    forged, contract=CONTRACT, evidence=EVIDENCE, **tools
                 ),
                 "csv_mismatch",
             )
 
 
 def test_other_evidence_than_the_published_is_caught() -> None:
-    refusal(lambda: check(manifest(), rows=evidence_rows(EVIDENCE[:2])), "csv_mismatch")
+    refusal(lambda: check(manifest(), evidence=EVIDENCE[:2]), "evidence_mismatch")
 
 
 @pytest.mark.parametrize("name", ["evidence.csv", "figure.svg"])
@@ -358,7 +449,7 @@ def test_rederivation_needs_its_inputs() -> None:
     for given in (
         {"formatter": Formatter()},
         {"formatter": Formatter(), "contract": CONTRACT},
-        {"rows": ROWS},
+        {"evidence": EVIDENCE},
     ):
         error = refusal(lambda given=given: validate_manifest(document, **given), "validation_input_missing")
         assert isinstance(error, PreconditionError)

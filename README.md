@@ -39,7 +39,7 @@ Bettong needs Python 3.12. It is not on PyPI. Pin a git tag in the consumer repo
 uv add "bettong @ git+https://github.com/hypertrial/bettong@<tag>"
 ```
 
-Use a release tag, for example `v1.0.0`. Once a package index publishes Bettong, pin the index version instead.
+Use a release tag, for example `v1.1.0`. Once a package index publishes Bettong, pin the index version instead.
 To build a wheel from a checkout, run `make setup` and then `make build`. The optional `solver` extra adds
 z3-solver, which the `run_solver` function needs.
 

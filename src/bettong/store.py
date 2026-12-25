@@ -117,12 +117,12 @@ class Store:
         if self._lock is not None:
             self._lock.close()
 
-    def ingest_file(self, path: Path) -> str:
+    def ingest_file(self, path: Path, *, max_bytes: int | None = None) -> str:
         """Copy a regular file into raw/ and return the SHA-256 of the bytes copied.
 
         Bytes already held are not copied again; a corrupt copy is replaced.
         Raises PreconditionError (file_missing, or file_unreadable for a symlink, a file that is not regular
-        or a read failure) and the write errors of the class.
+        or a read failure), PolicyDeniedError (object_too_large past max_bytes) and the write errors of the class.
         """
         self.require_writer()
         try:
@@ -135,7 +135,8 @@ class Store:
                     )
                 known = hashlib.file_digest(handle, "sha256").hexdigest()
                 handle.seek(0)
-                return self._install(iter(lambda: handle.read(_CHUNK), b""), "raw", known=known)[0]
+                chunks = iter(lambda: handle.read(_CHUNK), b"")
+                return self._install(chunks, "raw", known=known, max_bytes=max_bytes)[0]
         except OSError as error:
             raise read_failure(Path(path), error) from error
 
@@ -281,12 +282,12 @@ class Store:
     ) -> tuple[str, int]:
         """Stream chunks to a temporary file in folder, then rename it to its digest. Return (digest, size).
 
-        known is the expected digest: when an intact object already has it, nothing is written.
+        known is the expected digest: when an intact object within max_bytes already has it, nothing is written.
         """
         self.require_writer()
         if known is not None:
             path = self._entry(*folder, known + suffix)
-            if _is_intact(path, known):
+            if _is_intact(path, known) and (max_bytes is None or _size(path) <= max_bytes):
                 return known, _size(path)
         with _writing(self.root):
             directory = self._folder(*folder)
@@ -303,7 +304,8 @@ class Store:
                         raise PolicyDeniedError(
                             f"object is larger than {max_bytes} bytes",
                             code="object_too_large",
-                            next_action="Use a smaller source, or raise the byte cap in the committed config.",
+                            next_action="Use a smaller source, or one that no longer grows, or raise the byte cap in "
+                            "the committed config.",
                         )
                     self._reserve(size)
                     hasher.update(chunk)

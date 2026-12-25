@@ -176,6 +176,13 @@ def test_timeout_is_its_own_verdict(quiet: Callable[[], None]) -> None:
     quiet()
 
 
+@pytest.mark.parametrize("reason", ["timeout", "canceled"])
+def test_every_timeout_has_the_same_detail(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    monkeypatch.setattr(z3.Solver, "check", lambda self: z3.unknown)
+    monkeypatch.setattr(z3.Solver, "reason_unknown", lambda self: reason)
+    assert run_solver(TRUE, LIMIT) == SolverResult(TIMEOUT, "timeout", "z3")
+
+
 def test_giving_up_is_unknown_with_a_reason() -> None:
     everywhere_met = "(assert (forall ((b (Array Int Int))) (exists ((k Int)) (= (select b k) (f k)))))"
     result = run_solver(f"(declare-fun f (Int) Int){everywhere_met}", LIMIT)
@@ -311,6 +318,28 @@ def test_unknown_engine(engine: Any) -> None:
     ids=repr,
 )
 def test_unsafe_payload_is_an_error(quiet: Callable[[], None], smtlib: str) -> None:
+    assert verdict_of(smtlib) == ERROR
+    quiet()
+
+
+DEEP = 20_000  # deeper than str() can print a list, so the name cannot be turned into text
+
+
+@pytest.mark.parametrize(
+    "smtlib",
+    [
+        pytest.param("(" * DEEP + "x" + ")" * DEEP + "(assert true)", id="command-name"),
+        pytest.param(
+            "(set-logic " + "(" * DEEP + "x" + ")" * DEEP + ")(assert true)", id="set-logic-argument"
+        ),
+        pytest.param(
+            "(declare-const " + "(" * DEEP + "x" + ")" * DEEP + " Int)(assert true)", id="declared-name"
+        ),
+    ],
+)
+def test_a_name_nested_too_deep_to_print_is_an_error_not_an_exception(
+    quiet: Callable[[], None], smtlib: str
+) -> None:
     assert verdict_of(smtlib) == ERROR
     quiet()
 

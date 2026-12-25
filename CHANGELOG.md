@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.0
+
+- The claim digest covers the evidence and the audit. Manifests have the schema `bettong.manifest/2`, with
+  `evidence_content_sha256` and `audit_content_sha256`. `build_manifest` takes `evidence` and `audit`.
+  `validate_manifest` takes `evidence` in place of `rows`, and `audit`, and refuses others (`evidence_mismatch`,
+  `audit_mismatch`). Manifests made by 1.0.0 are not accepted. An investigation with an
+  edition promoted by 1.0.0 cannot be corrected by 1.1.0: it stays on 1.0.0, or starts
+  again with a new ledger, data root and publication folder.
+- `KitResult` and `bettong replay` report the `claim_digest` and `status` of a kit's manifest, null without one.
+- An empty path argument is a usage error. It meant the current directory.
+- A command whose envelope stdout does not take, closed at start included, fails with `write_failed`, and its exit
+  code and log line agree. With stderr closed at start, the log line is dropped, where it followed the envelope.
+- `run_solver` returns ERROR for a payload with deeply nested names, where it raised `RecursionError`. A TIMEOUT always has the detail
+  `timeout`, so it cannot change the claim digest.
+- Qualification and attestation report known failures as `not_qualified`, also when the budget ends the replay.
+- `freeze_contract` refuses (`ledger_moved`) when another event was added since it read the ledger.
+- `qualify` counts a SAT among several golden verdicts as a consistent case.
+- A local file that grows while it is copied cannot pass the byte budget (`object_too_large`).
+
 ## 1.0.0
 
 - Canonical JSON, SHA-256 helpers, and digest sealing with tamper detection.
