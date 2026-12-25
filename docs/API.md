@@ -1082,9 +1082,11 @@ sealed evidence record, stored as an asset of its own. The asset lists `claim_id
 `asset`, sorted by `(claim_id, unit_ref)`. A decisive checker verdict needs a second method to decide the same derivation: the solver for
 `smtlib`, the re-decider for `lean-input`, or the replay adapter for `exact`. When `solver.independent.engine` is
 `lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`. A claim is
-`UNAVAILABLE` (`ERROR` stays) unless it names at least one `reported` field, every field it names has a value in the
-reported observation, one of its `recomputed` fields has a value, and some record has a usable value. A `reported`
-field that the observation does not have is `claim_invalid`. Solver and re-decider calls are charged to `solver_calls` before they run. Raises
+`UNAVAILABLE` (`ERROR` stays) when a `reported` field it names has no value in the reported observation, or no record
+has a usable value. `SAT` and `UNSAT` are `UNAVAILABLE` too unless the claim gives a value for at least one `reported`
+field, for every one it names, and for one `recomputed` field. Different expected and observed counts then make any
+verdict but `ERROR` `UNKNOWN`. A `reported` field that the observation does not have, or blank text instead of null,
+is `claim_invalid`. Solver and re-decider calls are charged to `solver_calls` before they run. Raises
 `BlockedError` `second_method_missing`, `PolicyDeniedError` `command_not_allowed` or `budget_exceeded`,
 `ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of `build_evidence`, the adapters and every
 phase.
@@ -1162,7 +1164,7 @@ promote_publication(run: Run, *, publication_dir: Path) -> PhaseResult
 
 Records the attested candidate as the current edition in the ledger, then writes it to `publication_dir`, which
 must exist. The ledger event comes first, and it is added only if no other event was added since the gates were
-judged. The edition is `<slug>-<claim16>.json` and its files are `<slug>-<claim16>-<name>`. A superseded edition
+judged. Raises `ValidationError` `frame_mismatch` when the reader now expects other pairs than the stored frame. The edition is `<slug>-<claim16>.json` and its files are `<slug>-<claim16>-<name>`. A superseded edition
 gets `<slug>-<old16>-retired.json`. Files already there must hold the same bytes. Running the call again finishes a
 recorded edition that was cut short. Raises `BlockedError` `not_promotable`, `attestation_outdated` or
 `formatter_missing`; `ValidationError` `attestation_not_recorded`; `PolicyDeniedError` `same_session`; and

@@ -1249,6 +1249,15 @@ def test_a_null_field_cannot_become_a_number(
         refused("claim_invalid", lab.phase, run, "check_population")
 
 
+@pytest.mark.parametrize("side", ["reported", "recomputed"])
+@pytest.mark.parametrize("blank", ["", " "])
+def test_a_blank_text_is_not_a_value(lab: Lab, side: str, blank: str) -> None:
+    checker = claiming(lambda _: {side: {"mean": blank}})
+    with lab.open(checker=checker, solver=answering(Verdict.SAT)) as run:
+        lab.advance(run, "validate_population")
+        refused("claim_invalid", lab.phase, run, "check_population")
+
+
 def test_a_population_mismatch_is_unknown_never_a_contradiction(lab: Lab) -> None:
     short = {"population": {"expected": 3, "observed": 2}}
     result = checked(lab, checker=claiming(lambda _: short))

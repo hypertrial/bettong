@@ -963,7 +963,8 @@ def check_population(run: Run) -> PhaseResult:
     the names checker, solver, lean and replay. A claim is UNAVAILABLE whatever the checker says, except that
     ERROR stays ERROR, when a reported field it names has no value in the reported observation, or no record has a
     usable value. SAT and UNSAT are UNAVAILABLE too unless the claim gives a value for at least one reported
-    field, for every reported field it names, and for one recomputed field.
+    field, for every reported field it names, and for one recomputed field. Last, build_evidence turns any verdict
+    but ERROR into UNKNOWN when the expected and observed counts differ.
 
     Solver and re-decider calls are charged to solver_calls before they run.
 
@@ -1079,6 +1080,8 @@ def _claim_problems(
                 yield f"{where}: not a field of the reported observation"
             elif not isinstance(value, str | None):
                 yield f"{where}: neither text nor null"
+            elif value is not None and not value.strip():
+                yield f"{where}: blank text; null says that there is no value"
             elif value is not None and name in null:
                 yield f"{where}: has a value, but the observed value is null"
 
