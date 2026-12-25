@@ -3,9 +3,6 @@
 Covers the one-envelope contract, the exit codes, and each command: capabilities, doctor, init, validate, check and
 replay. Everything runs in process with capsys, on a tmp_path, except four subprocess cases at the end: the installed
 console script (help and capabilities), the generated lab CLI, and a fresh interpreter that imports bettong.
-
-The one known gap is marked xfail (strict): the RuntimeWarning that python -m bettong.cli writes to stderr. The marker
-must be removed when that is fixed.
 """
 
 import contextlib
@@ -125,7 +122,6 @@ SPEC_6_NAMES = (
     "capability_manifest",
     "__version__",
 )
-DEFECT_RUNPY = "python -m bettong.cli writes a runpy RuntimeWarning to stderr, so stderr is not only JSONL"
 
 
 class Run(NamedTuple):
@@ -1319,16 +1315,21 @@ DAMAGE = [
         id="host-not-registered",
     ),
     pytest.param(_parent_step_in_source, 2, {"relative_data_path"}, id="relative-data-path"),
-    pytest.param(_tamper_ledger, 2, {"ledger_tampered"}, id="ledger-tampered"),
+    # A publication file whose ledger cannot be read is not in any readable ledger (edition_not_in_ledger).
+    pytest.param(_tamper_ledger, 2, {"ledger_tampered", "edition_not_in_ledger"}, id="ledger-tampered"),
     # The dropped event is the promotion: the saved head no longer verifies, and the edition is not promoted any more.
     pytest.param(
         _drop_last_event, 2, {"ledger_tampered", "edition_not_in_ledger"}, id="saved-head-not-in-ledger"
     ),
-    pytest.param(_tear_ledger, 5, {"ledger_torn"}, id="ledger-torn"),
+    # Validation (2) comes before precondition (5), so the torn ledger's exit code is 2.
+    pytest.param(_tear_ledger, 2, {"ledger_torn", "edition_not_in_ledger"}, id="ledger-torn"),
     pytest.param(_state_not_json, 2, {"invalid_json"}, id="state-not-json"),
     # Without its ledger, version 1 is not frozen in any ledger the repo holds.
     pytest.param(
-        _no_investigations, 5, {"ledger_missing", "contract_not_frozen"}, id="ledger-missing-for-state"
+        _no_investigations,
+        2,
+        {"ledger_missing", "contract_not_frozen", "edition_not_in_ledger"},
+        id="ledger-missing-for-state",
     ),
     pytest.param(_no_manifest, 5, {"edition_unpublished"}, id="edition-not-in-publication"),
     pytest.param(
@@ -1713,19 +1714,56 @@ def test_a_manifest_that_no_ledger_promoted_is_not_an_edition(
     _hand_made(lab, status)
     run = _check(capsys, lab)
     assert (run.code, _codes(run)) == (2, {"edition_not_in_ledger"})
+    (error,) = _edition_errors(run)
+    assert error["next_action"].startswith("If promote wrote this file")  # the ledger is readable here
 
 
-def test_a_copy_of_a_promoted_edition_with_candidate_status_passes_as_that_edition(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+@pytest.mark.parametrize("status", ["candidate", "retired"])
+def test_a_copy_of_the_current_edition_with_another_status_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab, status: str
 ) -> None:
-    """Recorded as it is: membership compares the digest with status promoted (_publication_problems), so status is
-    not part of an edition's identity and this copy passes. A change to that rule must show up here."""
+    """publication/ holds only promoted editions and the retired notices of superseded ones."""
     lab = _copy(promoted, tmp_path)
     document = json.loads(_manifest_file(lab.repo).read_text(encoding="utf-8"))
-    document["status"] = "candidate"
+    document["status"] = status
     (lab.repo / "publication" / "widgets-copy.json").write_text(json.dumps(document), encoding="utf-8")
     run = _check(capsys, lab)
-    assert (run.code, _codes(run)) == (0, set())
+    assert (run.code, _codes(run)) == (2, {"edition_not_in_ledger"})
+
+
+def _edition_errors(run: Run) -> list[dict[str, Any]]:
+    return [error for error in run.envelope["errors"] if error["code"] == "edition_not_in_ledger"]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(_tamper_ledger, id="ledger-tampered"),
+        pytest.param(_tear_ledger, id="ledger-torn"),
+        pytest.param(_no_investigations, id="ledger-missing"),
+    ],
+)
+def test_a_publication_file_whose_ledger_cannot_be_read_says_to_restore_the_ledger(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab, damage: Callable[[Path, Path], None]
+) -> None:
+    lab = _copy(promoted, tmp_path)
+    damage(lab.repo, lab.data)
+    (error,) = _edition_errors(_check(capsys, lab))
+    assert "Restore the ledger of this file's investigation" in error["next_action"]
+
+
+def test_a_publication_file_of_another_investigation_whose_ledger_is_lost_says_to_restore_that_ledger(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], promoted: Lab
+) -> None:
+    """Checked with investigation a's data dir: b's edition is in publication/, and b's ledger is not in the repo."""
+    lab = _copy(promoted, tmp_path)
+    document = json.loads(_manifest_file(lab.repo).read_text(encoding="utf-8"))
+    document["investigation"] = HYPHEN
+    (lab.repo / "publication" / f"{HYPHEN}-copy.json").write_text(json.dumps(document), encoding="utf-8")
+    run = _check(capsys, lab)
+    assert run.code == 2
+    (error,) = _edition_errors(run)
+    assert "Restore the ledger of this file's investigation" in error["next_action"]
 
 
 def test_a_superseded_edition_without_its_retired_notice_is_unpublished(
@@ -1876,18 +1914,101 @@ def test_python_dash_m_runs_the_command_line_and_prints_one_envelope() -> None:
     assert json.loads(done.stdout)["command"] == "capabilities"
 
 
-@pytest.mark.xfail(strict=True, reason=DEFECT_RUNPY)
-def test_python_dash_m_writes_only_jsonl_to_stderr() -> None:
+# stdout held by the work: a reference kept before the command, sys.__stdout__, or sys.stdout closed. Run in a real
+# process with a pipe on stdout, so that the document is what a reader of the pipe gets.
+
+STDOUT_SCRIPT = r"""
+import os
+import sys
+
+from bettong.cli import CommandResult, run_command
+
+MODE = sys.argv[1]
+REAL = sys.stdout  # the object held before the command starts
+
+
+def work():
+    if MODE == "kept":
+        REAL.write("kept reference\n")
+        sys.__stdout__.write("dunder\n")
+    else:
+        sys.stdout.close()
+    return CommandResult({"done": True})
+
+
+code = run_command("probe", work, debug=False, pretty=False)
+os.write(1, b"after the command\n")  # descriptor 1 must be back after the command
+sys.exit(code)
+"""
+
+
+@pytest.mark.parametrize("mode", ["kept", "closed"])
+def test_work_that_keeps_or_closes_stdout_still_gives_one_document_on_a_pipe(mode: str) -> None:
     done = subprocess.run(
-        [sys.executable, "-m", "bettong.cli", "capabilities"],
+        [sys.executable, "-c", STDOUT_SCRIPT, mode],
         capture_output=True,
         text=True,
         env=_script_env(),
         timeout=60,
         check=False,
     )
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    documents = [json.loads(line) for line in lines if line.startswith("{")]
+    assert [document["command"] for document in documents] == ["probe"]
+    assert lines.count("after the command") == 1
+    assert "kept reference" not in done.stdout and "dunder" not in done.stdout
     for line in done.stderr.splitlines():
-        json.loads(line)
+        json.loads(line)  # stderr holds only the log line
+
+
+# init, validate and formatters: the data env name and the formatter's own refusals.
+
+
+def test_the_bare_data_dir_name_is_refused_as_the_data_env(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    before = snapshot(tmp_path)
+    run = invoke(capsys, ["init", PLAIN, "--into", str(repo), "--data-env", "DATA_DIR"])
+    assert (run.code, _codes(run)) == (2, {"data_env_invalid"})
+    assert snapshot(tmp_path) == before
+
+
+class _Refusing:
+    """A formatter whose every call raises the error it was given, as a lab's formatter may."""
+
+    def __init__(self, error: BettongError) -> None:
+        self.error = error
+
+    def derive_fields(self, rows: Any) -> Any:
+        raise self.error
+
+    def regenerate_figure(self, path: Path, rows: Any) -> Any:
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "exit_code"),
+    [
+        pytest.param(BlockedError("the lab is blocked", code="formatter_blocked"), 3, id="blocked"),
+        pytest.param(PolicyDeniedError("the lab denies it", code="formatter_denied"), 4, id="denied"),
+    ],
+)
+def test_a_formatter_that_refuses_exits_with_the_code_of_its_refusal(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    error: BettongError,
+    exit_code: int,
+) -> None:
+    monkeypatch.setattr(lab, "FORMATTER", _Refusing(error), raising=False)
+    kit = _formatted_kit(tmp_path)
+    run = invoke(capsys, ["validate", "manifest", str(kit / "manifest.json"), "--formatter", "lab:FORMATTER"])
+    assert (run.code, _codes(run)) == (exit_code, {error.code})
+    declared = next(command for command in capability_manifest()["commands"] if command["name"] == "validate")
+    assert run.code in declared["exit_codes"]
 
 
 # The package surface and the import rule.

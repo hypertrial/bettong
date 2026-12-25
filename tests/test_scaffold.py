@@ -929,7 +929,8 @@ def test_agent_doc_names_only_what_the_source_has(tmp_path: Path) -> None:
     named_flags = {flag for span in spans for flag in re.findall(r"--[a-z][a-z-]*", span)} - {"--no-sync"}
     assert named_flags <= flags, sorted(named_flags - flags)
 
-    order = re.findall(r"`([a-z_]+)`", doc[doc.index("Order:") : doc.index("`fetch` runs")])
+    start = doc.index("Order:")
+    order = re.findall(r"`([a-z_]+)`", doc[start : doc.index("\n\n", start)])  # up to the first blank line
     assert order == list(PHASES)
 
     exit_text = doc[doc.index("- Exit codes:") : doc.index("Every", doc.index("- Exit codes:"))]

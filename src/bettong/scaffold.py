@@ -167,9 +167,9 @@ def _module_name(slug: str) -> str:
 def _data_env(module: str, data_env: str | None) -> str:
     """Return the data-root variable name. Raises ValidationError (data_env_invalid)."""
     env = data_env if data_env is not None else f"{module.upper()}_DATA_DIR"
-    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", env):
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", env) or env == "DATA_DIR":  # bettong.mk has its own DATA_DIR
         raise ValidationError(
-            f"data env name {env!r} must match [A-Z][A-Z0-9_]*",
+            f"data env name {env!r} must match [A-Z][A-Z0-9_]*, and not be DATA_DIR",
             code="data_env_invalid",
             next_action="Use an upper-case environment variable name such as WIDGET_AUDIT_DATA_DIR.",
         )

@@ -134,14 +134,18 @@ def _stdout_discarded() -> Iterator[None]:
 
     The file descriptor is redirected too, so a child process an adapter starts cannot write into the document.
     """
-    sys.stdout.flush()
+    real = sys.stdout
+    real.flush()
     saved = os.dup(1)
     with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
         os.dup2(sink.fileno(), 1)
         try:
             yield
         finally:
-            sys.stdout.flush()  # whatever the adapter buffered goes to os.devnull, not after the document
+            # Lab code may hold the real stdout, or have closed the sink: what is buffered must go to os.devnull.
+            for stream in (real, sink):
+                with contextlib.suppress(OSError, ValueError):
+                    stream.flush()
             os.dup2(saved, 1)
             os.close(saved)
 
@@ -159,8 +163,8 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
     The envelope has status, command, bettong_version, artifacts (name, path, sha256), errors and data. A
     BettongError becomes its entry in errors. Any other exception becomes code "internal" with the type name only,
     and its text never leaves the process. KeyboardInterrupt becomes "interrupted". Data that is not strict JSON
-    (unserialisable values, NaN or infinity) becomes "internal" with empty data, so stdout still holds one document. Exit code: 0 with no errors; otherwise
-    the first of 2, 5, 3, 4 that an error carries, else 1.
+    (unserialisable values, NaN or infinity) becomes "internal" with empty data, so stdout still holds one document.
+    Exit code: 0 with no errors; otherwise the first of 2, 5, 3, 4 that an error carries, else 1.
 
     Side effects: prints the envelope on stdout; writes one JSON line on stderr, the event command_finished, with
     the exit code, the error codes, and with debug the traceback of an unexpected error.
@@ -531,9 +535,9 @@ def _validate_kit_manifest(path: Path, formatter: str) -> None:
 def _formatter(spec: str) -> FormatterAdapter:
     """Import module:attribute without changing sys.path, and return the attribute, instantiating a class.
 
-    Raises ValidationError (formatter_invalid) when spec has no module or no attribute, or the attribute is None, and PreconditionError
-    (formatter_unavailable) when the import or the instantiation fails. The message names only the type of the
-    failure, because the lab's code may print data.
+    Raises ValidationError (formatter_invalid) when spec has no module or no attribute, or the attribute is
+    None, and PreconditionError (formatter_unavailable) when the import or the instantiation fails. The message
+    names only the type of the failure, because the lab's code may print data.
     """
     module, _, attribute = spec.partition(":")
     if not module or not attribute:
@@ -773,7 +777,7 @@ def _check(args: argparse.Namespace) -> CommandResult:
                 PreconditionError(
                     "a frozen version in the ledger has no contract file with its hash",
                     code="frozen_contract_missing",
-                    next_action="Restore the frozen contract file, from version control or the data root.",
+                    next_action="Restore the frozen contract file from version control.",
                 ),
             )
     if registry is not None:
@@ -815,8 +819,12 @@ def _check(args: argparse.Namespace) -> CommandResult:
 
     publication = repo / "publication"
     promoted: dict[str, dict[str, Any]] = {}
+    superseded: set[str] = set()
     for found in events.values():
-        promoted.update({edition["edition"]: edition for edition in _promoted_editions(found)})
+        editions = _promoted_editions(found)
+        promoted.update({edition["edition"]: edition for edition in editions})
+        superseded.update(edition["edition"] for edition in editions[:-1])
+    recorded = {"promoted": set(promoted), "retired": superseded}
     expected = {
         f"{item['investigation']}-{item['claim'][:16]}.json": item["edition"] for item in promoted.values()
     }
@@ -830,12 +838,9 @@ def _check(args: argparse.Namespace) -> CommandResult:
         if isinstance(manifest, dict) and isinstance(manifest.get("supersedes"), str):
             notices.add(f"{manifest.get('investigation')}-{manifest['supersedes'][:16]}-retired.json")
     by_hash = {contract_content_sha256(c): c for c in contracts.values()}
-    # Which editions were promoted is unknown while a ledger cannot be read or is missing: membership is not judged.
-    unknown = len(events) < len(ledgers) or any(state.investigation not in ledgers for _, state in states)
-    known = None if unknown else set(promoted)
     for name in sorted({*present, *expected, *notices}):
         problems = _publication_problems(
-            publication / name, name in present, expected.get(name), known, by_hash
+            publication / name, name in present, expected.get(name), recorded, set(events), by_hash
         )
         record_many(_rel(repo, publication / name), problems)
     return CommandResult({"checks": checks}, errors=errors)
@@ -910,7 +915,8 @@ def _pinned(
             raise PreconditionError(
                 f"version {version} of this contract is frozen in the ledger",
                 code="contract_version_frozen",
-                next_action="Restore the frozen text, or raise the version to make a new contract.",
+                next_action="Restore the frozen text, or run freeze again if it was cut short. For a new contract, "
+                "keep this file and raise the version in a copy.",
             )
     elif pinned is None:
         raise PreconditionError(
@@ -997,17 +1003,18 @@ def _publication_problems(
     path: Path,
     present: bool,
     edition: str | None,
-    promoted: set[str] | None,
+    recorded: Mapping[str, set[str]],
+    readable: set[str],
     by_hash: Mapping[str, Mapping[str, Any]],
 ) -> list[BettongError]:
     """Return every problem of one file of publication/, checked against the ledgers' promotions. Empty when none.
 
     A required file that is not there (a promoted edition, or the retired notice of one it supersedes) is
     edition_unpublished. The file must be valid under the contract its hash names, which must be among by_hash
-    (edition_contract_missing otherwise). It must be an edition the ledgers promoted: its digest with status promoted
-    is among promoted, so a retired notice passes too (edition_not_in_ledger). promoted is None when a ledger cannot
-    be read, and then membership is not judged. At the path of a promoted edition, the file must be that edition
-    (edition_unpublished). No side effects.
+    (edition_contract_missing otherwise). It must be an edition the ledgers promoted, or the retired notice of one
+    that a later edition superseded: recorded maps each status to those editions' digests (edition_not_in_ledger).
+    readable names the investigations whose ledger was read; for any other, the advice is to restore the ledger. At
+    the path of a promoted edition, the file must be that edition (edition_unpublished). No side effects.
     """
     if not present:
         return [_unpublished()]
@@ -1038,13 +1045,16 @@ def _publication_problems(
         except BettongError as error:
             problems.append(error)
     if isinstance(manifest, dict):
-        if promoted is not None and digest_of({**manifest, "status": "promoted"}) not in promoted:
+        known = recorded.get(str(manifest.get("status")), set())
+        if digest_of({**manifest, "status": "promoted"}) not in known:
             problems.append(
                 ValidationError(
-                    "this publication file is not an edition the ledgers promoted",
+                    "no readable ledger records this publication file as a promoted edition",
                     code="edition_not_in_ledger",
-                    next_action="Remove the file from publication/, or promote its edition so that the ledger "
-                    "records it.",
+                    next_action="If promote wrote this file, the ledger has lost events: restore it. Otherwise "
+                    "remove the file from publication/."
+                    if str(manifest.get("investigation")) in readable
+                    else "Restore the ledger of this file's investigation, then run check again.",
                 )
             )
         if edition is not None and digest_of(manifest) != edition:
@@ -1263,8 +1273,8 @@ def _lab_replay(lab: _Lab, args: argparse.Namespace) -> CommandResult:
 def _lab_demo(lab: _Lab, args: argparse.Namespace) -> CommandResult:
     """Run the lab's checker and solver on its synthetic cases. Needs no data root and writes nothing.
 
-    A verdict map other than SYNTHETIC_EXPECTED is synthetic_mismatch (ValidationError, exit 2); the data still holds
-    both maps.
+    A verdict map other than SYNTHETIC_EXPECTED is synthetic_mismatch (ValidationError, exit 2), with both maps in the
+    data. A verdict that its second method contradicts is that method's own error, verdict_mismatch, with no data.
     """
     verdicts = run_synthetic(lab.adapters.checker, lab.adapters.solver, lab.synthetic, lab.adapters.replay)
     data = {"verdicts": verdicts, "expected": SYNTHETIC_EXPECTED}
@@ -1425,7 +1435,7 @@ COMMANDS: dict[str, _Command] = {
             ),
         ),
         outputs=("kind", "valid"),
-        exit_codes=(0, 1, 2, 5),
+        exit_codes=(0, 1, 2, 3, 4, 5),
     ),
     "check": _Command(
         purpose="Check a consumer repo and one investigation's data root, collecting every problem. Changes nothing.",

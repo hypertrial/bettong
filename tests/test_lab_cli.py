@@ -37,6 +37,7 @@ from bettong.cli import lab_main
 from bettong.errors import BlockedError
 from bettong.ledger import Ledger
 from bettong.pipeline import Adapters
+from bettong.scaffold import init_investigation
 from bettong.solver import Verdict
 from bettong.testing import SYNTHETIC_EXPECTED, exploratory_contract
 
@@ -466,3 +467,47 @@ def test_an_empty_data_dir_is_a_missing_data_root_and_never_falls_back_to_the_va
         monkeypatch.delenv(DATA_ENV, raising=False)
     result = run(lab, ["fetch", "--data-dir", "", *OPERATOR])
     assert (result.code, codes(result)) == (5, ["data_root_missing"])
+
+
+def _solver_calls(lab: Lab) -> int:
+    state = max((lab.data / "state").glob("*.json"), key=lambda path: path.stat().st_mtime)
+    return json.loads(state.read_text(encoding="utf-8"))["counters"]["solver_calls"]
+
+
+def test_the_solver_call_rule_in_the_agent_doc_is_what_a_real_run_spends(tmp_path: Path) -> None:
+    """BETTONG_AGENT.md's rule, measured on a real run. D is the units that can be decided: the empty unit has no
+    reported value, so it is UNAVAILABLE and never decided, and D is 2 here. G is the golden units."""
+    (tmp_path / "repo").mkdir()
+    init_investigation(SLUG, tmp_path / "repo")
+    doc = (tmp_path / "repo" / "BETTONG_AGENT.md").read_text(encoding="utf-8")
+    for formula in ("3·D + 2·G", "2·D + G", "each `replay`: D"):
+        assert formula in doc
+    decidable = sum(1 for published, readings in CASES.values() if published is not None and readings)
+    golden = len(GOLDEN)
+
+    lab = make_lab(tmp_path / "lab")
+    verb(lab, "freeze", *FREEZE)
+    verb(lab, "fetch", *OPERATOR)
+
+    def spend(name: str, *flags: str) -> int:
+        before = _solver_calls(lab)
+        assert verb(lab, name, *flags).code == 0
+        return _solver_calls(lab) - before
+
+    full_pass = (
+        spend("audit", *OPERATOR, "--window", WINDOW)
+        + spend("qualify", *OPERATOR)
+        + spend("candidate", *OPERATOR)
+        + spend("attest", *verifier())
+    )
+    assert full_pass == 3 * decidable + 2 * golden
+    assert verb(lab, "promote", *OPERATOR).code == 0
+
+    reproduction = (
+        spend("fetch", *OPERATOR)
+        + spend("audit", *OPERATOR, "--window", WINDOW)
+        + spend("qualify", *OPERATOR)
+        + spend("candidate", *OPERATOR)
+    )
+    assert reproduction == 2 * decidable + golden
+    assert spend("replay", *OPERATOR) == decidable

@@ -55,7 +55,10 @@ This file came from `bettong init <slug> --into . --data-env <VAR>`, which also 
 Order: `freeze_contract` → `register_sources` → `acquire_sources` → `decode_population` → `validate_population` →
 `check_population` → `replicate_independent` → `build_audit_report` → `qualify_investigation` →
 `build_publication_candidate` → `attest_publication` → `promote_publication`.
-`fetch` runs the first three phases. `audit --window W` runs decode through build_audit_report.
+
+Run `freeze` first. `fetch` runs `register_sources` and `acquire_sources`; it does not freeze, and it does not
+refuse an exploratory contract, so without `freeze` you would see outcomes under a contract that can still change.
+`audit --window W` runs `decode_population` through `build_audit_report`.
 
 - Roles: freeze, register, acquire, decode, validate, check, audit and candidate are `operator`. Replicate and qualify
   are `operator` or `falsifier`. Attest is `verifier`. Promote is `operator` or `verifier`.
@@ -101,26 +104,26 @@ Do this for any change after a freeze, including a correction and a larger budge
 4. Run every phase from `fetch` again, then qualify, candidate, attest and promote.
 
 ### Budgets and what spends them
-Budgets start at 0, which allows nothing: the first decisive unit that needs a solver call fails with
-`budget_exceeded`. Size them before you freeze, without looking at the real results: a run on the real data before
-the freeze would show you the outcomes that the contract must be written without.
-1. Solver calls: use the rule below, with D as the number of expected units, which is the most it can be.
-2. Runtime: in a scratch copy of the repo with its own data root, run the phases on an invented source file of the
-   same size. Read `counters` in `<data root>/state/<content_sha256>.json`: `solver_calls`, `runtime_seconds`,
-   `objects` and `total_bytes`. A failed phase keeps its spend.
+Budgets start at 0, which allows nothing. `freeze` accepts them, and `fetch` then stops with `budget_exceeded`.
+Size them before you freeze, and never by running the real data first: that would show you the outcomes that the
+contract must be written without.
+- `max_runtime_seconds` counts the wall time of every phase, rounded up, failed phases included. Each replayed record
+  is a phase of its own. The budget is only a cap: unused time costs nothing, and too little costs a new version, so
+  set it generously.
+- `max_objects` and `max_total_bytes` count acquired source files only: one object and its size each time a file is
+  fetched, failed downloads included.
+- `max_solver_calls` counts each time the solver or `lean` decides a unit. An `exact` derivation goes to the lab's
+  `replay` adapter and spends none; controls spend none either. With D the expected units (the most that can be
+  decided) and G the golden units, allow for:
+  - one full pass (`audit`, `qualify`, `attest`): 3·D + 2·G
+  - a reproduction (`fetch`, `audit`, `qualify`, `candidate`): 2·D + G. It also outdates the attestation (see below).
+  - each `replay`: D
+  - when `solver.independent.engine` is `lean` or `both`: D more for each `audit`, and G more for each `qualify` or
+    `attest`
 
-Only `smtlib` derivations spend solver calls, and so does each decisive unit under the lean engine. An `exact`
-derivation is decided by the lab's `replay` adapter and spends none. Controls and the audit spend nothing.
-- `max_objects` and `max_total_bytes` count fetched files only: a local file costs one object and its size.
-- `max_runtime_seconds` counts the wall time of each phase, rounded up, failed phases included.
-
-Sizing rule, with D the decided `smtlib` units and G the decided golden units:
-- Full pass (audit, qualify, attest): about 4·D + 2·G solver calls.
-- Reproduction (fetch, audit, qualify, candidate): about 2·D + G. It also outdates the attestation (see below).
-- Each `replay`: about D.
-Set `max_solver_calls` to the passes and replays you plan, plus a margin, and `max_runtime_seconds` the same way from
-the scratch run's runtime. Spend belongs to a contract hash, so a new version starts at zero. A budget is locked when
-frozen, so a larger one needs a new version.
+Add up the passes, reproductions and replays you plan, and allow for one failed attempt of each. What was spent is in
+`counters` in `<data root>/state/<content_sha256>.json`. Spend belongs to a contract hash, so a new version starts at
+zero.
 
 ## Adapters
 `ADAPTERS` in `src/<module>/cli.py` holds the lab code.
