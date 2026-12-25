@@ -63,7 +63,14 @@ from lab import (
 from bettong import pipeline
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.contracts import load_contract
-from bettong.errors import NOT_JUDGED, BettongError, BlockedError, PolicyDeniedError
+from bettong.errors import (
+    NOT_JUDGED,
+    BettongError,
+    BlockedError,
+    PolicyDeniedError,
+    PreconditionError,
+    ValidationError,
+)
 from bettong.exact import format_rational, parse_rational
 from bettong.leanbridge import LeanBridge
 from bettong.ledger import ROLES, STATEMENTS, Actor, Ledger, build_attestation
@@ -1516,7 +1523,7 @@ def test_all_records_are_replayed_in_one_event(
         assert run.store.get_asset(result.outputs["replay"]) == result.data
         assert (result.data["verified"], result.data["inconclusive"], result.data["failed"]) == (2, 1, 0)
         assert [item["unit_ref"] for item in result.data["unverified"]] == ["widget-3"]
-        assert result.data["blocking"] is None
+        assert result.data["blocking"] is None and result.data["stopped"] is None
         assert (run.state.phase, run.state.digests) == (before.phase, before.digests)
 
 
@@ -1548,7 +1555,30 @@ def test_a_batch_that_the_budget_stops_still_records_its_contradiction(tmp_path:
         refused("verdict_mismatch", lab.phase, run, "replay_evidence_records")
         event = lab.ledger.events()[-1]
         assert event["error"]["code"] == "verdict_mismatch"
-        assert run.store.get_asset(event["outputs"]["replay"])["failed"] == 1
+        report = run.store.get_asset(event["outputs"]["replay"])
+        assert (report["failed"], report["stopped"]) == (1, "budget_exceeded")
+
+
+@pytest.mark.parametrize(
+    ("error", "stopped"),
+    [
+        (KeyboardInterrupt(), "interrupted"),
+        (RuntimeError(), "internal"),
+        (ValidationError("synthetic", code="object_corrupt"), "object_corrupt"),
+    ],
+    ids=["interrupted", "internal", "corrupt"],
+)
+def test_a_batch_that_is_cut_short_says_what_stopped_it(
+    at: At, monkeypatch: pytest.MonkeyPatch, error: BaseException, stopped: str
+) -> None:
+    lab = at("check_population")
+    with lab.open() as run:
+        monkeypatch.setattr(run.store, "get_pack", raising(error))
+        with pytest.raises((BettongError, KeyboardInterrupt)):
+            lab.phase(run, "replay_evidence_records")
+        event = lab.ledger.events()[-1]
+        assert event["error"]["code"] == stopped
+        assert run.store.get_asset(event["outputs"]["replay"])["stopped"] == stopped
 
 
 def test_check_reads_the_units_of_a_claim_only_where_it_has_them(
@@ -1568,9 +1598,16 @@ def test_check_reads_the_units_of_a_claim_only_where_it_has_them(
     )
 
 
-def test_a_contradiction_that_the_batch_finds_stops_promote(ready: Lab) -> None:
+@pytest.mark.parametrize("stored", [True, False], ids=["report stored", "report unwritable"])
+def test_a_contradiction_that_the_batch_finds_stops_promote(
+    ready: Lab, monkeypatch: pytest.MonkeyPatch, stored: bool
+) -> None:
     with ready.open(solver=solver_with(Verdict.SAT, "widget-2")) as run:
+        if not stored:
+            unwritable = PreconditionError("synthetic", code="write_failed")
+            monkeypatch.setattr(run.store, "put_asset", raising(unwritable))
         refused("verdict_mismatch", ready.phase, run, "replay_evidence_records")
+        assert ready.ledger.events()[-1]["error"]["code"] == "verdict_mismatch"
     with ready.open() as run:
         refused("attestation_outdated", ready.phase, run, PROMOTE)
     assert published(ready) == {}
@@ -1664,15 +1701,13 @@ def test_attest_and_promote_refuse_a_claim_whose_record_is_gone(
     """
     lab = two_claims(tmp_path)
     lab.reach(stage)
-    load = pipeline._load
+    load = pipeline._index
 
-    def without_the_claim(run: Run, name: str) -> Any:
-        found = load(run, name)
-        if name != "evidence":
-            return found
+    def without_the_claim(run: Run, digest: str | None = None) -> Any:
+        found = load(run, digest)
         return {**found, "packs": [pack for pack in found["packs"] if pack["claim_id"] != OTHER_CLAIM]}
 
-    monkeypatch.setattr(pipeline, "_load", without_the_claim)
+    monkeypatch.setattr(pipeline, "_index", without_the_claim)
     refused("audit_mismatch", lab.reach, target)
     assert list(lab.publication_dir.iterdir()) == []
 
@@ -1890,3 +1925,187 @@ def test_solver_calls_double_with_lean_or_both_and_are_plain_otherwise(
     assert spent("promote_publication") == 0
     with lab.open() as run:
         assert run.state.phase == "promote_publication"
+
+
+# Guards of the packs: each of these passes unnoticed without the check it names
+
+
+@pytest.mark.parametrize(
+    ("last", "phase"),
+    [
+        ("validate_population", "check_population"),
+        ("check_population", "replicate_independent"),
+        ("replicate_independent", "build_audit_report"),
+        (CANDIDATE, ATTEST),
+        (ATTEST, PROMOTE),
+    ],
+)
+@pytest.mark.parametrize("how", ["changed", "gone"])
+def test_a_frame_that_is_damaged_or_gone_is_refused(at: At, last: str, phase: str, how: str) -> None:
+    """The frame's file is what names the missing units: the state's digest alone names nothing."""
+    lab = at(last)
+    with lab.open(**(VERIFIER if phase == ATTEST else {})) as run:
+        path = lab.data_root / "assets" / f"{run.state.digests['frame']}.json"
+        damage(path) if how == "changed" else path.unlink()
+        refused("object_corrupt" if how == "changed" else "object_missing", lab.phase, run, phase)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"subclaims": [{"id": "x", "verdict": "MAYBE", "detail": ""}]},
+        {"subclaims": [{"id": "x", "detail": ""}]},
+        {"subclaims": [{"id": "", "verdict": "SAT", "detail": ""}]},
+    ],
+    ids=["unknown verdict", "no verdict", "empty id"],
+)
+def test_a_malformed_claim_reaches_no_second_method(at: At, change: Changes) -> None:
+    lab = at("validate_population")
+    solver = fake_solver()
+    with lab.open(solver=solver, checker=claiming(lambda result: change)) as run:
+        refused("schema_invalid", lab.phase, run, "check_population")
+        assert (solver.calls, run.usage.solver_calls) == ([], 0)
+
+
+@pytest.mark.parametrize("golden_fails", [False, True], ids=["nothing failed", "golden failed"])
+def test_a_budget_that_runs_out_while_the_gate_counts_is_not_a_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, golden_fails: bool
+) -> None:
+    changes = {"regression": golden_regression("SAT")} if golden_fails else {}
+    lab = publishable(tmp_path, **changes)
+    lab.reach("build_audit_report")
+    clock, controls = Clock(), pipeline.run_negative_controls
+    monkeypatch.setattr(time, "monotonic", clock)
+    monkeypatch.setattr(pipeline, "run_negative_controls", clock.slow(10**6, controls))
+    with lab.open() as run:
+        if golden_fails:  # what was found before the gate counted stays a finding
+            refused("not_qualified", lab.phase, run, QUALIFY)
+            results = run.store.get_asset(lab.ledger.events()[-1]["outputs"]["qualification"])
+            codes = {failure["code"] for failure in results["failures"]}
+            assert codes == {"golden_regression", "budget_exceeded"}
+        else:
+            error = refused("budget_exceeded", lab.phase, run, QUALIFY)
+            assert isinstance(error, PolicyDeniedError)
+
+
+@pytest.mark.parametrize("how", ["changed", "gone"])
+def test_a_pack_damaged_between_the_audit_and_the_gate_is_no_gate_failure(
+    at: At, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    lab = at("build_audit_report")
+    controls = pipeline.run_negative_controls
+    with lab.open() as run:
+        sha256 = asset(run, "evidence")["packs"][0]["sha256"]
+        path = lab.data_root / "assets" / f"{sha256}.jsonl"
+
+        def damaging(*args: Any) -> Any:
+            damage(path) if how == "changed" else path.unlink()
+            return controls(*args)
+
+        monkeypatch.setattr(pipeline, "run_negative_controls", damaging)
+        code = "object_corrupt" if how == "changed" else "object_missing"
+        refused(code, lab.phase, run, QUALIFY)
+        assert "qualification" not in lab.ledger.events()[-1]["outputs"]
+
+
+def test_an_attestation_by_the_session_that_made_the_evidence_does_not_promote(
+    at: At, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = at("check_population")
+    with lab.open() as run:
+        index = asset(run, "evidence")
+        index["made_by"]["actor"]["session_id"] = VERIFIER["session"]  # no event has it in another role
+        forge(run, "check_population", evidence=run.store.put_asset(index))
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "_maker_session", lambda run: "nobody")  # as if attest had let it
+        lab.reach(ATTEST)
+    with lab.open() as run:
+        refused("same_session", lab.phase, run, PROMOTE)
+    assert published(lab) == {}
+
+
+def test_a_candidate_is_built_from_the_packs_of_the_audit(at: At) -> None:
+    lab = at(QUALIFY)
+    with lab.open() as run:
+        audit = asset(run, "audit")
+        audit["packs"][0]["sha256"] = "0" * 64
+        forge(run, QUALIFY, audit=run.store.put_asset(audit))
+        refused("evidence_mismatch", lab.phase, run, CANDIDATE)
+
+
+@pytest.mark.parametrize(
+    ("name", "change"),
+    [
+        ("units", lambda packs: packs[1:]),
+        ("observations", lambda packs: packs[1:]),
+        ("observations", lambda packs: [packs[0], *packs[2:]]),
+        ("observations", lambda packs: [packs[0], *packs]),
+    ],
+    ids=["units pack lost", "first rows lost", "middle rows lost", "rows twice"],
+)
+def test_check_refuses_an_index_that_does_not_give_every_unit_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, change: Callable[[list[Any]], list[Any]]
+) -> None:
+    monkeypatch.setattr(pipeline, "PACK_UNITS", 1)
+    lab = publishable(tmp_path)
+    lab.reach("validate_population")
+    with lab.open() as run:
+        judged = dict(run.state.digests)
+        index = asset(run, name)
+        index["packs"] = change(index["packs"])
+        if name == "units":
+            forge(run, "validate_population", units=run.store.put_asset(index))
+        else:  # units and frame stay as they were judged from all the rows
+            forge(run, "decode_population", observations=run.store.put_asset(index))
+            forge(run, "validate_population", units=judged["units"], frame=judged["frame"])
+        refused("frame_mismatch", lab.phase, run, "check_population")
+
+
+def test_an_index_of_units_that_names_no_claim_leaves_nothing_unchecked(at: At) -> None:
+    lab = at("validate_population")
+    with lab.open() as run:
+        units = asset(run, "units")
+        forge(run, "validate_population", units=run.store.put_asset({**units, "expected": {}}))
+        data = lab.phase(run, "check_population").data
+        assert sum(data["verdicts"].values()) == len(records(run)) == 3
+
+
+@pytest.mark.parametrize("how", ["changed", "gone"])
+def test_replay_by_digest_looks_past_a_pack_that_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    monkeypatch.setattr(pipeline, "PACK_UNITS", 1)
+    lab = publishable(tmp_path)
+    lab.reach("check_population")
+    with lab.open() as run:
+        first, second, _ = [record["digest"] for record in records(run)]
+        sha256 = asset(run, "evidence")["packs"][0]["sha256"]
+        path = lab.data_root / "assets" / f"{sha256}.jsonl"
+        damage(path) if how == "changed" else path.unlink()
+        assert lab.phase(run, "replay_evidence_record", digest=second).data["status"] == "verified"
+        code = "object_corrupt" if how == "changed" else "object_missing"
+        refused(code, lab.phase, run, "replay_evidence_record", digest=first)
+        # Not "no evidence holds it": what could not be read may.
+        error = refused(code, lab.phase, run, "replay_evidence_record", digest="a" * 64)
+        assert sha256 in error.message
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda index: index.pop("made_by"),
+        lambda index: index.pop("observations"),
+        lambda index: index.update(packs=None),
+        lambda index: index["packs"][0].pop("sha256"),
+    ],
+    ids=["no made_by", "no observations", "packs null", "no sha256"],
+)
+def test_an_evidence_asset_that_is_no_index_is_named(at: At, change: Callable[[Any], Any]) -> None:
+    lab = at("check_population")
+    with lab.open() as run:
+        index = asset(run, "evidence")
+        change(index)
+        forge(run, "check_population", evidence=run.store.put_asset(index))
+        lab.phase(run, "replicate_independent")  # without an adapter it reads no evidence
+        refused("evidence_mismatch", lab.phase, run, "build_audit_report")
+        refused("evidence_mismatch", lab.phase, run, "replay_evidence_record", digest="a" * 64)

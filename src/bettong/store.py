@@ -191,6 +191,15 @@ class Store:
         """
         return loads_strict(self._read_asset(digest, ".json"))
 
+    def check_asset(self, digest: str) -> None:
+        """Hash the stored JSON asset with this digest, a piece at a time, without loading it.
+
+        Raises PreconditionError (object_missing, file_unreadable) and ValidationError (object_corrupt).
+        """
+        path = self._object("assets", _checked_digest(digest) + ".json")
+        if file_sha256(path) != digest:
+            raise _corrupt(path)
+
     def put_pack(self, lines: Iterable[bytes]) -> str:
         """Store lines, each ending in a newline, in assets/<digest>.jsonl and return the digest.
 

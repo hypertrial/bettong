@@ -97,9 +97,15 @@ def entry(pack: list[Any]) -> dict[str, Any]:
     }
 
 
+def evidenced(audit: dict[str, Any]) -> dict[str, Any]:
+    """audit with the inputs that the pipeline gives it: the digests of the rows and of the evidence index."""
+    index = {"made_by": audit["made_by"], "observations": DIGEST_A, "packs": audit["packs"]}
+    return {**audit, "inputs": {"observations": DIGEST_A, "evidence": digest_of(index)}}
+
+
 def relisted(parts: Parts, evidence: list[list[Any]]) -> Parts:
     """parts with other packs, listed in the audit as a careful forger would list them."""
-    audit = {**parts["audit"], "packs": [entry(pack) for pack in evidence]}
+    audit = evidenced({**parts["audit"], "packs": [entry(pack) for pack in evidence]})
     return {**parts, "evidence": evidence, "audit": audit}
 
 
@@ -135,6 +141,7 @@ def make_parts(
         inputs={},
         made_by=MADE_BY,
     )
+    audit = evidenced(audit)
     _, files = derive_publication(evidence_rows(evidence), contract["publication"]["csv_columns"])
     sources = [{key: r["source"][key] for key in ("id", "url", "sha256")} for r in records]
     manifest = build_manifest(
@@ -785,13 +792,29 @@ def test_a_resealed_edit_that_the_csv_cannot_show_is_refused(
     [(["made_by", "actor", "session_id"], "session-other"), (["made_by", "git_revision"], "other-revision")],
     ids=["another session", "another revision"],
 )
-def test_another_maker_is_the_documented_limit_and_is_accepted(
+def test_another_maker_is_refused_unless_the_evidence_input_is_redone(
     tmp_path: Path, path: list[str | int], value: str
 ) -> None:
-    """The claim digest leaves out audit.made_by, so a session that is not the attester's is accepted."""
-    forged = audit_with(path, value)(make_parts(NARROW))
+    """The claim digest leaves out audit.made_by, and audit.inputs holds it. A forger who redoes both, with a
+    session that is not the attester's, is the documented limit.
+    """
+    changed = audit_with(path, value)(make_parts(NARROW))
+    refusal(lambda: verify_replay_kit(write_kit(tmp_path / "changed", changed)), "kit_audit_mismatch")
+    refusal(lambda: build_replay_kit(tmp_path / "built", **changed), "kit_audit_mismatch")
+    forged = {**changed, "audit": evidenced(changed["audit"])}
     result = verify_replay_kit(write_kit(tmp_path / "kit", forged), solver=run_solver)
     assert (result.verified, result.inconclusive) == (2, 1)
+
+
+@pytest.mark.parametrize(
+    "inputs", [{}, {"observations": DIGEST_A, "evidence": DIGEST_A}], ids=["none", "another"]
+)
+def test_an_attested_kit_must_name_the_digest_of_its_evidence_index(
+    tmp_path: Path, inputs: dict[str, str]
+) -> None:
+    parts = make_parts(NARROW)
+    forged = {**parts, "audit": {**parts["audit"], "inputs": inputs}}
+    refusal(lambda: verify_replay_kit(write_kit(tmp_path / "kit", forged)), "kit_audit_mismatch")
 
 
 def test_a_kit_without_usable_sums_is_refused(kit: Path) -> None:

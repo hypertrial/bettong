@@ -224,9 +224,10 @@ Replay kits, publication and budgets:
   attestation names.
 - `SHA256SUMS` shows integrity, not authorship.
 - The claim digest leaves out what names a session: the audit's `made_by` (package version, git revision, role,
-  agent and session of the evidence) and `inputs`, and the manifest's `status` and `attestation`. A kit cannot show
-  that these were altered. So its check that the attesting session did not make the evidence rests on an id that
-  could be edited.
+  agent and session of the evidence) and `inputs`, and the manifest's `status` and `attestation`. A kit holds
+  `made_by` to `inputs.evidence`, the digest of the evidence index, but cannot show that both were altered together.
+  So its check that the attesting session did not make the evidence rests on an id that a forger who redoes that
+  digest could edit.
 - The ledger can show it. `build_replay_kit` writes canonical bytes, so the `SHA256SUMS` entries of `audit.json`,
   `attestation.json` and `manifest.json` equal their digests in the store. Compare them with the ledger's events:
   `audit.json` with the input `audit` of the `attest_publication` event, `attestation.json` with its output
@@ -242,5 +243,7 @@ Replay kits, publication and budgets:
 - `terms_url` and `attribution` are free text, and Bettong does not check them as URLs.
 - Two runs over the same inputs give the same claim digest, evidence CSV and figure. The edition file differs,
   because it cites a timed attestation.
+- The claim digest covers the digests of the packs, so it depends on `PACK_UNITS`, `PACK_ROWS` and `PACK_BYTES` in
+  `pipeline`. A change to one of them changes the digest of an identical result.
 - `max_total_bytes` and `max_objects` count the acquired source files only, not assets or publication files.
 - `check` ignores hidden `.tmp` files left by a crash. Do not treat them as results.

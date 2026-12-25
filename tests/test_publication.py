@@ -4,6 +4,7 @@ Assertions use error codes only. The formatter
 is synthetic, and the system temporary directory is redirected under tmp_path.
 """
 
+import contextlib
 import copy
 import csv
 import io
@@ -771,23 +772,34 @@ def test_a_formatter_may_walk_its_rows_again() -> None:
     assert fields["result"] == "1 of 3"
 
 
-def test_a_formatter_cannot_hide_that_reading_its_rows_failed() -> None:
+@pytest.mark.parametrize("failure", [LookupError, KeyboardInterrupt])
+@pytest.mark.parametrize("later", [False, True], ids=["in derive_fields", "kept for regenerate_figure"])
+def test_a_formatter_cannot_hide_that_reading_its_rows_failed(
+    failure: type[BaseException], later: bool
+) -> None:
     loaded: list[str] = []
 
     def load(digest: str) -> list[dict[str, Any]]:
         loaded.append(digest)
         if len(loaded) > 2:  # once for the columns, once for the CSV, then the formatter
-            raise LookupError(SECRET)
+            raise failure(SECRET)
         return EVIDENCE
 
     class Swallows(Formatter):
         def derive_fields(self, found: Iterable[dict[str, str]]) -> Any:
-            try:
-                list(found)
-            except Exception:
-                pass
+            self.kept = found
+            self.walk(not later)
             return {"result": "0 of 0"}
 
+        def regenerate_figure(self, out_path: Path, rows: Iterable[dict[str, str]]) -> None:
+            self.walk(later)
+            out_path.write_text("<svg/>", encoding="utf-8")
+
+        def walk(self, now: bool) -> None:
+            if now:
+                with contextlib.suppress(BaseException):
+                    list(self.kept)
+
     rows = evidence_rows(Packs([{"sha256": DIGEST_A}], load))
-    with pytest.raises(LookupError):
+    with pytest.raises(failure):
         derive_publication(rows, COLUMNS, Swallows())

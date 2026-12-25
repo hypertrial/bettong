@@ -219,7 +219,7 @@ def verify_replay_kit(
 def kit_packs(kit_dir: Path, audit: Mapping[str, Any]) -> Packs:
     """Return the packs that a kit's audit, which passes validate_instance, lists, read from the kit one at a
     time. Iterating them raises ValidationError (kit_too_large, kit_path_unsafe, kit_digest_mismatch,
-    kit_audit_mismatch for a file that is no pack, invalid_json) and PreconditionError (file_missing,
+    kit_audit_mismatch for a file that is no pack, invalid_json, schema_invalid) and PreconditionError (file_missing,
     file_unreadable).
     """
     return Packs(audit["packs"], partial(_load_pack, kit_dir))
@@ -367,6 +367,18 @@ def _check_content(
             )
         if not cited <= {_source_key(source) for source in manifest["sources"]}:
             raise _refused("kit_source_uncited", "the manifest does not cite a source that the evidence uses")
+    # inputs names the digest of the evidence index, which the audit repeats. An attested kit must hold to it.
+    inputs = audit["inputs"]
+    if attestation is not None or "evidence" in inputs:
+        index = {
+            "made_by": audit["made_by"],
+            "observations": inputs.get("observations"),
+            "packs": audit["packs"],
+        }
+        if inputs.get("evidence") != digest_of(index):
+            raise _refused(
+                "kit_audit_mismatch", "the audit's made_by and packs are not those of its evidence input"
+            )
     if attestation is None:
         if manifest is not None and manifest["attestation"] is not None:
             raise _refused("kit_missing_file", "the manifest names an attestation that the kit lacks")

@@ -169,12 +169,15 @@ def audit_failures(
     unit list, frame.expected says how many pairs each claim has to cover.
 
     Evidence that cannot be counted gives only one failure, with the code of recount or checked_packs. Otherwise
-    the failures are those of gate_failures. No failed gate is raised. No side effects.
+    the failures are those of gate_failures. No failed gate is raised, and what stops the reading of the packs
+    without judging them (object_corrupt, and any error that is no ValidationError) passes through. No side effects.
     """
     try:
         packs = checked_packs(evidence, contract=contract, listed=audit["packs"])
         claims = recount(contract, packs, audit["frame"]["expected"])
     except ValidationError as error:
+        if error.code == "object_corrupt":  # a damaged store is no finding about the evidence
+            raise
         return [failure_from(error)]
     return gate_failures(audit, contract, claims)
 

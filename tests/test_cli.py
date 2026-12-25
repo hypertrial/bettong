@@ -198,7 +198,7 @@ MADE_BY = {
 
 
 def _audit(contract: dict[str, Any], records: list[dict[str, Any]]) -> dict[str, Any]:
-    return build_audit(
+    audit = build_audit(
         contract=contract,
         frame={"kind": "confirmation", "window": "synthetic window"},
         evidence=[records],
@@ -206,6 +206,8 @@ def _audit(contract: dict[str, Any], records: list[dict[str, Any]]) -> dict[str,
         inputs={},
         made_by=MADE_BY,
     )
+    index = {"made_by": MADE_BY, "observations": "0" * 64, "packs": audit["packs"]}
+    return {**audit, "inputs": {"observations": "0" * 64, "evidence": digest_of(index)}}
 
 
 def _kit(base: Path, units: tuple[str, ...] = tuple(UNITS)) -> Path:
@@ -2555,3 +2557,12 @@ def test_the_generated_lab_cli_fails_closed_until_its_checker_is_written(tmp_pat
         f"{PLAIN} demo",
         ["domain_adapter_missing"],
     )
+
+
+def test_a_kit_folder_with_a_record_file_the_audit_does_not_list_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kit = _formatted_kit(tmp_path)
+    (kit / "evidence" / f"{'0' * 64}.jsonl").write_bytes(b"{}\n")
+    run = invoke(capsys, ["validate", "manifest", str(kit / "manifest.json"), "--formatter", "lab:Formatter"])
+    assert (run.code, [error["code"] for error in run.envelope["errors"]]) == (2, ["kit_unlisted_file"])

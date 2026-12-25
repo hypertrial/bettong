@@ -256,7 +256,9 @@ can_promote(
 
 The last gate before publishing. `regression_results` is `{"golden": [...], "controls": [...]}`. `evidence` gives the
 packs that `audit.packs` lists (see `bettong.audit`), and every count is taken from them. It collects every
-failed gate and never raises for one. Codes include `publish_disabled`, `exploratory_not_promotable`,
+failed gate and never raises for one. What stops the reading of the packs without judging them is raised, not
+collected: `object_corrupt`, and any error from iterating `evidence` that is no `ValidationError`, such as a missing
+pack or a spent budget. Codes include `publish_disabled`, `exploratory_not_promotable`,
 `claim_coverage_below_minimum`, `missing_units`, `blocked_units`, `inconclusive_overrun`, `golden_regression`,
 `negative_control_failed`, `attestation_missing`, `not_verifier`, `attestation_incomplete` and `contract_mismatch`.
 Contradictory units never fail a gate. It does not check the ledger, the session separation or the budgets;
@@ -289,6 +291,7 @@ Store.ingest_stream(self, chunks: Iterable[bytes], *, max_bytes: int | None = No
 Store.raw_path(self, sha256: str) -> Path
 Store.put_asset(self, payload: Any) -> str
 Store.get_asset(self, digest: str) -> Any
+Store.check_asset(self, digest: str) -> None
 Store.put_asset_bytes(self, data: bytes | Iterable[bytes]) -> str
 Store.get_asset_bytes(self, digest: str) -> bytes
 Store.put_pack(self, lines: Iterable[bytes]) -> str
@@ -321,6 +324,8 @@ Store.get_pointer(self, name: Literal['latest', 'candidate']) -> str | None
   `not_canonical`.
 - `get_asset` returns the JSON asset with that digest. Raises `PreconditionError` `object_missing` and
   `ValidationError` `object_corrupt` or `invalid_json`.
+- `check_asset` hashes that asset a piece at a time, without loading it. Raises `PreconditionError` `object_missing`
+  or `file_unreadable`, and `ValidationError` `object_corrupt`.
 - `put_asset_bytes` and `get_asset_bytes` do the same for zip assets, with bytes in and out. `put_asset_bytes`
   also takes the bytes in pieces.
 - `put_pack` stores a pack, `assets/<digest>.jsonl`: the lines, each the canonical JSON of one value, each followed
@@ -696,7 +701,9 @@ Checks the kit from its folder alone, then replays every evidence record, holdin
 whose solver or adapter is absent is inconclusive. A line over 16 MiB (a record, or one of the other files), a pack
 over 1 GiB or over 1,000,000 lines is refused before it is parsed (`kit_too_large`). The checks include regular files
 only, `SHA256SUMS` digests, one contract throughout, exactly the packs that `audit.packs` lists, the audit's counts
-recounted from the packs, public source URLs, the manifest's claim digest and `evidence.csv`, its citations, and the
+recounted from the packs, public source URLs, the manifest's claim digest and `evidence.csv`, its citations,
+`audit.inputs.evidence` (the digest of `{made_by, observations, packs}`, from `audit.made_by`, `audit.inputs` and
+`audit.packs`; a kit with an attestation must have it, `kit_audit_mismatch`), and the
 attestation, which must come from a session other than that of `audit.made_by`. A kit without a manifest binds
 nothing to a claim. With an attestation, or a manifest that is attested, promoted or retired, a failed audit gate, or
 an exploratory contract is `kit_not_qualified`. Raises `ValidationError` `kit_too_large`, `kit_path_unsafe`,
@@ -1233,7 +1240,8 @@ qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult
 ```
 
 Runs every gate that needs no attestation, and stores the asset `qualification`. Every phase from here on counts again
-from the packs of evidence, and never trusts a stored count. A record of another source than the run acquired is `evidence_mismatch`,
+from the packs of evidence, and never trusts a stored count. A record of another source than the run acquired, or an evidence asset that is not an index of packs, is
+`evidence_mismatch`,
 here and in every later phase. The gates are those of `can_promote`, applied to an audit rebuilt from the evidence,
 plus a replay of every decisive record. The golden run checks exactly the pairs of `regression.expected`: a unit of the
 golden file that no claim lists is `unexpected_unit`. The same gates apply again in `attest_publication` and, except
@@ -1297,7 +1305,8 @@ replay_evidence_record(run: Run, digest: str) -> PhaseResult
 Replays one evidence record, at any time and in any role, and leaves the state's phase and digests alone. `digest`
 is the record's own digest (`invalid_digest` for anything else in form). It is looked for in the packs of every
 evidence asset that the ledger names, the newest first, so records of earlier editions are found too
-(`object_missing`). Each pack is hashed once per call. The result's data holds `status`, `verdict` and `detail`, as in
+(`object_missing`). Each pack is hashed once per call. A pack or evidence asset that cannot be read is passed over;
+when the record is not found elsewhere, its error is raised, since it may hold the record. The result's data holds `status`, `verdict` and `detail`, as in
 `ReplayResult`. An inconclusive replay is not an error. The event names the record's digest, also when the replay
 fails. Raises the errors of the store, `replay_evidence`, the solver, the re-decider and the replay adapter, and every
 phase. When
@@ -1314,10 +1323,12 @@ Replays every record of the state's evidence, once each and in the order of the 
 `replay_evidence_record` does, holding one pack at a time, and records one event for all of them. It leaves the
 state's phase and digests alone. The result's data holds the counts `verified`, `inconclusive` and `failed`;
 `unverified`, the first 20 records not verified, each as `claim_id`, `unit_ref`, `digest`, `recorded`, `status`,
-`verdict` and `detail`; and `blocking`, the first record with a recorded `SAT` or `UNSAT` that was not verified, or
-None. A record whose replay raises is `failed`, with the error code as its `detail`, and the batch goes on. Then the
+`verdict` and `detail`; `blocking`, the first record with a recorded `SAT` or `UNSAT` that was not verified, or
+None; and `stopped`, None or the code of what cut the batch short (`budget_exceeded`, `object_corrupt`,
+`interrupted`, `internal` and the like), also when an earlier record's error is the one raised. A record whose replay raises is `failed`, with the error code as its `detail`, and the batch goes on. Then the
 first such error is raised, a `verdict_mismatch` before any other, even when the budget or an interrupt stopped the
-batch. The event's outputs `replayed` and `replay` are the evidence and data as assets, also on a failure. Raises
+batch. The event's outputs `replayed` and `replay` are the evidence and data as assets, also on a failure; `replay`
+is absent when the data could not be stored. Raises
 `PreconditionError` `evidence_missing`, the errors of `replay_evidence_record` on a record and of the state's packs,
 and every phase.
 
@@ -1380,7 +1391,8 @@ because its pipe is closed or it was closed at start, the log line has the code 
   Changes nothing.
 - `init SLUG --into PATH [--data-env VAR_NAME]`: scaffolds an investigation into a consumer repository. Refuses to
   overwrite files.
-- `validate {contract,registry,manifest,evidence} PATH [--formatter MODULE:ATTRIBUTE]`: validates one file.
+- `validate {contract,registry,manifest,evidence} PATH [--formatter MODULE:ATTRIBUTE]`: validates one file. With
+  `--formatter`, a file in the kit's `evidence/` that its audit does not list is `kit_unlisted_file`.
 - `check --repo PATH --data-dir PATH`: collects every problem in a consumer repository and one data root. Changes
   nothing.
 - `replay PATH [--solver {z3,none}]`: replays one evidence record, or a replay kit. Exit 0 only when verified,

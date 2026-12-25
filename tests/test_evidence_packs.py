@@ -915,6 +915,12 @@ def rewrite(folder: Path, at_: int, records: list[Record]) -> None:
             for counts in (audit["counts"], audit["claims"][entry["claim_id"]]):
                 counts[names[before]] -= 1
                 counts[names[after]] += 1
+    index = {
+        "made_by": audit["made_by"],
+        "observations": audit["inputs"]["observations"],
+        "packs": audit["packs"],
+    }
+    audit["inputs"]["evidence"] = digest_of(index)  # a careful forger redoes this too
     write(folder, "audit", audit)
     claimed = {k: v for k, v in audit.items() if k not in ("made_by", "inputs")}
     manifest |= {"audit_content_sha256": digest_of(claimed), "status": "candidate", "attestation": None}

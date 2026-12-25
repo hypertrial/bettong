@@ -562,6 +562,13 @@ def _validate_kit_manifest(path: Path, formatter: str) -> None:
     contract = load_contract(kit / "contract.json")
     audit = load_json(kit / "audit.json")
     validate_instance("audit-report", audit)  # it says which packs to read
+    listed = {f"{entry['sha256']}.jsonl" for entry in audit["packs"]}
+    if extra := sorted(item.name for item in (kit / "evidence").glob("*") if item.name not in listed):
+        raise ValidationError(
+            f"the audit does not list {extra[0]!r} in evidence/",
+            code="kit_unlisted_file",
+            next_action="Do not rely on this folder. Get a fresh copy of the kit, or have it built again.",
+        )
     validate_manifest(
         load_json(path),
         contract=contract,
@@ -1360,12 +1367,11 @@ def _lab_replay(lab: _Lab, args: argparse.Namespace) -> CommandResult:
             )
         result = _finish([partial(replay_evidence_records, run)])
         if result.errors:
-            *_, event = run.ledger.events()  # the failed batch: its report is what it had counted
-            if "replay" in event["outputs"]:
-                phase = {"phase": event["phase"], "outputs": event["outputs"]}
-                phase["data"] = run.store.get_asset(event["outputs"]["replay"])
-                return CommandResult({"phases": [phase]}, errors=result.errors)
-            return result
+            if "replay" not in run._kept:  # what this batch counted, whether or not its event was written
+                return result
+            phase = {"phase": "replay_evidence_records", "outputs": run._kept}
+            phase["data"] = run.store.get_asset(run._kept["replay"])
+            return CommandResult({"phases": [phase]}, errors=result.errors)
     report = result.data["phases"][0]["data"]
     pending = report["blocking"]
     if report["verified"] and pending is None:

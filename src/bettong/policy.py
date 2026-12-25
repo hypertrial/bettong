@@ -127,7 +127,7 @@ def can_promote(
 
     Params: regression_results is {"golden": [{claim_id, unit_ref, expected, actual}], "controls": [{name,
     claim_id, expected, actual, passed}]}; evidence gives the packs that audit.packs lists, from which every count
-    is taken. Failures are collected, never raised, malformed arguments included. Codes:
+    is taken. Failures are collected, not raised, malformed arguments included. Codes:
     - those of Policy.from_contract, when the contract is invalid; the audit gates are then skipped
     - contract_mismatch: policy is not the contract's
     - publish_disabled, exploratory_not_promotable
@@ -138,6 +138,9 @@ def can_promote(
       STATEMENTS when the contract is invalid). An attestation is needed even when
       requires_verifier_attestation is false, because nothing may be promoted without one.
     Contradictory units never fail a gate. No side effects.
+
+    One thing is raised instead: what stops the reading of the packs without judging them, such as a pack that is
+    missing or damaged, or a budget that runs out, as iterating evidence raises it.
 
     Not checked here, because the arguments cannot show it: that the attestation is recorded in the ledger,
     comes from a separate session and matches the claim digest (promote_publication checks this), that the
@@ -164,9 +167,10 @@ def can_promote(
     valid_contract = None if declared is None else contract
     try:
         validate_instance("audit-report", audit)
-        failures += [] if declared is None else audit_failures(audit, contract, evidence)
-    except BettongError as error:
+    except ValidationError as error:
         failures.append(failure_from(error))
+    else:  # it returns what it judged; what it raises says nothing about the evidence
+        failures += [] if declared is None else audit_failures(audit, contract, evidence)
     failures += _regression_failures(regression_results, valid_contract)
     failures += _attestation_failures(attestation, required_statements(contract) if declared else STATEMENTS)
     return GateResult(passed=not failures, failures=tuple(failures))

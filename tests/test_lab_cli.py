@@ -285,6 +285,21 @@ def test_a_lab_replay_that_contradicts_records_reports_them_all_and_fails(tmp_pa
     report = replayed.envelope["data"]["phases"][0]["data"]
     assert (report["verified"], report["inconclusive"], report["failed"]) == (1, 1, 1)
 
+    # A batch whose event cannot be written reports what it counted itself, not what the last event holds.
+    other = dataclasses.replace(exact, replay=lambda record: Verdict.UNSAT)
+    unwritten = raising(BlockedError("synthetic", code="ledger_moved"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Ledger, "append", unwritten)
+        again = verb(lab, "replay", *OPERATOR, adapters=other)
+    assert codes(again) == ["verdict_mismatch"]
+    failed = [
+        item["unit_ref"]
+        for found in (report, again.envelope["data"]["phases"][0]["data"])
+        for item in found["unverified"]
+        if item["status"] == "failed"
+    ]
+    assert len(failed) == 2 and failed[0] != failed[1]
+
 
 def test_a_failure_in_the_middle_of_audit_reports_the_finished_phases(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)

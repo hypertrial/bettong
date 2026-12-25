@@ -6,7 +6,8 @@
   is `{made_by, observations, packs}`, a record loses `validator`, the audit loses `rows` and `generated_by` and gains
   `packs` and `made_by`, and the manifest loses `evidence_content_sha256`: its claim digest covers the audit's packs.
   Every reader checks hash, strict order, one contract and seals, and every gate counts again from the packs. A replay
-  kit holds `evidence/<sha256>.jsonl`, and refuses oversized input (`kit_too_large`). `replay_evidence_record` takes a
+  kit holds `evidence/<sha256>.jsonl`, and refuses oversized input (`kit_too_large`); one with an attestation needs
+  `audit.inputs.evidence`, the digest of its evidence index. `replay_evidence_record` takes a
   record's digest only, and the new `replay_evidence_records` replays the whole evidence in one pass and one event, as
   a lab's `replay` now does: it goes on past a failed record and then fails with the first error, a `verdict_mismatch`
   before any other. A formatter gets an iterable over the rows, which it may walk again but has no length or index.

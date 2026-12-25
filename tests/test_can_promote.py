@@ -14,7 +14,7 @@ from instances import ALL_STATEMENTS, DIGEST_A, DIGEST_B, attestation, evidence,
 
 from bettong.audit import COUNT_NAMES, build_audit
 from bettong.canonical import digest_of, seal_record
-from bettong.errors import BettongError
+from bettong.errors import BettongError, PolicyDeniedError, PreconditionError, ValidationError
 from bettong.policy import Policy, can_promote
 from bettong.testing import exploratory_contract, frozen_contract
 
@@ -427,3 +427,24 @@ def test_one_claim_cannot_make_up_for_the_coverage_of_another(mean: list[str], c
     result = can_promote(**valid(verdicts=mean, count=count))
     short = "count" if len(mean) == 9 else "mean"
     assert any(f"minimum coverage 2/3: {short})" in failure["next_action"] for failure in result.failures)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValidationError("synthetic", code="object_corrupt"),
+        PreconditionError("synthetic", code="object_missing"),
+        PolicyDeniedError("synthetic", code="budget_exceeded"),
+    ],
+    ids=["corrupt", "missing", "budget"],
+)
+def test_what_stops_the_reading_of_the_packs_is_raised_and_not_judged(error: BettongError) -> None:
+    case = valid()
+
+    class Unreadable:
+        def __iter__(self) -> Iterator[list[Any]]:
+            raise error
+
+    with pytest.raises(BettongError) as caught:
+        can_promote(**{**case, "evidence": Unreadable()})
+    assert caught.value is error

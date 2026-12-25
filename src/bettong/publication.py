@@ -167,8 +167,8 @@ def derive_publication(
     Raises ValidationError: csv_column_unknown, and formatter_invalid (a bad figure_name, a result that is not
     text for FIELDS, or no figure written). Raises BettongError (adapter_failed) naming only the type of any
     other exception from the formatter; its Bettong errors keep their kind and code, not their message. What fails
-    while the formatter reads the rows, a refusal of the evidence included, is raised, whatever the formatter does
-    with it. Raises
+    while the formatter reads the rows, a refusal of the evidence or an interrupt included, is raised, whatever
+    the formatter does with it. Raises
     PreconditionError (write_failed, file_unreadable) when the temporary directory fails, and the errors of
     write. No lasting side effects beyond those of write.
     """
@@ -181,7 +181,8 @@ def derive_publication(
     fields: dict[str, str | None] = dict.fromkeys(FIELDS)
     if formatter is None:
         return fields, files
-    derived = _lent("formatter's derive_fields", formatter.derive_fields, rows)
+    failed: list[BaseException] = []  # one for all calls: a formatter may keep the rows of an earlier one
+    derived = _lent("formatter's derive_fields", formatter.derive_fields, rows, failed)
     if (
         not isinstance(derived, dict)
         or not derived.keys() <= set(FIELDS)
@@ -192,21 +193,23 @@ def derive_publication(
     if name is not None:
         if not isinstance(name, str) or not _FIGURE_NAME.fullmatch(name):
             raise _formatter_invalid('figure_name must be "figure.<extension>" in lower case')
-        files[name] = write([_draw(formatter, name, rows)])
+        files[name] = write([_draw(formatter, name, rows, failed)])
     return {**fields, **derived}, files
 
 
 def _lent(
-    what: str, use: Callable[[Iterable[dict[str, str]]], Any], rows: Iterable[Mapping[str, str]]
+    what: str,
+    use: Callable[[Iterable[dict[str, str]]], Any],
+    rows: Iterable[Mapping[str, str]],
+    failed: list[BaseException],
 ) -> Any:
-    """Call lab code with copies of rows, which it may walk again."""
-    failed: list[Exception] = []
+    """Call lab code with copies of rows, which it may walk again. failed takes what stops a walk."""
 
     class Lent:
         def __iter__(self) -> Iterator[dict[str, str]]:
             try:
                 yield from (dict(row) for row in rows)
-            except Exception as error:
+            except (Exception, KeyboardInterrupt) as error:  # not GeneratorExit: a walk may be left
                 failed.append(error)
                 raise
 
@@ -406,11 +409,13 @@ def _cell(value: str) -> str:
     return '"' + value.replace('"', '""') + '"' if _NEEDS_QUOTES.search(value) else value
 
 
-def _draw(formatter: FormatterAdapter, name: str, rows: Iterable[Mapping[str, str]]) -> bytes:
+def _draw(
+    formatter: FormatterAdapter, name: str, rows: Iterable[Mapping[str, str]], failed: list[BaseException]
+) -> bytes:
     try:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / name
-            _lent("formatter's regenerate_figure", partial(formatter.regenerate_figure, path), rows)
+            _lent("formatter's regenerate_figure", partial(formatter.regenerate_figure, path), rows, failed)
             if path.is_symlink() or not path.is_file():
                 raise _formatter_invalid("regenerate_figure did not write a regular file")
             try:
