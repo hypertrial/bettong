@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Capability manifest (SPEC 7.6, bettong capabilities)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "bettong_version", "commands", "modules", "schemas", "verdicts", "modes", "limits"],
+  "properties": {
+    "schema": {"const": "bettong.capability-manifest/1"},
+    "bettong_version": {"type": "string", "minLength": 1},
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "purpose", "inputs", "outputs", "exit_codes", "side_effects", "budgets"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "purpose": {"type": "string", "minLength": 1},
+          "inputs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "outputs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "exit_codes": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {"type": "integer", "minimum": 0, "maximum": 5}
+          },
+          "side_effects": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "budgets": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {"enum": ["max_total_bytes", "max_objects", "max_runtime_seconds", "max_solver_calls"]}
+          }
+        }
+      }
+    },
+    "modules": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "schemas": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "verdicts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR", "UNAVAILABLE"]}
+    },
+    "modes": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["exploratory", "frozen", "prospective"]}
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_total_bytes", "max_objects", "max_runtime_seconds", "max_solver_calls"],
+      "properties": {
+        "max_total_bytes": {"type": "integer", "minimum": 0},
+        "max_objects": {"type": "integer", "minimum": 0},
+        "max_runtime_seconds": {"type": "integer", "minimum": 0},
+        "max_solver_calls": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}

@@ -1,0 +1,22 @@
+# Caches
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment
+.venv/
+.DS_Store
+
+# Build outputs
+build/
+dist/
+*.egg-info/
+
+# Temporary data directories (repo root only)
+/tmp/
+/.tmp/
+/data/
+
+# Generated example output
+examples/**/out/

@@ -1,0 +1,675 @@
+"""JSON Schemas for the ten Bettong kinds, checked against SPEC 7 (spec suite 3).
+
+Expectations come from the spec text. Field lists below are copied from SPEC 7 and the interface sheet,
+not from the schema files. Assertions use error codes only.
+"""
+
+import json
+import re
+from typing import Any
+
+import pytest
+from instances import (
+    BUILDERS,
+    DIGEST_A,
+    INVESTIGATION,
+    TIMESTAMP,
+    ZERO_DIGEST,
+    with_value,
+    without,
+)
+from jsonschema import Draft202012Validator
+
+from bettong.canonical import seal_record
+from bettong.errors import BettongError
+from bettong.schemas import KINDS, load_schema, validate_instance
+
+SECRET = "SECRET-TOKEN-7f3a"
+
+# SPEC 7 top-level required fields, per kind (manifest keys shown with null values in SPEC 7.5).
+REQUIRED_TOP: dict[str, tuple[str, ...]] = {
+    "contract": (
+        "schema",
+        "investigation",
+        "version",
+        "question",
+        "mode",
+        "populations",
+        "claims",
+        "tolerances",
+        "rules",
+        "solver",
+        "regression",
+        "budgets",
+        "policy",
+        "promotion",
+        "publication",
+        "extensions",
+    ),
+    "data-sources": ("schema", "sources"),
+    "evidence": (
+        "schema",
+        "digest",
+        "investigation",
+        "contract",
+        "validator",
+        "source",
+        "subject",
+        "reported",
+        "recomputed",
+        "verdict",
+        "subclaims",
+        "assumptions",
+        "tolerances_applied",
+        "derivation",
+        "refs",
+    ),
+    "audit-report": (
+        "schema",
+        "investigation",
+        "contract_content_sha256",
+        "frame",
+        "counts",
+        "rows",
+        "inputs",
+        "generated_by",
+    ),
+    "manifest": (
+        "schema",
+        "investigation",
+        "status",
+        "contract_content_sha256",
+        "subject",
+        "result",
+        "example",
+        "figure_alt",
+        "limitation",
+        "sources",
+        "files",
+        "claim_digest",
+        "attestation",
+        "supersedes",
+    ),
+    "ledger-event": (
+        "schema",
+        "seq",
+        "id",
+        "at",
+        "investigation",
+        "phase",
+        "actor",
+        "action",
+        "status",
+        "inputs",
+        "outputs",
+        "error",
+        "prev_hash",
+        "hash",
+    ),
+    "attestation": ("schema", "subject_digest", "actor", "statements", "ledger_ref", "at"),
+    "exceptions": ("schema", "exceptions"),
+    "capability-manifest": (
+        "schema",
+        "bettong_version",
+        "commands",
+        "modules",
+        "schemas",
+        "verdicts",
+        "modes",
+        "limits",
+    ),
+    "run-state": (
+        "schema",
+        "investigation",
+        "contract_content_sha256",
+        "phase",
+        "digests",
+        "counters",
+        "ledger_head",
+    ),
+}
+
+# Paths to required fields inside nested closed objects (SPEC 7.1-7.6).
+REQUIRED_NESTED: list[tuple[str, tuple[str | int, ...], str]] = [
+    ("contract", ("budgets",), "max_objects"),
+    ("contract", ("solver", "independent"), "command"),
+    ("contract", ("promotion",), "min_coverage"),
+    ("evidence", ("source",), "sha256"),
+    ("evidence", ("validator", "actor"), "session_id"),
+    ("audit-report", ("frame",), "window"),
+    ("ledger-event", ("actor",), "session_id"),
+    ("attestation", ("actor",), "role"),
+    ("data-sources", ("sources", 0, "last_reviewed"), "at"),
+    ("exceptions", ("exceptions", 0), "attested_by"),
+    ("exceptions", ("exceptions", 0, "attested_by"), "session_id"),
+    ("run-state", ("counters",), "objects"),
+    ("capability-manifest", ("limits",), "max_solver_calls"),
+]
+
+# Closed objects (additionalProperties false) at depth, to check unknown-field rejection.
+CLOSED_NESTED: list[tuple[str, tuple[str | int, ...]]] = [
+    ("contract", ("budgets",)),
+    ("contract", ("solver", "independent")),
+    ("evidence", ("source",)),
+    ("evidence", ("validator", "actor")),
+    ("audit-report", ("counts",)),
+    ("manifest", ("sources", 0)),
+    ("ledger-event", ("actor",)),
+    ("exceptions", ("exceptions", 0, "attested_by")),
+    ("run-state", ("ledger_head",)),
+    ("capability-manifest", ("commands", 0)),
+]
+
+# (kind, path, bad value) where the value violates an enum or const from SPEC 7.
+BAD_ENUM_OR_CONST: list[tuple[str, tuple[str | int, ...], Any]] = [
+    ("contract", ("mode",), "draft"),
+    ("contract", ("tolerances", 0, "kind"), "approximate"),
+    ("contract", ("solver", "engine"), "lean"),
+    ("contract", ("solver", "independent", "engine"), "z3"),
+    ("data-sources", ("sources", 0, "credentials", "type"), "password"),
+    ("evidence", ("verdict",), "MAYBE"),
+    ("evidence", ("subclaims", 0, "verdict"), "PASS"),
+    ("evidence", ("derivation", "kind"), "python"),
+    ("evidence", ("validator", "actor", "role"), "scaffolder"),
+    ("audit-report", ("frame", "kind"), "exploratory"),
+    ("audit-report", ("rows", 0, "verdict"), "OK"),
+    ("manifest", ("status",), "published"),
+    ("ledger-event", ("status",), "pending"),
+    ("ledger-event", ("actor", "role"), "human"),
+    ("attestation", ("actor", "role"), "operator"),
+    ("attestation", ("statements", 0), "human_approved"),
+    ("exceptions", ("exceptions", 0, "attested_by", "role"), "operator"),
+    ("capability-manifest", ("verdicts", 0), "MAYBE"),
+    ("capability-manifest", ("modes", 0), "draft"),
+    ("capability-manifest", ("commands", 0, "budgets"), ["max_time"]),
+]
+
+# (kind, path, value) where a number sits where SPEC 7 requires a string, an integer or a boolean.
+WRONG_TYPE: list[tuple[str, tuple[str | int, ...], Any]] = [
+    ("contract", ("version",), True),
+    ("contract", ("question",), 1),
+    ("evidence", ("reported", "count"), 5),
+    ("evidence", ("recomputed", "count"), 5),
+    ("evidence", ("subject", "grain", "day"), 1),
+    ("audit-report", ("counts", "compatible"), "1"),
+    ("ledger-event", ("seq",), "1"),
+]
+
+# (kind, path, value): a float where SPEC 7 requires an integer or count. 1.0 passes JSON Schema "integer",
+# so only the float check in validate_instance rejects it.
+FLOAT_OUTSIDE_EXTENSIONS: list[tuple[str, tuple[str | int, ...], Any]] = [
+    ("contract", ("version",), 1.0),
+    ("contract", ("solver", "timeout_seconds"), 30.0),
+    ("contract", ("budgets", "max_objects"), 2.0),
+    ("contract", ("promotion", "max_inconclusive"), 0.0),
+    ("contract", ("question",), 1.5),
+    ("contract", ("populations", 0, "description"), 2.5),
+    ("evidence", ("contract", "version"), 1.0),
+    ("evidence", ("reported", "count"), 2.0),
+    ("audit-report", ("counts", "compatible"), 1.0),
+    ("audit-report", ("inputs",), {"feed": 1.0}),
+    ("ledger-event", ("seq",), 1.0),
+    ("run-state", ("counters", "objects"), 3.0),
+    ("capability-manifest", ("limits", "max_objects"), 0.0),
+]
+
+# Slugs from SPEC 7.1: ^[a-z][a-z0-9-]{1,63}$, so 2 to 64 characters.
+SLUG_CASES = [
+    ("ab", True),
+    ("a" * 64, True),
+    ("w1-x", True),
+    ("a", False),
+    ("a" * 65, False),
+    ("Widgets", False),
+    ("1widgets", False),
+    ("widgets_demo", False),
+    ("widgets demo", False),
+    ("", False),
+]
+KINDS_WITH_SLUG = ("contract", "evidence", "audit-report", "manifest", "ledger-event", "run-state")
+
+# Canonical rationals from SPEC 7 and the interface: ^-?(0|[1-9][0-9]*)(/[1-9][0-9]*)?$, and "-0" rejected.
+RATIONAL_CASES = [
+    ("0", True),
+    ("1", True),
+    ("-3", True),
+    ("-3/4", True),
+    ("10/3", True),
+    ("-0", False),
+    ("01", False),
+    ("+1", False),
+    ("1.5", False),
+    ("1e3", False),
+    (" 1", False),
+    ("1 ", False),
+    ("1/0", False),
+    ("1/-2", False),
+    ("-0/3", False),
+    ("1/", False),
+    ("/2", False),
+    ("1/2/3", False),
+    ("", False),
+]
+
+RULE_ID_CASES = [
+    ("WIDGETS-DEMO-VAL-001", True),
+    ("WIDGETS-DEMO-VAL-010", True),
+    ("WIDGETS-VAL-1", False),
+    ("WIDGETS-VAL-0001", False),
+    ("WIDGETS-VAL-00a", False),
+    ("WIDGETS-001", False),
+    ("WIDGETS-DEMO-VAL-001\n", False),
+]
+
+TIMESTAMP_CASES = [
+    ("2026-12-25T10:00:00Z", True),
+    ("2026-12-25T10:00:00.000Z", False),
+    ("2026-12-25T10:00:00+00:00", False),
+    ("2026-12-25 10:00:00Z", False),
+    ("2026-12-25T10:00Z", False),
+    ("20261225T100000Z", False),
+]
+
+# Digest fields: lowercase hex, exactly 64 characters.
+DIGEST_PATHS: list[tuple[str, tuple[str | int, ...]]] = [
+    ("evidence", ("digest",)),
+    ("audit-report", ("contract_content_sha256",)),
+    ("manifest", ("claim_digest",)),
+    ("ledger-event", ("prev_hash",)),
+    ("attestation", ("subject_digest",)),
+    ("run-state", ("digests", "contract")),
+]
+BAD_DIGESTS = ["a" * 63, "a" * 65, "A" * 64, "g" * 64, "", DIGEST_A + "\n"]
+
+# Every kind whose instance sits under the ten schemas, paired with a path to one string field.
+TRAILING_NEWLINE: list[tuple[str, tuple[str | int, ...], str]] = [
+    ("contract", ("investigation",), INVESTIGATION + "\n"),
+    ("contract", ("tolerances", 0, "value"), "1/2\n"),
+    ("contract", ("promotion", "min_coverage"), "2/3\n"),
+    ("contract", ("rules", 0, "id"), "WIDGETS-DEMO-VAL-001\n"),
+    ("contract", ("regression", "golden_sha256"), DIGEST_A + "\n"),
+    ("evidence", ("digest",), DIGEST_A + "\n"),
+    ("audit-report", ("investigation",), INVESTIGATION + "\n"),
+    ("manifest", ("claim_digest",), DIGEST_A + "\n"),
+    ("ledger-event", ("at",), TIMESTAMP + "\n"),
+    ("attestation", ("subject_digest",), DIGEST_A + "\n"),
+    ("data-sources", ("sources", 0, "credentials", "ref"), "WIDGETS_FEED_TOKEN\n"),
+    ("run-state", ("ledger_head", "hash"), DIGEST_A + "\n"),
+]
+
+
+def _assert_code(document: dict[str, Any], kind: str, code: str = "schema_invalid") -> None:
+    with pytest.raises(BettongError) as info:
+        validate_instance(kind, document)
+    assert info.value.code == code
+    assert info.value.next_action
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
+    schema = load_schema(kind)
+    Draft202012Validator.check_schema(schema)
+    assert schema["properties"]["schema"]["const"] == f"bettong.{kind}/1"
+
+
+def test_kinds_are_the_ten_spec_kinds() -> None:
+    assert sorted(KINDS) == sorted(REQUIRED_TOP)
+    assert len(KINDS) == 10
+
+
+def test_unknown_kind_is_refused() -> None:
+    with pytest.raises(BettongError) as info:
+        validate_instance("nope", {})
+    assert info.value.code == "unknown_schema"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_minimal_instance_passes(kind: str) -> None:
+    validate_instance(kind, BUILDERS[kind]())
+
+
+@pytest.mark.parametrize(
+    ("kind", "field"),
+    [(kind, field) for kind, fields in REQUIRED_TOP.items() for field in fields],
+    ids=lambda value: str(value),
+)
+def test_missing_top_level_field_fails(kind: str, field: str) -> None:
+    _assert_code(without(BUILDERS[kind](), (field,)), kind)
+
+
+@pytest.mark.parametrize(("kind", "path", "field"), REQUIRED_NESTED, ids=lambda value: str(value))
+def test_missing_nested_required_field_fails(kind: str, path: tuple[str | int, ...], field: str) -> None:
+    _assert_code(without(BUILDERS[kind](), (*path, field)), kind)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_unknown_top_level_field_fails(kind: str) -> None:
+    _assert_code(with_value(BUILDERS[kind](), ("unexpected",), "x"), kind)
+
+
+@pytest.mark.parametrize(("kind", "path"), CLOSED_NESTED, ids=lambda value: str(value))
+def test_unknown_nested_field_fails(kind: str, path: tuple[str | int, ...]) -> None:
+    document = BUILDERS[kind]()
+    node: Any = document
+    for key in path:
+        node = node[key]
+    assert isinstance(node, dict)
+    _assert_code(with_value(document, (*path, "unexpected"), 1), kind)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_wrong_schema_version_fails(kind: str) -> None:
+    _assert_code(with_value(BUILDERS[kind](), ("schema",), f"bettong.{kind}/2"), kind)
+
+
+@pytest.mark.parametrize(("kind", "path", "value"), BAD_ENUM_OR_CONST, ids=lambda value: str(value)[:40])
+def test_bad_enum_or_const_fails(kind: str, path: tuple[str | int, ...], value: Any) -> None:
+    _assert_code(with_value(BUILDERS[kind](), path, value), kind)
+
+
+@pytest.mark.parametrize(("kind", "path", "value"), WRONG_TYPE, ids=lambda value: str(value)[:40])
+def test_number_where_string_integer_or_boolean_required_fails(
+    kind: str, path: tuple[str | int, ...], value: Any
+) -> None:
+    _assert_code(with_value(BUILDERS[kind](), path, value), kind)
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "value"), FLOAT_OUTSIDE_EXTENSIONS, ids=lambda value: str(value)[:40]
+)
+def test_float_outside_contract_extensions_fails(kind: str, path: tuple[str | int, ...], value: Any) -> None:
+    _assert_code(with_value(BUILDERS[kind](), path, value), kind)
+
+
+def test_float_inside_contract_extensions_is_allowed() -> None:
+    extensions = {
+        "x_lab": {"ratio": 0.5, "samples": [1.0, 2, "three"], "flag": True, "none": None},
+        "x_other_2": "text",
+    }
+    validate_instance("contract", with_value(BUILDERS["contract"](), ("extensions",), extensions))
+
+
+@pytest.mark.parametrize("key", ["lab", "x-lab", "X_lab", "x_", "x_lab.2"])
+def test_contract_extension_key_must_match_pattern(key: str) -> None:
+    _assert_code(with_value(BUILDERS["contract"](), ("extensions",), {key: 1}), "contract")
+
+
+@pytest.mark.parametrize("field", ["subject", "result", "example"])
+def test_draft_manifest_with_a_claim_fails(field: str) -> None:
+    _assert_code(with_value(BUILDERS["manifest"](), (field,), "1/2 of the widgets"), "manifest")
+
+
+def test_candidate_manifest_may_carry_claim_fields() -> None:
+    manifest = with_value(BUILDERS["manifest"](), ("status",), "candidate")
+    for field in ("subject", "result", "example"):
+        manifest = with_value(manifest, (field,), "claim text")
+    validate_instance("manifest", manifest)
+
+
+@pytest.mark.parametrize("status", ["attested", "promoted"])
+@pytest.mark.parametrize(
+    "attestation", [None, "not-a-digest", DIGEST_A.upper()], ids=["null", "text", "upper"]
+)
+def test_attested_or_promoted_without_digest_fails(status: str, attestation: str | None) -> None:
+    manifest = with_value(BUILDERS["manifest"](), ("status",), status)
+    _assert_code(with_value(manifest, ("attestation",), attestation), "manifest")
+
+
+@pytest.mark.parametrize("status", ["attested", "promoted"])
+def test_attested_or_promoted_with_digest_passes(status: str) -> None:
+    manifest = with_value(BUILDERS["manifest"](), ("status",), status)
+    validate_instance("manifest", with_value(manifest, ("attestation",), DIGEST_A))
+
+
+@pytest.mark.parametrize("status", ["draft", "candidate", "preliminary"])
+def test_unattested_statuses_accept_null_attestation(status: str) -> None:
+    validate_instance("manifest", with_value(BUILDERS["manifest"](), ("status",), status))
+
+
+@pytest.mark.parametrize(
+    "attestation",
+    [
+        None,
+        {"role": "operator", "agent_id": "agent-operator", "session_id": "session-operator-1"},
+    ],
+    ids=["null", "operator-role"],
+)
+def test_exception_without_verifier_attestation_fails(attestation: Any) -> None:
+    exceptions = with_value(BUILDERS["exceptions"](), ("exceptions", 0, "attested_by"), attestation)
+    _assert_code(exceptions, "exceptions")
+
+
+def test_exception_missing_attestation_fails() -> None:
+    _assert_code(without(BUILDERS["exceptions"](), ("exceptions", 0, "attested_by")), "exceptions")
+
+
+ERROR_OBJECT = {
+    "code": "policy_denied",
+    "message": "Synthetic refusal.",
+    "next_action": "Fix it.",
+    "retryable": False,
+}
+
+
+@pytest.mark.parametrize(
+    ("status", "error", "valid"),
+    [
+        ("ok", None, True),
+        ("ok", ERROR_OBJECT, False),
+        ("blocked", None, False),
+        ("failed", None, False),
+        ("blocked", ERROR_OBJECT, True),
+        ("failed", ERROR_OBJECT, True),
+    ],
+    ids=["ok-null", "ok-error", "blocked-null", "failed-null", "blocked-error", "failed-error"],
+)
+def test_ledger_status_must_pair_with_error(status: str, error: Any, valid: bool) -> None:
+    event = with_value(BUILDERS["ledger-event"](), ("status",), status)
+    event = with_value(event, ("error",), error)
+    if valid:
+        validate_instance("ledger-event", event)
+    else:
+        _assert_code(event, "ledger-event")
+
+
+@pytest.mark.parametrize("field", ["code", "message", "next_action", "retryable"])
+def test_ledger_error_object_needs_every_field(field: str) -> None:
+    event = with_value(BUILDERS["ledger-event"](), ("status",), "blocked")
+    event = with_value(event, ("error",), without(ERROR_OBJECT, (field,)))
+    _assert_code(event, "ledger-event")
+
+
+@pytest.mark.parametrize(("kind", "path", "value"), TRAILING_NEWLINE, ids=lambda value: repr(value)[:40])
+def test_trailing_newline_does_not_bypass_pattern(kind: str, path: tuple[str | int, ...], value: str) -> None:
+    _assert_code(with_value(BUILDERS[kind](), path, value), kind)
+
+
+@pytest.mark.parametrize("bad", BAD_DIGESTS, ids=lambda value: repr(value)[:20])
+@pytest.mark.parametrize(("kind", "path"), DIGEST_PATHS, ids=lambda value: str(value)[:30])
+def test_digest_must_be_64_lowercase_hex(kind: str, path: tuple[str | int, ...], bad: str) -> None:
+    _assert_code(with_value(BUILDERS[kind](), path, bad), kind)
+
+
+def test_zero_digest_is_a_valid_first_prev_hash() -> None:
+    validate_instance("ledger-event", with_value(BUILDERS["ledger-event"](), ("prev_hash",), ZERO_DIGEST))
+
+
+@pytest.mark.parametrize(("value", "valid"), TIMESTAMP_CASES, ids=lambda value: repr(value)[:30])
+def test_timestamp_pattern(value: str, valid: bool) -> None:
+    event = with_value(BUILDERS["ledger-event"](), ("at",), value)
+    if valid:
+        validate_instance("ledger-event", event)
+    else:
+        _assert_code(event, "ledger-event")
+
+
+@pytest.mark.parametrize(("value", "valid"), SLUG_CASES, ids=lambda value: repr(value)[:30])
+@pytest.mark.parametrize("kind", KINDS_WITH_SLUG)
+def test_investigation_slug_pattern(kind: str, value: str, valid: bool) -> None:
+    document = with_value(BUILDERS[kind](), ("investigation",), value)
+    if valid:
+        validate_instance(kind, document)
+    else:
+        _assert_code(document, kind)
+
+
+@pytest.mark.parametrize(("value", "valid"), RATIONAL_CASES, ids=lambda value: repr(value)[:30])
+def test_rational_pattern_on_tolerance_value(value: str, valid: bool) -> None:
+    document = with_value(BUILDERS["contract"](), ("tolerances", 0, "value"), value)
+    if valid:
+        validate_instance("contract", document)
+    else:
+        _assert_code(document, "contract")
+
+
+@pytest.mark.parametrize(("value", "valid"), RULE_ID_CASES, ids=lambda value: repr(value)[:30])
+def test_rule_id_pattern(value: str, valid: bool) -> None:
+    document = with_value(BUILDERS["contract"](), ("rules", 0, "id"), value)
+    if valid:
+        validate_instance("contract", document)
+    else:
+        _assert_code(document, "contract")
+
+
+@pytest.mark.parametrize("value", ["ref with space", "https://feed.widgets.example/token", "TOKEN=abc"])
+def test_credential_ref_is_a_name_not_a_value(value: str) -> None:
+    document = with_value(BUILDERS["data-sources"](), ("sources", 0, "credentials", "ref"), value)
+    _assert_code(document, "data-sources")
+
+
+def test_reported_and_recomputed_may_be_null_for_unavailable() -> None:
+    record = BUILDERS["evidence"]()
+    record = {**record, "reported": {"count": None}, "recomputed": {"count": None}}
+    validate_instance("evidence", seal_record(record))
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "value"),
+    [
+        ("contract", ("investigation",), SECRET),
+        ("contract", ("mode",), SECRET),
+        ("evidence", ("verdict",), SECRET),
+        ("ledger-event", ("at",), SECRET),
+        ("data-sources", ("sources", 0, "credentials", "ref"), SECRET + " with space"),
+        ("ledger-event", ("seq",), SECRET),
+    ],
+    ids=["slug", "enum", "verdict", "timestamp", "credential-ref", "type"],
+)
+def test_error_messages_do_not_echo_values(kind: str, path: tuple[str | int, ...], value: Any) -> None:
+    with pytest.raises(BettongError) as info:
+        validate_instance(kind, with_value(BUILDERS[kind](), path, value))
+    assert SECRET not in info.value.message
+    assert SECRET not in json.dumps(info.value.to_dict())
+
+
+def test_error_messages_stay_bounded_for_many_problems() -> None:
+    document = BUILDERS["contract"]()
+    for index in range(30):
+        document["tolerances"].append(
+            {
+                "id": f"t{index}",
+                "claim_id": "count",
+                "kind": "absolute",
+                "value": 0.5,
+                "unit": "u",
+                "basis": "b",
+            }
+        )
+    with pytest.raises(BettongError) as info:
+        validate_instance("contract", document)
+    assert info.value.code == "schema_invalid"
+    assert len(info.value.message) < 4000
+
+
+def test_loaded_schema_is_not_changed_by_validation() -> None:
+    before = json.dumps(load_schema("evidence"), sort_keys=True)
+    validate_instance("evidence", BUILDERS["evidence"]())
+    assert json.dumps(load_schema("evidence"), sort_keys=True) == before
+
+
+@pytest.mark.parametrize(
+    "refs", [["not-a-digest"], ["A" * 64], [DIGEST_A, "b" * 63]], ids=["text", "upper", "short"]
+)
+def test_evidence_refs_must_be_sha256_digests(refs: list[str]) -> None:
+    _assert_code(with_value(BUILDERS["evidence"](), ("refs",), refs), "evidence")
+
+
+def test_evidence_refs_accept_digests() -> None:
+    validate_instance("evidence", seal_record({**BUILDERS["evidence"](), "refs": [DIGEST_A]}))
+
+
+@pytest.mark.parametrize("field", ["description", "justification"])
+def test_exception_text_must_be_non_empty(field: str) -> None:
+    exceptions = with_value(BUILDERS["exceptions"](), ("exceptions", 0, field), "")
+    _assert_code(exceptions, "exceptions")
+
+
+@pytest.mark.parametrize(("length", "valid"), [(1000, True), (1001, False)], ids=["at-limit", "over-limit"])
+def test_rational_length_is_capped_at_1000_characters(length: int, valid: bool) -> None:
+    value = "1" * length
+    document = with_value(BUILDERS["contract"](), ("tolerances", 0, "value"), value)
+    if valid:
+        validate_instance("contract", document)
+    else:
+        _assert_code(document, "contract")
+
+
+def test_rational_length_cap_applies_to_min_coverage() -> None:
+    _assert_code(with_value(BUILDERS["contract"](), ("promotion", "min_coverage"), "1" * 1001), "contract")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [("solver", "timeout_seconds"), ("solver", "independent", "timeout_seconds")],
+    ids=["solver", "independent"],
+)
+def test_timeout_seconds_must_be_positive(path: tuple[str | int, ...]) -> None:
+    _assert_code(with_value(BUILDERS["contract"](), path, 0), "contract")
+    validate_instance("contract", with_value(BUILDERS["contract"](), path, 1))
+
+
+def _nested(depth: int, leaf: Any = 1) -> Any:
+    node: Any = leaf
+    for _ in range(depth):
+        node = {"a": node}
+    return node
+
+
+def _nested_list(depth: int) -> Any:
+    node: Any = []
+    for _ in range(depth - 1):
+        node = [node]
+    return node
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "value"),
+    [
+        ("contract", ("unexpected",), _nested_list(3000)),
+        ("contract", ("budgets",), _nested(3000)),
+        ("ledger-event", ("inputs",), _nested(3000)),
+        ("evidence", ("reported",), _nested(3000)),
+    ],
+    ids=["unknown-top-list", "budgets-dict", "ledger-inputs", "evidence-reported"],
+)
+def test_instance_nested_3000_deep_is_schema_invalid(
+    kind: str, path: tuple[str | int, ...], value: Any
+) -> None:
+    _assert_code(with_value(BUILDERS[kind](), path, value), kind)
+
+
+@pytest.mark.parametrize(("kind", "field"), [(k, f) for k, fs in REQUIRED_TOP.items() for f in fs])
+def test_missing_field_message_names_only_that_field(kind: str, field: str) -> None:
+    with pytest.raises(BettongError) as info:
+        validate_instance(kind, without(BUILDERS[kind](), (field,)))
+    assert re.findall(r"'([^']*)'", info.value.message) == [field]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_unexpected_key_message_names_key_but_not_value(kind: str) -> None:
+    document = with_value(BUILDERS[kind](), ("zzkey",), SECRET)
+    with pytest.raises(BettongError) as info:
+        validate_instance(kind, document)
+    assert "'zzkey'" in info.value.message
+    assert SECRET not in info.value.message
+    assert SECRET not in json.dumps(info.value.to_dict())

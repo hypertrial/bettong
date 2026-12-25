@@ -1,0 +1,122 @@
+"""Investigation contracts and data-source registries: loading, validation and content hashing (SPEC 7.1, 7.2)."""
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from bettong.canonical import digest_of, load_json
+from bettong.errors import ValidationError
+from bettong.exact import parse_rational
+from bettong.schemas import raise_problems, validate_instance
+
+
+def validate_contract(contract: Mapping[str, Any]) -> None:
+    """Check a contract against its schema and its cross-field rules, and check its content hash when stamped.
+
+    Checks: unique ids in populations, claims, tolerances and rules; claims cite known populations;
+    tolerances cite known claims and are non-negative; 0 <= min_coverage <= 1; regression.expected keys are
+    claim ids; independent.required with engine "none" is invalid; engine lean or both needs a command.
+    A present content_sha256 must equal contract_content_sha256. Frozen and prospective contracts must carry one.
+
+    Raises ValidationError: schema_invalid (from the schema), contract_invalid (cross-field problems, bounded
+    to 20), contract_drift (hash mismatch) and contract_unsealed (frozen or prospective without a hash).
+    No side effects.
+    """
+    validate_instance("contract", contract)
+    problems = _duplicate_ids("populations", contract["populations"])
+    problems += _duplicate_ids("claims", contract["claims"])
+    problems += _duplicate_ids("tolerances", contract["tolerances"])
+    problems += _duplicate_ids("rules", contract["rules"])
+    population_ids = {item["id"] for item in contract["populations"]}
+    claim_ids = {item["id"] for item in contract["claims"]}
+    for index, claim in enumerate(contract["claims"]):
+        if claim["population_id"] not in population_ids:
+            problems.append(f"$.claims[{index}].population_id: unknown population")
+    for index, tolerance in enumerate(contract["tolerances"]):
+        if tolerance["claim_id"] not in claim_ids:
+            problems.append(f"$.tolerances[{index}].claim_id: unknown claim")
+        if parse_rational(tolerance["value"]) < 0:
+            problems.append(f"$.tolerances[{index}].value: negative")
+    if not 0 <= parse_rational(contract["promotion"]["min_coverage"]) <= 1:
+        problems.append("$.promotion.min_coverage: must be between 0 and 1")
+    for claim_id in contract["regression"]["expected"]:
+        if claim_id not in claim_ids:
+            problems.append(f"$.regression.expected: unknown claim {claim_id!r}")
+    independent = contract["solver"]["independent"]
+    if independent["required"] and independent["engine"] == "none":
+        problems.append("$.solver.independent: required but engine is none")
+    if independent["engine"] in ("lean", "both") and not independent["command"]:
+        problems.append(f"$.solver.independent.command: engine {independent['engine']} needs a command")
+    raise_problems(
+        "contract",
+        problems,
+        code="contract_invalid",
+        next_action="Correct the listed fields so that ids, references and tolerances are consistent.",
+    )
+    stamped = contract.get("content_sha256")
+    if stamped is not None and stamped != contract_content_sha256(contract):
+        raise ValidationError(
+            "content_sha256 does not match the contract content",
+            code="contract_drift",
+            next_action="Restore the frozen contract text, or create a new contract version.",
+        )
+    if contract["mode"] in ("frozen", "prospective") and stamped is None:
+        raise ValidationError(
+            f"{contract['mode']} contract has no content_sha256",
+            code="contract_unsealed",
+            next_action="Freeze the contract so that it is stamped with its content hash.",
+        )
+
+
+def load_contract(path: Path) -> dict[str, Any]:
+    """Read a contract file, validate it with validate_contract and return it.
+
+    Raises PreconditionError (file_missing, file_unreadable), ValidationError (invalid_json, schema_invalid,
+    contract_invalid, contract_drift, contract_unsealed). No side effects.
+    """
+    contract = load_json(path)
+    validate_contract(contract)
+    return contract
+
+
+def contract_content_sha256(contract: Mapping[str, Any]) -> str:
+    """Return the SHA-256 of the canonical JSON of contract without its top-level content_sha256.
+
+    Raises ValidationError (not_canonical) when the contract cannot be encoded canonically.
+    """
+    return digest_of({key: value for key, value in contract.items() if key != "content_sha256"})
+
+
+def validate_registry(registry: Mapping[str, Any]) -> None:
+    """Check a data-sources registry against its schema and require unique source ids.
+
+    Raises ValidationError: schema_invalid, or registry_invalid for duplicate ids. No side effects.
+    """
+    validate_instance("data-sources", registry)
+    raise_problems(
+        "data-sources registry",
+        _duplicate_ids("sources", registry["sources"]),
+        code="registry_invalid",
+        next_action="Give every source a unique id.",
+    )
+
+
+def load_registry(path: Path) -> dict[str, Any]:
+    """Read a data-sources registry file, validate it with validate_registry and return it.
+
+    Raises PreconditionError (file_missing, file_unreadable), ValidationError (invalid_json, schema_invalid,
+    registry_invalid). No side effects.
+    """
+    registry = load_json(path)
+    validate_registry(registry)
+    return registry
+
+
+def _duplicate_ids(section: str, items: Sequence[Mapping[str, Any]]) -> list[str]:
+    seen: set[str] = set()
+    problems: list[str] = []
+    for index, item in enumerate(items):
+        if item["id"] in seen:
+            problems.append(f"$.{section}[{index}].id: duplicate id {item['id']!r}")
+        seen.add(item["id"])
+    return problems

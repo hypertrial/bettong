@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Run state checkpoint (SPEC 12, RunState)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "investigation", "contract_content_sha256", "phase", "digests", "counters", "ledger_head"],
+  "properties": {
+    "schema": {"const": "bettong.run-state/1"},
+    "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
+    "contract_content_sha256": {"$ref": "#/$defs/sha256"},
+    "phase": {"type": "string"},
+    "digests": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}},
+    "counters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total_bytes", "objects", "runtime_seconds", "solver_calls"],
+      "properties": {
+        "total_bytes": {"type": "integer", "minimum": 0},
+        "objects": {"type": "integer", "minimum": 0},
+        "runtime_seconds": {"type": "integer", "minimum": 0},
+        "solver_calls": {"type": "integer", "minimum": 0}
+      }
+    },
+    "ledger_head": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["seq", "hash"],
+          "properties": {
+            "seq": {"type": "integer", "minimum": 1},
+            "hash": {"$ref": "#/$defs/sha256"}
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"}
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Verifier attestation (SPEC 7.6)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "subject_digest", "actor", "statements", "ledger_ref", "at"],
+  "properties": {
+    "schema": {"const": "bettong.attestation/1"},
+    "subject_digest": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "agent_id", "session_id"],
+      "properties": {
+        "role": {"const": "verifier"},
+        "agent_id": {"type": "string", "minLength": 1},
+        "session_id": {"type": "string", "minLength": 1}
+      }
+    },
+    "statements": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["evidence_replayed", "independent_replicated", "regression_passed", "coverage_met"]}
+    },
+    "ledger_ref": {"type": "string", "minLength": 1},
+    "at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z(?!\\n)$"}
+  }
+}
