@@ -1,0 +1,37 @@
+name: Lean
+on:
+  pull_request:
+    types: [opened, ready_for_review]
+    paths: ["lean/**", "src/bettong/linear.py", "tests/test_lean_checker.py", ".github/workflows/lean.yml"]
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  lean:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.9"
+          python-version: "3.12"
+          enable-cache: false
+      - name: Install Lean, checked against its published SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA256: 7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
+        run: |
+          version=$(sed 's/.*:v//' lean/lean-toolchain)
+          name="lean-$version-linux"
+          gh release download "v$version" --repo leanprover/lean4 --pattern "$name.tar.zst" \
+            --output "$RUNNER_TEMP/lean.tar.zst"
+          echo "$SHA256  $RUNNER_TEMP/lean.tar.zst" | sha256sum --check
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+      - name: Prove and compare
+        run: make lean
