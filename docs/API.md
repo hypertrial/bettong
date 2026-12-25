@@ -149,7 +149,8 @@ Reads a contract file, validates it and returns it. Raises `PreconditionError` `
 `file_unreadable`; `ValidationError` `invalid_json`; and the codes of `validate_contract`, such as
 `contract_invalid`, `contract_drift` and `contract_unsealed`. Unless its mode is exploratory, a contract whose
 `regression.expected` misses one of its claims is `contract_invalid`. `regression.expected` is
-`{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names. No side effects.
+`{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names. `publication.csv_columns` without
+`unit_ref`, or without `claim_id` when there are several claims, is `contract_invalid`. No side effects.
 
 ### `contract_content_sha256`
 
@@ -589,8 +590,7 @@ derived for a draft.
 
 Raises `ValidationError` `schema_invalid`, `draft_has_claims`, `file_name_invalid`, `source_invalid`,
 `claim_digest_mismatch`, `contract_mismatch`, `status_not_allowed`, `file_mismatch`, `audit_mismatch`,
-`evidence_mismatch`, `csv_mismatch`, `derivation_mismatch` or `figure_mismatch`, `csv_ambiguous` when two rows
-would be identical in the contract's identifying columns (`claim_id` and `unit_ref`), and the codes of
+`evidence_mismatch`, `csv_mismatch`, `derivation_mismatch` or `figure_mismatch`, and the codes of
 `validate_contract` and `check_evidence`. Raises `PreconditionError` `validation_input_missing` when `formatter` is
 given without `evidence`, or `evidence` without `contract`. Exceptions
 from `read_file` pass through. No lasting side effects.
@@ -1081,8 +1081,10 @@ Checks every expected pair that has a reported observation, and stores the asset
 sealed evidence record, stored as an asset of its own. The asset lists `claim_id`, `unit_ref`, `evidence_digest` and
 `asset`, sorted by `(claim_id, unit_ref)`. A decisive checker verdict needs a second method to decide the same derivation: the solver for
 `smtlib`, the re-decider for `lean-input`, or the replay adapter for `exact`. When `solver.independent.engine` is
-`lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`. A unit without a
-usable value is `UNAVAILABLE`. Solver and re-decider calls are charged to `solver_calls` before they run. Raises
+`lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`. A claim is
+`UNAVAILABLE` (`ERROR` stays) unless it names at least one `reported` field, every field it names has a value in the
+reported observation, one of its `recomputed` fields has a value, and some record has a usable value. A `reported`
+field that the observation does not have is `claim_invalid`. Solver and re-decider calls are charged to `solver_calls` before they run. Raises
 `BlockedError` `second_method_missing`, `PolicyDeniedError` `command_not_allowed` or `budget_exceeded`,
 `ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of `build_evidence`, the adapters and every
 phase.
@@ -1096,7 +1098,8 @@ replicate_independent(run: Run) -> PhaseResult
 Recounts the results with the independent adapter, and stores the asset `replication`. The asset holds `required`
 (whether the contract demands a recount) and `counts`, which are null when no recount ran. A recount runs whenever
 the adapter is supplied, and then it must agree. Raises `BlockedError` `independent_adapter_missing` when a recount
-is required and no adapter is given, `ValidationError` `replication_mismatch`, and the errors of the adapter and
+is required and no adapter is given, `ValidationError` `frame_mismatch` when the reader now expects other pairs than
+the stored `frame`, `replication_mismatch`, and the errors of the adapter and
 every phase.
 
 ### `build_audit_report`
@@ -1105,7 +1108,8 @@ every phase.
 build_audit_report(run: Run, *, window: str) -> PhaseResult
 ```
 
-Audits the evidence against the pairs the reader expects now, and stores the asset `audit`. `window` describes the
+Audits the evidence against the pairs of the stored `frame`, and refuses (`frame_mismatch`) when the reader now
+expects others, and stores the asset `audit`. `window` describes the
 period covered. The frame kind follows the contract's mode. Low coverage is recorded here and stops
 `qualify_investigation`. Raises the errors of `build_audit`, the reader and every phase.
 
@@ -1121,7 +1125,8 @@ run checks exactly the pairs of `regression.expected`: a unit of the golden file
 `unexpected_unit`. The same gates apply again in `attest_publication`
 and, except the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError` `not_qualified`, naming every failed code. That is also the code when the budget or an interrupt cuts the replay short after a failure was found. The asset is
 kept, and its digest is in the blocked event. Raises `PreconditionError` `golden_drift` or `no_negative_controls`,
-`ValidationError` `audit_mismatch` or `verdict_mismatch`, and the errors of `check_population` and every phase.
+`ValidationError` `audit_mismatch`, `frame_mismatch` or `verdict_mismatch`, and the errors of `check_population` and
+every phase.
 
 ### `build_publication_candidate`
 

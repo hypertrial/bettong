@@ -408,7 +408,7 @@ OTHER_FIGURE = patched(Formatter, regenerate_figure=lambda self, path, rows: pat
 # Name: what happens to the lab, then to the adapters, after the audit or the candidate, and the refusal.
 LATER: dict[str, tuple[Callable[[Lab], None] | None, Changes, str]] = {
     "golden file": (change_golden, {}, "golden_drift"),
-    "expected units": (None, {"reader": Reader()}, "audit_mismatch"),
+    "expected units": (None, {"reader": Reader()}, "frame_mismatch"),
     "opposite replay": (None, {"solver": solver_with(Verdict.SAT, "widget-2")}, "verdict_mismatch"),
     "no controls": (None, {"controls": ()}, "no_negative_controls"),
 }

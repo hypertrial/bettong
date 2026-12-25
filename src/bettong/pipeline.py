@@ -848,7 +848,9 @@ def _expected_units(run: Run) -> list[tuple[str, str]]:
             if not (
                 isinstance(pair, tuple)
                 and len(pair) == 2
-                and all(isinstance(part, str) and part for part in pair)
+                and all(
+                    isinstance(part, str) and part.strip() for part in pair
+                )  # blank prints as unavailable
                 and pair[0] in claim_ids
             )
         ),
@@ -958,8 +960,10 @@ def check_population(run: Run) -> PhaseResult:
     derivation: the solver for smtlib, the re-decider for lean-input, the replay adapter for exact. When
     solver.independent.engine is lean or both, the re-decider decides every such pair too. check_agreement
     combines them, so a disagreement is ERROR. Each method's own verdict is a subclaim "method:<name>", with
-    the names checker, solver, lean and replay. A unit without a usable reported value, or without a usable
-    value in any record, is UNAVAILABLE whatever the checker says, except that ERROR stays ERROR.
+    the names checker, solver, lean and replay. A claim is UNAVAILABLE whatever the checker says, except that
+    ERROR stays ERROR, when a reported field it names has no value in the reported observation, or no record has a
+    usable value. SAT and UNSAT are UNAVAILABLE too unless the claim gives a value for at least one reported
+    field, for every reported field it names, and for one recomputed field.
 
     Solver and re-decider calls are charged to solver_calls before they run.
 
@@ -1029,9 +1033,19 @@ def _check_unit(
         )
     verdict = Verdict(claim["verdict"])
     results = {"checker": SolverResult(verdict, engine="checker")}
-    if not (_usable(reported) and any(_usable(item) for item in records)):
+    # One observation serves several claims, so only the fields a claim names say whether it has data.
+    named = claim["reported"]
+    has_data = (
+        _usable(reported)
+        and all(reported["values"][name]["value"] is not None for name in named)
+        and any(_usable(item) for item in records)
+    )
+    shows_data = named and None not in named.values() and any(claim["recomputed"].values())
+    if not has_data:
         if verdict != Verdict.ERROR:
             verdict = Verdict.UNAVAILABLE
+    elif draft["verdict"] in DECISIVE and not shows_data:
+        verdict = Verdict.UNAVAILABLE  # only a decision needs values to show; UNKNOWN and TIMEOUT stay
     elif draft["verdict"] in DECISIVE:
         results |= _second_methods(run, claim, draft)
         verdict = check_agreement({name: found.verdict for name, found in results.items()})
@@ -1049,10 +1063,11 @@ def _check_unit(
 def _claim_problems(
     claim: Any, reported: Mapping[str, Any], records: Sequence[Mapping[str, Any]]
 ) -> Iterator[str]:
-    """Yield where a claim gives a value although every observation of that field was null.
+    """Yield where a claim names a reported field that the observation does not have, or gives a value
+    although every observation of that field was null.
 
-    Without any reported value, no reported field may have one, whatever its name. Fields that only the claim
-    knows are otherwise left to the checker. build_evidence checks the rest of the claim.
+    Recomputed fields that only the claim knows are left to the checker. build_evidence checks the rest of
+    the claim.
     """
     for side, observed in (("reported", [reported]), ("recomputed", records)):
         given = claim.get(side) if isinstance(claim, dict) else None
@@ -1060,9 +1075,11 @@ def _claim_problems(
         null = {name for name, _ in values} - {name for name, value in values if value["value"] is not None}
         for at, (name, value) in enumerate(sorted(given.items()) if isinstance(given, dict) else ()):
             where = f"$.{side}, field {at} in sorted order"
-            if not isinstance(value, str | None):
+            if side == "reported" and name not in reported["values"]:
+                yield f"{where}: not a field of the reported observation"
+            elif not isinstance(value, str | None):
                 yield f"{where}: neither text nor null"
-            elif value is not None and (name in null or (side == "reported" and not _usable(reported))):
+            elif value is not None and name in null:
                 yield f"{where}: has a value, but the observed value is null"
 
 
@@ -1165,11 +1182,24 @@ def replicate_independent(run: Run) -> PhaseResult:
     totals of each claim, not units, so two opposite errors cancel out.
 
     Raises BlockedError (independent_adapter_missing) when one is required but not supplied, ValidationError
-    (replication_mismatch), and the errors of the adapter and every phase.
+    (frame_mismatch when the reader now expects other pairs than validate_population judged,
+    replication_mismatch), and the errors of the adapter and every phase.
     """
-    counts = _recount(run, _records(run), _expected_units(run))
+    counts = _recount(run, _records(run), _frame_pairs(run))
     asset = {"required": replication_required(run.contract), "counts": counts}
     return PhaseResult("replicate_independent", {"replication": run.store.put_asset(asset)}, asset)
+
+
+def _frame_pairs(run: Run) -> list[tuple[str, str]]:
+    """Return the pairs the reader expects now, which must be those that validate_population judged."""
+    expected = _expected_units(run)
+    if [list(pair) for pair in expected] != _load(run, "frame"):
+        raise ValidationError(
+            "the reader now expects other claims and units than validate_population judged",
+            code="frame_mismatch",
+            next_action="Run validate_population and every phase after it again.",
+        )
+    return expected
 
 
 def _records(run: Run) -> list[dict[str, Any]]:
@@ -1225,11 +1255,11 @@ def _hash_sources(run: Run) -> None:
 
 @_phase
 def build_audit_report(run: Run, *, window: str) -> PhaseResult:
-    """Audit the evidence against the pairs the reader expects now, and store the asset "audit".
+    """Audit the evidence against the pairs of the frame, and store the asset "audit".
 
     Params: window describes the period covered. The frame kind follows the contract mode. Low coverage is
-    recorded here, and stops qualify_investigation. Raises the errors of build_audit, the reader and every
-    phase.
+    recorded here, and stops qualify_investigation. Raises ValidationError (frame_mismatch when the reader now
+    expects other pairs than the frame), and the errors of build_audit, the reader and every phase.
     """
     audit = _audit(run, window)
     data = {"counts": audit["counts"], "claims": audit["claims"]}
@@ -1237,12 +1267,12 @@ def build_audit_report(run: Run, *, window: str) -> PhaseResult:
 
 
 def _audit(run: Run, window: str) -> dict[str, Any]:
-    used = ("sources", "observations", "units", "evidence", "replication")
+    used = ("sources", "observations", "units", "frame", "evidence", "replication")
     return build_audit(
         contract=run.contract,
         frame={"kind": FRAME_KIND[run.contract["mode"]], "window": window},
         evidence=_records(run),
-        expected_refs=_expected_units(run),
+        expected_refs=_frame_pairs(run),
         inputs={name: run.state.digests[name] for name in used},
         actor=run.actor,
     )
@@ -1276,7 +1306,7 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     Raises BlockedError (not_qualified) naming every failed code, also when the replay is cut short after a
     failure was found: then the code that stopped it is named too. The asset is kept, and its digest is in the
     outputs of the blocked event. Raises PreconditionError (golden_drift, no_negative_controls),
-    ValidationError (audit_mismatch, verdict_mismatch), and the errors of check_population and every phase.
+    ValidationError (audit_mismatch, frame_mismatch, verdict_mismatch), and the errors of check_population and every phase.
     """
     results = _evaluate(run, "qualification", golden_path)
     return PhaseResult("qualify_investigation", run._kept, results)
@@ -1560,7 +1590,7 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
         )
     _hash_sources(run)
     _evaluate(run, "verification", golden_path)
-    recounted = _recount(run, _records(run), _expected_units(run))
+    recounted = _recount(run, _records(run), _frame_pairs(run))
     _check_manifest(run, manifest)
     attestation = build_attestation(
         subject_digest=manifest["claim_digest"],

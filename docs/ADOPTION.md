@@ -39,6 +39,9 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
      even a guarded one.
    - A unit without records reports 0 and 0, with verdict UNAVAILABLE. A decisive verdict on an empty population is
      refused (`claim_invalid`).
+   - `reported` names every field of the reported observation that the claim depends on, with null for a blank one:
+     Bettong cannot see a field that is left out. A decisive verdict stands only if each of them has a value, and a
+     `recomputed` field has one.
    - The subclaim ids `population` and `method:<name>` are reserved.
 
 4. Add the adapters that the contract needs. Put them in `ADAPTERS` in `cli.py`.
@@ -243,8 +246,8 @@ if __name__ == "__main__":
   methods, once for each claim that lists them.
 - Each claim meets `promotion.min_coverage` on its own, and has at least one decided unit
   (`claim_coverage_below_minimum`).
-- With several claims, the identifying columns of `publication.csv_columns` must tell every row apart. Keep
-  `claim_id` and `unit_ref` (`csv_ambiguous`).
+- `publication.csv_columns` needs `unit_ref`, and `claim_id` when there are several claims
+  (`contract_invalid`).
 - Use a fresh session for every attestation. A verifier session attests and does nothing else. Never reuse an
   operator's session for attestation.
 - Evidence with `lean-input` or `exact` derivations needs `Adapters.replay`.

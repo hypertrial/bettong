@@ -19,6 +19,7 @@ from lab import VERIFIER, Lab, asset, refused, remembered_events, write_json
 
 from bettong.audit import audit_failures, check_coverage, tally
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
+from bettong.contracts import validate_contract
 from bettong.errors import BettongError
 from bettong.evidence import check_evidence
 from bettong.exact import format_rational, parse_rational, smt_real
@@ -35,6 +36,7 @@ from bettong.regression import NegativeControl
 from bettong.replaykit import build_replay_kit, verify_replay_kit
 from bettong.schemas import validate_instance
 from bettong.solver import Verdict, run_solver
+from bettong.testing import exploratory_contract
 
 AVG, TOP = "average", "extreme"
 FIELD = {AVG: "mean", TOP: "max"}
@@ -362,6 +364,68 @@ def test_a_result_that_names_another_claim_or_unit_is_refused(tmp_path: Path, wr
         refused("claim_invalid", lab.phase, run, "check_population")
 
 
+# A claim whose own published field is blank
+
+
+class Hostile(Checker):
+    """Decides every unit whose published field is blank, with a payload that Z3 confirms."""
+
+    def __init__(self, verdict: str, **says: Any) -> None:
+        super().__init__()
+        self.verdict, self.says = verdict, says
+
+    def check(self, claim_id: str, records: list[Any], reported: dict[str, Any], contract: Any) -> Any:
+        blank = reported["values"][FIELD[claim_id]]["value"] is None
+        result = super().check(claim_id, records, reported, contract)
+        if not blank:
+            return result
+        payload = "(assert true)" if self.verdict == "SAT" else "(assert false)"
+        subclaims = [{"id": FIELD[claim_id], "verdict": self.verdict, "detail": ""}]
+        derivation = {"kind": "smtlib", "payload": payload}
+        return (
+            result | self.says | {"verdict": self.verdict, "subclaims": subclaims, "derivation": derivation}
+        )
+
+
+@pytest.mark.parametrize("verdict", ["SAT", "UNSAT"])
+@pytest.mark.parametrize(
+    "named",
+    [{"max": None}, {}, {"max": None, "mean": "2"}],
+    ids=["own blank field", "no field", "blank beside a filled one"],
+)
+def test_a_blank_field_is_never_decided_though_the_other_claims_is_filled(
+    tmp_path: Path, verdict: str, named: dict[str, Any]
+) -> None:
+    lab = two(tmp_path, data=one_weak_claim(w2=None, w3=None), checker=Hostile(verdict, reported=named))
+    assert qualification(lab) == {"claim_coverage_below_minimum"}
+    made = stored(lab)
+    verdicts = {grain(record): record["verdict"] for record in made["records"]}
+    assert verdicts == VERDICTS | {(TOP, "w2"): "UNAVAILABLE", (TOP, "w3"): "UNAVAILABLE"}
+    top = made["audit"]["claims"][TOP]
+    assert (top["unavailable"], top["compatible"], top["contradictory"]) == (2, 0, 1)
+
+
+@pytest.mark.parametrize("verdict", ["SAT", "UNSAT"])
+@pytest.mark.parametrize("recomputed", [{"max": None}, {}], ids=["null", "nothing"])
+def test_a_claim_that_recomputed_nothing_is_not_decisive(
+    tmp_path: Path, verdict: str, recomputed: dict[str, Any]
+) -> None:
+    result = {"verdict": verdict, "recomputed": recomputed}
+    payload = "(assert true)" if verdict == "SAT" else "(assert false)"
+    lab = two(tmp_path, checker=Checker(**result, derivation={"kind": "smtlib", "payload": payload}))
+    with lab.open() as run:
+        lab.advance(run, "check_population")
+    assert {record["verdict"] for record in stored(lab)["records"]} == {"UNAVAILABLE"}
+
+
+@pytest.mark.parametrize("value", [None, "4"])
+def test_a_reported_name_that_the_observation_lacks_is_refused(tmp_path: Path, value: str | None) -> None:
+    lab = two(tmp_path, checker=Checker(reported={"median": value}))
+    with lab.open() as run:
+        lab.advance(run, "validate_population")
+        refused("claim_invalid", lab.phase, run, "check_population")
+
+
 # The reader and the population
 
 
@@ -429,6 +493,44 @@ def test_tally_counts_pairs() -> None:
     refused("duplicate_unit", tally, [*rows, rows[0]], PAIRS)
     refused("duplicate_unit", tally, rows, [*PAIRS, PAIRS[0]])
     refused("out_of_frame", tally, [{**rows[0], "unit_ref": "w4"}], PAIRS)  # w4 is expected, but not for AVG
+
+
+# The frame that validation judged holds to the end
+
+FRAME_CODE = "frame_mismatch"
+
+
+@pytest.mark.parametrize("phase", ["replicate_independent", "build_audit_report", "qualify_investigation"])
+@pytest.mark.parametrize(
+    "later",
+    [[item for item in PAIRS if item != (TOP, "w4")], [*PAIRS, (TOP, "w1")]],
+    ids=["missing pair dropped", "pair added"],
+)
+def test_the_reader_cannot_change_the_frame(tmp_path: Path, phase: str, later: list[Any]) -> None:
+    data = {name: entry for name, entry in DATA.items() if name != "w4"}  # (TOP, "w4") is missing
+    lab = two(tmp_path, data=data)
+    order = ["check_population", "replicate_independent", "build_audit_report", "qualify_investigation"]
+    with lab.open() as run:
+        lab.advance(run, order[order.index(phase) - 1])
+    # The recount expects what the reader now does, so only the frame of validation can tell.
+    with lab.open(reader=Reader(later), independent=Recount(pairs=later)) as run:
+        refused(FRAME_CODE, lab.phase, run, phase)
+
+
+@pytest.mark.parametrize(
+    "later",
+    [[item for item in PAIRS if item != (TOP, "w4")], [*PAIRS, (TOP, "w1")]],
+    ids=["pair dropped", "pair added"],
+)
+def test_the_verifiers_reader_cannot_change_the_frame(tmp_path: Path, later: list[Any]) -> None:
+    lab = two(tmp_path)
+    lab.reach("build_publication_candidate")
+    with lab.open(**VERIFIER, reader=Reader(later), independent=Recount(pairs=later)) as run:
+        refused(FRAME_CODE, lab.phase, run, "attest_publication")
+
+
+def test_the_audit_names_the_frame_it_was_held_against(promoted: dict[str, Any]) -> None:
+    assert promoted["audit"]["inputs"]["frame"] == digest_of(promoted["frame"])
 
 
 # Gates
@@ -655,6 +757,55 @@ def test_a_forged_audit_is_rebuilt_at_qualification(checked: Lab, tmp_path: Path
         refused("audit_mismatch", lab.phase, run, "qualify_investigation")
 
 
+# The verifier and the promotion hold each claim to the minimum, on their own
+
+
+@pytest.mark.parametrize("minimum", ["1/2", "1/3"], ids=["below", "met"])
+def test_attestation_and_promotion_each_apply_the_coverage_of_each_claim(
+    tmp_path: Path, minimum: str
+) -> None:
+    """The operator skips qualification, then the verifier skips its gates. Only one claim's coverage is short,
+    and at the lower minimum the same steps are all accepted.
+    """
+    lab = two(tmp_path, data=one_weak_claim(w2=None, w3=None), minimum=minimum)
+    with lab.open() as run:
+        lab.advance(run, "build_audit_report")
+        forge(run, "qualify_investigation", qualification={})
+        lab.phase(run, "build_publication_candidate")
+    with lab.open(**VERIFIER) as run:
+        if minimum == "1/3":
+            lab.phase(run, "attest_publication")
+        else:
+            refused("not_qualified", lab.phase, run, "attest_publication")
+            results = run.store.get_asset(lab.ledger.events()[-1]["outputs"]["verification"])
+            assert {failure["code"] for failure in results["failures"]} == {"claim_coverage_below_minimum"}
+            manifest = asset(run, "manifest")
+            attestation = build_attestation(
+                subject_digest=manifest["claim_digest"],
+                actor=run.actor,
+                statements=STATEMENTS,
+                ledger_ref=next(
+                    event["hash"]
+                    for event in lab.ledger.events()
+                    if event["phase"] == "build_publication_candidate"
+                ),
+            )
+            forge(
+                run,
+                "attest_publication",
+                verification=results,
+                attestation=attestation,
+                attested={**manifest, "status": "attested", "attestation": digest_of(attestation)},
+            )
+    with lab.open() as run:
+        if minimum == "1/3":
+            lab.phase(run, "promote_publication")
+        else:
+            error = refused("not_promotable", lab.phase, run, "promote_publication")
+            assert "claim_coverage_below_minimum" in str(error)
+            assert not list(lab.publication_dir.iterdir())
+
+
 # The recount
 
 
@@ -788,12 +939,31 @@ def test_the_contract_lists_golden_units_for_every_claim(tmp_path: Path, expecte
 # Publication
 
 
-@pytest.mark.parametrize("columns", [["unit_ref", "verdict"], ["unit_ref", "reported.mean", "reported.max"]])
-def test_a_table_whose_rows_cannot_be_told_apart_is_refused(tmp_path: Path, columns: list[str]) -> None:
-    lab = two(tmp_path, columns=columns)
-    with lab.open() as run:
-        lab.advance(run, "qualify_investigation")
-        refused("csv_ambiguous", lab.phase, run, "build_publication_candidate")
+@pytest.mark.parametrize(
+    "columns", [["unit_ref", "verdict"], ["claim_id", "verdict"], ["verdict", "reported.mean"]]
+)
+def test_columns_must_tell_the_pairs_of_two_claims_apart(
+    promoted: dict[str, Any], columns: list[str]
+) -> None:
+    contract = promoted["contract"]
+    validate_contract(contract)
+    publication = {**contract["publication"], "csv_columns": columns}
+    changed = exploratory_contract(
+        **{name: contract[name] for name in ("claims", "regression")}, publication=publication
+    )
+    refused("contract_invalid", validate_contract, changed)
+
+
+def test_one_claim_needs_the_unit_column_only() -> None:
+    def contract(*columns: str) -> dict[str, Any]:
+        return exploratory_contract(publication={"csv_columns": list(columns), "allow_preliminary": False})
+
+    validate_contract(contract("unit_ref", "verdict"))
+    refused("contract_invalid", validate_contract, contract("claim_id", "verdict"))
+
+
+def test_a_lab_with_ambiguous_columns_cannot_be_frozen(tmp_path: Path) -> None:
+    refused("contract_invalid", two, tmp_path, columns=["unit_ref", "verdict"])
 
 
 def republished(made: dict[str, Any], table: bytes) -> dict[str, Any]:

@@ -83,7 +83,7 @@ SEMANTIC_EDITS: list[tuple[tuple[str | int, ...], Any]] = [
     (("policy", "allowed_hosts"), ["other.widgets.example"]),
     (("policy", "publish"), False),
     (("promotion", "min_coverage"), "3/4"),
-    (("publication", "csv_columns"), ["count", "extra"]),
+    (("publication", "csv_columns"), ["claim_id", "unit_ref", "extra"]),
     (("extensions", "x_lab"), {"note": "changed"}),
 ]
 

@@ -72,7 +72,7 @@ def contract() -> dict[str, Any]:
             "requires_verifier_attestation": True,
         },
         "promotion": {"min_coverage": "2/3", "max_inconclusive": 0, "require_independent_replication": False},
-        "publication": {"csv_columns": ["count"], "allow_preliminary": False},
+        "publication": {"csv_columns": ["claim_id", "unit_ref", "count"], "allow_preliminary": False},
         "extensions": {},
     }
 

@@ -199,11 +199,15 @@ class Formatter:
     figure_name = "figure.svg"
 
     def derive_fields(self, rows: list[dict[str, str]]) -> dict[str, str | None]:
-        verdicts = Counter(row["verdict"] for row in rows)
+        verdicts = Counter((row["claim_id"], row["verdict"]) for row in rows)
+        result = " ".join(
+            f"{claim_id}: {verdicts[claim_id, 'SAT']} consistent, {verdicts[claim_id, 'UNSAT']} contradicted, "
+            f"{verdicts[claim_id, 'UNAVAILABLE']} unavailable."
+            for claim_id in sorted({row["claim_id"] for row in rows})
+        )
         return {
             "subject": "Published count, min, mean and max of invented widget units.",
-            "result": f"{verdicts['SAT']} consistent, {verdicts['UNSAT']} contradicted, "
-            f"{verdicts['UNAVAILABLE']} unavailable.",
+            "result": result,
             "figure_alt": "One line per claim and unit, with its verdict.",
             "limitation": "Synthetic data. The numbers describe nothing in the world.",
         }

@@ -167,6 +167,8 @@ zero.
   that claim and unit. Its `population` holds the expected and observed record counts.
   A unit without records reports 0 and 0, and its verdict is UNAVAILABLE. A count mismatch turns the verdict into
   UNKNOWN, unless the checker returned ERROR.
+  `reported` names the claim's own fields of the reported observation. A decisive verdict stands only if each of them
+  has a value, and a `recomputed` field has one.
 - A SAT or UNSAT verdict needs a second method, named by its derivation: `smtlib` goes to the solver, `lean-input` to
   `lean`, and `exact` to `replay`. A missing one blocks (`second_method_missing`). The subclaim ids `population` and
   any `method:<name>` are reserved.

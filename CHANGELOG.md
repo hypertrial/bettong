@@ -15,10 +15,13 @@
 - 2.0.0.dev0: several claims can share a unit. Evidence, audit, coverage, the CSV and replay kits have one row per
   pair of claim and unit. Breaking, with no conversion: `expected_units` returns `(claim_id, unit_ref)` tuples,
   observations have no `claim_id`, `check`, `NegativeControl`, `SyntheticCase` and `RegressionCase` take it,
-  `recompute` returns counts per claim, and `regression.expected` is `{claim_id: {unit_ref: verdict}}`.
+  `recompute` returns counts per claim, and `regression.expected` is `{claim_id: {unit_ref: verdict}}`. A contract
+  with text outcomes in `regression.expected` is refused.
 - Each claim meets `promotion.min_coverage` on its own (`claim_coverage_below_minimum`, which replaces
-  `coverage_below_minimum` and `claim_not_examined`). New refusals: `csv_ambiguous` and `unexpected_unit`, which
-  replaces `unexpected_claim`.
+  `coverage_below_minimum` and `claim_not_examined`). New refusals: `frame_mismatch`, when the reader later expects other
+  pairs than `validate_population` judged, and `unexpected_unit`, which replaces `unexpected_claim`.
+- A claim is decisive only when every `reported` field it names has a value. `publication.csv_columns` needs
+  `unit_ref`, and `claim_id` when there are several claims (`contract_invalid`).
 - New schema numbers: `bettong.audit-report/2`, `bettong.evidence/2` and `bettong.manifest/3`. Records, audits,
   manifests and kits made by 1.x are refused with their usual schema errors. An investigation with an edition
   promoted by 1.x cannot be corrected: it stays on 1.x, or starts again with a new ledger, data root and

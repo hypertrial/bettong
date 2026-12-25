@@ -76,9 +76,8 @@ def build_evidence_csv(rows: Sequence[Mapping[str, str | None]], columns: Sequen
     Plain negative numbers ("-3", "-3/4", "-0.5") are left alone. Cells with separators, quotes, line breaks
     or control characters are quoted, so a line break inside a value cannot start a new record.
 
-    Raises ValidationError: csv_column_unknown for a column that no row has, and csv_ambiguous when rows of
-    different (claim_id, unit_ref) pairs look the same in those two of the columns. With no rows the columns
-    cannot be checked and only the header is returned. No side effects.
+    Raises ValidationError csv_column_unknown for a column that no row has. With no rows the columns cannot be
+    checked and only the header is returned. No side effects.
     """
     unknown = set(columns) - {name for row in rows for name in row} if rows else set()
     if unknown:
@@ -86,14 +85,6 @@ def build_evidence_csv(rows: Sequence[Mapping[str, str | None]], columns: Sequen
             f"no evidence row has the columns: {', '.join(sorted(unknown))}",
             code="csv_column_unknown",
             next_action="Use claim_id, unit_ref, verdict, reported.<field> or recomputed.<field>.",
-        )
-    chosen = [name for name in ("claim_id", "unit_ref") if name in columns]
-    pairs = {(row.get("claim_id"), row.get("unit_ref")) for row in rows}
-    if len({tuple(_shown(row.get(name)) for name in chosen) for row in rows}) < len(pairs):
-        raise ValidationError(
-            "the columns do not tell every claim and unit apart",
-            code="csv_ambiguous",
-            next_action="Put claim_id and unit_ref in publication.csv_columns, in a new contract version.",
         )
     lines = [columns, *([_shown(row.get(name)) for name in columns] for row in rows)]
     return "".join(",".join(map(_cell, line)) + "\n" for line in lines).encode("utf-8")
@@ -107,7 +98,7 @@ def derive_publication(
     The files are evidence.csv, and the figure when formatter has a figure_name. Without a formatter every
     field is None. The formatter gets fresh copies of rows, and draws in a temporary directory.
 
-    Raises ValidationError: csv_column_unknown, csv_ambiguous, and formatter_invalid (a bad figure_name, a result that is not
+    Raises ValidationError: csv_column_unknown, and formatter_invalid (a bad figure_name, a result that is not
     text for FIELDS, or no figure written). Raises BettongError (adapter_failed) naming only the type of any
     other exception from the formatter; its Bettong errors keep their kind and code, not their message. Raises PreconditionError
     (write_failed, file_unreadable) when the temporary directory fails. No lasting side effects.
