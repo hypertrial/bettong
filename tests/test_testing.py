@@ -17,7 +17,7 @@ from bettong.fetch import fetch_url
 from bettong.ledger import Actor
 from bettong.policy import Policy
 from bettong.schemas import validate_instance
-from bettong.solver import Verdict, run_solver
+from bettong.solver import FakeSolver, Verdict, run_solver
 from bettong.store import Store
 
 URL = "https://widgets.example/readings"
@@ -156,3 +156,103 @@ print(testing.claim_result(*testing.INFEASIBLE)["verdict"])
 """
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert (done.returncode, done.stdout, done.stderr) == (0, "UNSAT\n", "")
+
+
+# run_synthetic: the lab's checker sees each case once, and the solver is asked only about decisive verdicts.
+
+
+class _Recording:
+    """A correct checker that records, for each case, how many readings it got and the kind of the reported one."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[int, str]] = []
+
+    def check(
+        self, observations: list[dict[str, Any]], reported: dict[str, Any], contract: dict[str, Any]
+    ) -> Any:
+        self.calls.append((len(observations), reported["kind"]))
+        readings = [item["values"]["reading"]["value"] for item in observations]
+        values = [value for value in readings if value is not None]
+        return testing.claim_result(
+            reported["values"]["mean"]["value"], values, unit_ref=reported["unit_ref"]
+        )
+
+
+def test_run_synthetic_gives_the_expected_verdicts_with_the_real_solver() -> None:
+    assert testing.run_synthetic(_Recording()) == testing.SYNTHETIC_EXPECTED
+
+
+def test_the_checker_gets_each_case_as_its_readings_and_its_reported_value() -> None:
+    checker = _Recording()
+    testing.run_synthetic(checker, FakeSolver([Verdict.SAT, Verdict.UNSAT]))
+    assert checker.calls == [(2, "reported"), (1, "reported"), (0, "reported")]
+
+
+def test_the_solver_is_asked_only_about_decisive_verdicts_and_with_the_contract_timeout() -> None:
+    solver = FakeSolver([Verdict.SAT, Verdict.UNSAT])
+    assert testing.run_synthetic(_Recording(), solver) == testing.SYNTHETIC_EXPECTED
+    assert len(solver.calls) == 2
+    assert all("assert" in smtlib for smtlib, _ in solver.calls)
+    assert [timeout for _, timeout in solver.calls] == [10, 10]
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        pytest.param(
+            [Verdict.UNSAT, Verdict.UNSAT],
+            {"feasible": "ERROR", "infeasible": "UNSAT", "empty": "UNAVAILABLE"},
+            id="solver-disagrees-on-feasible",
+        ),
+        pytest.param(
+            [Verdict.SAT, Verdict.SAT],
+            {"feasible": "SAT", "infeasible": "ERROR", "empty": "UNAVAILABLE"},
+            id="solver-disagrees-on-infeasible",
+        ),
+        pytest.param(
+            [],
+            {"feasible": "ERROR", "infeasible": "ERROR", "empty": "UNAVAILABLE"},
+            id="solver-with-no-verdict",
+        ),
+    ],
+)
+def test_a_solver_that_disagrees_or_says_nothing_turns_a_decisive_verdict_into_error(
+    script: list[Verdict], expected: dict[str, str]
+) -> None:
+    assert testing.run_synthetic(_Recording(), FakeSolver(script)) == expected
+
+
+def test_a_checker_error_passes_through_unchanged() -> None:
+    error = BlockedError("the checker is not written yet", code="domain_adapter_missing")
+
+    class Blocked:
+        def check(self, observations: Any, reported: Any, contract: Any) -> Any:
+            raise error
+
+    with pytest.raises(BlockedError) as caught:
+        testing.run_synthetic(Blocked())
+    assert caught.value is error
+
+
+def test_a_malformed_claim_is_refused_by_build_evidence() -> None:
+    class Partial:
+        def check(self, observations: Any, reported: Any, contract: Any) -> Any:
+            claim = testing.claim_result(reported["values"]["mean"]["value"], [])
+            del claim["derivation"]
+            return claim
+
+    with pytest.raises(ValidationError) as caught:
+        testing.run_synthetic(Partial())
+    assert caught.value.code == "claim_invalid"
+
+
+def test_a_checker_that_edits_its_contract_cannot_change_the_next_case() -> None:
+    class Clearing(_Recording):
+        def check(self, observations: Any, reported: Any, contract: dict[str, Any]) -> Any:
+            self.calls.append((len(contract["claims"]), reported["kind"]))
+            contract["claims"].clear()
+            return testing.claim_result(reported["values"]["mean"]["value"], [])
+
+    checker = Clearing()
+    testing.run_synthetic(checker, FakeSolver([]))
+    assert [claims for claims, _ in checker.calls] == [1, 1, 1]

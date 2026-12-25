@@ -23,7 +23,7 @@ from bettong.errors import BettongError, PolicyDeniedError, PreconditionError
 from bettong.evidence import build_evidence
 from bettong.ledger import Actor
 from bettong.publication import build_manifest, derive_publication, evidence_rows
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import KitResult, build_replay_kit, verify_replay_kit
 from bettong.solver import Verdict, run_solver
 from bettong.testing import (
     EMPTY,
@@ -724,3 +724,42 @@ def test_an_interrupted_build_leaves_nothing_that_verifies(
     with pytest.raises(KeyboardInterrupt):
         build_replay_kit(tmp_path / "kit", **make_parts())
     refusal(lambda: verify_replay_kit(tmp_path / "kit"), "kit_missing_file")
+
+
+# fully_replayed: at least one record verified, and every record with a recorded SAT or UNSAT verified.
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "replayed"),
+    [
+        pytest.param(
+            [("SAT", "verified"), ("UNSAT", "verified"), ("UNAVAILABLE", "inconclusive")],
+            True,
+            id="every-decisive-record-verified",
+        ),
+        pytest.param([("SAT", "verified")], True, id="one-decisive-record-verified"),
+        pytest.param([("UNAVAILABLE", "inconclusive")], False, id="nothing-decisive"),
+        pytest.param([], False, id="no-records"),
+        pytest.param([("SAT", "verified"), ("UNSAT", "inconclusive")], False, id="one-decisive-undecided"),
+        pytest.param(
+            [("SAT", "inconclusive"), ("UNSAT", "inconclusive")], False, id="all-decisive-undecided"
+        ),
+    ],
+)
+def test_a_kit_is_fully_replayed_only_when_every_decisive_record_is_verified_and_one_is(
+    outcomes: list[tuple[str, str]], replayed: bool
+) -> None:
+    records = tuple(
+        {
+            "unit_ref": f"unit-{index}",
+            "digest": DIGEST_A,
+            "recorded": recorded,
+            "status": status,
+            "verdict": recorded,
+            "detail": "",
+        }
+        for index, (recorded, status) in enumerate(outcomes)
+    )
+    verified = sum(status == "verified" for _, status in outcomes)
+    result = KitResult(verified, len(outcomes) - verified, records)
+    assert result.fully_replayed is replayed
