@@ -272,17 +272,33 @@ def test_the_adapter_gets_a_copy_of_the_whole_record() -> None:
     assert record == before
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"derivation": {"kind": "smtlib", "payload": COMPATIBLE, "hunter2": ""}},
+        {"derivation": {"kind": "smtlib", "payload": COMPATIBLE, "payload_ref": DIGEST_C}},
+        {"subclaims": [{"id": "count", "verdict": "SAT", "detail": "", "hunter2": ""}]},
+    ],
+    ids=["derivation", "payload ref", "subclaim"],
+)
+def test_an_extra_key_is_refused_without_naming_it(extra: dict[str, Any]) -> None:
+    error = refusal(lambda: build(**extra), "claim_invalid")
+    assert "hunter2" not in str(error.to_dict()) and "payload_ref" not in str(error.to_dict())
+
+
 @pytest.mark.parametrize("counts", [(41, 37), (37, 41), (41, 0), (0, 41)])
 @pytest.mark.parametrize("verdict", list(Verdict))
-def test_population_mismatch_decides_nothing(verdict: Verdict, counts: tuple[int, int]) -> None:
+def test_population_mismatch_decides_nothing_and_never_changes_no_data(
+    verdict: Verdict, counts: tuple[int, int]
+) -> None:
     expected, observed = counts
     record = build(verdict=verdict.value, population={"expected": expected, "observed": observed})
-    kept = "ERROR" if verdict == "ERROR" else "UNKNOWN"
+    kept = verdict.value if verdict in ("ERROR", "UNAVAILABLE") else "UNKNOWN"
     assert record["verdict"] == kept
     *others, row = record["subclaims"]
     assert others == claim()["subclaims"]
     assert (row["id"], row["verdict"]) == ("population", "UNKNOWN")
-    assert f"expected {expected}" in row["detail"] and f"observed {observed}" in row["detail"]
+    assert row["detail"] == f"expected {expected}, observed {observed}"
     assert_inconclusive(record, Verdict(kept), solver=FakeSolver([Verdict.SAT]))
 
 

@@ -265,6 +265,24 @@ def test_the_tables_and_claims_are_checked_as_rules(
     _assert_rejects(with_value(contract(), path, value), code)
 
 
+@pytest.mark.parametrize(
+    ("column", "valid"),
+    [
+        ("reported.published.count", True),
+        ("recomputed.anything", True),
+        ("reported.records.kind", False),
+        ("reported.count", False),
+        ("reported.published.odd", False),
+    ],
+)
+def test_a_reported_column_is_a_reported_field_that_a_claim_uses(column: str, valid: bool) -> None:
+    document = with_value(contract(), ("publication", "csv_columns"), ["claim_id", "unit_ref", column])
+    if valid:
+        validate_contract(document)
+    else:
+        _assert_rejects(document, "contract_invalid")
+
+
 def test_registry_minimal_instance_is_valid() -> None:
     validate_registry(data_sources())
 

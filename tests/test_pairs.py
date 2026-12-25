@@ -70,12 +70,12 @@ RECOUNT = {
 }
 COLUMNS = ["claim_id", "unit_ref", "verdict", "reported.published.mean", "reported.published.max"]
 CSV = b"""claim_id,unit_ref,verdict,reported.published.mean,reported.published.max
-average,w1,UNSAT,1,unavailable
-average,w2,SAT,2,unavailable
-average,w3,SAT,3,unavailable
-extreme,w2,UNSAT,unavailable,4
-extreme,w3,SAT,unavailable,4
-extreme,w4,UNSAT,unavailable,6
+average,w1,UNSAT,1,not used
+average,w2,SAT,2,not used
+average,w3,SAT,3,not used
+extreme,w2,UNSAT,not used,4
+extreme,w3,SAT,not used,4
+extreme,w4,UNSAT,not used,6
 """
 
 

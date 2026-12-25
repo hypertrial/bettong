@@ -9,9 +9,14 @@
   values into the evidence, as `reported.<table>.<field>`, so `publication.csv_columns` change with them.
   `NegativeControl`, `SyntheticCase` and `testing.observations` take text rows, `testing.unit_rows` is new, and
   `build_evidence` takes `reported`. A published number that is not there makes a unit `UNAVAILABLE`, and missing or
-  repeated rows and keys make it `UNKNOWN`, whatever the checker says. `source_mismatch` is gone,
-  `observation_invalid` is raised by `decode_population`, `duplicate_unit` means only a pair listed twice, and
-  `rules_invalid` also covers a repeated claim id. A `linear` claim is refused at `check_population`
+  repeated rows and keys, or a number outside its field's `whole`, `min` or `max`, make it `UNKNOWN`, whatever the
+  checker says. Controls and synthetic cases are judged after the same rules. Differing population counts now turn
+  only `SAT`, `UNSAT` and `TIMEOUT` into `UNKNOWN`, never `UNAVAILABLE`. A CSV column that a row's claim does not use
+  shows `not used`, a `reported.` column must name a reported field that a claim uses, a claim result with an extra
+  key in `derivation` or a subclaim is refused, and a number longer than 1,000 characters in lowest terms is invalid.
+  `source_mismatch` is gone, `observation_invalid` is raised by `decode_population`, `duplicate_unit` means only a
+  pair listed twice, and `rules_invalid` also covers a repeated claim id. A `linear` claim is refused at
+  `check_population`
   (`linear_not_wired`). New schema numbers: `bettong.contract/2`, `bettong.evidence/3` and `bettong.rules/2`.
 - `bettong.linear` decides linear systems over exact rationals, some unknowns whole, and problems whose equations
   hold maxima and minima, and returns a solution or a refutation that `check_point`, `check_refutation` and

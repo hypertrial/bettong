@@ -151,10 +151,15 @@ COMPATIBLE = control("compatible", "good", Verdict.SAT)
 CONTRADICTION = control("contradiction", "bad", Verdict.UNSAT)
 
 
-def checker_by_observation(claim_id: str, unit_ref: str, rows: Any, doc: Any) -> dict[str, str]:
+def answer(verdict: str) -> dict[str, Any]:
+    """The parts of a ClaimResult that the rules read."""
+    return {"verdict": verdict, "recomputed": {"count": "1"}, "population": {"expected": 1, "observed": 1}}
+
+
+def checker_by_observation(claim_id: str, unit_ref: str, rows: Any, doc: Any) -> dict[str, Any]:
     """A correct checker for the two controls above: any bad widget is a contradiction."""
     bad = any(row["values"]["kind"]["value"] == "bad" for row in rows["records"])
-    return {"verdict": "UNSAT" if bad else "SAT"}
+    return answer("UNSAT" if bad else "SAT")
 
 
 def test_correct_checker_passes_every_control() -> None:
@@ -173,7 +178,7 @@ def test_correct_checker_passes_every_control() -> None:
 
 def test_checker_that_always_says_sat_fails_the_contradiction_control() -> None:
     results = run_negative_controls(
-        lambda claim, unit, rows, doc: {"verdict": "SAT"}, [CONTRADICTION, COMPATIBLE], contract()
+        lambda claim, unit, rows, doc: answer("SAT"), [CONTRADICTION, COMPATIBLE], contract()
     )
     by_name = {item["name"]: item for item in results}
     assert by_name["contradiction"]["passed"] is False
@@ -236,7 +241,7 @@ def test_controls_without_an_unsat_case_are_refused(controls: list[NegativeContr
 
     def checker(claim: str, unit: str, rows: Any, doc: Any) -> dict[str, str]:
         spy.calls += 1
-        return {"verdict": "SAT"}
+        return answer("SAT")
 
     refused("no_negative_controls", lambda: run_negative_controls(checker, controls, contract()))
     assert spy.calls == 0
@@ -254,7 +259,7 @@ def test_qualify_passes_when_every_case_and_control_passes() -> None:
 
 def test_checker_that_always_says_unsat_cannot_qualify() -> None:
     results = run_negative_controls(
-        lambda claim, unit, rows, doc: {"verdict": "UNSAT"}, [CONTRADICTION], contract()
+        lambda claim, unit, rows, doc: answer("UNSAT"), [CONTRADICTION], contract()
     )
     assert results[0]["passed"] is True
     gate = qualify(golden=[case("count", "UNSAT", "UNSAT")], controls=results)
@@ -273,7 +278,7 @@ def test_checker_gets_copies_of_the_controls_and_contract() -> None:
         rows["records"][0]["ref"] = "changed"
         rows["published"].clear()
         received["investigation"] = "other"
-        return {"verdict": "UNSAT"}
+        return answer("UNSAT")
 
     results = run_negative_controls(meddle, [probe], doc)
     assert results[0]["passed"] is True
@@ -293,6 +298,28 @@ def test_checker_gets_copies_of_the_controls_and_contract() -> None:
 def test_a_control_of_the_wrong_shape_is_refused(changes: dict[str, Any], code: str) -> None:
     wrong = dataclasses.replace(CONTRADICTION, **changes)
     refused(code, lambda: run_negative_controls(checker_by_observation, [wrong], contract()))
+
+
+@pytest.mark.parametrize(
+    ("verdict", "published", "observed", "actual"),
+    [
+        ("UNSAT", "", 1, "UNAVAILABLE"),
+        ("SAT", "", 1, "UNAVAILABLE"),
+        ("UNSAT", "1", 0, "UNKNOWN"),
+        ("ERROR", "", 1, "ERROR"),
+    ],
+    ids=["blank", "blank sat", "counts differ", "error stays"],
+)
+def test_a_control_is_judged_after_the_rules(
+    verdict: str, published: str, observed: int, actual: str
+) -> None:
+    rows = {**control_rows("bad"), "published": [{"ref": "row 1", "values": {"count": published}}]}
+    probe = dataclasses.replace(CONTRADICTION, rows=rows)
+    said = {**answer(verdict), "population": {"expected": 1, "observed": observed}}
+    (result,) = run_negative_controls(lambda *_: said, [probe], contract())
+    assert (result["actual"], result["passed"]) == (actual, False)
+    gate = qualify(golden=[case("count", "SAT", "SAT")], controls=[result])
+    assert "negative_control_failed" in {failure["code"] for failure in gate.failures}
 
 
 def test_qualify_collects_every_failure_at_once() -> None:

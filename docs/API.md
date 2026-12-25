@@ -154,7 +154,10 @@ The tables of a claim follow from its fields, or, for a `linear` claim, which gi
 An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. Unless its mode is exploratory, a contract whose
 `regression.expected` misses one of its claims is `contract_invalid`. `regression.expected` is
 `{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names. `publication.csv_columns` without
-`unit_ref`, or without `claim_id` when there are several claims, is `contract_invalid`. No side effects.
+`unit_ref`, or without `claim_id` when there are several claims, or with a `reported.` column that is not
+`reported.<table>.<field>` of a reported field that some claim uses, is `contract_invalid`. In the published CSV, a
+`reported.` or `recomputed.` column that the row's claim does not use holds `not used`; `unavailable` means that the
+value is missing. No side effects.
 
 ### `contract_content_sha256`
 
@@ -450,9 +453,11 @@ any other field is `claim_invalid`). `reported` holds the published values, `{"t
 pipeline Bettong reads them from the source. `source` holds `id`, `url`, `sha256` and `ref`. `subject`
 holds `ref`, equal to the claim's `unit_ref`, and `grain`. The query and fragment of the URL are dropped.
 
-If the population counts differ, the verdict becomes `UNKNOWN` (except `ERROR`), and a `population` subclaim
-records both counts. Raises `ValidationError` `claim_invalid`, `source_invalid`, `schema_invalid`,
-`not_canonical`, and the codes of `validate_contract`. No side effects. The arguments are not changed.
+If the population counts differ, `SAT`, `UNSAT` and `TIMEOUT` become `UNKNOWN`, and a `population` subclaim records
+both counts. `derivation` holds `kind` and `payload`, and a subclaim `id`, `verdict` and `detail`; any other key is
+`claim_invalid`. `source` names one file: with reported tables from several files it names one of them, a known limit.
+Raises `ValidationError` `claim_invalid`, `source_invalid`, `schema_invalid`, `not_canonical`, and the codes of
+`validate_contract`. No side effects. The arguments are not changed.
 
 ### `replay_evidence`
 
@@ -734,7 +739,9 @@ run_negative_controls(
 
 Runs `checker` on each control and returns `{"name", "claim_id", "expected", "actual", "passed"}` for each. The checker gets
 deep copies, so it cannot change the controls or the contract. A checker that raises a non-Bettong exception fails
-its control with actual `ERROR`. A `BettongError` propagates. Raises `PreconditionError` `no_negative_controls`
+its control with actual `ERROR`, as does one that returns no `ClaimResult`. `actual` is the verdict after the rules
+of `check_population`, without a second method: a control whose rows the data rules forbid cannot reach `SAT` or
+`UNSAT`, so a control that expects one of them fails. A `BettongError` propagates. Raises `PreconditionError` `no_negative_controls`
 when no control expects UNSAT, `ValidationError` `claim_unknown` or `rows_invalid` for a control that the contract
 cannot read, and `BlockedError` `linear_not_wired` for a control of a `linear` claim. No side effects.
 
@@ -1106,19 +1113,25 @@ A decisive checker verdict needs a second method to decide the same derivation: 
 `lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named
 `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`.
 
-Whatever the checker says, except that `ERROR` stays `ERROR`, a pair is `UNAVAILABLE`:
+The checker's verdict then goes through these rules, in this order. Golden units, negative controls and synthetic
+cases go through them too.
 
-- when a reported number field that the claim lists is not `ok` in every row of its table, or the table has no row
-  (a field that only another claim lists never helps);
-- when a record number field that the claim lists is `ok` in no row;
-- when the claim has record tables and none of them has a row for the unit.
+1. `ERROR` stays `ERROR`.
+2. The pair is `UNAVAILABLE` when a number the claim needs is not there: a reported number field that it lists is not
+   `ok` in every row of its table, or the table has no row (a field that only another claim lists never helps); a
+   record number field that it lists is `ok` in no row; or one of its record tables has no row for the unit.
+3. Otherwise it is `UNKNOWN`, with a subclaim `data:<reason>`, when the rows cannot be relied on: `no_row` or
+   `repeated_row` (a reported table), `missing_key`, `not_a_number` (a key of kind number), `repeated_key`, or a listed
+   number that breaks its field's `whole` (`not_whole`) or lies outside its `min` and `max` (`outside_range`). The
+   value stays visible in the evidence.
+4. Otherwise, differing expected and observed counts make `SAT`, `UNSAT` and `TIMEOUT` `UNKNOWN`.
+5. A `SAT` or `UNSAT` without any `recomputed` value is `UNAVAILABLE`.
 
-Otherwise it is `UNKNOWN`, with a subclaim `data:<reason>`, when the rows do not say one thing: `no_row` or
-`repeated_row` (a reported table), `missing_key`, `not_a_number` (a key of kind number) or `repeated_key`. A `SAT` or
-`UNSAT` without any `recomputed` value is also `UNAVAILABLE`. After all of this the population rule of
-`build_evidence` applies: differing expected and observed counts make any verdict but `ERROR` `UNKNOWN`. Subclaim ids
-that start with `data:` or `method:` are Bettong's. A `recomputed` value that is blank, or that is given for a field
-id that is null in every record, is `claim_invalid`; null means no value.
+A number whose lowest-terms text is longer than 1,000 characters is `invalid`. Subclaim ids that start with `data:` or
+`method:` are Bettong's. A name in `recomputed` may be `field` or `table.field`. A value is `claim_invalid` when it is
+blank, when it is given for a `table.field` of a record table that is null in every row, or for a `field` that is null
+in every row of every listed record table that has it; null means no value. A record's `source` names one file: with reported tables
+from several files that is a known limit.
 
 Solver and re-decider calls are charged to `solver_calls` before they run. Raises `BlockedError` `linear_not_wired`
 (a claim's `check` is `linear`, which this version cannot yet decide) or `second_method_missing`, `PolicyDeniedError`
@@ -1436,8 +1449,8 @@ run_synthetic(
 ```
 
 Runs a lab's checker on each case, and returns each case's verdict as `{case name: verdict value}`. Each case's text
-rows are read as in the pipeline, but the pipeline's `UNAVAILABLE` and `UNKNOWN` rules are not applied: the verdict is
-the checker's own. Each result goes through `build_evidence`, and each decisive verdict is derived again by
+rows are read as in the pipeline, and each result goes through `build_evidence` and the rules of `check_population`,
+so a case whose rows the data rules forbid cannot reach `SAT` or `UNSAT`. Each decisive verdict is derived again by
 `replay_evidence`. A decisive verdict that is not verified becomes `ERROR`. A result that names another claim or unit
 than its case is `claim_invalid`. Raises the `BettongError` from the reading, the checker, the solver, the adapter or
 `build_evidence`, unchanged. Writes nothing. Side effects: whatever the checker, solver and adapter do.

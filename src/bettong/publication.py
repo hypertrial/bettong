@@ -48,7 +48,8 @@ def evidence_rows(evidence: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]
     order.
 
     Columns are claim_id, unit_ref, verdict, then reported.<field> and recomputed.<field> for every field
-    that any record has. A value that is null, blank or absent from a record becomes "unavailable".
+    that any record has. A column that no record of the row's claim has is "not used". Any other value that is
+    null, blank or absent from a record becomes "unavailable".
     Raises the ValidationError codes of check_evidence. No side effects.
     """
     for record in evidence:
@@ -56,12 +57,23 @@ def evidence_rows(evidence: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]
     fields = sorted(
         {(side, f) for record in evidence for side in ("reported", "recomputed") for f in record[side]}
     )
+    used = {
+        (record["subject"]["grain"]["claim_id"], side, f)
+        for record in evidence
+        for side, f in fields
+        if f in record[side]
+    }
     rows = [
         {
             "claim_id": record["subject"]["grain"]["claim_id"],
             "unit_ref": record["subject"]["ref"],
             "verdict": record["verdict"],
-            **{f"{side}.{field}": _shown(record[side].get(field)) for side, field in fields},
+            **{
+                f"{side}.{field}": _shown(record[side].get(field))
+                if (record["subject"]["grain"]["claim_id"], side, field) in used
+                else "not used"
+                for side, field in fields
+            },
         }
         for record in evidence
     ]

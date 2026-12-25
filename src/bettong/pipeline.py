@@ -48,6 +48,7 @@ from bettong.evidence import (
     ClaimResult,
     ReplayAdapter,
     ReplayResult,
+    after_rules,
     build_evidence,
     check_evidence,
     public_url,
@@ -944,13 +945,13 @@ def check_population(run: Run) -> PhaseResult:
     combines them, so a disagreement is ERROR. Each method's own verdict is a subclaim "method:<name>", with
     the names checker, solver, lean and replay.
 
-    Whatever the checker says, except that ERROR stays ERROR, a pair is UNAVAILABLE when a number the claim
-    lists is not there, and otherwise UNKNOWN, with a subclaim "data:<reason>", for no_row, repeated_row,
-    missing_key, not_a_number (a key) or repeated_key. A number is not there when a listed reported number field
-    is not "ok" in every row of its table or the table has no row, when a listed record number field is "ok" in no
-    row, or when no record table of the claim has a row. SAT and UNSAT are also UNAVAILABLE unless the claim gives
-    a recomputed value. After all of this build_evidence applies the population rule: differing expected and
-    observed counts make any verdict but ERROR UNKNOWN.
+    The verdict then goes through the rules in this order (evidence.after_rules). ERROR stays ERROR. A pair is
+    UNAVAILABLE when a number the claim lists is not there: a listed reported number field is not "ok" in every
+    row of its table or the table has no row, a listed record number field is "ok" in no row, or a record table
+    of the claim has no row. Otherwise it is UNKNOWN, with a subclaim "data:<reason>", for no_row,
+    repeated_row, missing_key, not_a_number (a key), repeated_key, or a listed number that is not_whole or
+    outside_range for its field. Otherwise differing expected and observed counts make SAT, UNSAT and TIMEOUT
+    UNKNOWN, and a SAT or UNSAT without a recomputed value is UNAVAILABLE.
 
     Solver and re-decider calls are charged to solver_calls before they run.
 
@@ -1006,6 +1007,8 @@ def _check_unit(
             for table in tables
         },
     )
+    # shortcut: a record's source names one file, though reported tables may come from several; until the rows
+    # themselves are stored.
     published = next(row for row in rows if rules.tables[row["table"]].reported)
     result = call_adapter(
         "checker",
@@ -1032,24 +1035,19 @@ def _check_unit(
             refs=[digest_of(rows)],
         )
 
-    draft = build(claim)  # refuses a malformed claim, and applies the population rule
+    draft = build(claim)  # refuses a malformed claim
     if any(item["id"].startswith(("data:", "method:")) for item in claim["subclaims"]):
         raise ValidationError(
             'claim result is invalid: subclaim ids that start with "data:" or "method:" are reserved',
             code="claim_invalid",
             next_action="Rename those subclaims in the checker.",
         )
-    verdict = Verdict(claim["verdict"])
-    results = {"checker": SolverResult(verdict, engine="checker")}
+    results = {"checker": SolverResult(Verdict(claim["verdict"]), engine="checker")}
+    verdict = after_rules(claim, data)
     notes: list[dict[str, str]] = []
-    if verdict != Verdict.ERROR and data.unavailable:
-        verdict = Verdict.UNAVAILABLE
-    elif verdict != Verdict.ERROR and data.reason:
-        verdict = Verdict.UNKNOWN
+    if data.reason and verdict == Verdict.UNKNOWN:
         notes = [{"id": f"data:{data.reason}", "verdict": verdict.value, "detail": ""}]
-    elif draft["verdict"] in DECISIVE and not any(claim["recomputed"].values()):
-        verdict = Verdict.UNAVAILABLE  # only a decision needs values to show; UNKNOWN and TIMEOUT stay
-    elif draft["verdict"] in DECISIVE:
+    if verdict in DECISIVE:
         results |= _second_methods(run, claim, draft)
         verdict = check_agreement({name: found.verdict for name, found in results.items()})
     methods = [

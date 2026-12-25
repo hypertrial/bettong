@@ -173,10 +173,12 @@ zero.
   claim and unit. `rows` is `{table: [{"ref", "values"}]}` for the claim's tables, holding the listed fields and the
   keys, each as `{raw, value, status, reason}`; `value` is null unless `status` is `ok`. Its `population` holds the
   expected and observed record counts. A unit without records reports 0 and 0, and its verdict is UNAVAILABLE. A
-  count mismatch turns the verdict into UNKNOWN, unless the checker returned ERROR.
-- Bettong writes the published values into the evidence. Whatever the checker says, except ERROR, a unit is
-  UNAVAILABLE when a number the claim lists is not there, and UNKNOWN when a row is missing or repeated or a key is
-  missing or repeated. A decisive verdict also needs a `recomputed` value.
+  count mismatch turns SAT, UNSAT and TIMEOUT into UNKNOWN.
+- Bettong writes the published values into the evidence. Then the rules apply, in this order, to real data, golden
+  units, controls and synthetic cases alike: ERROR stays; UNAVAILABLE when a number the claim lists is not there or a
+  record table has no row; UNKNOWN when a reported row or a key is missing or repeated, or a listed number breaks its
+  field's `whole`, `min` or `max`; then the count mismatch; and a SAT or UNSAT needs a `recomputed` value. A
+  `recomputed` value under the name of a record field that is null in every row is `claim_invalid`.
 - A SAT or UNSAT verdict needs a second method, named by its derivation: `smtlib` goes to the solver, `lean-input` to
   `lean`, and `exact` to `replay`. A missing one blocks (`second_method_missing`). The subclaim ids `population` and
   any `data:<reason>` and `method:<name>` are reserved.

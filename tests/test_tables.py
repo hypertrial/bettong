@@ -18,7 +18,7 @@ from bettong.pipeline import Adapters, Run
 from bettong.regression import NegativeControl
 from bettong.rules import compile_rules
 from bettong.solver import Verdict
-from bettong.testing import exploratory_contract
+from bettong.testing import SyntheticCase, exploratory_contract, run_synthetic
 
 Row = dict[str, Any]
 # Every unit name, ref and free text of the data holds one of these, so a leak is visible.
@@ -26,7 +26,7 @@ MARKS = ("MARK", "918273645")
 U, V = "MARKunit-u", "MARKunit-v"
 
 
-def number(name: str, *missing: str, unit: str = "ppb") -> Row:
+def number(name: str, *missing: str, unit: str = "ppb", **limits: Any) -> Row:
     return {
         "id": name,
         "kind": "number",
@@ -34,6 +34,7 @@ def number(name: str, *missing: str, unit: str = "ppb") -> Row:
         "unit": unit,
         "missing": [*missing],
         "whole": False,
+        **limits,
     }
 
 
@@ -87,8 +88,9 @@ def contract(tables: list[Row] = TABLES, claims: list[Row] = CLAIMS, **changes: 
     base.pop("tolerances", None)
     base.pop("rules", None)
     columns = ["claim_id", "unit_ref", "verdict"]
+    published = {item["id"] for item in tables if item["role"] == "reported"}
     columns += sorted(
-        {f"reported.{name}" for c in claims for name in c.get("fields", []) if "hours" not in name}
+        {f"reported.{n}" for c in claims for n in c.get("fields", []) if n.split(".")[0] in published}
     )
     base |= {
         "schema": "bettong.contract/2",
@@ -453,6 +455,11 @@ TEXTS: dict[str, tuple[str, str | None]] = {
     "0.0": ("ok", "0"),
     "-999.0": ("ok", "-999"),  # a missing code is an exact text
     "9" * 1000: ("ok", "9" * 1000),
+    "1e999": ("ok", "1" + "0" * 999),  # 1000 characters in lowest terms, the most there may be
+    "1e-997": ("ok", "1/1" + "0" * 997),
+    "1e-998": ("invalid", None),  # 1001 characters
+    "1e-999": ("invalid", None),
+    "-1e999": ("invalid", None),
     "": ("missing", None),
     "-999": ("missing", None),
     " -999": ("invalid", None),
@@ -771,12 +778,12 @@ def test_published_value_in_evidence_and_csv_is_read_from_the_source(tmp_path: P
     lines = csv.splitlines()
     assert lines[0] == "claim_id,unit_ref,verdict,reported.days.mean,reported.tops.peak"
     assert lines[1:5] == [
-        "mean,MARKunit-a,UNSAT,5/2,unavailable",
-        "mean,MARKunit-b,UNSAT,-3,unavailable",
-        "mean,MARKunit-c,UNAVAILABLE,unavailable,unavailable",
-        "mean,MARKunit-d,UNAVAILABLE,unavailable,unavailable",
+        "mean,MARKunit-a,UNSAT,5/2,not used",
+        "mean,MARKunit-b,UNSAT,-3,not used",
+        "mean,MARKunit-c,UNAVAILABLE,unavailable,not used",
+        "mean,MARKunit-d,UNAVAILABLE,unavailable,not used",
     ]
-    assert lines[5] == "peak,MARKunit-a,UNSAT,unavailable,5/2"
+    assert lines[5] == "peak,MARKunit-a,UNSAT,not used,5/2"
     assert_clean(study.ledger.read_text())
 
 
@@ -833,20 +840,22 @@ def cells(rows: list[Row]) -> Row:
     return found
 
 
-def control(name: str, rows: list[Row], expected: Verdict) -> NegativeControl:
-    return NegativeControl(name=name, claim_id="mean", unit_ref=U, rows=cells(rows), expected=expected)
+def control(name: str, rows: list[Row], expected: Verdict, unit: str = U) -> NegativeControl:
+    return NegativeControl(name=name, claim_id="mean", unit_ref=unit, rows=cells(rows), expected=expected)
 
 
 def decides_by_mean(claim_id: str, unit_ref: str, rows: Row) -> str:
     return "UNSAT" if rows["days"][0]["values"]["mean"]["value"] == "3" else "SAT"
 
 
-def frozen_study(root: Path, golden: list[Row], expected: Row, controls: tuple) -> Study:
+def frozen_study(
+    root: Path, golden: list[Row], expected: Row, controls: tuple, tables: list[Row] | None = None
+) -> Study:
     sha256 = sha256_hex(json.dumps(golden).encode())
     study = Study(
         root,
         [day(), hour()],
-        tables=[DAYS, HOURS],
+        tables=tables or [DAYS, HOURS],
         claims=[CLAIMS[0]],
         checker=Checker(decides_by_mean),
         controls=controls,
@@ -933,3 +942,369 @@ def test_golden_file_refusals_hold_no_data(tmp_path: Path, change: str) -> None:
     study = frozen_study(tmp_path, golden, expected, controls())
     study.go("build_audit_report")
     refusal(study, code, "qualify_investigation", golden_path=tmp_path / "golden.json")
+
+
+# Claim results that hold data where no data belongs.
+
+EXACT = {"kind": "exact", "payload": "SAT"}
+NOTE = {"id": "a", "verdict": "SAT", "detail": ""}
+LEAKS = {
+    "key in derivation": {"derivation": {**EXACT, "MARKkey": "MARKcell"}},
+    "key in a subclaim": {"subclaims": [{**NOTE, "MARKkey": "MARKcell"}]},
+    "kind of derivation": {"derivation": {**EXACT, "kind": "MARKcell"}},
+    "verdict of a subclaim": {"subclaims": [{**NOTE, "verdict": "MARKcell"}]},
+    "subclaim no object": {"subclaims": ["MARKcell"]},
+    "payload no text": {"derivation": {**EXACT, "payload": ["MARKcell"]}},
+    "key of the result": {"MARKkey": "MARKcell"},
+}
+
+
+@pytest.mark.parametrize("name", LEAKS)
+def test_claim_result_refusal_never_quotes_it(tmp_path: Path, name: str) -> None:
+    study = Study(tmp_path, [day(), hour()], checker=Checker(**LEAKS[name]), expected=[("mean", U)])
+    with pytest.raises(BettongError) as caught:
+        study.go()
+    assert caught.value.code in ("claim_invalid", "schema_invalid"), caught.value
+    assert_clean(str(caught.value), json.dumps(caught.value.to_dict()), study.ledger.read_text())
+
+
+# Limits of the declared fields.
+
+LIMITED = [
+    table(
+        "days",
+        number("mean", "", min="0", max="100"),
+        number("n", "", whole=True, min="0"),
+        number("other", "", min="0"),
+    ),
+    table(
+        "hours",
+        text("hour", ""),
+        number("ozone", "-999", min="0", max="500"),
+        number("valid", "", whole=True),
+        key=("hour",),
+    ),
+]
+LIMITED_CLAIMS = [lab_claim("mean", "days.mean", "days.n", "hours.ozone", "hours.valid")]
+
+
+def limited(unit: str, mean: str = "2", n: str = "3", ozone: str = "2", valid: str = "1") -> list[Row]:
+    """One published row and two readings; ozone and valid are those of the second."""
+    return [
+        row(unit, "days", "MARKref-d", mean=mean, n=n, other="-5"),  # other is listed by no claim
+        row(unit, "hours", "MARKref-a", hour="0", ozone="2", valid="1"),
+        row(unit, "hours", "MARKref-b", hour="1", ozone=ozone, valid=valid),
+    ]
+
+
+# cells -> (verdict when the checker says SAT, data reason)
+LIMITS: dict[str, tuple[Row, str, str]] = {
+    "clean": ({}, "SAT", ""),
+    "at min": ({"mean": "0", "n": "0", "ozone": "0"}, "SAT", ""),
+    "at max": ({"mean": "100.0", "ozone": "500"}, "SAT", ""),
+    "whole written as decimal": ({"n": "3.0", "valid": "4/2"}, "SAT", ""),
+    "missing code outside the range": ({"ozone": "-999"}, "SAT", ""),
+    "no number beside a number": ({"ozone": "<5"}, "SAT", ""),
+    "undeclared -999": ({"mean": "-999"}, "UNKNOWN", "outside_range"),
+    "just below min": ({"mean": "-0.000001"}, "UNKNOWN", "outside_range"),
+    "just above max": ({"mean": "100.000001"}, "UNKNOWN", "outside_range"),
+    "record above max": ({"ozone": "500.5"}, "UNKNOWN", "outside_range"),
+    "record below min": ({"ozone": "-998"}, "UNKNOWN", "outside_range"),
+    "not whole": ({"n": "3.5"}, "UNKNOWN", "not_whole"),
+    "record not whole": ({"valid": "7/2"}, "UNKNOWN", "not_whole"),
+    "not whole comes first": ({"mean": "101", "n": "3.5"}, "UNKNOWN", "not_whole"),
+    "not there comes first": ({"mean": "", "n": "3.5"}, "UNAVAILABLE", ""),
+}
+
+
+@pytest.mark.parametrize("verdict", ["SAT", "UNSAT"])
+def test_limits_reach_evidence_audit_and_csv(tmp_path: Path, verdict: str) -> None:
+    units = {name: f"MARKunit-{at:02}" for at, name in enumerate(LIMITS)}
+    rows = [item for name, unit in units.items() for item in limited(unit, **LIMITS[name][0])]
+    study = Study(tmp_path, rows, tables=LIMITED, claims=LIMITED_CLAIMS, checker=Checker(verdict))
+    study.go("build_publication_candidate")
+    records = study.records()
+    expected = {name: (verdict if v == "SAT" else v, reason) for name, (_, v, reason) in LIMITS.items()}
+    found = {
+        name: (records["mean", unit]["verdict"], "".join(data_reasons(records["mean", unit])))
+        for name, unit in units.items()
+    }
+    assert found == {name: (v, reason and f"data:{reason}") for name, (v, reason) in expected.items()}
+    # The value that breaks a limit stays visible.
+    shown = {name: records["mean", units[name]]["reported"] for name in ("undeclared -999", "not whole")}
+    assert shown == {
+        "undeclared -999": {"days.mean": "-999", "days.n": "3"},
+        "not whole": {"days.mean": "2", "days.n": "7/2"},
+    }
+    verdicts = [v for v, _ in expected.values()]
+    counts = study.asset("audit")["claims"]["mean"]
+    decided = "compatible" if verdict == "SAT" else "contradictory"
+    other = "contradictory" if verdict == "SAT" else "compatible"
+    assert (counts[decided], counts[other]) == (verdicts.count(verdict), 0)
+    assert counts["inconclusive"] == verdicts.count("UNKNOWN")
+    assert counts["unavailable"] == verdicts.count("UNAVAILABLE")
+    manifest = study.run.store.get_asset(study.run.store.get_pointer("candidate"))
+    lines = study.run.store.get_asset_bytes(manifest["files"]["evidence.csv"]).decode().splitlines()
+    assert f"mean,{units['undeclared -999']},UNKNOWN,-999,3" in lines
+    assert f"mean,{units['not whole']},UNKNOWN,2,7/2" in lines
+    assert_clean(study.ledger.read_text())
+
+
+def test_a_limit_concerns_only_the_claims_that_list_the_field(tmp_path: Path) -> None:
+    claims = [lab_claim("mean", "days.mean", "hours.ozone"), lab_claim("other", "days.other", "hours.ozone")]
+    rows = limited(U, n="3.5", valid="7/2")
+    records = Study(tmp_path, rows, tables=LIMITED, claims=claims).go().records()
+    assert records["mean", U]["verdict"] == "SAT"
+    assert data_reasons(records["other", U]) == ["data:outside_range"]
+
+
+def test_a_broken_key_comes_before_a_limit(tmp_path: Path) -> None:
+    rows = [*limited(U, mean="101"), row(U, "hours", "MARKref-c", hour="0", ozone="2", valid="1")]
+    records = Study(tmp_path, rows, tables=LIMITED, claims=LIMITED_CLAIMS).go().records()
+    assert data_reasons(records["mean", U]) == ["data:repeated_key"]
+
+
+@pytest.mark.parametrize("cell", ["mean", "n", "ozone", "hour"])
+def test_a_tiny_number_does_not_stop_the_phase(tmp_path: Path, cell: str) -> None:
+    hours = table("hours", number("hour", "", unit="hours"), *LIMITED[1]["fields"][1:], key=("hour",))
+    rows = limited(U) + limited(V)
+    rows[0 if cell in ("mean", "n") else 2]["values"][cell] = "1e-999"
+    study = Study(tmp_path, rows, tables=[LIMITED[0], hours], claims=LIMITED_CLAIMS).go()
+    assert study.records()["mean", V]["verdict"] == "SAT"
+    if cell in ("mean", "n"):
+        assert study.records()["mean", U]["verdict"] == "UNAVAILABLE"
+
+
+# The order of the rules: data state x checker verdict x equal or differing counts.
+
+STATES: dict[str, tuple[Row, bool, str, str]] = {  # cells, repeated key, forced verdict, data reason
+    "clean": ({}, False, "", ""),
+    "blank": ({"mean": ""}, False, "UNAVAILABLE", ""),
+    "blank and repeated": ({"mean": ""}, True, "UNAVAILABLE", ""),
+    "repeated": ({}, True, "UNKNOWN", "repeated_key"),
+    "out of range": ({"mean": "101"}, False, "UNKNOWN", "outside_range"),
+}
+
+
+def test_order_of_the_rules(tmp_path: Path) -> None:
+    cases = {
+        f"MARKunit-{at:03}": (state, verdict, differ)
+        for at, (state, verdict, differ) in enumerate(
+            (s, v, d) for s in STATES for v in VERDICTS for d in (False, True)
+        )
+    }
+
+    class Counting(Checker):
+        def check(self, claim_id: str, unit_ref: str, rows: Row, contract: Row) -> Row:
+            _, verdict, differ = cases[unit_ref]
+            counts = {"expected": 7, "observed": 5 if differ else 7}
+            return {**answer(claim_id, unit_ref, verdict), "population": counts}
+
+    rows = []
+    for unit, (state, _, _) in cases.items():
+        cells, repeated, _, _ = STATES[state]
+        rows += limited(unit, **cells)
+        if repeated:
+            rows.append(row(unit, "hours", "MARKref-c", hour="0", ozone="2", valid="1"))
+    records = Study(tmp_path, rows, tables=LIMITED, claims=LIMITED_CLAIMS, checker=Counting()).go().records()
+    expected, found = {}, {}
+    for unit, (state, verdict, differ) in cases.items():
+        _, _, forced, reason = STATES[state]
+        result, ids = verdict, []
+        if verdict != "ERROR":
+            if forced:
+                result, ids = forced, [f"data:{reason}"] if reason else []
+            elif differ and verdict in ("SAT", "UNSAT", "TIMEOUT"):
+                result = "UNKNOWN"
+        expected[state, verdict, differ] = (result, sorted(ids + ["population"] * differ))
+        record = records["mean", unit]
+        own = [item for item in record["subclaims"] if not item["id"].startswith("method:")]
+        found[state, verdict, differ] = (record["verdict"], sorted(item["id"] for item in own))
+        for item in own:
+            if item["id"] == "population":  # the counts only, never what the checker said
+                assert "7" in item["detail"] and "5" in item["detail"]
+                assert not [name for name in [*VERDICTS, "checker"] if name in item["detail"]], item
+    assert found == expected
+
+
+# Record tables without rows.
+
+
+def test_any_record_table_without_a_row_is_unavailable(tmp_path: Path) -> None:
+    log = table("log", text("n", ""), text("word", ""), key=("n",))
+    claims = [lab_claim("mean", "days.mean", "hours.ozone", "log.word"), CLAIMS[0] | {"id": "plain"}]
+    w = "MARKunit-w"
+
+    def entry(unit: str) -> Row:
+        return row(unit, "log", "MARKref-l", n="1", word="MARKword")
+
+    rows = [day(), hour(), entry(U), day(V), hour(V), day(w), entry(w)]
+    expected = [("mean", U), ("mean", V), ("mean", w), ("plain", U), ("plain", V), ("plain", w)]
+    records = (
+        Study(tmp_path, rows, tables=[DAYS, HOURS, log], claims=claims, expected=expected).go().records()
+    )
+    assert {pair: record["verdict"] for pair, record in records.items()} == {
+        ("mean", U): "SAT",
+        ("mean", V): "UNAVAILABLE",  # only the log is empty, of which the claim lists text alone
+        ("mean", w): "UNAVAILABLE",
+        ("plain", U): "SAT",
+        ("plain", V): "SAT",
+        ("plain", w): "UNAVAILABLE",
+    }
+
+
+# Recomputed names, bare and qualified.
+
+TWIN = [
+    DAYS,
+    table("first", text("n", ""), text("x", ""), key=("n",)),
+    table("second", text("n", ""), text("x", ""), key=("n",)),
+]
+TWIN_CLAIMS = [lab_claim("mean", "days.mean", "first.x", "second.x")]
+
+
+def twin(first: str, second: str) -> list[Row]:
+    return [
+        day(),
+        row(U, "first", "MARKref-1", n="1", x=first),
+        row(U, "first", "MARKref-2", n="2", x=""),
+        row(U, "second", "MARKref-3", n="1", x=second),
+    ]
+
+
+@pytest.mark.parametrize(
+    "first, second, name, refused_",
+    [
+        ("", "MARKword", "first.x", True),
+        ("", "MARKword", "second.x", False),
+        ("", "MARKword", "x", False),
+        ("MARKword", "", "x", False),
+        ("MARKword", "", "second.x", True),
+        ("", "", "x", True),
+        ("MARKword", "MARKword", "first.x", False),
+    ],
+)
+def test_recomputed_name_of_a_field_that_is_null(
+    tmp_path: Path, first: str, second: str, name: str, refused_: bool
+) -> None:
+    checker = Checker(recomputed={name: "918273645"})
+    study = Study(tmp_path, twin(first, second), tables=TWIN, claims=TWIN_CLAIMS, checker=checker)
+    if refused_:
+        refusal(study, "claim_invalid")
+    else:
+        assert study.go().records()["mean", U]["recomputed"] == {name: "918273645"}
+
+
+# CSV columns.
+
+
+def test_csv_says_not_used_or_unavailable(tmp_path: Path) -> None:
+    class Own(Checker):
+        def check(self, claim_id: str, unit_ref: str, rows: Row, contract: Row) -> Row:
+            own = {"seen": "1", f"{claim_id}_own": "1"}
+            if unit_ref == V:  # one claim says null, the other leaves the name out
+                own = {"seen": "1"} | ({"mean_own": None} if claim_id == "mean" else {})
+            return {**answer(claim_id, unit_ref, "SAT"), "recomputed": own}
+
+    columns = ["claim_id", "unit_ref", "reported.days.mean", "reported.tops.peak"]
+    columns += ["recomputed.mean_own", "recomputed.peak_own"]
+    rows = [day(), top(), hour(), day(V, ""), top(V), hour(V)]
+    publication = {"csv_columns": columns, "allow_preliminary": True}
+    study = Study(tmp_path, rows, checker=Own(), publication=publication).go("build_publication_candidate")
+    manifest = study.run.store.get_asset(study.run.store.get_pointer("candidate"))
+    csv = study.run.store.get_asset_bytes(manifest["files"]["evidence.csv"]).decode()
+    assert csv.splitlines()[1:] == [
+        "mean,MARKunit-u,2,not used,1,not used",
+        "mean,MARKunit-v,unavailable,not used,unavailable,not used",
+        "peak,MARKunit-u,not used,3,not used,1",
+        "peak,MARKunit-v,not used,3,not used,unavailable",
+    ]
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "reported.days.other",
+        "reported.other.mean",
+        "reported.hours.ozone",  # a record field
+        "reported.days.note",  # declared, but no claim uses it
+        "reported.mean",
+        "reported.days.mean.more",
+        "reported.",
+    ],
+)
+def test_wrong_reported_column_is_refused_at_load(column: str) -> None:
+    publication = {"csv_columns": ["claim_id", "unit_ref", column], "allow_preliminary": True}
+    with pytest.raises(BettongError) as caught:
+        validate_contract(contract(publication=publication))
+    assert caught.value.code == "contract_invalid"
+
+
+def test_reported_columns_of_fields_in_use_load() -> None:
+    columns = ["claim_id", "unit_ref", "reported.days.mean", "reported.tops.peak", "recomputed.anything"]
+    publication = {"csv_columns": columns, "allow_preliminary": True}
+    validate_contract(contract(publication=publication))
+    linear = {"csv_columns": ["unit_ref", "reported.days.mean"], "allow_preliminary": True}
+    validate_contract(contract(tables=[DAYS, HOURS], claims=[LINEAR], publication=linear))
+
+
+# Controls and synthetic cases go through the data rules.
+
+BOUNDED = table("days", number("mean", "", min="0", max="100"), text("note", ""))
+FORBIDDEN = {  # rows of one unit -> the verdict the data leaves; the checker would say SAT, or UNSAT of "3"
+    "blank": ([day(mean=""), hour()], "UNAVAILABLE"),
+    "no reading": ([day(), hour(ozone="-999")], "UNAVAILABLE"),
+    "repeated": ([day(), hour(), hour(ref="MARKref-dup")], "UNKNOWN"),
+    "repeated row": ([day(mean="3"), day(mean="3", ref="MARKref-again"), hour()], "UNKNOWN"),
+    "out of range": ([day(mean="101"), hour()], "UNKNOWN"),
+}
+
+
+def bounded(root: Path, *extra: NegativeControl) -> Study:
+    golden = [day("MARKgold"), hour("MARKgold")]
+    study = frozen_study(root, golden, {"MARKgold": "SAT"}, (*controls(), *extra), [BOUNDED, HOURS])
+    study.go("build_audit_report")
+    return study
+
+
+@pytest.mark.parametrize("expected", [Verdict.SAT, Verdict.UNSAT])
+@pytest.mark.parametrize("name", FORBIDDEN)
+def test_control_cannot_decide_what_the_data_forbids(tmp_path: Path, name: str, expected: Verdict) -> None:
+    rows, left = FORBIDDEN[name]
+    study = bounded(tmp_path, control("forbidden", rows, expected, "MARKforbidden"))
+    # Of that control's unit, the checker says just what the control expects.
+    study.checker.verdict = lambda claim_id, unit_ref, seen: (
+        str(expected) if unit_ref == "MARKforbidden" else decides_by_mean(claim_id, unit_ref, seen)
+    )
+    refused("not_qualified", study.go, "qualify_investigation", golden_path=tmp_path / "golden.json")
+    event = study.run.ledger.events()[-1]
+    results = study.run.store.get_asset(event["outputs"]["qualification"])
+    (item,) = [item for item in results["controls"] if item["name"] == "forbidden"]
+    assert (item["actual"], item["passed"]) == (left, False)
+    assert "negative_control_failed" in [failure["code"] for failure in results["failures"]]
+
+
+def test_control_may_expect_what_the_data_leaves(tmp_path: Path) -> None:
+    extra = [control(name, rows, Verdict(left)) for name, (rows, left) in FORBIDDEN.items()]
+    study = bounded(tmp_path, *extra)
+    study.go("qualify_investigation", golden_path=tmp_path / "golden.json")
+    assert all(item["passed"] for item in study.asset("qualification")["controls"])
+
+
+@pytest.mark.parametrize("says", ["SAT", "UNSAT", "ERROR"])
+def test_synthetic_cases_go_through_the_data_rules(says: str) -> None:
+    made = contract(tables=[BOUNDED, HOURS], claims=[CLAIMS[0]])
+    every = {"clean": ([day(), hour()], says), **FORBIDDEN}
+    cases = {name: SyntheticCase(made, "mean", U, cells(rows)) for name, (rows, _) in every.items()}
+    replay = lambda record: Verdict(record["derivation"]["payload"])  # noqa: E731
+    found = run_synthetic(Checker(says), cases=cases, replay=replay)
+    assert found == {name: says if says == "ERROR" else left for name, (_, left) in every.items()}
+    clean = {"clean": cases["clean"]}
+    short = Checker(says, population={"expected": 7, "observed": 5})
+    nothing = Checker(says, recomputed={"seen": None})
+    assert run_synthetic(short, cases=clean, replay=replay) == {
+        "clean": says if says == "ERROR" else "UNKNOWN"
+    }
+    assert run_synthetic(nothing, cases=clean, replay=replay) == {
+        "clean": says if says == "ERROR" else "UNAVAILABLE"
+    }

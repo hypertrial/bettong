@@ -8,7 +8,7 @@ from typing import Any
 
 from bettong.canonical import file_sha256
 from bettong.errors import BettongError, PreconditionError, ValidationError
-from bettong.evidence import ClaimResult
+from bettong.evidence import ClaimResult, after_rules
 from bettong.policy import GateResult
 from bettong.rules import compile_rules, read_unit
 from bettong.solver import Verdict
@@ -92,9 +92,11 @@ def run_negative_controls(
     """Run checker on each control and return {"name", "claim_id", "expected", "actual", "passed"} for each.
 
     checker has the parameters of CheckerAdapter.check. It receives what read_unit makes of the control's rows,
-    and a copy of the contract, so it cannot alter the controls or the contract. A control passes only
-    when the checker's verdict equals its expected verdict. A checker that raises a
-    non-Bettong exception fails its control with actual "ERROR"; a BettongError propagates. Raises
+    and a copy of the contract, so it cannot alter the controls or the contract. "actual" is the checker's verdict
+    after the rules (evidence.after_rules), as for real data, so a control whose rows the data rules forbid cannot
+    reach SAT or UNSAT. A control passes only when actual equals its expected verdict. A checker that raises a
+    non-Bettong exception, or returns no ClaimResult, fails its control with actual "ERROR"; a BettongError
+    propagates. Raises
     PreconditionError (no_negative_controls) when no control expects UNSAT, since then the harness cannot show
     that it catches a contradiction, and the errors of read_unit (claim_unknown, rows_invalid,
     linear_not_wired) and compile_rules. No side effects.
@@ -108,9 +110,10 @@ def run_negative_controls(
     rules = compile_rules(contract["tables"], contract["claims"])
     results = []
     for control in controls:
-        rows = read_unit(rules, control.claim_id, control.rows).rows
+        data = read_unit(rules, control.claim_id, control.rows)
         try:
-            actual = str(checker(control.claim_id, control.unit_ref, rows, deepcopy(contract))["verdict"])
+            claim = checker(control.claim_id, control.unit_ref, data.rows, deepcopy(contract))
+            actual = after_rules(claim, data).value
             passed = actual == control.expected
         except BettongError:
             raise

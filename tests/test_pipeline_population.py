@@ -1233,8 +1233,14 @@ def test_a_unit_without_values_is_unavailable_whatever_the_methods_say(
 
 @pytest.mark.parametrize(
     ("reading_text", "recomputed"),
-    [("", {"reading": "0"}), ("n/a", {"reading": "0"}), ("2", {"mean": ""}), ("2", {"mean": " \t"})],
-    ids=["missing", "invalid", "blank", "white space"],
+    [
+        ("", {"reading": "0"}),
+        ("n/a", {"reading": "0"}),
+        ("", {"readings.reading": "0"}),
+        ("2", {"mean": ""}),
+        ("2", {"mean": " \t"}),
+    ],
+    ids=["missing", "invalid", "full name", "blank", "white space"],
 )
 def test_a_null_field_cannot_become_a_number(lab: Lab, reading_text: str, recomputed: dict[str, str]) -> None:
     checker = claiming(lambda _: {"recomputed": recomputed})

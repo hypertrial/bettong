@@ -4,10 +4,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import partial
 from typing import Any, NamedTuple
 
 from bettong.contracts import contract_content_sha256
-from bettong.evidence import ClaimResult, ReplayAdapter, build_evidence, replay_evidence
+from bettong.evidence import ClaimResult, ReplayAdapter, after_rules, build_evidence, replay_evidence
 from bettong.exact import format_rational, parse_rational, smt_real
 from bettong.ledger import Actor
 from bettong.pipeline import CheckerAdapter
@@ -281,10 +282,11 @@ def run_synthetic(
     its SyntheticCase, and the names are those of SYNTHETIC_EXPECTED, so a lab gives its own claim's shape under the
     same names. SYNTHETIC_CASES holds the built-in mean cases.
 
-    As in the pipeline, the checker gets what read_unit makes of the case's rows; the pipeline's own rules for
-    data that is not there are not applied, so the checker answers for itself. Each result goes through build_evidence, which refuses a malformed result, or one that
-    names another claim or unit than the case's, and applies the population rule. Each decisive verdict is then derived again by replay_evidence, with the solver and the replay
-    adapter. A decisive verdict that is not verified gives ERROR, so it is never reported as the expected verdict.
+    As in the pipeline, the checker gets what read_unit makes of the case's rows. Each result goes through
+    build_evidence, which refuses a malformed result, or one that names another claim or unit than the case's, and
+    its verdict goes through the rules of the pipeline (evidence.after_rules), so a case whose rows the data rules
+    forbid cannot reach SAT or UNSAT. Each decisive verdict is then derived again by replay_evidence, with the
+    solver and the replay adapter. A decisive verdict that is not verified gives ERROR, so it is never reported as the expected verdict.
     A verdict that replay_evidence refuses (verdict_mismatch, for example) is raised as the BettongError it is.
     Nothing is written.
 
@@ -298,9 +300,9 @@ def run_synthetic(
         data = read_unit(rules, case.claim_id, case.rows)
         # The checker may change what it is given.
         claim = checker.check(case.claim_id, case.unit_ref, data.rows, deepcopy(case.contract))
-        record = build_evidence(
+        build = partial(
+            build_evidence,
             contract=case.contract,
-            claim=claim,
             reported=data.reported,
             source={
                 "id": "synthetic-readings",
@@ -312,6 +314,9 @@ def run_synthetic(
             actor=actor,
             git_revision="synthetic",
         )
+        record = build(claim=claim)  # refuses a malformed claim
+        if (final := after_rules(claim, data)) != record["verdict"]:
+            record = build(claim={**claim, "verdict": final.value})
         outcome = replay_evidence(
             record,
             solver=solver,

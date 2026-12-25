@@ -16,8 +16,9 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
 
     Checks: tables and claims as compile_rules does, which owns their shapes; unique ids in populations; claims
     cite known populations; 0 <= min_coverage <= 1; regression.expected keys are
-    claim ids, and every claim id unless the mode is exploratory; publication.csv_columns has unit_ref, and
-    claim_id when there are several claims; independent.required with engine "none" is
+    claim ids, and every claim id unless the mode is exploratory; publication.csv_columns has unit_ref,
+    claim_id when there are several claims, and no "reported." column but reported.<table>.<field> of a reported
+    field that a claim uses; independent.required with engine "none" is
     invalid; engine lean or both needs a command.
     A present content_sha256 must equal contract_content_sha256. Frozen and prospective contracts must carry one.
     The content hash is always computed, so a valid contract always has one.
@@ -27,7 +28,7 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     No side effects.
     """
     validate_instance("contract", contract)
-    compile_rules(contract["tables"], contract["claims"])
+    rules = compile_rules(contract["tables"], contract["claims"])
     problems = _duplicate_ids("populations", contract["populations"])
     population_ids = {item["id"] for item in contract["populations"]}
     claim_ids = {item["id"] for item in contract["claims"]}
@@ -47,6 +48,12 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
         problems.append("$.publication.csv_columns: needs unit_ref")
     if len(contract["claims"]) > 1 and "claim_id" not in columns:
         problems.append("$.publication.csv_columns: needs claim_id when there are several claims")
+    stated = {f"reported.{name}" for name in rules.reported_fields()}
+    problems.extend(
+        f"$.publication.csv_columns[{index}]: not a reported field that a claim uses"
+        for index, column in enumerate(columns)
+        if column.startswith("reported.") and column not in stated
+    )
     independent = contract["solver"]["independent"]
     if independent["required"] and independent["engine"] == "none":
         problems.append("$.solver.independent: required but engine is none")

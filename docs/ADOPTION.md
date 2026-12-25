@@ -42,7 +42,9 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    - A unit without records reports 0 and 0, with verdict UNAVAILABLE. A decisive verdict on an empty population is
      refused (`claim_invalid`).
    - Bettong writes the published values into the evidence itself, for the fields the claim lists in `fields`. List
-     every field the claim depends on: a blank or unreadable reported one makes the unit UNAVAILABLE.
+     every field the claim depends on: a blank or unreadable reported one makes the unit UNAVAILABLE, as does a
+     record table without rows. A listed number that breaks the field's `whole`, `min` or `max` makes it UNKNOWN.
+   - Give no `recomputed` value under the name of a record field that is null in every row (`claim_invalid`).
    - The subclaim ids `population`, `data:<reason>` and `method:<name>` are reserved.
 
 4. Add the adapters that the contract needs. Put them in `ADAPTERS` in `cli.py`.
@@ -55,7 +57,8 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    - `formatter`: only when the publication has text or a figure. Its methods must be deterministic. Set
      `figure_name` to `figure.<extension>` if it writes a figure.
    - `controls`: `NegativeControl` items, each with its `claim_id`, `unit_ref` and text rows shaped like the
-     reader's, without `unit_ref`. At least one must expect UNSAT. Every claim needs a control or golden unit that expects UNSAT and one that expects SAT.
+     reader's, without `unit_ref`. They are judged after the data rules, as real data is, so a control with a blank
+     published value is UNAVAILABLE whatever the checker says. At least one must expect UNSAT. Every claim needs a control or golden unit that expects UNSAT and one that expects SAT.
      Otherwise qualify fails.
 
 5. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the

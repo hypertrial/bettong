@@ -196,8 +196,9 @@ Verification:
 - The golden file is judged at qualification and attestation, not again at promotion.
 - Published values are read by Bettong from the reader's text, so they are only as true as the reader. Nothing
   checks that the checker's recomputed values and population counts match its rows. Only null fields are checked.
-- A unit whose expected and observed counts differ becomes UNKNOWN, even if the checker said UNAVAILABLE. A unit
-  without records reports 0 and 0, and is UNAVAILABLE.
+- A unit whose expected and observed counts differ is never SAT, UNSAT or TIMEOUT: it becomes UNKNOWN. UNAVAILABLE
+  is never changed by counts. A unit without records reports 0 and 0, and is UNAVAILABLE.
+- A record's source names one file. With reported tables from several files it names one of them.
 - Promotion counts from its ledger event. A check that fails after promotion is answered by a correction.
 - Any phase event after the attestation outdates it, even a successful one, except promotion and a refusal with a
   code in `errors.NOT_JUDGED`. A reproduction

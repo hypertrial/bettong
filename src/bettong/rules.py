@@ -113,8 +113,16 @@ class Rules:
         """
         claim = self.claims.get(claim_id)
         if claim is None:
-            raise _not_declared("claim", claim_id)
+            raise _not_declared("claim", claim_id, _NAME_A_CLAIM)
         return claim.tables
+
+    def reported_fields(self) -> set[str]:
+        """Return "table.field" for every reported field that some claim uses. No side effects."""
+        cells: set[_Cell] = set()
+        for claim in self.claims.values():
+            cells.update(claim.fields, *(reading.radius for reading in claim.readings))
+            cells.update(argument for kind, argument in claim.expect.values() if kind == "count_field")
+        return {f"{table}.{name}" for table, name in cells if self.tables[table].reported}
 
 
 @dataclass(frozen=True)
@@ -123,7 +131,7 @@ class UnitData:
 
     rows: dict[str, list[dict[str, Any]]]  # per table of the claim, in key order: {"ref", "values"}
     reported: dict[str, str | None]  # "table.field": value or None, for each reported field the claim lists
-    null_fields: frozenset[str]  # record field ids that have no value in any row
+    null_fields: frozenset[str]  # record "table.field" and bare field ids without a value in any row
     unavailable: bool  # a number the claim needs is not there
     reason: str  # why the rows cannot be relied on: "" or a data reason of linear claims
 
@@ -507,11 +515,15 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
 
 
 def _parse(text: str) -> Fraction | None:
-    """Return the exact value of a number as written in the data, or None when text is not a number."""
+    """Return the exact value of a number as written in the data, or None when text is not a number.
+
+    A number whose lowest terms take more than 1000 characters is not one either.
+    """
     if len(text) > 1000 or not _NUMBER.fullmatch(text):
         return None
     try:
-        return Fraction(text)
+        number = Fraction(text)
+        return number if len(str(number)) <= 1000 else None
     except (ZeroDivisionError, ValueError):
         return None
 
@@ -535,8 +547,18 @@ def _cut(field: _Field, low: Fraction, high: Fraction) -> tuple[Fraction, Fracti
     )
 
 
-def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) -> _Data:
-    """Return every table's rows, records in key order. Raises ValidationError (rows_invalid)."""
+def _limit_reason(field: _Field, number: Fraction, radius: Fraction) -> str:
+    """Return why the field allows no value within radius of number, or ""."""
+    low, high = _cut(field, number - radius, number + radius)
+    if field.whole and math.ceil(number - radius) > math.floor(number + radius):
+        return "not_whole"
+    if low > high or field.whole and math.ceil(low) > math.floor(high):
+        return "outside_range"
+    return ""
+
+
+def _checked_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) -> _Data:
+    """Return every table's rows, in the order given. Raises ValidationError (rows_invalid)."""
 
     def valid(record: object, table: _Table) -> bool:
         return (
@@ -551,7 +573,7 @@ def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) 
             records = rows.get(table_id, ())
             if not (isinstance(records, Sequence) and all(valid(record, table) for record in records)):
                 break
-            data[table_id] = sorted(records, key=lambda record: [record[name] for name in table.key])
+            data[table_id] = list(records)
         else:
             return data
     raise ValidationError(
@@ -559,6 +581,14 @@ def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) 
         code="rows_invalid",
         next_action="Give, for each declared table, a list of rows holding every declared field as a string.",
     )
+
+
+def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) -> _Data:
+    """Return _checked_rows with records in key order."""
+    return {
+        table: sorted(records, key=lambda record: [record[name] for name in rules.tables[table].key])
+        for table, records in _checked_rows(rules, rows).items()
+    }
 
 
 def _repeated(table: _Table, keys: list[tuple[str, ...]]) -> bool:
@@ -670,13 +700,14 @@ def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[s
     no number, value None) or "ok" (a rational in lowest terms, or the text of a text field). Also the published
     values, and what the rows forbid. A reported value is None unless its table has exactly one row with it.
     unavailable: a listed reported number is not ok in every row or has no row, a listed record number is ok in no
-    row, or the record tables have no row at all.
+    row, or a record table has no row. reason: a reported table without exactly one row, keys that do not tell
+    rows apart, or a listed number that breaks its field's whole, min or max.
 
     Raises ValidationError (claim_unknown, rows_invalid) and BlockedError (linear_not_wired). No side effects.
     """
     claim = rules.claims.get(claim_id)
     if claim is None:
-        raise _not_declared("claim", claim_id)
+        raise _not_declared("claim", claim_id, _NAME_A_CLAIM)
     if claim.readings:
         raise linear_not_wired()
     wrapped = isinstance(rows, Mapping) and all(
@@ -695,7 +726,7 @@ def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[s
         if wrapped
         else {}
     )
-    data = _sorted_rows(rules, values if wrapped else None)  # type: ignore[arg-type]  # None is refused
+    data = _checked_rows(rules, values if wrapped else None)  # type: ignore[arg-type]  # None is refused
 
     wanted = {
         table_id: [
@@ -727,9 +758,11 @@ def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[s
         ]
 
     records = [table for table in claim.tables if not rules.tables[table].reported]
-    unavailable = bool(records) and not any(data[table] for table in records)
+    unavailable = any(not data[table] for table in records)
     reported: dict[str, str | None] = {}
+    broken: set[str] = set()
     for table_id, name in claim.fields:
+        field = rules.tables[table_id].fields[name]
         entries = [row["values"][name] for row in read[table_id]]
         good = [entry["status"] == "ok" for entry in entries]
         if rules.tables[table_id].reported:
@@ -737,18 +770,25 @@ def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[s
             reported[f"{table_id}.{name}"] = entries[0]["value"] if ok and len(entries) == 1 else None
         else:
             ok = any(good)
-        unavailable = unavailable or (rules.tables[table_id].fields[name].number and not ok)
+        if field.number:
+            unavailable = unavailable or not ok
+            numbers = [_parse(entry["value"]) for entry in entries if entry["value"] is not None]
+            broken.update(
+                _limit_reason(field, number, Fraction()) for number in numbers if number is not None
+            )
 
-    valued = {
-        name
-        for table in records
-        for row in read[table]
-        for name, entry in row["values"].items()
-        if entry["value"] is not None
+    cells = {(table, name) for table in records for name in wanted[table]}
+    null = {
+        (table, name)
+        for table, name in cells
+        if all(row["values"][name]["value"] is None for row in read[table])
     }
-    null_fields = frozenset(name for table in records for name in wanted[table]) - valued
-    reason = _reported_reason(rules, claim.tables, data) or _key_reason(
-        rules, _record_keys(rules, claim.tables, data)
+    bare = {name for _, name in null} - {name for _, name in cells - null}
+    null_fields = frozenset(bare | {f"{table}.{name}" for table, name in null})
+    reason = (
+        _reported_reason(rules, claim.tables, data)
+        or _key_reason(rules, _record_keys(rules, claim.tables, data))
+        or min(broken - {""}, key=_VALUE_REASONS.index, default="")
     )
     return UnitData(read, reported, null_fields, unavailable, reason)
 
@@ -898,11 +938,8 @@ class _Numbers:
             if radius is None:
                 self.reasons.add("decimals_unclear")
                 return None
-        low, high = _cut(field, number - radius, number + radius)
-        if field.whole and math.ceil(number - radius) > math.floor(number + radius):
-            self.reasons.add("not_whole")
-        elif low > high or field.whole and math.ceil(low) > math.floor(high):
-            self.reasons.add("outside_range")
+        if reason := _limit_reason(field, number, radius):
+            self.reasons.add(reason)
         elif kind == "constant" and not radius:
             return number
         else:
@@ -915,18 +952,18 @@ class _Numbers:
 # Deciding.
 
 
-def _not_declared(kind: str, name: str) -> ValidationError:
-    return ValidationError(
-        f"no {kind} {name!r} to decide",
-        code=f"{kind}_unknown",
-        next_action='Name a declared claim whose check is "linear", and one of its readings.',
-    )
+_NAME_A_CLAIM = "Name a declared claim."
+_NAME_A_READING = 'Name a declared claim whose check is "linear", and one of its readings.'
+
+
+def _not_declared(kind: str, name: str, next_action: str = _NAME_A_READING) -> ValidationError:
+    return ValidationError(f"no {kind} {name!r} to decide", code=f"{kind}_unknown", next_action=next_action)
 
 
 def _claim_of(rules: Rules, claim_id: str) -> _Claim:
     claim = rules.claims.get(claim_id)
     if claim is None or not claim.readings:
-        raise _not_declared("claim", claim_id)
+        raise _not_declared("claim", claim_id, _NAME_A_CLAIM if claim is None else _NAME_A_READING)
     return claim
 
 
