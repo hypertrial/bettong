@@ -66,7 +66,7 @@ def file_sha256(path: Path) -> str:
         with open(path, "rb") as handle:
             return hashlib.file_digest(handle, "sha256").hexdigest()
     except OSError as error:
-        raise _read_failure(path, error) from error
+        raise read_failure(path, error) from error
 
 
 def seal_record(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -140,11 +140,11 @@ def load_json(path: Path) -> Any:
     try:
         data = path.read_bytes()
     except OSError as error:
-        raise _read_failure(path, error) from error
+        raise read_failure(path, error) from error
     return loads_strict(data)
 
 
-def _read_failure(path: Path, error: OSError) -> PreconditionError:
+def read_failure(path: Path, error: OSError) -> PreconditionError:
     if isinstance(error, FileNotFoundError):
         return PreconditionError(
             f"file not found: {path}", code="file_missing", next_action="Create the file or correct the path."
@@ -154,6 +154,15 @@ def _read_failure(path: Path, error: OSError) -> PreconditionError:
         code="file_unreadable",
         next_action="Check that the path is a regular file and is readable.",
     )
+
+
+def sync_directory(path: Path) -> None:
+    """Fsync a directory so that a rename or new entry in it is durable. Lets OSError through."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def write_atomic(path: Path, data: bytes) -> None:
@@ -174,11 +183,7 @@ def write_atomic(path: Path, data: bytes) -> None:
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(path.parent)
     except OSError as error:
         raise PreconditionError(
             f"cannot write {path}: {error.strerror}",
