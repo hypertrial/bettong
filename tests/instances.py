@@ -110,7 +110,7 @@ def evidence() -> dict[str, Any]:
             "actor": _operator(),
         },
         "source": {"id": "feed", "url": FEED_URL, "sha256": DIGEST_B, "ref": "row 1"},
-        "subject": {"ref": "widgets-day-1", "grain": {"day": "2026-01-01"}},
+        "subject": {"ref": "widgets-day-1", "grain": {"day": "2026-01-01", "claim_id": "count"}},
         "reported": {"count": "2"},
         "recomputed": {"count": "2"},
         "verdict": "SAT",

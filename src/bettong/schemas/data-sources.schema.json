@@ -15,7 +15,7 @@
           "id", "owner", "endpoint_hosts", "terms_url", "attribution", "credentials", "freshness", "last_reviewed"
         ],
         "properties": {
-          "id": {"$ref": "#/$defs/text"},
+          "id": {"type": "string", "pattern": "^[A-Za-z0-9._-]+(?!\\n)$"},
           "owner": {"$ref": "#/$defs/text"},
           "endpoint_hosts": {"type": "array", "items": {"$ref": "#/$defs/text"}},
           "terms_url": {"$ref": "#/$defs/text"},
