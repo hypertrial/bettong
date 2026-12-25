@@ -1,0 +1,158 @@
+"""The builders and stubs that labs use in their own offline tests: they are valid, truthful and pytest-free."""
+
+import subprocess
+import sys
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bettong import solver, testing
+from bettong.contracts import validate_contract
+from bettong.errors import BlockedError, ValidationError
+from bettong.evidence import build_evidence, replay_evidence
+from bettong.exact import parse_rational
+from bettong.fetch import fetch_url
+from bettong.ledger import Actor
+from bettong.policy import Policy
+from bettong.schemas import validate_instance
+from bettong.solver import Verdict, run_solver
+from bettong.store import Store
+
+URL = "https://widgets.example/readings"
+CASES = {
+    "SAT": testing.FEASIBLE,
+    "UNSAT": testing.INFEASIBLE,
+    "UNAVAILABLE": testing.EMPTY,
+}
+
+
+def test_contracts_are_valid() -> None:
+    contracts = [
+        testing.exploratory_contract(),
+        testing.frozen_contract(),
+        testing.frozen_contract(mode="prospective", version=2),
+    ]
+    for contract in contracts:
+        validate_instance("contract", contract)
+        validate_contract(contract)
+    assert [contract["mode"] for contract in contracts] == ["exploratory", "frozen", "prospective"]
+    assert ["content_sha256" in contract for contract in contracts] == [False, True, True]
+    assert contracts[1]["content_sha256"] != contracts[2]["content_sha256"]
+
+
+@pytest.mark.parametrize("build", [testing.exploratory_contract, testing.frozen_contract])
+def test_contracts_are_fresh(build: Any) -> None:
+    extensions = {"x_note": ["kept"]}
+    first = build(extensions=extensions)
+    first["claims"].clear()
+    first["extensions"]["x_note"].clear()
+    assert extensions == {"x_note": ["kept"]}
+    validate_contract(build(extensions=extensions))
+
+
+def test_observations_follow_the_reader_format() -> None:
+    rows = testing.observations("-5/2", ["2.50", "3"], unit_ref="widget-9", source_sha256="b" * 64)
+    assert [row["kind"] for row in rows] == ["reported", "record", "record"]
+    assert len({row["ref"] for row in rows}) == 3
+    for row in rows:
+        assert set(row) == {"unit_ref", "claim_id", "kind", "source_sha256", "ref", "values"}
+        assert (row["unit_ref"], row["claim_id"], row["source_sha256"]) == ("widget-9", "mean", "b" * 64)
+    values = [value for row in rows for value in row["values"].values()]
+    assert [(value["raw"], value["value"], value["status"]) for value in values] == [
+        ("-5/2", "-5/2", "ok"),
+        ("2.50", "5/2", "ok"),
+        ("3", "3", "ok"),
+    ]
+
+
+def test_a_missing_value_is_never_zero() -> None:
+    (row,) = testing.observations(*testing.EMPTY)
+    (value,) = row["values"].values()
+    assert (row["kind"], value["raw"], value["value"], value["status"]) == ("reported", None, None, "missing")
+    assert value["reason"]
+    result = testing.claim_result(*testing.EMPTY)
+    assert (result["reported"], result["recomputed"]) == ({"mean": None}, {"mean": None})
+
+
+@pytest.mark.parametrize("build", [testing.observations, testing.claim_result])
+def test_builders_refuse_inexact_text(build: Any) -> None:
+    for case in (("1e3", ["1"]), ("1", ["1e3"])):
+        with pytest.raises(ValidationError) as caught:
+            build(*case)
+        assert caught.value.code == "invalid_rational"
+
+
+@pytest.mark.parametrize("verdict", CASES)
+def test_cases_give_their_verdict_through_evidence_and_replay(verdict: str) -> None:
+    published, readings = CASES[verdict]
+    claim = testing.claim_result(published, readings)
+    record = build_evidence(
+        contract=testing.frozen_contract(),
+        claim=claim,
+        source={"id": "readings", "url": URL, "sha256": "a" * 64, "ref": "row 1"},
+        subject={"ref": claim["unit_ref"], "grain": {}},
+        actor=Actor("operator", "agent-operator", "session-operator-1"),
+        git_revision="synthetic",
+    )
+    validate_instance("evidence", record)
+    assert record["verdict"] == verdict
+    replayed = replay_evidence(record, solver=run_solver)
+    assert replayed.verdict == Verdict(verdict)
+    assert replayed.status == ("inconclusive" if verdict == "UNAVAILABLE" else "verified")
+
+
+@pytest.mark.parametrize(
+    ("published", "readings", "verdict"),
+    [
+        ("0.3", ["0.1", "0.5"], "SAT"),
+        ("-1/3", ["-1", "0", "0"], "SAT"),
+        ("0.3333333333333333", ["1", "0", "0"], "UNSAT"),
+        ("0", ["0"], "SAT"),
+        ("1", [], "UNAVAILABLE"),
+        (None, ["1"], "UNAVAILABLE"),
+    ],
+)
+def test_claims_are_exact_and_agree_with_z3(published: str | None, readings: list[str], verdict: str) -> None:
+    claim = testing.claim_result(published, readings)
+    assert claim["verdict"] == verdict
+    if readings:
+        mean = sum(map(Fraction, readings), Fraction()) / len(readings)
+        assert parse_rational(str(claim["recomputed"]["mean"])) == mean
+    if verdict != "UNAVAILABLE":
+        assert run_solver(claim["derivation"]["payload"], 10).verdict == Verdict(verdict)
+
+
+def test_stub_transport_serves_fetch_url_in_order(tmp_path: Path) -> None:
+    policy = Policy.from_contract(testing.frozen_contract())
+    transport = testing.StubTransport(testing.StubResponse(b"1,3\n"), OSError("no route"))
+    with Store(tmp_path.resolve() / "store") as store:
+        fetched = fetch_url(URL, policy, store, transport=transport)
+        assert store.raw_path(fetched.sha256).read_bytes() == b"1,3\n"
+        for _ in range(2):  # the scripted failure, then a call past the end of the script
+            with pytest.raises(BlockedError) as caught:
+                fetch_url(URL, policy, store, transport=transport)
+            assert caught.value.code == "fetch_failed"
+    assert [request.url for request in transport.requests] == [URL] * 3
+
+
+def test_stub_response_length_header() -> None:
+    assert testing.StubResponse(b"abc").headers == {"Content-Length": "3"}
+    for headers in ({"content-length": "9"}, {"Transfer-Encoding": "chunked"}):
+        assert testing.StubResponse(b"abc", headers=headers).headers == headers
+    response = testing.StubResponse(b"abc", status=404)
+    assert (response.status, response.read(2), response.read(2), response.read(2)) == (404, b"ab", b"c", b"")
+
+
+def test_module_needs_neither_pytest_nor_z3() -> None:
+    assert testing.FakeSolver is solver.FakeSolver
+    script = """
+import sys
+sys.modules["pytest"] = sys.modules["z3"] = None
+from bettong import testing
+testing.frozen_contract()
+print(testing.claim_result(*testing.INFEASIBLE)["verdict"])
+"""
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "UNSAT\n", "")

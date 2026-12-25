@@ -537,6 +537,11 @@ def test_credential_ref_is_a_name_not_a_value(value: str) -> None:
     _assert_code(document, "data-sources")
 
 
+@pytest.mark.parametrize("value", ["feed one", "feed/one"])
+def test_registry_source_id_fits_a_local_label(value: str) -> None:
+    _assert_code(with_value(BUILDERS["data-sources"](), ("sources", 0, "id"), value), "data-sources")
+
+
 def test_reported_and_recomputed_may_be_null_for_unavailable() -> None:
     record = BUILDERS["evidence"]()
     record = {**record, "reported": {"count": None}, "recomputed": {"count": None}}
