@@ -1208,9 +1208,12 @@ def test_a_unit_without_values_is_unavailable_whatever_the_methods_say(lab: Lab,
             for row in rows
         ]
 
-    nothing: dict[str, Any] = {"reported": {"mean": None}, "recomputed": {"mean": None}}
-    sure = {**claim_result("2", ("1", "3")), **nothing}
-    checker = claiming(lambda result: {**sure, "unit_ref": result["unit_ref"]})
+    # The checker says what was reported, and recomputes a value anyway, under a name that is no field of a record:
+    # only the observations can tell.
+    sure = {**claim_result("2", ("1", "3")), "recomputed": {"mean": "2"}}
+    checker = claiming(
+        lambda result: {**sure, "unit_ref": result["unit_ref"], "reported": result["reported"]}
+    )
     result = checked(lab, reader=reading(blank), checker=checker, solver=answering(Verdict.SAT))
     assert result == dict.fromkeys(CASES, "UNAVAILABLE")
 

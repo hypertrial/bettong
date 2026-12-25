@@ -116,15 +116,22 @@ class Reader:
 class Checker:
     """A correct checker of both claims. It empties its inputs afterwards: every call must get fresh copies."""
 
-    def __init__(self, forced: Mapping[tuple[str, str], str] | None = None, **result: str) -> None:
-        self.forced, self.result = forced or {}, result  # result replaces parts of every answer
+    def __init__(
+        self,
+        forced: Mapping[tuple[str, str], str] | None = None,
+        only: tuple[str, str] | None = None,
+        **result: Any,
+    ) -> None:
+        self.forced = forced or {}
+        self.only, self.result = only, result  # result replaces parts of every answer, or of one pair's
         self.calls: list[tuple[str, str]] = []
 
     def check(self, claim_id: str, records: list[Any], reported: dict[str, Any], contract: Any) -> Any:
         name, field = reported["unit_ref"], FIELD[claim_id]
         self.calls.append((claim_id, name))
         said = reported["values"][field]["value"]
-        readings = [parse_rational(item["values"]["reading"]["value"]) for item in records]
+        given = [item["values"]["reading"]["value"] for item in records]
+        readings = [parse_rational(reading) for reading in given if reading is not None]
         verdict, payload, found = "UNAVAILABLE", "", None
         if readings:
             found = sum(readings) / len(readings) if claim_id == AVG else max(readings)
@@ -153,7 +160,7 @@ class Checker:
             "tolerances_applied": [],
             "derivation": {"kind": "smtlib", "payload": payload},
             "population": {"expected": len(readings), "observed": len(readings)},
-            **self.result,
+            **(self.result if self.only in (None, (claim_id, name)) else {}),
         }
 
 
@@ -367,6 +374,15 @@ def test_a_result_that_names_another_claim_or_unit_is_refused(tmp_path: Path, wr
 # A claim whose own published field is blank
 
 
+def one_weak_claim(**maximum: str | None) -> dict[str, Any]:
+    """DATA with other published maxima, by unit."""
+    return DATA | {name: [{**DATA[name][0], "max": said}, DATA[name][1]] for name, said in maximum.items()}
+
+
+ONE_BLANK_MAXIMUM = one_weak_claim(w2=None)
+NO_READING = DATA | {"w2": [DATA["w2"][0], [None, None]]}
+
+
 class Hostile(Checker):
     """Decides every unit whose published field is blank, with a payload that Z3 confirms."""
 
@@ -405,17 +421,53 @@ def test_a_blank_field_is_never_decided_though_the_other_claims_is_filled(
     assert (top["unavailable"], top["compatible"], top["contradictory"]) == (2, 0, 1)
 
 
-@pytest.mark.parametrize("verdict", ["SAT", "UNSAT"])
-@pytest.mark.parametrize("recomputed", [{"max": None}, {}], ids=["null", "nothing"])
-def test_a_claim_that_recomputed_nothing_is_not_decisive(
-    tmp_path: Path, verdict: str, recomputed: dict[str, Any]
+def answering(verdict: str, **says: Any) -> Checker:
+    """A correct checker, but for (TOP, "w2"): that verdict, a payload Z3 confirms, and says."""
+    payload = {"SAT": "(assert true)", "UNSAT": "(assert false)"}.get(verdict, "")
+    derivation = {"kind": "smtlib", "payload": payload}
+    return Checker(only=(TOP, "w2"), verdict=verdict, derivation=derivation, **says)
+
+
+@pytest.mark.parametrize("verdict", ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT"])
+@pytest.mark.parametrize(
+    "says",
+    [{"recomputed": {"max": None}}, {"recomputed": {}}, {"reported": {}}, {"reported": {"max": None}}],
+    ids=["recomputed null", "recomputed nothing", "no field named", "null for the 4 observed"],
+)
+def test_only_a_decision_needs_values_to_show(tmp_path: Path, verdict: str, says: dict[str, Any]) -> None:
+    """The unit is healthy. UNKNOWN and TIMEOUT stay, so max_inconclusive still counts them."""
+    decisive = verdict in ("SAT", "UNSAT")
+    found = {TOP: {"expected": 3, "compatible": 1, "contradictory": 1}}  # without w2
+    lab = two(tmp_path, checker=answering(verdict, **says), independent=Recount(RECOUNT | found))
+    with lab.open() as run:
+        lab.advance(run, "build_audit_report")
+        if decisive:
+            lab.phase(run, "qualify_investigation")
+        else:
+            refused("not_qualified", lab.phase, run, "qualify_investigation")
+            results = run.store.get_asset(lab.ledger.events()[-1]["outputs"]["qualification"])
+            assert {failure["code"] for failure in results["failures"]} == {"inconclusive_overrun"}
+    verdicts = {grain(record): record["verdict"] for record in stored(lab)["records"]}
+    assert verdicts == VERDICTS | {(TOP, "w2"): "UNAVAILABLE" if decisive else verdict}
+
+
+@pytest.mark.parametrize("verdict", ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR"])
+@pytest.mark.parametrize(
+    ("data", "says"),
+    [
+        (ONE_BLANK_MAXIMUM, {"reported": {"max": None}}),
+        (NO_READING, {"recomputed": {"max": "4"}, "population": {"expected": 2, "observed": 2}}),
+    ],
+    ids=["named field blank", "no usable record"],
+)
+def test_without_data_any_verdict_but_error_is_unavailable(
+    tmp_path: Path, verdict: str, data: dict[str, Any], says: dict[str, Any]
 ) -> None:
-    result = {"verdict": verdict, "recomputed": recomputed}
-    payload = "(assert true)" if verdict == "SAT" else "(assert false)"
-    lab = two(tmp_path, checker=Checker(**result, derivation={"kind": "smtlib", "payload": payload}))
+    lab = two(tmp_path, data=data, checker=answering(verdict, **says))
     with lab.open() as run:
         lab.advance(run, "check_population")
-    assert {record["verdict"] for record in stored(lab)["records"]} == {"UNAVAILABLE"}
+    verdicts = {grain(record): record["verdict"] for record in stored(lab)["records"]}
+    assert verdicts[TOP, "w2"] == ("ERROR" if verdict == "ERROR" else "UNAVAILABLE")
 
 
 @pytest.mark.parametrize("value", [None, "4"])
@@ -437,6 +489,7 @@ def test_a_reported_name_that_the_observation_lacks_is_refused(tmp_path: Path, v
         ((AVG, ""), "expected_units_invalid"),
         ((AVG, 1), "expected_units_invalid"),
         ((None, "w1"), "expected_units_invalid"),
+        ((AVG, " "), "expected_units_invalid"),
         ("w1", "expected_units_invalid"),  # the shape of 1.x
         ((AVG, "w1", "w1"), "expected_units_invalid"),
         ((AVG, "w1"), "duplicate_unit"),
@@ -534,11 +587,6 @@ def test_the_audit_names_the_frame_it_was_held_against(promoted: dict[str, Any])
 
 
 # Gates
-
-
-def one_weak_claim(**maximum: str | None) -> dict[str, Any]:
-    """DATA with other published maxima, by unit."""
-    return DATA | {name: [{**DATA[name][0], "max": said}, DATA[name][1]] for name, said in maximum.items()}
 
 
 def test_one_claim_cannot_hide_the_low_coverage_of_the_other(tmp_path: Path) -> None:
