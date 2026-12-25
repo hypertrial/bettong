@@ -122,6 +122,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
     Then run `bettong replay <kit folder> --solver z3`. It exits 0 only when every decisive record is verified.
     That says the records replay, not that they are the published claim: also compare `claim_digest` and `status` in
     its data with the manifest in `publication/`. Both are null in a kit without a manifest.
+    An edition that was corrected since also has a `<slug>-<claim16>-retired.json` there.
     It never runs the re-decider: an `smtlib` record is verified by the solver alone.
     `bettong replay` has no lab adapter, so records that need one are inconclusive (exit 3). Replay those with the
     lab's own `replay` verb.

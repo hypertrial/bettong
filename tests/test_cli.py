@@ -2403,6 +2403,19 @@ def test_the_console_script_without_a_stdout_logs_one_line() -> None:
     assert (done.returncode, json.loads(line)["codes"]) == (5, ["write_failed"])
 
 
+def test_a_stderr_closed_at_start_leaves_one_document_on_stdout() -> None:
+    script = "import sys; from bettong.cli import main; sys.exit(main(['capabilities']))"
+    done = subprocess.run(
+        ["/bin/sh", "-c", 'exec "$@" 2>&-', "sh", sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_script_env(),
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, json.loads(done.stdout)["command"]) == (0, "capabilities")
+
+
 # init, validate and formatters: the data env name and the formatter's own refusals.
 
 

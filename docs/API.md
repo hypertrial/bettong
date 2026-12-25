@@ -551,7 +551,8 @@ Returns a manifest that `validate_manifest(manifest, contract=contract)` accepts
 `FIELDS`; the rest are null. `sources` holds `id`, `url` and `sha256` for each file, stored sorted with the query
 and fragment of each URL dropped. `files` maps published names to SHA-256 digests. `evidence` and `audit` are the
 records and the audit report that the manifest is about. Every status but `draft` needs both, and a draft may have
-neither (`schema_invalid`). Both must be made under `contract` (`contract_mismatch`). `attestation` is the digest of the attestation. `supersedes` is the claim digest of the edition it replaces. Raises `ValidationError`
+neither (`schema_invalid`). Both must be made under `contract` (`contract_mismatch`). That the audit's rows and
+counts agree with the evidence is not checked here; the pipeline and `verify_replay_kit` do. `attestation` is the digest of the attestation. `supersedes` is the claim digest of the edition it replaces. Raises `ValidationError`
 `field_unknown`, `source_invalid`, and the codes of `validate_manifest`, `check_evidence` and `validate_contract`. No side effects.
 
 Two fields bind the evidence and the audit to the claim digest. Both are null in a draft.
@@ -665,7 +666,8 @@ record was verified, and every record that holds SAT or UNSAT was verified.
 
 `claim_digest` and `status` are those of the kit's manifest, and None without one. A full replay shows that the
 records replay, not that they are the published claim, because anyone can make a kit that replays. Compare both
-values with the publication or the ledger to know that.
+values with the publication or the ledger to know that. An edition that was corrected since also has a
+`<slug>-<claim16>-retired.json` in the publication folder.
 
 ## bettong.regression
 

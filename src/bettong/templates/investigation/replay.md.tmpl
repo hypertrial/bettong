@@ -18,6 +18,7 @@ Replay one evidence record, or a replay kit folder, with no data root:
 
 Exit 0 means that the records replay, not that they are the published claim. For a kit, compare `claim_digest` and
 `status` in the data with the manifest in `publication/`, or with the ledger. Both are null without a manifest.
+An edition that was corrected since also has a `-retired.json` in `publication/`.
 
 `--solver z3` needs the `bettong[solver]` extra. Replay the whole state with the lab's adapters:
 

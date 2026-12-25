@@ -254,7 +254,8 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
     }
     if trace is not None:
         log["traceback"] = trace
-    print(json.dumps(log), file=sys.stderr)
+    if sys.stderr is not None:  # closed at start: print would add the line to the envelope on stdout
+        print(json.dumps(log), file=sys.stderr)
     return code
 
 

@@ -202,7 +202,8 @@ zero.
 - No verb writes a replay kit. In lab code, call `build_replay_kit` from `bettong.replaykit` with the stored contract,
   audit, evidence, edition and attestation, then check the folder with `bettong replay <kit folder> --solver z3`.
   Exit 0 means that the records replay. Compare `claim_digest` and `status` in its data with the manifest in
-  `publication/` to know that the kit is the published claim.
+  `publication/` to know that the kit is the published claim. An edition that was corrected since also has a
+  `-retired.json` there.
 
 ## Commands
 Run the lab CLI from the repo root: `uv run --no-sync python -m <module>.cli <verb> [flags]`.

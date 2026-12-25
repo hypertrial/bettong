@@ -142,6 +142,7 @@ def build_manifest(
     but draft, which may have neither; evidence_content_sha256 covers each record except its digest and
     validator, in any order, and audit_content_sha256 the audit's investigation, contract hash, frame and counts;
     attestation is the digest of the attestation; supersedes is the claim digest of the edition replaced.
+    Not checked: that the audit's rows and counts agree with the evidence, as the pipeline and verify_replay_kit do.
     Raises ValidationError: field_unknown (fields has a name outside FIELDS), source_invalid, contract_mismatch
     (also for a record or an audit of another contract), and the other codes of validate_manifest, check_evidence
     and validate_contract. No side effects.
