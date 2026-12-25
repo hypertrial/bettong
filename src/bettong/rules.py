@@ -1,0 +1,932 @@
+"""Declared rules: checked once, then applied to one unit's raw text at a time.
+
+A rule and the text of a unit become a Problem of exact numbers, which bettong.linear decides. Anything unclear in
+the data is UNKNOWN with a reason, never a verdict. Anything unclear in a rule is refused when it is loaded.
+"""
+
+import math
+import re
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from fractions import Fraction
+from typing import Any
+
+from bettong.errors import ValidationError
+from bettong.exact import parse_rational
+from bettong.linear import Equation, Extreme, Problem, Value, check_answer, solve_problem
+from bettong.schemas import raise_problems, validate_instance
+from bettong.solver import Verdict
+
+_KINDS = ("field", "sum", "mean", "min", "max", "count", "unknown", "constant")
+# The reasons for UNKNOWN that come from reading values, in the order in which one is reported.
+_VALUE_REASONS = (
+    "missing_value",
+    "not_a_number",
+    "unlisted_code",
+    "decimals_unclear",
+    "negative_radius",
+    "not_whole",
+    "outside_range",
+    "nothing_selected",
+)
+_SOLVER_REASONS = ("too_many_splits", "number_too_long", "solver_gave_up", "timeout")
+_MAX_CASES = 1000  # solve_problem's default
+_EXACT = ("constant", Fraction())
+_BARE_UNITS = frozenset({"percent", "ratio", "fraction", "rate", "count", "number"})
+_UNIT = re.compile(r"\s*(?:1|([^\W\d_][\w ]*?)\s*(?:\^\s*(-?[0-9]{1,3}))?)\s*")
+_NUMBER = re.compile(r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?|[0-9]+/[0-9]+)")
+_PLAIN = re.compile(r"[+-]?(?:[0-9]+(?:\.([0-9]+))?|\.([0-9]+))")
+
+_Cell = tuple[str, str]  # table id, field id
+_Radius = tuple[
+    str, Any
+]  # ("constant", Fraction), ("field", field id) or ("printed", decimals, None: "text")
+_Data = dict[str, list[Mapping[str, str]]]
+
+
+@dataclass(frozen=True)
+class _Field:
+    number: bool
+    missing: frozenset[str]
+    unit: Counter[str] | None
+    whole: bool
+    low: Fraction | None
+    high: Fraction | None
+
+
+@dataclass(frozen=True)
+class _Table:
+    reported: bool
+    row_unit: Counter[str] | None  # what one record is, None for a reported table
+    key: tuple[str, ...]
+    fields: dict[str, _Field]
+
+
+@dataclass(frozen=True)
+class _Term:
+    kind: str  # one of _KINDS
+    table: str
+    name: str  # a field or an unknown
+    number: Fraction  # a constant
+    where: frozenset[tuple[str, frozenset[str] | None, frozenset[str]]]  # keep None: "present"
+    weight: str
+    times: tuple["_Term", ...]
+
+
+_Terms = tuple[tuple[int, _Term], ...]  # (sign, term)
+_ONE = _Term("constant", "", "", Fraction(1), frozenset(), "", ())
+
+
+@dataclass(frozen=True)
+class _Reading:
+    id: str
+    tables: tuple[str, ...]  # every table whose rows this reading examines
+    radius: dict[_Cell, _Radius]
+    unknowns: dict[str, Value]
+    equations: tuple[tuple[str, _Terms], ...]  # relation, and left minus right
+    tests: tuple[tuple[_Terms, ...], ...]  # published values that may have no effect: left - right by each
+    assumed_exact: bool
+
+
+@dataclass(frozen=True)
+class _Claim:
+    expect: dict[str, tuple[str, Any]]
+    readings: tuple[_Reading, ...]  # empty when the lab checks the claim
+
+
+@dataclass(frozen=True)
+class Rules:
+    """Checked rules, made by compile_rules. Reusable for any number of units, and picklable."""
+
+    tables: dict[str, _Table]
+    claims: dict[str, _Claim]
+
+
+# Loading.
+
+
+def _unique(items: list[dict[str, Any]], path: str, problems: set[str]) -> None:
+    counts = Counter(item["id"] for item in items)
+    problems.update(f"{path}: id {name!r} is used twice" for name, count in counts.items() if count > 1)
+
+
+def _dimension(text: str, path: str, problems: set[str]) -> Counter[str] | None:
+    """Return the powers of the names in a unit, or None for bad unit text."""
+    parts = re.split(r"([*/])", text)
+    powers: Counter[str] = Counter()
+    for index in range(0, len(parts), 2):
+        match = _UNIT.fullmatch(parts[index])
+        if match is None or (match[1] or "").lower() in _BARE_UNITS:
+            problems.add(f"{path}: not a unit that says of what")
+            return None
+        if match[1]:
+            sign = -1 if index and parts[index - 1] == "/" else 1
+            powers[match[1]] += sign * int(match[2] or 1)
+    return powers
+
+
+def _product(first: Counter[str] | None, second: Counter[str] | None) -> Counter[str] | None:
+    if first is None or second is None:
+        return None
+    total = first.copy()
+    total.update(second)  # adds negative powers too, which + would drop
+    return total
+
+
+def _limits(raw: dict[str, Any], path: str, problems: set[str]) -> tuple[Fraction | None, Fraction | None]:
+    low, high = (parse_rational(raw[name]) if name in raw else None for name in ("min", "max"))
+    if low is not None and high is not None:
+        if low > high or raw["whole"] and math.ceil(low) > math.floor(high):
+            problems.add(f"{path}: no allowed value lies between min and max")
+    return low, high
+
+
+def _table(raw: dict[str, Any], path: str, problems: set[str]) -> _Table:
+    _unique(raw["fields"], f"{path}.fields", problems)
+    fields = {}
+    for index, field in enumerate(raw["fields"]):
+        at = f"{path}.fields[{index}]"
+        number = field["kind"] == "number"
+        unit = _dimension(field["unit"], f"{at}.unit", problems) if number else None
+        whole = field.get("whole", False)
+        limits = _limits(field, at, problems)
+        fields[field["id"]] = _Field(number, frozenset(field["missing"]), unit, whole, *limits)
+    reported, key = raw["role"] == "reported", tuple(raw["key"])
+    if reported == bool(key):
+        problems.add(f"{path}.key: empty for a reported table, and not empty for a record table")
+    if len(set(key)) != len(key) or not set(key) <= fields.keys():
+        problems.add(f"{path}.key: not distinct fields of the table")
+    row_unit = None if reported else _dimension(raw["row_unit"], f"{path}.row_unit", problems)
+    if row_unit is not None and not any(row_unit.values()):
+        problems.add(f"{path}.row_unit: does not say what one row is")
+    return _Table(reported, row_unit, key, fields)
+
+
+def _content(term: _Term) -> frozenset[tuple[_Term, int]]:
+    """Return a term as the things it multiplies, however they were spelled or ordered."""
+    return frozenset(Counter((replace(term, times=()), *term.times)).items())
+
+
+def _reading_content(reading: _Reading) -> tuple[frozenset[Any], ...]:
+    equations = Counter(
+        (relation, frozenset(Counter((sign, _content(term)) for sign, term in terms).items()))
+        for relation, terms in reading.equations
+    )
+    return tuple(frozenset(part.items()) for part in (reading.radius, reading.unknowns, equations))
+
+
+def _derivative(terms: _Terms, cell: _Cell) -> _Terms:
+    """Return what changing one published value alone changes in terms: each place it stands, taken out."""
+    found = []
+    for sign, term in terms:
+        if term.kind == "field" and (term.table, term.name) == cell:
+            found.append((sign, replace(_ONE, times=term.times)))
+        for index, factor in enumerate(term.times):
+            if factor.kind == "field" and (factor.table, factor.name) == cell:
+                found.append((sign, replace(term, times=term.times[:index] + term.times[index + 1 :])))
+    return tuple(found)
+
+
+def _tests(equations: tuple[tuple[str, _Terms], ...]) -> tuple[tuple[_Terms, ...], ...]:
+    """Return, for each published value that the data could leave without effect, its derivatives."""
+    cells = {
+        (item.table, item.name)
+        for _, terms in equations
+        for _, term in terms
+        for item in (term, *term.times)
+        if item.kind == "field"
+    }
+    tests = []
+    for cell in sorted(cells):
+        derivatives = tuple(d for _, terms in equations if (d := _derivative(terms, cell)))
+        if not any(len(d) == 1 and d[0][1] == _ONE for d in derivatives):  # that one always has an effect
+            tests.append(derivatives)
+    return tuple(tests)
+
+
+class _ReadingCompiler:
+    """Checks one reading against the tables, and notes what its terms need."""
+
+    def __init__(
+        self,
+        tables: dict[str, _Table],
+        expect: dict[str, tuple[str, Any]],
+        raw: dict[str, Any],
+        path: str,
+        problems: set[str],
+    ) -> None:
+        self.tables, self.expect, self.raw, self.path, self.problems = tables, expect, raw, path, problems
+        self.radius: dict[_Cell, _Radius] = {}
+        self.explained: set[_Cell] = set()
+        self.needed: set[_Cell] = set()
+        self.refused: set[_Cell] = set()  # radius fields of another table, already reported
+        self.touched: set[str] = set()
+        self.unknowns: dict[str, Value] = {}
+        self.units: dict[str, Counter[str] | None] = {}
+        self.used_unknowns: set[str] = set()
+
+    def compile(self) -> _Reading:
+        raw, path = self.raw, self.path
+        for name, unknown in raw["unknowns"].items():
+            at = f"{path}.unknowns.{name}"
+            self.units[name] = _dimension(unknown["unit"], f"{at}.unit", self.problems)
+            self.unknowns[name] = Value(*_limits(unknown, at, self.problems), unknown["whole"])
+        self.uses()
+        equations = tuple(
+            self.equation(equation, f"{path}.equations[{index}]")
+            for index, equation in enumerate(raw["equations"])
+        )
+        for table, name in list(self.needed):
+            kind, argument = self.radius[table, name]
+            if kind == "field" and argument:
+                self.need((table, argument), f"{path}.uses.{table}.{name}", exact=True)
+        for table in list(self.touched):
+            kind, argument = self.expect.get(table, ("", None))
+            if kind == "count_field" and argument:
+                self.touched.add(argument[0])
+                if self.radius.get(argument, _EXACT) != _EXACT:
+                    self.problems.add(f"{path}.uses.{argument[0]}.{argument[1]}: a count_field is exact")
+        for table, name in self.radius.keys() - self.needed - self.refused:
+            self.problems.add(f"{path}.uses.{table}.{name}: nothing needs it")
+        for name in self.unknowns.keys() - self.used_unknowns:
+            self.problems.add(f"{path}.unknowns.{name}: not used")
+        assumed = any(
+            self.radius[cell] == _EXACT
+            and not self.tables[cell[0]].fields[cell[1]].whole
+            and cell not in self.explained
+            for cell in self.needed
+        )
+        tables = tuple(sorted(self.touched))
+        return _Reading(raw["id"], tables, self.radius, self.unknowns, equations, _tests(equations), assumed)
+
+    def field(self, ref: str, path: str, *, reported: bool | None, number: bool = True) -> _Cell | None:
+        table_id, _, name = ref.partition(".")
+        table = self.tables.get(table_id)
+        field = table.fields.get(name) if table else None
+        if table is None or field is None:
+            self.problems.add(f"{path}: unknown field {ref!r}")
+        elif reported is not None and table.reported != reported:
+            self.problems.add(f"{path}: {ref!r} is not in a {'reported' if reported else 'record'} table")
+        elif field.number != number:
+            self.problems.add(f"{path}: {ref!r} is not a {'number' if number else 'text'} field")
+        else:
+            return table_id, name
+        return None
+
+    def uses(self) -> None:
+        for ref, use in self.raw["uses"].items():
+            at = f"{self.path}.uses.{ref}"
+            cell = self.field(ref, at, reported=None)
+            ((kind, argument),) = use["radius"].items()
+            if kind == "constant":
+                argument = parse_rational(argument)
+            elif kind == "printed":
+                argument = None if argument == "text" else argument
+            else:
+                other = self.field(argument, f"{at}.radius", reported=None)
+                argument = ""
+                if cell and other and other[0] != cell[0]:
+                    self.problems.add(f"{at}.radius: in another table")
+                    self.refused.add(other)
+                elif cell and other:
+                    argument = other[1]
+                    fields = self.tables[cell[0]].fields
+                    if fields[argument].unit != fields[cell[1]].unit:
+                        self.problems.add(f"{at}.radius: not of the same unit")
+            if "exact_because" in use and (kind, argument) != _EXACT:
+                self.problems.add(f"{at}.exact_because: only with a constant radius of 0")
+            if cell:
+                self.radius[cell] = (kind, argument)
+                if "exact_because" in use:
+                    self.explained.add(cell)
+
+    def need(self, cell: _Cell, path: str, *, exact: bool) -> None:
+        table, name = cell
+        if cell not in self.radius:
+            if name not in self.tables[table].key:
+                self.problems.add(f"{path}: {table}.{name} is used but not listed in uses")
+                return
+            self.radius[cell] = _EXACT
+        self.needed.add(cell)
+        if exact and self.radius[cell] != _EXACT:
+            self.problems.add(f"{path}: {table}.{name} must be exact here")
+
+    def equation(self, raw: dict[str, Any], path: str) -> tuple[str, _Terms]:
+        left, right = (
+            [self.term(term, f"{path}.{side}[{index}]") for index, term in enumerate(raw[side])]
+            for side in ("left", "right")
+        )
+        units = [unit for _, unit in left + right if unit is not None]
+        if any(unit != units[0] for unit in units):
+            self.problems.add(f"{path}: units differ")
+        if not any(t.kind == "field" for term, _ in left + right for t in (term, *term.times)):
+            self.problems.add(f"{path}: no reported field")
+        if {_content(term) for term, _ in left} & {_content(term) for term, _ in right}:
+            self.problems.add(f"{path}: a term stands on both sides")
+        return raw["is"], tuple((1, term) for term, _ in left) + tuple((-1, term) for term, _ in right)
+
+    def term(
+        self, raw: dict[str, Any], path: str, *, factor: bool = False
+    ) -> tuple[_Term, Counter[str] | None]:
+        """Return the checked term and its unit, None when that cannot be told."""
+        kind = next(kind for kind in _KINDS if kind in raw)
+        table, name, number, unit = "", "", Fraction(), None
+        if "unit" in raw:
+            unit = _dimension(raw["unit"], f"{path}.unit", self.problems)
+        if kind == "constant":
+            number = parse_rational(raw[kind])
+        elif kind == "unknown":
+            name = raw[kind]
+            if name not in self.unknowns:
+                self.problems.add(f"{path}: unknown {name!r} is not declared")
+            self.used_unknowns.add(name)
+            unit = self.units.get(name)
+        elif kind == "count":
+            if raw[kind] in self.tables and not self.tables[raw[kind]].reported:
+                table = raw[kind]
+                unit = self.tables[table].row_unit
+            else:
+                self.problems.add(f"{path}: {raw[kind]!r} is not a record table")
+        elif cell := self.field(raw[kind], path, reported=kind == "field"):
+            table, name = cell
+            self.need(cell, path, exact=factor)
+            unit = self.tables[table].fields[name].unit
+        if table:
+            self.touched.add(table)
+        where = frozenset(
+            self.filter(item, table, f"{path}.where[{index}]")
+            for index, item in enumerate(raw.get("where", ()))
+        )
+        weight = ""
+        if "weight" in raw and (cell := self.field(raw["weight"], f"{path}.weight", reported=False)):
+            if table and cell[0] != table:
+                self.problems.add(f"{path}.weight: in another table")
+            self.need(cell, f"{path}.weight", exact=True)
+            weight = cell[1]
+            unit = _product(unit, self.tables[cell[0]].fields[weight].unit)
+        times = []
+        for index, item in enumerate(raw.get("times", ())):
+            compiled, other = self.term(item, f"{path}.times[{index}]", factor=True)
+            times.append(compiled)
+            unit = _product(unit, other)
+        return _Term(kind, table, name, number, where, weight, tuple(times)), unit
+
+    def filter(
+        self, raw: dict[str, Any], table: str, path: str
+    ) -> tuple[str, frozenset[str] | None, frozenset[str]]:
+        present = "present" in raw
+        cell = self.field(raw["field"], path, reported=False, number=present)
+        if cell and table and cell[0] != table:
+            self.problems.add(f"{path}: in another table than its term")
+        name = cell[1] if cell else ""
+        if present:
+            return name, None, frozenset()
+        keep, drop = frozenset(raw["keep"]), frozenset(raw.get("drop", ()))
+        if keep & drop:
+            self.problems.add(f"{path}: keep and drop must not overlap")
+        missing = self.tables[cell[0]].fields[name].missing if cell else frozenset()
+        return name, keep, drop - missing  # a missing code is no value, so it cannot drop a row
+
+
+def _expectation(
+    tables: dict[str, _Table], table_id: str, raw: dict[str, Any], path: str, problems: set[str]
+) -> tuple[str, Any]:
+    ((kind, argument),) = raw.items()
+    if kind == "keys":
+        keys = [tuple(key) for key in argument]
+        table = tables.get(table_id)
+        if table and any(len(key) != len(table.key) for key in keys):
+            problems.add(f"{path}.keys: wrong number of parts")
+        if len(set(keys)) != len(keys):
+            problems.add(f"{path}.keys: a key is repeated")
+        return kind, frozenset(keys)
+    if kind == "count_field":
+        source, _, name = argument.partition(".")
+        field = tables[source].fields.get(name) if source in tables and tables[source].reported else None
+        if field is None or not field.number or not field.whole:
+            problems.add(f"{path}.count_field: not a whole number field of a reported table")
+            return kind, None
+        if table_id in tables and field.unit != tables[table_id].row_unit:
+            problems.add(f"{path}.count_field: its unit is not the table's row_unit")
+        return kind, (source, name)
+    return kind, argument
+
+
+def _claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: set[str]) -> _Claim:
+    if raw["check"] != "linear":
+        return _Claim({}, ())
+    expect = {
+        table: _expectation(tables, table, entry, f"{path}.expect.{table}", problems)
+        for table, entry in raw["expect"].items()
+    }
+    _unique(raw["readings"], f"{path}.readings", problems)
+    readings = tuple(
+        _ReadingCompiler(tables, expect, reading, f"{path}.readings[{index}]", problems).compile()
+        for index, reading in enumerate(raw["readings"])
+    )
+    if len({_reading_content(reading) for reading in readings}) != len(readings):
+        problems.add(f"{path}.readings: two readings have the same content")
+    used = {table for reading in readings for table in reading.tables if not tables[table].reported}
+    problems.update(f"{path}.expect: nothing for table {table!r}" for table in used - expect.keys())
+    problems.update(f"{path}.expect.{table}: the claim does not use it" for table in expect.keys() - used)
+    return _Claim(expect, readings)
+
+
+def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) -> Rules:
+    """Check the declared tables and claims once, and return them ready to apply to any number of units.
+
+    Raises ValidationError: schema_invalid when the rules break the rules schema, else rules_invalid, listing each
+    problem by its path, at most 20. No side effects.
+    """
+    validate_instance("rules", {"schema": "bettong.rules/1", "tables": tables, "claims": claims})
+    problems: set[str] = set()
+    _unique(tables, "$.tables", problems)
+    _unique(claims, "$.claims", problems)
+    compiled = {
+        table["id"]: _table(table, f"$.tables[{index}]", problems) for index, table in enumerate(tables)
+    }
+    by_claim = {
+        claim["id"]: _claim(compiled, claim, f"$.claims[{index}]", problems)
+        for index, claim in enumerate(claims)
+    }
+    raise_problems("rule set", problems, code="rules_invalid", next_action="Correct the listed rules.")
+    return Rules(compiled, by_claim)
+
+
+# Reading one unit.
+
+
+def _parse(text: str) -> Fraction | None:
+    """Return the exact value of a number as written in the data, or None when text is not a number."""
+    if len(text) > 1000 or not _NUMBER.fullmatch(text):
+        return None
+    try:
+        return Fraction(text)
+    except (ZeroDivisionError, ValueError):
+        return None
+
+
+def _half_unit(text: str, declared: int | None) -> Fraction | None:
+    """Return half a unit of the last printed place, or None when the number of decimals is unclear."""
+    match = _PLAIN.fullmatch(text)
+    if match is None:
+        return None
+    places = len(match[1] or match[2] or "")
+    # Counted from the text, a whole number ending in 0 may have been rounded to tens.
+    unclear = places == 0 and text.endswith("0") if declared is None else places != declared
+    return None if unclear else Fraction(1, 2 * 10**places)
+
+
+def _cut(field: _Field, low: Fraction, high: Fraction) -> tuple[Fraction, Fraction]:
+    """Return the interval cut to the field's min and max. It is empty (low > high) when it misses them."""
+    return (
+        low if field.low is None else max(low, field.low),
+        high if field.high is None else min(high, field.high),
+    )
+
+
+def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) -> _Data:
+    """Return every table's rows, records in key order. Raises ValidationError (rows_invalid)."""
+
+    def valid(record: object, table: _Table) -> bool:
+        return (
+            isinstance(record, Mapping)
+            and record.keys() == table.fields.keys()
+            and all(isinstance(text, str) for text in record.values())
+        )
+
+    data: _Data = {}
+    if isinstance(rows, Mapping) and all(table in rules.tables for table in rows):
+        for table_id, table in rules.tables.items():
+            records = rows.get(table_id, ())
+            if not (isinstance(records, Sequence) and all(valid(record, table) for record in records)):
+                break
+            data[table_id] = sorted(records, key=lambda record: [record[name] for name in table.key])
+        else:
+            return data
+    raise ValidationError(
+        "the rows do not have the declared tables and fields, all as text",
+        code="rows_invalid",
+        next_action="Give, for each declared table, a list of rows holding every declared field as a string.",
+    )
+
+
+def _repeated(table: _Table, keys: list[tuple[str, ...]]) -> bool:
+    """Return True when two keys are the same, the parts of number fields compared by value."""
+    numbers = [table.fields[name].number for name in table.key]
+    values = {
+        tuple(_parse(part) if number else part for part, number in zip(key, numbers, strict=True))
+        for key in keys
+    }
+    return len(values) != len(keys)
+
+
+def _as_expected(rules: Rules, data: _Data, expect: tuple[str, Any], keys: list[tuple[str, ...]]) -> bool:
+    kind, argument = expect
+    if kind == "keys":
+        return set(keys) == argument
+    if kind == "count":
+        return len(keys) == argument
+    if kind == "count_field":
+        table, name = argument
+        field, text = rules.tables[table].fields[name], data[table][0][name]
+        number = None if text in field.missing else _parse(text)
+        if number is None:
+            return False
+        low, high = _cut(field, number, number)
+        return low <= high and number == len(keys)
+    return True  # unstated
+
+
+def _shape(rules: Rules, claim: _Claim, reading: _Reading, data: _Data) -> str:
+    """Return why the rows a reading needs are not as declared, or "" when they are."""
+    reported = [table for table in reading.tables if rules.tables[table].reported]
+    records = [table for table in reading.tables if not rules.tables[table].reported]
+    if any(not data[table] for table in reported):
+        return "no_row"
+    if any(len(data[table]) > 1 for table in reported):
+        return "repeated_row"
+    if any(not data[table] for table in records):
+        return "no_records"
+    keys = {
+        table: [tuple(record[name] for name in rules.tables[table].key) for record in data[table]]
+        for table in records
+    }
+    columns = [
+        (rules.tables[table].fields[name], parts)
+        for table in records
+        for name, parts in zip(rules.tables[table].key, zip(*keys[table], strict=True), strict=True)
+    ]
+    if any(not field.missing.isdisjoint(parts) for field, parts in columns):
+        return "missing_key"
+    if any(field.number and any(_parse(part) is None for part in parts) for field, parts in columns):
+        return "not_a_number"
+    if any(_repeated(rules.tables[table], keys[table]) for table in records):
+        return "repeated_key"
+    if not all(_as_expected(rules, data, claim.expect[table], keys[table]) for table in records):
+        return "unexpected_records"
+    return ""
+
+
+class _Numbers:
+    """One reading over one unit: reads the text its terms ask for, and collects values, extremes and reasons.
+
+    A value read is a Fraction when exact, else the number of its Value, and None when a reason was added.
+    """
+
+    def __init__(self, rules: Rules, reading: _Reading, data: _Data, widen: int) -> None:
+        self.tables, self.reading, self.data, self.widen = rules.tables, reading, data, widen
+        self.reasons: set[str] = set()
+        self.values: list[Value] = []
+        self.extremes: dict[tuple[str, tuple[int, ...]], int] = {}
+        self.cells: dict[tuple[str, str, int], int | Fraction | None] = {}
+        self.unknowns: dict[str, int] = {}
+
+    def form(self, terms: _Terms) -> tuple[dict[int, Fraction], dict[int, Fraction], Fraction]:
+        """Return the sum of terms: the factors of values, those of extremes, and the constant."""
+        values: dict[int, Fraction] = {}
+        extremes: dict[int, Fraction] = {}
+        constant = sum((self.term(term, sign, values, extremes) for sign, term in terms), Fraction())
+        return values, extremes, constant
+
+    def problem(self) -> Problem | str:
+        equations = []
+        for relation, terms in self.reading.equations:
+            values, extremes, constant = self.form(terms)
+            equations.append(Equation(relation, tuple(values.items()), tuple(extremes.items()), constant))
+        if self.reasons:
+            return min(self.reasons, key=_VALUE_REASONS.index)
+        found = tuple(Extreme(kind, members) for kind, members in self.extremes)
+        return Problem(tuple(self.values), found, tuple(equations))
+
+    def tested(self) -> bool:
+        """Return whether every published value in the equations has an effect in one. Call after problem()."""
+
+        def effect(derivative: _Terms) -> bool:
+            values, extremes, constant = self.form(derivative)
+            return bool(constant or any(values.values()) or any(extremes.values()))
+
+        return all(any(map(effect, derivatives)) for derivatives in self.reading.tests)
+
+    def term(
+        self, term: _Term, sign: int, values: dict[int, Fraction], extremes: dict[int, Fraction]
+    ) -> Fraction:
+        """Add sign * term to the factors of values and extremes, and return what it adds to the constant."""
+        scale = Fraction(sign)
+        for factor in term.times:
+            scale *= self.term(factor, 1, {}, {})  # exact, so all of it is constant
+        kind = term.kind
+        if kind == "constant":
+            return scale * term.number
+        if kind == "unknown":
+            index = self.unknowns.setdefault(term.name, len(self.values))
+            if index == len(self.values):
+                self.values.append(self.reading.unknowns[term.name])
+            values[index] = values.get(index, Fraction()) + scale
+            return Fraction()
+        if kind == "field":
+            cells = [self.read(term.table, term.name, 0)]
+        else:
+            chosen = self.select(term)
+            if kind == "count":
+                return scale * len(chosen)
+            if not chosen:
+                self.reasons.add("nothing_selected")
+                return Fraction()
+            cells = [self.read(term.table, term.name, row) for row in chosen]
+        if kind in ("min", "max") and len(cells) > 1:  # over one row, it is that row's value
+            exact = [cell for cell in cells if isinstance(cell, Fraction)]
+            if len(exact) == len(cells):
+                return scale * (max(exact) if kind == "max" else min(exact))
+            members = tuple(sorted(cell for cell in cells if type(cell) is int))
+            if len(members) == len(cells):
+                index = self.extremes.setdefault((kind, members), len(self.extremes))
+                extremes[index] = extremes.get(index, Fraction()) + scale
+            return Fraction()
+        if kind == "mean":
+            scale /= len(cells)
+        weights: list[int | Fraction | None] = [Fraction(1)] * len(cells)
+        if term.weight:
+            weights = [self.read(term.table, term.weight, row) for row in chosen]
+        constant = Fraction()
+        for cell, weight in zip(cells, weights, strict=True):
+            if cell is None or not isinstance(weight, Fraction):
+                continue
+            if isinstance(cell, Fraction):
+                constant += scale * weight * cell
+            else:
+                values[cell] = values.get(cell, Fraction()) + scale * weight
+        return constant
+
+    def select(self, term: _Term) -> list[int]:
+        """Return the rows that pass every filter. A dropped row is examined no further, so order is free."""
+        fields = self.tables[term.table].fields
+        chosen = []
+        for row, record in enumerate(self.data[term.table]):
+            if any(record[name] in drop for name, _, drop in term.where):
+                continue
+            passes = True
+            for name, keep, _ in term.where:
+                text = record[name]
+                if text in fields[name].missing:
+                    passes = False
+                    if keep is not None:
+                        self.reasons.add("missing_value")
+                elif keep is None:
+                    if _parse(text) is None:
+                        self.reasons.add("not_a_number")
+                        passes = False
+                elif text not in keep:
+                    passes = False
+                    self.reasons.add("unlisted_code")
+            if passes:
+                chosen.append(row)
+        return chosen
+
+    def read(self, table: str, name: str, row: int) -> int | Fraction | None:
+        cell = table, name, row
+        if cell not in self.cells:
+            self.cells[cell] = self.convert(table, name, row)
+        return self.cells[cell]
+
+    def convert(self, table: str, name: str, row: int) -> int | Fraction | None:
+        """Turn one text into an exact number or a new Value, or add the reason why it cannot."""
+        field = self.tables[table].fields[name]
+        text = self.data[table][row][name]
+        if text in field.missing:
+            self.reasons.add("missing_value")
+            return None
+        number = _parse(text)
+        if number is None:
+            self.reasons.add("not_a_number")
+            return None
+        kind, radius = self.reading.radius[table, name]
+        if kind == "field":
+            radius = self.read(table, radius, row)
+            if not isinstance(radius, Fraction):
+                return None
+            if radius < 0:
+                self.reasons.add("negative_radius")
+                return None
+        elif kind == "printed":
+            radius = _half_unit(text, radius)
+            if radius is None:
+                self.reasons.add("decimals_unclear")
+                return None
+        low, high = _cut(field, number - radius, number + radius)
+        if field.whole and math.ceil(number - radius) > math.floor(number + radius):
+            self.reasons.add("not_whole")
+        elif low > high or field.whole and math.ceil(low) > math.floor(high):
+            self.reasons.add("outside_range")
+        elif kind == "constant" and not radius:
+            return number
+        else:
+            wider = self.widen * radius
+            self.values.append(Value(*_cut(field, number - wider, number + wider), field.whole))
+            return len(self.values) - 1
+        return None
+
+
+# Deciding.
+
+
+def _not_declared(kind: str, name: str) -> ValidationError:
+    return ValidationError(
+        f"no {kind} {name!r} to decide",
+        code=f"{kind}_unknown",
+        next_action='Name a declared claim whose check is "linear", and one of its readings.',
+    )
+
+
+def _claim_of(rules: Rules, claim_id: str) -> _Claim:
+    claim = rules.claims.get(claim_id)
+    if claim is None or not claim.readings:
+        raise _not_declared("claim", claim_id)
+    return claim
+
+
+def _problem(
+    rules: Rules, claim: _Claim, reading: _Reading, data: _Data, widen: int
+) -> tuple[Problem | str, bool]:
+    """Return a reading's Problem, or the reason there is none, and whether "fits" may be said of it."""
+    if reason := _shape(rules, claim, reading, data):
+        return reason, False
+    numbers = _Numbers(rules, reading, data, widen)
+    built = numbers.problem()
+    return built, not isinstance(built, str) and numbers.tested()
+
+
+def build_problem(
+    rules: Rules,
+    claim_id: str,
+    reading_id: str,
+    rows: Mapping[str, Sequence[Mapping[str, str]]],
+    *,
+    widen: int = 1,
+) -> Problem | str:
+    """Return one reading of a claim over one unit's rows as a Problem, or the reason why it is UNKNOWN.
+
+    Params: rows holds each table's rows as raw text, and their order does not matter; widen multiplies every
+    radius, but not a field's min and max. A Problem that fits may still be UNKNOWN in decide, as
+    value_not_tested.
+
+    Raises ValidationError: claim_unknown, reading_unknown or rows_invalid. No side effects.
+    """
+    claim = _claim_of(rules, claim_id)
+    reading = next((reading for reading in claim.readings if reading.id == reading_id), None)
+    if reading is None:
+        raise _not_declared("reading", reading_id)
+    return _problem(rules, claim, reading, _sorted_rows(rules, rows), widen)[0]
+
+
+def _undecided(reason: str) -> dict[str, Any]:
+    return {"result": "undecided", "reason": reason, "certificate": None}
+
+
+def _result(built: Problem | str, tested: bool, timeout_seconds: float) -> dict[str, Any]:
+    if isinstance(built, str):
+        return _undecided(built)
+    answer = solve_problem(built, timeout_seconds=timeout_seconds)
+    if answer.verdict == Verdict.SAT and not tested:  # a contradiction holds whatever the untested value is
+        return {"result": "undecided", "reason": "value_not_tested", "certificate": answer.certificate}
+    result = {Verdict.SAT: "fits", Verdict.UNSAT: "fails"}.get(answer.verdict, "undecided")
+    return {"result": result, "reason": answer.detail, "certificate": answer.certificate}
+
+
+def _overall(readings: list[dict[str, Any]]) -> tuple[str, str]:
+    """Return the verdict and reason that the readings' results give."""
+    if any(entry["result"] == "fits" for entry in readings):
+        return "SAT", ""
+    for entry in readings:
+        if entry["result"] == "undecided":
+            return "UNKNOWN", entry["reason"]
+    return "UNSAT", ""
+
+
+def _review(claim: _Claim, wider: list[str]) -> list[str]:
+    """Return what to look at again in an UNSAT decision, sorted, given the results with wider radii."""
+    review = ["assumed_exact"] if any(reading.assumed_exact for reading in claim.readings) else []
+    if "fits" in wider:
+        review.append("fits_wider")
+    elif "undecided" in wider:
+        review.append("wider_undecided")
+    return review
+
+
+def decide(
+    rules: Rules,
+    claim_id: str,
+    rows: Mapping[str, Sequence[Mapping[str, str]]],
+    *,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    """Decide one claim for one unit: every reading, and after UNSAT every reading again with radii doubled.
+
+    Params: rows as in build_problem; timeout_seconds limits each solve, not the whole call.
+
+    Returns JSON values: verdict ("SAT" when a reading fits, "UNSAT" when all fail, else "UNKNOWN"), reason,
+    review and readings, each with id, result ("fits", "fails" or "undecided"), reason, certificate and wider. A
+    reading that would fit, but in which some published value has no effect, is undecided (value_not_tested) and
+    keeps the point that fits.
+
+    Raises ValidationError (claim_unknown, rows_invalid, invalid_timeout), PreconditionError (solver_missing) and
+    BettongError (certificate_invalid, a defect).
+
+    Side effect: when Z3 is used, resets its global parameters to their defaults, in the whole process.
+    """
+    claim = _claim_of(rules, claim_id)
+    data = _sorted_rows(rules, rows)
+    readings = [
+        {
+            "id": reading.id,
+            **_result(*_problem(rules, claim, reading, data, 1), timeout_seconds),
+            "wider": None,
+        }
+        for reading in claim.readings
+    ]
+    verdict, reason = _overall(readings)
+    review: list[str] = []
+    if verdict == "UNSAT":
+        for reading, entry in zip(claim.readings, readings, strict=True):
+            entry["wider"] = _result(*_problem(rules, claim, reading, data, 2), timeout_seconds)
+        review = _review(claim, [entry["wider"]["result"] for entry in readings])
+    return {"verdict": verdict, "reason": reason, "review": review, "readings": readings}
+
+
+# Checking a decision: nothing in it is trusted.
+
+
+def _has_keys(value: object, *keys: str) -> bool:
+    # Exact types: a subclass, or a key of another type, runs its own code when compared.
+    return type(value) is dict and all(type(key) is str for key in value) and value.keys() == set(keys)
+
+
+def _is(value: object, expected: str) -> bool:
+    return type(value) is str and value == expected
+
+
+def _holds(built: Problem | str, tested: bool, entry: dict[str, Any]) -> bool:
+    """Return True when the data and the certificate allow the entry's result and reason."""
+    result, reason, certificate = entry["result"], entry["reason"], entry["certificate"]
+    if type(result) is not str or type(reason) is not str:
+        return False
+    if isinstance(built, str):
+        return result == "undecided" and certificate is None and reason == built
+    if math.prod(len(extreme.members) for extreme in built.extremes) > _MAX_CASES:
+        return result == "undecided" and certificate is None and reason == "too_many_cases"
+    if result == "undecided":
+        if reason == "value_not_tested":  # only of a reading that would fit, which its point shows
+            return not tested and check_answer(built, Verdict.SAT, certificate)
+        return certificate is None and reason in _SOLVER_REASONS
+    if reason:
+        return False
+    if result == "fails":
+        return check_answer(built, Verdict.UNSAT, certificate)
+    return result == "fits" and tested and check_answer(built, Verdict.SAT, certificate)
+
+
+def check_decision(
+    rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, str]]], decision: object
+) -> bool:
+    """Return True when decision is what rules and rows give, rebuilding every Problem and checking every
+    certificate. No solver runs, so an "undecided" for a solver's reason is taken as said.
+
+    A malformed or altered decision gives False. Raises ValidationError (claim_unknown, rows_invalid) for a bad
+    claim_id or rows. No side effects.
+    """
+    claim = _claim_of(rules, claim_id)
+    data = _sorted_rows(rules, rows)
+    if type(decision) is not dict or not _has_keys(decision, "verdict", "reason", "review", "readings"):
+        return False
+    entries = decision["readings"]
+    if type(entries) is not list or len(entries) != len(claim.readings):
+        return False
+    for reading, entry in zip(claim.readings, entries, strict=True):
+        if not (
+            _has_keys(entry, "id", "result", "reason", "certificate", "wider")
+            and _is(entry["id"], reading.id)
+            and _holds(*_problem(rules, claim, reading, data, 1), entry)
+        ):
+            return False
+    verdict, reason = _overall(entries)
+    review: list[str] = []
+    if verdict == "UNSAT":
+        for reading, entry in zip(claim.readings, entries, strict=True):
+            wider = entry["wider"]
+            if not (
+                _has_keys(wider, "result", "reason", "certificate")
+                and _holds(*_problem(rules, claim, reading, data, 2), wider)
+            ):
+                return False
+        review = _review(claim, [entry["wider"]["result"] for entry in entries])
+    elif any(entry["wider"] is not None for entry in entries):
+        return False
+    claimed = decision["review"]
+    return (
+        _is(decision["verdict"], verdict)
+        and _is(decision["reason"], reason)
+        and type(claimed) is list
+        and all(type(item) is str for item in claimed)
+        and claimed == review
+    )

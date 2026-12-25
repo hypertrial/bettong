@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bettong declared rules",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "tables", "claims"],
+  "properties": {
+    "schema": {"const": "bettong.rules/1"},
+    "tables": {"type": "array", "items": {"$ref": "#/$defs/table"}},
+    "claims": {"type": "array", "items": {"$ref": "#/$defs/claim"}}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "texts": {"type": "array", "items": {"type": "string"}},
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}(?!\\n)$"},
+    "slug": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}(?!\\n)$"},
+    "ref": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}\\.[a-z][a-z0-9_]{0,63}(?!\\n)$"},
+    "rational": {"type": "string", "maxLength": 1000, "pattern": "^-?[0-9]+(/0*[1-9][0-9]*|\\.[0-9]+)?(?!\\n)$"},
+    "table": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role", "description", "key", "fields"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "role": {"enum": ["reported", "record"]},
+        "description": {"$ref": "#/$defs/text"},
+        "key": {"type": "array", "items": {"$ref": "#/$defs/id"}},
+        "row_unit": {"$ref": "#/$defs/text"},
+        "fields": {"type": "array", "items": {"$ref": "#/$defs/field"}}
+      },
+      "if": {"required": ["role"], "properties": {"role": {"const": "record"}}},
+      "then": {"required": ["row_unit"]},
+      "else": {"not": {"required": ["row_unit"]}}
+    },
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "meaning", "missing"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "kind": {"enum": ["number", "text"]},
+        "meaning": {"$ref": "#/$defs/text"},
+        "missing": {"$ref": "#/$defs/texts"},
+        "unit": {"$ref": "#/$defs/text"},
+        "whole": {"type": "boolean"},
+        "min": {"$ref": "#/$defs/rational"},
+        "max": {"$ref": "#/$defs/rational"}
+      },
+      "if": {"required": ["kind"], "properties": {"kind": {"const": "number"}}},
+      "then": {"required": ["unit", "whole"]},
+      "else": {
+        "not": {
+          "anyOf": [{"required": ["unit"]}, {"required": ["whole"]}, {"required": ["min"]}, {"required": ["max"]}]
+        }
+      }
+    },
+    "claim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "description", "population_id", "check"],
+      "properties": {
+        "id": {"$ref": "#/$defs/slug"},
+        "description": {"$ref": "#/$defs/text"},
+        "population_id": {"$ref": "#/$defs/text"},
+        "check": {"enum": ["linear", "lab"]},
+        "expect": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/id"},
+          "additionalProperties": {"$ref": "#/$defs/expectation"}
+        },
+        "readings": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/reading"}}
+      },
+      "if": {"required": ["check"], "properties": {"check": {"const": "linear"}}},
+      "then": {"required": ["expect", "readings"]},
+      "else": {"not": {"anyOf": [{"required": ["expect"]}, {"required": ["readings"]}]}}
+    },
+    "expectation": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "maxProperties": 1,
+      "properties": {
+        "keys": {"type": "array", "items": {"$ref": "#/$defs/texts"}},
+        "count": {"type": "integer", "minimum": 0},
+        "count_field": {"$ref": "#/$defs/ref"},
+        "unstated": {"$ref": "#/$defs/text"}
+      }
+    },
+    "reading": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "description", "uses", "unknowns", "equations"],
+      "properties": {
+        "id": {"$ref": "#/$defs/slug"},
+        "description": {"$ref": "#/$defs/text"},
+        "uses": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/ref"},
+          "additionalProperties": {"$ref": "#/$defs/use"}
+        },
+        "unknowns": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/id"},
+          "additionalProperties": {"$ref": "#/$defs/unknown"}
+        },
+        "equations": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/equation"}}
+      }
+    },
+    "use": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["radius"],
+      "properties": {
+        "exact_because": {"$ref": "#/$defs/text"},
+        "radius": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "maxProperties": 1,
+          "properties": {
+            "constant": {"$ref": "#/$defs/rational", "pattern": "^[0-9]"},
+            "field": {"$ref": "#/$defs/ref"},
+            "printed": {"anyOf": [{"const": "text"}, {"type": "integer", "minimum": 0, "maximum": 1000}]}
+          }
+        }
+      }
+    },
+    "unknown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["meaning", "unit", "whole"],
+      "properties": {
+        "meaning": {"$ref": "#/$defs/text"},
+        "unit": {"$ref": "#/$defs/text"},
+        "whole": {"type": "boolean"},
+        "min": {"$ref": "#/$defs/rational"},
+        "max": {"$ref": "#/$defs/rational"}
+      }
+    },
+    "equation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["left", "is", "right"],
+      "properties": {
+        "left": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/term"}},
+        "is": {"enum": ["=", "<=", ">="]},
+        "right": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/term"}}
+      }
+    },
+    "term": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "field": {"$ref": "#/$defs/ref"},
+        "sum": {"$ref": "#/$defs/ref"},
+        "mean": {"$ref": "#/$defs/ref"},
+        "min": {"$ref": "#/$defs/ref"},
+        "max": {"$ref": "#/$defs/ref"},
+        "count": {"$ref": "#/$defs/id"},
+        "unknown": {"$ref": "#/$defs/id"},
+        "constant": {"$ref": "#/$defs/rational"},
+        "unit": {"$ref": "#/$defs/text"},
+        "where": {"type": "array", "items": {"$ref": "#/$defs/filter"}},
+        "weight": {"$ref": "#/$defs/ref"},
+        "times": {"type": "array", "items": {"$ref": "#/$defs/factor"}}
+      },
+      "oneOf": [
+        {"required": ["field"]}, {"required": ["sum"]}, {"required": ["mean"]}, {"required": ["min"]},
+        {"required": ["max"]}, {"required": ["count"]}, {"required": ["unknown"]}, {"required": ["constant"]}
+      ],
+      "dependentRequired": {"constant": ["unit"], "weight": ["sum"]},
+      "dependentSchemas": {
+        "unit": {"required": ["constant"]},
+        "where": {
+          "anyOf": [
+            {"required": ["sum"]}, {"required": ["mean"]}, {"required": ["min"]}, {"required": ["max"]},
+            {"required": ["count"]}
+          ]
+        }
+      }
+    },
+    "factor": {
+      "$ref": "#/$defs/term",
+      "not": {"anyOf": [{"required": ["times"]}, {"required": ["unknown"]}]}
+    },
+    "filter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field"],
+      "properties": {
+        "field": {"$ref": "#/$defs/ref"},
+        "keep": {"$ref": "#/$defs/texts", "minItems": 1},
+        "drop": {"$ref": "#/$defs/texts"},
+        "present": {"const": true}
+      },
+      "oneOf": [
+        {"required": ["keep"], "not": {"required": ["present"]}},
+        {"required": ["present"], "not": {"anyOf": [{"required": ["keep"]}, {"required": ["drop"]}]}}
+      ]
+    }
+  }
+}

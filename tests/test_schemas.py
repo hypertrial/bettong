@@ -1,4 +1,4 @@
-"""JSON Schemas for the ten Bettong kinds.
+"""JSON Schemas for the eleven Bettong kinds.
 
 Field lists below are written out by hand, not taken from the schema files. Assertions use error codes only.
 """
@@ -129,6 +129,7 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "counters",
         "ledger_head",
     ),
+    "rules": ("schema", "tables", "claims"),
 }
 
 # Paths to required fields inside nested closed objects.
@@ -283,7 +284,7 @@ DIGEST_PATHS: list[tuple[str, tuple[str | int, ...]]] = [
 ]
 BAD_DIGESTS = ["a" * 63, "a" * 65, "A" * 64, "g" * 64, "", DIGEST_A + "\n"]
 
-# Every kind whose instance sits under the ten schemas, paired with a path to one string field.
+# Every kind whose instance sits under the schemas, paired with a path to one string field.
 TRAILING_NEWLINE: list[tuple[str, tuple[str | int, ...], str]] = [
     ("contract", ("investigation",), INVESTIGATION + "\n"),
     ("contract", ("tolerances", 0, "value"), "1/2\n"),
@@ -314,9 +315,9 @@ def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
     assert schema["properties"]["schema"]["const"] == f"bettong.{kind}/{2 if kind == 'manifest' else 1}"
 
 
-def test_kinds_are_the_ten_spec_kinds() -> None:
+def test_kinds_are_the_spec_kinds() -> None:
     assert sorted(KINDS) == sorted(REQUIRED_TOP)
-    assert len(KINDS) == 10
+    assert len(KINDS) == 11
 
 
 def test_unknown_kind_is_refused() -> None:
@@ -680,3 +681,68 @@ def test_unexpected_key_message_names_key_but_not_value(kind: str) -> None:
     assert "'zzkey'" in info.value.message
     assert SECRET not in info.value.message
     assert SECRET not in json.dumps(info.value.to_dict())
+
+
+def _rules_document() -> dict[str, Any]:
+    """Every part of a rules instance: the minimal builder has no table and no claim."""
+    number = {"kind": "number", "meaning": "widgets", "missing": [""], "unit": "widgets", "whole": True}
+    text = {"kind": "text", "meaning": "state", "missing": []}
+    total = {"id": "totals", "role": "reported", "description": "d", "key": []}
+    total["fields"] = [{"id": "n", **number}]
+    bins = {"id": "bins", "role": "record", "description": "d", "key": ["id"], "row_unit": "bins"}
+    bins["fields"] = [{"id": "id", **text}, {"id": "state", **text}, {"id": "n", **number}]
+    where = [{"field": "bins.state", "keep": ["ok"]}, {"field": "bins.n", "present": True}]
+    equation = {
+        "left": [{"field": "totals.n", "times": [{"count": "bins"}]}],
+        "is": "=",
+        "right": [
+            {"sum": "bins.n", "where": where, "weight": "bins.n"},
+            {"mean": "bins.n"},
+            {"constant": "1", "unit": "widgets", "times": [{"max": "bins.n"}]},
+        ],
+    }
+    use = {"radius": {"constant": "0"}}
+    reading = {"id": "r", "description": "d", "uses": {"totals.n": use}, "unknowns": {}}
+    reading["equations"] = [equation]
+    claim = {"id": "c", "description": "d", "population_id": "p", "check": "linear", "readings": [reading]}
+    claim["expect"] = {"bins": {"count": 1}}
+    return {"schema": "bettong.rules/1", "tables": [total, bins], "claims": [claim]}
+
+
+_READING = ("claims", 0, "readings", 0)
+_LEFT = (*_READING, "equations", 0, "left", 0)
+_RIGHT = (*_READING, "equations", 0, "right")
+
+# (path, value) that the rules schema refuses; None removes the entry at path.
+BAD_RULES: dict[str, tuple[tuple[str | int, ...], Any]] = {
+    "record-table-without-row-unit": (("tables", 1, "row_unit"), None),
+    "reported-table-with-row-unit": (("tables", 0, "row_unit"), "bins"),
+    "number-field-without-unit": (("tables", 0, "fields", 0, "unit"), None),
+    "text-field-with-unit": (("tables", 1, "fields", 0, "unit"), "widgets"),
+    "linear-claim-without-expect": (("claims", 0, "expect"), None),
+    "lab-claim-with-readings": (("claims", 0, "check"), "lab"),
+    "two-expectations": (("claims", 0, "expect", "bins", "unstated"), "why"),
+    "negative-radius": ((*_READING, "uses", "totals.n", "radius", "constant"), "-1"),
+    "count-with-unit": ((*_LEFT, "times", 0, "unit"), "bins"),
+    "constant-without-unit": ((*_RIGHT, 2, "unit"), None),
+    "unit-on-a-sum": ((*_RIGHT, 0, "unit"), "widgets"),
+    "where-on-a-reported-field": ((*_LEFT, "where"), []),
+    "weight-on-a-mean": ((*_RIGHT, 1, "weight"), "bins.n"),
+    "weight-on-a-factor-max": ((*_RIGHT, 2, "times", 0, "weight"), "bins.n"),
+    "present-with-keep": ((*_RIGHT, 0, "where", 1, "keep"), ["ok"]),
+    "keep-empty": ((*_RIGHT, 0, "where", 0, "keep"), []),
+    "keep-absent": ((*_RIGHT, 0, "where", 0, "keep"), None),
+    "factor-with-times": ((*_LEFT, "times", 0, "times"), []),
+    "two-kinds-of-term": ((*_RIGHT, 1, "sum"), "bins.n"),
+}
+
+
+def test_a_full_rules_instance_passes() -> None:
+    validate_instance("rules", _rules_document())
+
+
+@pytest.mark.parametrize(("path", "value"), BAD_RULES.values(), ids=BAD_RULES)
+def test_a_bad_rules_instance_fails(path: tuple[str | int, ...], value: Any) -> None:
+    document = _rules_document()
+    changed = without(document, path) if value is None else with_value(document, path, value)
+    _assert_code(changed, "rules")
