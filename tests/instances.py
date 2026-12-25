@@ -1,0 +1,298 @@
+"""Builders for one minimal valid instance of each of the ten Bettong kinds (SPEC 7), plus path edit helpers.
+
+Every builder returns a fresh dict, so callers may mutate the result. Names are synthetic and hosts end in
+.example. Evidence is sealed with seal_record; other kinds carry fixed lowercase digests. Later suites import
+these builders, so keep them valid against SPEC 7 and free of domain names.
+"""
+
+import copy
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from bettong.canonical import seal_record, sha256_hex
+
+INVESTIGATION = "widgets-demo"
+TIMESTAMP = "2026-01-01T00:00:00Z"
+DIGEST_A = "a" * 64
+DIGEST_B = "b" * 64
+DIGEST_C = "c" * 64
+ZERO_DIGEST = "0" * 64
+ALL_VERDICTS = ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR", "UNAVAILABLE"]
+ALL_STATEMENTS = ["evidence_replayed", "independent_replicated", "regression_passed", "coverage_met"]
+FEED_URL = "https://feed.widgets.example/records"
+
+
+def _operator() -> dict[str, str]:
+    return {"role": "operator", "agent_id": "agent-operator", "session_id": "session-operator-1"}
+
+
+def _verifier() -> dict[str, str]:
+    return {"role": "verifier", "agent_id": "agent-verifier", "session_id": "session-verifier-1"}
+
+
+def contract() -> dict[str, Any]:
+    """Exploratory contract: unsealed, one population, claim, tolerance, rule and allowed host."""
+    return {
+        "schema": "bettong.contract/1",
+        "investigation": INVESTIGATION,
+        "version": 1,
+        "question": "Do the published widget counts agree with the widget records?",
+        "mode": "exploratory",
+        "populations": [
+            {"id": "widgets", "description": "All synthetic widgets.", "predicate": "kind == 'widget'"}
+        ],
+        "claims": [
+            {"id": "count", "description": "Published count matches records.", "population_id": "widgets"}
+        ],
+        "tolerances": [
+            {
+                "id": "exact",
+                "claim_id": "count",
+                "kind": "absolute",
+                "value": "1/2",
+                "unit": "widgets",
+                "basis": "synthetic basis",
+            }
+        ],
+        "rules": [{"id": "WIDGETS-DEMO-VAL-001", "description": "Counts are whole widgets."}],
+        "solver": {
+            "engine": "z3",
+            "timeout_seconds": 30,
+            "independent": {"required": False, "engine": "none", "command": [], "timeout_seconds": 60},
+        },
+        "regression": {
+            "golden_ref": "golden/widgets.json",
+            "golden_sha256": DIGEST_A,
+            "expected": {"count": "SAT"},
+        },
+        "budgets": {"max_total_bytes": 0, "max_objects": 0, "max_runtime_seconds": 0, "max_solver_calls": 0},
+        "policy": {
+            "allowed_hosts": ["feed.widgets.example"],
+            "publish": True,
+            "requires_verifier_attestation": True,
+        },
+        "promotion": {"min_coverage": "2/3", "max_inconclusive": 0, "require_independent_replication": False},
+        "publication": {"csv_columns": ["count"], "allow_preliminary": False},
+        "extensions": {},
+    }
+
+
+def data_sources() -> dict[str, Any]:
+    """Registry with one source whose credential is named by an environment variable."""
+    return {
+        "schema": "bettong.data-sources/1",
+        "sources": [
+            {
+                "id": "feed",
+                "owner": "synthetic owner",
+                "endpoint_hosts": ["feed.widgets.example"],
+                "terms_url": "https://terms.widgets.example/terms",
+                "attribution": "Synthetic widgets",
+                "credentials": {"type": "env", "ref": "WIDGETS_FEED_TOKEN"},
+                "freshness": "static",
+                "last_reviewed": {"actor": "agent-operator", "at": TIMESTAMP},
+            }
+        ],
+    }
+
+
+def evidence() -> dict[str, Any]:
+    """Sealed evidence record with one SAT subclaim and an smtlib derivation."""
+    payload = "(assert true)"
+    record = {
+        "schema": "bettong.evidence/1",
+        "investigation": INVESTIGATION,
+        "contract": {"version": 1, "content_sha256": DIGEST_A},
+        "validator": {
+            "package": "bettong",
+            "version": "1.0.0",
+            "git_revision": "synthetic-revision",
+            "actor": _operator(),
+        },
+        "source": {"id": "feed", "url": FEED_URL, "sha256": DIGEST_B, "ref": "row 1"},
+        "subject": {"ref": "widgets-day-1", "grain": {"day": "2026-01-01"}},
+        "reported": {"count": "2"},
+        "recomputed": {"count": "2"},
+        "verdict": "SAT",
+        "subclaims": [{"id": "count", "verdict": "SAT", "detail": "two records"}],
+        "assumptions": ["synthetic records"],
+        "tolerances_applied": ["exact"],
+        "derivation": {
+            "kind": "smtlib",
+            "payload_ref": sha256_hex(payload.encode("utf-8")),
+            "payload": payload,
+        },
+        "refs": [],
+    }
+    return seal_record(record)
+
+
+def audit_report() -> dict[str, Any]:
+    """Audit with one row, consistent with its counts (one compatible unit of one expected)."""
+    return {
+        "schema": "bettong.audit-report/1",
+        "investigation": INVESTIGATION,
+        "contract_content_sha256": DIGEST_A,
+        "frame": {"kind": "confirmation", "expected_units": 1, "window": "synthetic window"},
+        "counts": {
+            "expected": 1,
+            "processed": 1,
+            "compatible": 1,
+            "contradictory": 0,
+            "inconclusive": 0,
+            "unavailable": 0,
+            "missing": 0,
+            "blocked": 0,
+        },
+        "rows": [
+            {
+                "unit_ref": "widgets-day-1",
+                "source_sha256": DIGEST_B,
+                "verdict": "SAT",
+                "evidence_digest": DIGEST_C,
+            }
+        ],
+        "inputs": {"feed": DIGEST_B},
+        "generated_by": {"actor": "agent-operator", "bettong_version": "1.0.0"},
+    }
+
+
+def manifest() -> dict[str, Any]:
+    """Draft manifest: no claim fields, no attestation."""
+    return {
+        "schema": "bettong.manifest/1",
+        "investigation": INVESTIGATION,
+        "status": "draft",
+        "contract_content_sha256": DIGEST_A,
+        "subject": None,
+        "result": None,
+        "example": None,
+        "figure_alt": None,
+        "limitation": None,
+        "sources": [{"id": "feed", "url": FEED_URL, "sha256": DIGEST_B}],
+        "files": {"publication.csv": DIGEST_C},
+        "claim_digest": DIGEST_A,
+        "attestation": None,
+        "supersedes": None,
+    }
+
+
+def ledger_event() -> dict[str, Any]:
+    """First ledger event: status ok, error null, prev_hash all zeros."""
+    return {
+        "schema": "bettong.ledger-event/1",
+        "seq": 1,
+        "id": DIGEST_A,
+        "at": TIMESTAMP,
+        "investigation": INVESTIGATION,
+        "phase": "freeze",
+        "actor": _operator(),
+        "action": "freeze_contract",
+        "status": "ok",
+        "inputs": {"contract": DIGEST_A},
+        "outputs": {},
+        "error": None,
+        "prev_hash": ZERO_DIGEST,
+        "hash": DIGEST_B,
+    }
+
+
+def attestation() -> dict[str, Any]:
+    """Verifier attestation covering all four statements."""
+    return {
+        "schema": "bettong.attestation/1",
+        "subject_digest": DIGEST_A,
+        "actor": _verifier(),
+        "statements": list(ALL_STATEMENTS),
+        "ledger_ref": "seq:1",
+        "at": TIMESTAMP,
+    }
+
+
+def exceptions() -> dict[str, Any]:
+    """Exceptions register with one entry, proposed by the operator and attested by a verifier."""
+    return {
+        "schema": "bettong.exceptions/1",
+        "exceptions": [
+            {
+                "id": "exc-1",
+                "kind": "synthetic-kind",
+                "locator": "row 1",
+                "description": "Synthetic exception.",
+                "justification": "Synthetic justification.",
+                "proposed_by": {"role": "operator", "agent_id": "agent-operator"},
+                "attested_by": _verifier(),
+            }
+        ],
+    }
+
+
+def capability_manifest() -> dict[str, Any]:
+    """Capability manifest with one command, one module and the full verdict, mode and limit sets."""
+    return {
+        "schema": "bettong.capability-manifest/1",
+        "bettong_version": "1.0.0",
+        "commands": [
+            {
+                "name": "capabilities",
+                "purpose": "Print the capability manifest.",
+                "inputs": [],
+                "outputs": ["capability-manifest"],
+                "exit_codes": [0],
+                "side_effects": [],
+                "budgets": [],
+            }
+        ],
+        "modules": ["bettong.canonical"],
+        "schemas": ["contract"],
+        "verdicts": list(ALL_VERDICTS),
+        "modes": ["exploratory", "frozen", "prospective"],
+        "limits": {"max_total_bytes": 0, "max_objects": 0, "max_runtime_seconds": 0, "max_solver_calls": 0},
+    }
+
+
+def run_state() -> dict[str, Any]:
+    """Checkpoint pointing at ledger event 1."""
+    return {
+        "schema": "bettong.run-state/1",
+        "investigation": INVESTIGATION,
+        "contract_content_sha256": DIGEST_A,
+        "phase": "freeze",
+        "digests": {"contract": DIGEST_A},
+        "counters": {"total_bytes": 0, "objects": 0, "runtime_seconds": 0, "solver_calls": 0},
+        "ledger_head": {"seq": 1, "hash": DIGEST_B},
+    }
+
+
+BUILDERS: dict[str, Callable[[], dict[str, Any]]] = {
+    "contract": contract,
+    "data-sources": data_sources,
+    "evidence": evidence,
+    "audit-report": audit_report,
+    "manifest": manifest,
+    "ledger-event": ledger_event,
+    "attestation": attestation,
+    "exceptions": exceptions,
+    "capability-manifest": capability_manifest,
+    "run-state": run_state,
+}
+
+
+def with_value(document: dict[str, Any], path: Sequence[str | int], value: Any) -> dict[str, Any]:
+    """Return a deep copy of document with value stored at path (keys for objects, ints for arrays)."""
+    result = copy.deepcopy(document)
+    node: Any = result
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    return result
+
+
+def without(document: dict[str, Any], path: Sequence[str | int]) -> dict[str, Any]:
+    """Return a deep copy of document with the entry at path removed."""
+    result = copy.deepcopy(document)
+    node: Any = result
+    for key in path[:-1]:
+        node = node[key]
+    del node[path[-1]]
+    return result

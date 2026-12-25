@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Publication manifest (SPEC 7.5)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "investigation", "status", "contract_content_sha256", "subject", "result", "example", "figure_alt",
+    "limitation", "sources", "files", "claim_digest", "attestation", "supersedes"
+  ],
+  "properties": {
+    "schema": {"const": "bettong.manifest/1"},
+    "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
+    "status": {"enum": ["draft", "candidate", "preliminary", "attested", "promoted", "retired"]},
+    "contract_content_sha256": {"$ref": "#/$defs/sha256"},
+    "subject": {"type": ["string", "null"]},
+    "result": {"type": ["string", "null"]},
+    "example": {"type": ["string", "null"]},
+    "figure_alt": {"type": ["string", "null"]},
+    "limitation": {"type": ["string", "null"]},
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "url", "sha256"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "url": {"type": "string", "minLength": 1},
+          "sha256": {"$ref": "#/$defs/sha256"}
+        }
+      }
+    },
+    "files": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}},
+    "claim_digest": {"$ref": "#/$defs/sha256"},
+    "attestation": {"anyOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+    "supersedes": {"anyOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "draft"}}, "required": ["status"]},
+      "then": {
+        "properties": {
+          "subject": {"type": "null"},
+          "result": {"type": "null"},
+          "example": {"type": "null"}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"status": {"enum": ["attested", "promoted"]}}, "required": ["status"]},
+      "then": {"properties": {"attestation": {"$ref": "#/$defs/sha256"}}}
+    }
+  ],
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"}
+  }
+}

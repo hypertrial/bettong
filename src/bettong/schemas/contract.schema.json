@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bettong investigation contract (SPEC 7.1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "investigation", "version", "question", "mode", "populations", "claims", "tolerances", "rules",
+    "solver", "regression", "budgets", "policy", "promotion", "publication", "extensions"
+  ],
+  "properties": {
+    "schema": {"const": "bettong.contract/1"},
+    "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
+    "version": {"type": "integer", "minimum": 1},
+    "question": {"$ref": "#/$defs/text"},
+    "mode": {"enum": ["exploratory", "frozen", "prospective"]},
+    "populations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "description", "predicate"],
+        "properties": {
+          "id": {"$ref": "#/$defs/text"},
+          "description": {"$ref": "#/$defs/text"},
+          "predicate": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "description", "population_id"],
+        "properties": {
+          "id": {"$ref": "#/$defs/text"},
+          "description": {"$ref": "#/$defs/text"},
+          "population_id": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "tolerances": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "claim_id", "kind", "value", "unit", "basis"],
+        "properties": {
+          "id": {"$ref": "#/$defs/text"},
+          "claim_id": {"$ref": "#/$defs/text"},
+          "kind": {"enum": ["half-step", "half-ulp", "absolute", "relative", "doc-derived"]},
+          "value": {"$ref": "#/$defs/rational"},
+          "unit": {"$ref": "#/$defs/text"},
+          "basis": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "description"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[A-Z][A-Z0-9-]*-VAL-[0-9]{3}(?!\\n)$"},
+          "description": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "solver": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engine", "timeout_seconds", "independent"],
+      "properties": {
+        "engine": {"const": "z3"},
+        "timeout_seconds": {"type": "integer", "minimum": 1},
+        "independent": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["required", "engine", "command", "timeout_seconds"],
+          "properties": {
+            "required": {"type": "boolean"},
+            "engine": {"enum": ["lean", "second-implementation", "both", "none"]},
+            "command": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+            "timeout_seconds": {"type": "integer", "minimum": 1}
+          }
+        }
+      }
+    },
+    "regression": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["golden_ref", "golden_sha256", "expected"],
+      "properties": {
+        "golden_ref": {"$ref": "#/$defs/text"},
+        "golden_sha256": {"$ref": "#/$defs/sha256"},
+        "expected": {"type": "object", "additionalProperties": {"$ref": "#/$defs/text"}}
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_total_bytes", "max_objects", "max_runtime_seconds", "max_solver_calls"],
+      "properties": {
+        "max_total_bytes": {"$ref": "#/$defs/count"},
+        "max_objects": {"$ref": "#/$defs/count"},
+        "max_runtime_seconds": {"$ref": "#/$defs/count"},
+        "max_solver_calls": {"$ref": "#/$defs/count"}
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allowed_hosts", "publish", "requires_verifier_attestation"],
+      "properties": {
+        "allowed_hosts": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+        "publish": {"type": "boolean"},
+        "requires_verifier_attestation": {"type": "boolean"}
+      }
+    },
+    "promotion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min_coverage", "max_inconclusive", "require_independent_replication"],
+      "properties": {
+        "min_coverage": {"$ref": "#/$defs/rational"},
+        "max_inconclusive": {"$ref": "#/$defs/count"},
+        "require_independent_replication": {"type": "boolean"}
+      }
+    },
+    "publication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["csv_columns", "allow_preliminary"],
+      "properties": {
+        "csv_columns": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+        "allow_preliminary": {"type": "boolean"}
+      }
+    },
+    "extensions": {
+      "type": "object",
+      "propertyNames": {"type": "string", "pattern": "^x_[a-z0-9_]+(?!\\n)$"}
+    },
+    "content_sha256": {"$ref": "#/$defs/sha256"}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "count": {"type": "integer", "minimum": 0},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
+    "rational": {"type": "string", "maxLength": 1000, "pattern": "^(0|-?[1-9][0-9]*)(/[1-9][0-9]*)?(?!\\n)$"}
+  }
+}

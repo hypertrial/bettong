@@ -1,0 +1,42 @@
+# Hypertrial Make v0.1.0: https://github.com/hypertrial/standards/blob/v0.1.0/standards/make.md
+
+.DEFAULT_GOAL := help
+.PHONY: help setup build test lint format format-check typecheck check verify ci clean
+
+PY_SOURCES := src tests $(wildcard examples)
+RUN := uv run --no-sync
+
+help: ## Lists targets with prerequisites and side effects; needs no setup
+	@awk -F' ## ' '/^[a-zA-Z_-]+:.*## / { split($$1, h, ":"); p = h[2]; sub(/^ +/, "", p); if (p == "") p = "-"; printf "%-14s %-34s %s\n", h[1], p, $$2 }' $(MAKEFILE_LIST)
+
+setup: ## uv sync --locked --all-extras; creates or updates .venv/
+	uv sync --locked --all-extras
+
+build: setup ## Wheel into dist/ via python -m build --no-isolation
+	$(RUN) python -m build --wheel --no-isolation
+
+test: setup ## pytest; writes .pytest_cache/
+	$(RUN) pytest
+
+lint: setup ## ruff check; no fixes
+	$(RUN) ruff check $(PY_SOURCES)
+
+format: setup ## ruff format; rewrites source files
+	$(RUN) ruff format $(PY_SOURCES)
+
+format-check: setup ## ruff format --check; no writes, fails on any difference
+	$(RUN) ruff format --check $(PY_SOURCES)
+
+typecheck: setup ## mypy src; writes .mypy_cache/
+	$(RUN) mypy src
+
+check: format-check lint typecheck test ## Runs format-check, lint, typecheck and test
+
+# The scaffold smoke test and the synthetic demo are added with those features.
+verify: check build ## Runs check, then build
+
+ci: verify ## The CI gate; same as verify
+
+clean: ## Removes build/, dist/, *.egg-info and cache dirs; keeps .venv and source
+	rm -rf build dist *.egg-info .pytest_cache .mypy_cache .ruff_cache
+	find src tests $(wildcard examples) -name __pycache__ -type d -prune -exec rm -rf {} +

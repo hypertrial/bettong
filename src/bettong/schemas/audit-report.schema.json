@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Audit report (SPEC 7.4)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "investigation", "contract_content_sha256", "frame", "counts", "rows", "inputs", "generated_by"],
+  "properties": {
+    "schema": {"const": "bettong.audit-report/1"},
+    "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
+    "contract_content_sha256": {"$ref": "#/$defs/sha256"},
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "expected_units", "window"],
+      "properties": {
+        "kind": {"enum": ["discovery", "confirmation", "prospective"]},
+        "expected_units": {"$ref": "#/$defs/count"},
+        "window": {"type": "string"}
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "expected", "processed", "compatible", "contradictory", "inconclusive", "unavailable", "missing", "blocked"
+      ],
+      "properties": {
+        "expected": {"$ref": "#/$defs/count"},
+        "processed": {"$ref": "#/$defs/count"},
+        "compatible": {"$ref": "#/$defs/count"},
+        "contradictory": {"$ref": "#/$defs/count"},
+        "inconclusive": {"$ref": "#/$defs/count"},
+        "unavailable": {"$ref": "#/$defs/count"},
+        "missing": {"$ref": "#/$defs/count"},
+        "blocked": {"$ref": "#/$defs/count"}
+      }
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["unit_ref", "source_sha256", "verdict", "evidence_digest"],
+        "properties": {
+          "unit_ref": {"type": "string", "minLength": 1},
+          "source_sha256": {"$ref": "#/$defs/sha256"},
+          "verdict": {"enum": ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR", "UNAVAILABLE"]},
+          "evidence_digest": {"$ref": "#/$defs/sha256"}
+        }
+      }
+    },
+    "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}},
+    "generated_by": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actor", "bettong_version"],
+      "properties": {
+        "actor": {"type": "string", "minLength": 1},
+        "bettong_version": {"type": "string", "minLength": 1}
+      }
+    }
+  },
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"}
+  }
+}

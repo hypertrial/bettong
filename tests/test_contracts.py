@@ -1,0 +1,280 @@
+"""Contracts and data-sources registries: cross-field rules, content hashing, drift and file loading (SPEC 7.1, 7.2).
+
+Expectations come from the spec text and the interface sheet. Assertions use error codes only.
+"""
+
+import copy
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from instances import DIGEST_B, contract, data_sources, with_value
+
+from bettong.contracts import (
+    contract_content_sha256,
+    load_contract,
+    load_registry,
+    validate_contract,
+    validate_registry,
+)
+from bettong.errors import BettongError
+
+
+def stamp(document: dict[str, Any]) -> dict[str, Any]:
+    """Return document with its correct content_sha256 stamped on."""
+    return with_value(document, ("content_sha256",), contract_content_sha256(document))
+
+
+def _reverse_keys(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {key: _reverse_keys(node[key]) for key in reversed(list(node))}
+    if isinstance(node, list):
+        return [_reverse_keys(item) for item in node]
+    return node
+
+
+def _independent(**fields: Any) -> dict[str, Any]:
+    document = contract()
+    for key, value in fields.items():
+        document = with_value(document, ("solver", "independent", key), value)
+    return document
+
+
+def _assert_rejects(
+    document: dict[str, Any], code: str, validator: Callable[..., None] = validate_contract
+) -> None:
+    with pytest.raises(BettongError) as info:
+        validator(document)
+    assert info.value.code == code
+    assert info.value.next_action
+
+
+def test_minimal_contract_is_valid() -> None:
+    validate_contract(contract())
+
+
+def test_content_hash_ignores_stamp_and_key_order() -> None:
+    base = contract()
+    digest = contract_content_sha256(base)
+    assert contract_content_sha256(with_value(base, ("content_sha256",), DIGEST_B)) == digest
+    assert contract_content_sha256(stamp(base)) == digest
+    assert contract_content_sha256(_reverse_keys(base)) == digest
+
+
+SEMANTIC_EDITS: list[tuple[tuple[str | int, ...], Any]] = [
+    (("investigation",), "widgets-other"),
+    (("question",), "A different question?"),
+    (("version",), 2),
+    (("mode",), "frozen"),
+    (("populations", 0, "predicate"), "kind == 'gadget'"),
+    (("claims", 0, "description"), "Another claim."),
+    (("claims", 0, "population_id"), "other"),
+    (("tolerances", 0, "value"), "1/3"),
+    (("tolerances", 0, "kind"), "relative"),
+    (("rules", 0, "description"), "Another rule."),
+    (("solver", "timeout_seconds"), 31),
+    (("solver", "independent", "timeout_seconds"), 61),
+    (("regression", "golden_sha256"), DIGEST_B),
+    (("regression", "expected", "count"), "UNSAT"),
+    (("budgets", "max_total_bytes"), 1),
+    (("policy", "allowed_hosts"), ["other.widgets.example"]),
+    (("policy", "publish"), False),
+    (("promotion", "min_coverage"), "3/4"),
+    (("publication", "csv_columns"), ["count", "extra"]),
+    (("extensions", "x_lab"), {"note": "changed"}),
+]
+
+
+@pytest.mark.parametrize(("path", "value"), SEMANTIC_EDITS, ids=lambda value: str(value)[:40])
+def test_content_hash_changes_on_every_semantic_edit(path: tuple[str | int, ...], value: Any) -> None:
+    base = contract()
+    edited = with_value(base, path, value)
+    assert contract_content_sha256(edited) != contract_content_sha256(base)
+
+
+def test_stale_stamp_is_drift_not_a_new_hash() -> None:
+    sealed = stamp(contract())
+    edited = with_value(sealed, ("question",), "Changed after stamping?")
+    _assert_rejects(edited, "contract_drift")
+
+
+@pytest.mark.parametrize(
+    ("factory", "code"),
+    [
+        (lambda: with_value(contract(), ("content_sha256",), "0" * 64), "contract_drift"),
+        (lambda: with_value(stamp(contract()), ("mode",), "frozen"), "contract_drift"),
+        (lambda: with_value(contract(), ("mode",), "frozen"), "contract_unsealed"),
+        (lambda: with_value(contract(), ("mode",), "prospective"), "contract_unsealed"),
+    ],
+    ids=["wrong-stamp", "mode-changed-after-stamp", "frozen-unsealed", "prospective-unsealed"],
+)
+def test_drift_and_unsealed_frozen_contracts_are_refused(
+    factory: Callable[[], dict[str, Any]], code: str
+) -> None:
+    _assert_rejects(factory(), code)
+
+
+@pytest.mark.parametrize("mode", ["frozen", "prospective"])
+def test_correctly_stamped_frozen_or_prospective_contract_is_valid(mode: str) -> None:
+    validate_contract(stamp(with_value(contract(), ("mode",), mode)))
+
+
+def test_exploratory_contract_may_be_unsealed_or_stamped() -> None:
+    validate_contract(contract())
+    validate_contract(stamp(contract()))
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("claims", 0, "population_id"), "no-such-population"),
+        (("tolerances", 0, "claim_id"), "no-such-claim"),
+        (("regression", "expected"), {"no-such-claim": "SAT"}),
+    ],
+    ids=["claim-population", "tolerance-claim", "regression-claim"],
+)
+def test_dangling_reference_is_refused(path: tuple[str | int, ...], value: Any) -> None:
+    _assert_rejects(with_value(contract(), path, value), "contract_invalid")
+
+
+@pytest.mark.parametrize("section", ["populations", "claims", "tolerances", "rules"])
+def test_duplicate_id_within_a_section_is_refused(section: str) -> None:
+    document = contract()
+    duplicated = [*document[section], copy.deepcopy(document[section][0])]
+    _assert_rejects(with_value(document, (section,), duplicated), "contract_invalid")
+
+
+@pytest.mark.parametrize(
+    ("fields", "valid"),
+    [
+        ({"required": True, "engine": "none", "command": []}, False),
+        ({"required": False, "engine": "none", "command": []}, True),
+        ({"required": False, "engine": "lean", "command": []}, False),
+        ({"required": False, "engine": "both", "command": []}, False),
+        ({"required": False, "engine": "lean", "command": ["redecider", "--stdin"]}, True),
+        ({"required": True, "engine": "second-implementation", "command": []}, True),
+    ],
+    ids=[
+        "required-none",
+        "optional-none",
+        "lean-no-command",
+        "both-no-command",
+        "lean-command",
+        "second-impl",
+    ],
+)
+def test_independent_engine_rules(fields: dict[str, Any], valid: bool) -> None:
+    document = _independent(**fields)
+    if valid:
+        validate_contract(document)
+    else:
+        _assert_rejects(document, "contract_invalid")
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [("0", True), ("1", True), ("2/3", True), ("5/4", False), ("3/2", False), ("-1/2", False)],
+    ids=["zero", "one", "two-thirds", "above-one", "three-halves", "negative"],
+)
+def test_min_coverage_is_between_zero_and_one(value: str, valid: bool) -> None:
+    document = with_value(contract(), ("promotion", "min_coverage"), value)
+    if valid:
+        validate_contract(document)
+    else:
+        _assert_rejects(document, "contract_invalid")
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"), [("0", True), ("1/2", True), ("-1/2", False)], ids=["zero", "half", "negative"]
+)
+def test_tolerance_must_not_be_negative(value: str, valid: bool) -> None:
+    document = with_value(contract(), ("tolerances", 0, "value"), value)
+    if valid:
+        validate_contract(document)
+    else:
+        _assert_rejects(document, "contract_invalid")
+
+
+def test_registry_minimal_instance_is_valid() -> None:
+    validate_registry(data_sources())
+
+
+def test_registry_with_distinct_ids_is_valid() -> None:
+    source = data_sources()["sources"][0]
+    registry = {**data_sources(), "sources": [source, {**source, "id": "other-feed"}]}
+    validate_registry(registry)
+
+
+def test_registry_duplicate_source_ids_are_refused() -> None:
+    source = data_sources()["sources"][0]
+    registry = {**data_sources(), "sources": [source, copy.deepcopy(source)]}
+    _assert_rejects(registry, "registry_invalid", validate_registry)
+
+
+def test_registry_schema_problem_is_schema_invalid() -> None:
+    registry = with_value(data_sources(), ("sources", 0, "credentials", "type"), "password")
+    _assert_rejects(registry, "schema_invalid", validate_registry)
+
+
+def _write(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_load_contract_round_trips_a_valid_file(tmp_path: Path) -> None:
+    path = _write(tmp_path / "contract.json", json.dumps(contract()))
+    assert load_contract(path) == contract()
+
+
+def test_load_registry_round_trips_a_valid_file(tmp_path: Path) -> None:
+    path = _write(tmp_path / "registry.json", json.dumps(data_sources()))
+    assert load_registry(path) == data_sources()
+
+
+def test_load_contract_missing_file_is_precondition_error(tmp_path: Path) -> None:
+    with pytest.raises(BettongError) as info:
+        load_contract(tmp_path / "absent.json")
+    assert info.value.code == "file_missing"
+
+
+_CONTRACT_TEXT = json.dumps(contract())
+_REGISTRY_TEXT = json.dumps(data_sources())
+
+
+@pytest.mark.parametrize(
+    ("text", "loader"),
+    [
+        (
+            _CONTRACT_TEXT.replace('"question": ', '"question": "Shadowed?", "question": ', 1),
+            load_contract,
+        ),
+        (
+            _CONTRACT_TEXT.replace('"budgets": {', '"budgets": {"max_objects": 0, ', 1),
+            load_contract,
+        ),
+        (
+            _CONTRACT_TEXT.replace('"solver": {', '"solver": {"engine": "z3", ', 1),
+            load_contract,
+        ),
+        (
+            _REGISTRY_TEXT.replace(
+                '"schema": "bettong.data-sources/1"', '"schema": "bettong.data-sources/1", "schema": "x"', 1
+            ),
+            load_registry,
+        ),
+        (
+            _REGISTRY_TEXT.replace('"credentials": {', '"credentials": {"type": "none", ', 1),
+            load_registry,
+        ),
+    ],
+    ids=["contract-top", "contract-budgets", "contract-solver", "registry-top", "registry-credentials"],
+)
+def test_duplicate_json_keys_in_a_file_are_refused(
+    tmp_path: Path, text: str, loader: Callable[[Path], Any]
+) -> None:
+    path = _write(tmp_path / "doc.json", text)
+    with pytest.raises(BettongError) as info:
+        loader(path)
+    assert info.value.code == "invalid_json"

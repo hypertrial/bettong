@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Evidence record (SPEC 7.3)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "digest", "investigation", "contract", "validator", "source", "subject", "reported", "recomputed",
+    "verdict", "subclaims", "assumptions", "tolerances_applied", "derivation", "refs"
+  ],
+  "properties": {
+    "schema": {"const": "bettong.evidence/1"},
+    "digest": {"$ref": "#/$defs/sha256"},
+    "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
+    "contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "content_sha256"],
+      "properties": {
+        "version": {"type": "integer", "minimum": 1},
+        "content_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "validator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package", "version", "git_revision", "actor"],
+      "properties": {
+        "package": {"const": "bettong"},
+        "version": {"$ref": "#/$defs/text"},
+        "git_revision": {"$ref": "#/$defs/text"},
+        "actor": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["role", "agent_id", "session_id"],
+          "properties": {
+            "role": {"enum": ["operator", "verifier", "falsifier"]},
+            "agent_id": {"$ref": "#/$defs/text"},
+            "session_id": {"$ref": "#/$defs/text"}
+          }
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "url", "sha256", "ref"],
+      "properties": {
+        "id": {"$ref": "#/$defs/text"},
+        "url": {"$ref": "#/$defs/text"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "ref": {"$ref": "#/$defs/text"}
+      }
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ref", "grain"],
+      "properties": {
+        "ref": {"$ref": "#/$defs/text"},
+        "grain": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "reported": {"$ref": "#/$defs/values"},
+    "recomputed": {"$ref": "#/$defs/values"},
+    "verdict": {"$ref": "#/$defs/verdict"},
+    "subclaims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "verdict", "detail"],
+        "properties": {
+          "id": {"$ref": "#/$defs/text"},
+          "verdict": {"$ref": "#/$defs/verdict"},
+          "detail": {"type": "string"}
+        }
+      }
+    },
+    "assumptions": {"type": "array", "items": {"type": "string"}},
+    "tolerances_applied": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+    "derivation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "payload_ref", "payload"],
+      "properties": {
+        "kind": {"enum": ["smtlib", "lean-input", "exact"]},
+        "payload_ref": {"$ref": "#/$defs/sha256"},
+        "payload": {"type": "string"}
+      }
+    },
+    "refs": {"type": "array", "items": {"$ref": "#/$defs/sha256"}}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
+    "verdict": {"enum": ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR", "UNAVAILABLE"]},
+    "values": {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
+  }
+}
