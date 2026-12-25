@@ -32,8 +32,8 @@ machinery must exist only here, and must not be copied into a lab.
 11. Determinism. Canonical JSON (sorted keys, compact separators, `allow_nan=False`), lowercase hex SHA-256,
     UTC timestamps ending in `Z`, and rationals as strings. Volatile fields are excluded from claim digests.
 
-Out of scope for v1: a UI, a hosted service or server, domain parsers or statistics, PyPI publication automation,
-human-approval workflows, and migration of any lab's code.
+Out of scope for v1: a UI, a hosted service or server, domain parsers or statistics, human-approval
+workflows, and migration of any lab's code.
 
 ## 3. Module order
 
@@ -181,3 +181,16 @@ The public API is `bettong.__all__`, plus the names of `bettong.pipeline`, `bett
 - `make check` passing. It covers format, lint, types and the whole suite.
 - Scratch files live outside the repository.
 - No tracked file changed by a run. `git status` must show only your intended changes.
+
+## 11. Releasing
+
+1. In one pull request, set the version in `pyproject.toml`, `src/bettong/__init__.py` and `docs/API.md`, run
+   `uv lock`, and add the version to `CHANGELOG.md`.
+2. CI runs on pull requests only, so merge once it passes. Then tag the merged commit on `main` and push the tag:
+   `git tag -a v<version> -m "Bettong <version>"`, then `git push origin v<version>`.
+3. `.github/workflows/release.yml` checks the tag against the version, runs `make verify`, builds, and publishes to
+   PyPI. It uses Trusted Publishing, so there is no token to store. PyPI never accepts the same version twice: fix a
+   bad release with a new version.
+
+The PyPI trusted publisher is the repository `hypertrial/bettong`, workflow `release.yml`, environment `pypi`. The
+GitHub environment `pypi` must accept only `v*` tags; otherwise any branch could publish.
