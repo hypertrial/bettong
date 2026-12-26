@@ -342,8 +342,11 @@ class Pool:
                 yield value
         except GeneratorExit:
             raise
-        except BaseException:
-            self.close()
+        except BaseException as error:
+            try:
+                self.close()
+            except KeyboardInterrupt as stop:
+                raise stop from error  # the record of a phase takes the error from here (_guarded)
             raise
         finally:
             self._busy = False

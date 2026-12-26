@@ -1374,7 +1374,7 @@ def test_a_ctrl_c_while_the_workers_stop_does_not_hide_a_finding(
             lab.adapters["controls"] = WRONG_CONTROL
     with opened(lab, 2, session="session-falsifier", role="falsifier") as run:
         monkeypatch.setattr(subprocess.Popen, "terminate", interrupted)
-        with pytest.raises((KeyboardInterrupt, BettongError)):
+        with pytest.raises(KeyboardInterrupt):
             lab.phase(run, QUALIFY)
         assert sent, "no worker was stopped"
         assert run.usage.runtime_seconds > before
@@ -1383,6 +1383,40 @@ def test_a_ctrl_c_while_the_workers_stop_does_not_hide_a_finding(
     lab.adapters.pop("controls", None)
     with opened(lab) as run:
         refused("attestation_outdated", lab.phase, run, PROMOTE)
+
+
+@pytest.mark.parametrize("handled_by", ["the caller", "the adapter"])
+def test_an_interrupt_is_not_taken_for_an_error_that_was_being_handled(at: Stage, handled_by: str) -> None:
+    lab = at(ATTEST)
+    kept = dict(lab.adapters)
+
+    def interrupted(*_args: Any) -> Any:
+        if handled_by == "the adapter":  # its own error, and Ctrl-C in the fallback
+            try:
+                raise BlockedError("hunter2", code="not_qualified")
+            except BlockedError:
+                raise KeyboardInterrupt from None
+        raise KeyboardInterrupt
+
+    lab.adapters["reader"] = patched(Reader, expected_units=interrupted)
+    with opened(lab, session="session-verifier-x", role="verifier") as run:
+
+        def attest() -> None:
+            with pytest.raises(KeyboardInterrupt):
+                lab.phase(run, ATTEST)
+
+        if handled_by == "the caller":  # a retry, from inside the handler of the failure before it
+            try:
+                raise BlockedError("hunter2", code="not_qualified")
+            except BlockedError:
+                attest()
+        else:
+            attest()
+    assert lab.ledger.events()[-1]["error"]["code"] == "interrupted"
+    assert b"hunter2" not in lab.ledger.path.read_bytes()
+    lab.adapters = kept
+    with opened(lab) as run:
+        lab.phase(run, PROMOTE)
 
 
 def disk_packs(run: Run, listed: list[Any], processes: worker.Workers, **options: Any) -> evidence.Packs:

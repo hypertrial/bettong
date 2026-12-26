@@ -386,19 +386,19 @@ def _events_of(ledger: Ledger, investigation: str) -> list[dict[str, Any]]:
 def _guarded[T](phase: str, work: Callable[[], T], record: Callable[[BettongError], None]) -> T:
     """Return work(). When it fails, pass the error to record, then raise it.
 
-    An unexpected exception is replaced by an "internal" error that names only its type. An interrupt is
-    recorded as "interrupted" and raised as it is. If recording fails too, the raised error carries a note.
+    An unexpected exception is replaced by an "internal" error that names only its type. An interrupt is raised
+    as it is and recorded as "interrupted", unless its __cause__ is a BettongError that judged something: a Pool
+    links the two when Ctrl-C comes while it stops its workers for that error, which is then what is recorded.
+    If recording fails too, the raised error carries a note.
     """
     try:
         return work()
     except BaseException as error:
         raised = error
     # Outside the handler, so that a replaced exception, whose text can hold data, is not chained.
-    # A Ctrl-C that came while a finding was on its way out, as while workers stop, must not take its place in
-    # the record: an interrupt casts no doubt on an attestation.
-    cause: BaseException = raised
-    while isinstance(cause, KeyboardInterrupt) and cause.__context__ is not None:
-        cause = cause.__context__
+    # An interrupt casts no doubt on an attestation, so it must not take a finding's place. Only __cause__: Python
+    # sets __context__ to whatever is being handled up the stack, a caller's or a lab's own error included.
+    cause = raised.__cause__ if isinstance(raised, KeyboardInterrupt) else None
     failure = cause if isinstance(cause, BettongError) and cause.code not in NOT_JUDGED else raised
     if not isinstance(failure, BettongError):
         interrupted = not isinstance(raised, Exception)
