@@ -6,7 +6,7 @@ step in a hash-chained ledger, and blocks publication until the gates pass. Bett
 does. The Bettong version is the one pinned in the repo's dependencies.
 
 This file came from `bettong init <slug> --into . --data-env <VAR>`, which also wrote the contract, the reader stub,
-the second reader stub, `bettong.mk` and the synthetic test. A second investigation in this repo gets its own `init` run and data root.
+the second reader stub, an invented manual, `bettong.mk` and the synthetic test. A second investigation in this repo gets its own `init` run and data root.
 
 `<slug>` is an investigation's name. `<module>` is the slug with `-` replaced by `_`, and its lab package is
 `src/<module>/`: the slug `my-audit` has the module `my_audit`. `<MODULE>` is the module in upper case.
@@ -15,6 +15,9 @@ the second reader stub, `bettong.mk` and the synthetic test. A second investigat
 - A repo may hold several investigations. Each has its own contract, ledger, lab package and data root.
 - `contracts/<slug>-contract-vN.json`: the contract. The highest N is the current version.
 - `contracts/<slug>/second_reader.py`: the second reader. See "The second reader" below.
+- `contracts/<slug>/manual.md` and `manual.txt`: an invented manual and its text copy, which the scaffold's contract
+  quotes. Put your source's documents in their place.
+- `contracts/<slug>/example/`: the worked example. See "Documents and the worked example" below.
 - `investigations/<slug>/ledger.jsonl`: the ledger. Only commands write it.
 - `investigations/<slug>/golden.json`: the golden witness. You write it.
 - `investigations/<slug>/REPORT.md` and `replay.md`: the question, results and replay steps. You write REPORT.md.
@@ -43,7 +46,8 @@ the second reader stub, `bettong.mk` and the synthetic test. A second investigat
   into the repo, the ledger or an error message.
 
 ## Sessions and roles
-- Roles: `operator`, `falsifier`, `verifier`, `scaffolder`. The scaffold records one `scaffolder` event.
+- Roles: `operator`, `falsifier`, `verifier`, `scaffolder`. The scaffold records one `scaffolder` event, and so
+  does the author of the worked example.
 - Every verb takes `--role`. The default is `operator`, except `attest`, which defaults to `verifier`. Replay and
   promote also default to `operator`.
 - Any event recorded in a role other than `verifier` makes its session an operator session, whenever it happened.
@@ -70,6 +74,42 @@ refuse an exploratory contract, so without `freeze` you would see outcomes under
 - A blocked or failed phase is resumable: fix the cause, then run it again.
 - An exploratory contract stops at a preliminary candidate, and only if `publication.allow_preliminary` is true. A
   preliminary manifest can never be attested or promoted.
+
+## Documents and the worked example
+Nothing that runs later can find a rule that was misread. So a contract that can be frozen lists the documents that
+state its rule, quotes them, and has a worked example by a session that has not seen it. The scaffold's manual,
+quotes and dates are invented. Replace them in this order, before `freeze`.
+
+1. `documents`: for each, the original `file`, a UTF-8 copy `text` of it, the SHA-256 of both, the first day `from`
+   and the last day `to`, and `open_because` where one of the two is `null`. The paths are relative to the
+   contract's folder.
+2. `cites` on each reading and `lab` claim: at least five words as they stand in the text copy, and the `place`.
+3. Dates: each claim says `undated_because`, or each of its tables names a `date_field` or says `undated_because`.
+   A reading applies to a unit when its documents cover the date of each of the unit's rows.
+4. Names, descriptions and meanings are shown to the example's author. They name things and never state the rule.
+5. Give `regression.expected` an entry for each claim. Until then `bettong example` refuses the contract
+   (`contract_invalid`), as `freeze` does.
+6. Start the author: a fresh session that has not seen the contract, the lab code or any result, and that wrote none
+   of them. Give it these things and no others: Bettong's guide
+   (https://github.com/hypertrial/bettong/blob/main/docs/EXAMPLE.md), the path of the contract (to pass to the
+   command, not to open), one raw file as a sample of the format, and how a unit is named. It works in
+   `contracts/<slug>/example/` and records with
+   `bettong example --contract <file> --example <example.json> --agent-id <id> --session-id <id>`.
+7. Write the SHA-256 of the recorded file, which the command prints, into `example.sha256` of the contract, and
+   `freeze` in your own session.
+
+`contracts/<slug>/example/frame.json` is the unfilled form of the scaffold's contract. It goes stale once you change
+a name: the author writes the form of your contract with `--frame`, into the file the contract names,
+`example/example.json`. The raw files of the cases lie beside it, in the source's format: `compare_readers` gives them
+to both readers, and their rows must be the rows of the cases.
+
+Freeze refuses with `example_changed` until the file the contract names is there with its hash, and with
+`example_missing` without a record for these tables, claims and documents. So a change to any of those needs a new
+record. It refuses with `same_session` when the author froze or ever operated. It refuses with
+`worked_example_mismatch` when the two statements differ: find out from the documents which side is wrong, and do not
+edit either to match the other. After such a refusal, a changed example needs a session that recorded none before.
+An exploratory run before there is an example needs `"example": {"none_because": "..."}`, and no `bettong example`
+command takes a contract that says so.
 
 ## Contract
 Freezing is permanent. `freeze` locks the file, its budgets, thresholds and golden digest, so a mistake costs a
@@ -131,6 +171,8 @@ Do this for any change after a freeze, including a correction and a larger budge
    ledger as the event's action, so it holds no data. A `correct` on a contract older than the edition's is refused
    (`contract_version_older`).
 4. Run every phase from `fetch` again, then qualify, candidate, attest and promote.
+
+If `tables`, `claims` or `documents` changed, the worked example is recorded again before the `freeze` of step 2.
 
 ### Budgets and what spends them
 Budgets start at 0, which allows nothing. `freeze` accepts them, and `fetch` then stops with `budget_exceeded`.
@@ -303,4 +345,6 @@ Run them from the repo root with `make`. With one investigation, `SLUG` is found
 - Ledger verification alone cannot see that the last events were dropped, or rewritten and hashed again. Check
   against the saved ledger head as well.
 - Session ids are compared as plain text.
+- Two sessions that misread a manual alike agree. That a quote supports its reading, and that the example's author
+  did not look at the contract, is checked by no program. A replay kit holds none of the documents or the example.
 - `check` ignores hidden `.tmp` files left by a crash. Do not treat them as results.

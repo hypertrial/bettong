@@ -2,7 +2,8 @@
 
 This is the manual for agents who change this repository. It is normative: "must" is binding. To use Bettong in
 an investigation, read `docs/ADOPTION.md`. For the design, read `docs/ARCHITECTURE.md`. For signatures and error
-codes, read `docs/API.md`.
+codes, read `docs/API.md`. `docs/EXAMPLE.md` is what the author of a contract's worked example reads; a test runs its
+example.
 
 ## 1. What this repository is
 
@@ -103,6 +104,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | declared rules | `tests/test_rules.py` |
 | text tables, from the reader to the evidence | `tests/test_tables.py` |
 | second reader | `tests/test_second.py`, with `tests/second_program.py` |
+| worked example, documents and dates | `tests/test_example.py`, `tests/test_freeze_example.py`, `tests/test_example_guide.py` |
 | claims that share units | `tests/test_pairs.py` |
 | evidence | `tests/test_evidence.py`, `tests/test_evidence_packs.py` |
 | audit | `tests/test_audit.py` |

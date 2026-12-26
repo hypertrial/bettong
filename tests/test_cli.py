@@ -988,7 +988,7 @@ def test_init_reports_each_artifact_with_its_digest(
     assert run.code == 0
     env = run.envelope
     written = sorted(path.relative_to(repo).as_posix() for path in repo.rglob("*") if path.is_file())
-    assert len(written) == 16
+    assert len(written) == 19
     assert sorted(Path(item["path"]).relative_to(repo).as_posix() for item in env["artifacts"]) == written
     for item in env["artifacts"]:
         assert item["name"] == Path(item["path"]).name

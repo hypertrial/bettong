@@ -23,7 +23,7 @@ def _case(published: str, records: tuple[str, ...]) -> SyntheticCase:
     rows = {
         "published": [{"ref": "row 1", "values": {"value": published}}],
         "records": [
-            {"ref": f"row {n}", "values": {"record_id": str(n), "value": value}}
+            {"ref": f"row {n}", "values": {"record_id": str(n), "day": "2026-01-02", "value": value}}
             for n, value in enumerate(records, 2)
         ],
     }

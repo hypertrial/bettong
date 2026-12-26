@@ -12,6 +12,9 @@
   `rule_not_effective`; `left_out` in `bettong.evidence/5`). The audit (`bettong.audit-report/5`) names the documents
   and the example, and the manifest's `result` a sentence about it. New: `rules_digest`, `record_example`,
   `bettong check --words`, the `digits_in_text` warning; `build_audit` takes `example`.
+- `bettong init` also writes an invented manual, a contract that quotes it, with a dated record table and a reading
+  `as-written` (was `mean`), and an unfilled `example/frame.json`; freeze refuses until another session has recorded
+  the example. New `docs/EXAMPLE.md`, the guide for that session.
 - Breaking, with no conversion: a second reader of the raw files replaces the independent recount. A contract needs
   `second_reader`: a program with the SHA-256 of its files, or, for an exploratory contract only, `none_because`. The
   new phase `compare_readers` (verb `compare-readers`), between `validate_population` and `check_population`, compares
