@@ -14,7 +14,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
 from itertools import batched, chain, count, groupby, pairwise
@@ -1364,12 +1364,14 @@ def _decide_linear(
             # so that the number of workers does not decide which run is over budget.
             if held and run.usage.solver_calls + need > cap:
                 return
-            _charge_solver(run, need)
-            held.append((claim_id, units))
+            path = str(run.store.root / "assets" / f"{pack['sha256']}.jsonl")
+            # Everything that can fail here fails before the job is charged.
             size = len(
                 run.store.get_pack_bytes(pack["sha256"])
             )  # checked by the store; the worker reads it too
-            path = str(run.store.root / "assets" / f"{pack['sha256']}.jsonl")
+            seconds = _time_left(run)
+            _charge_solver(run, need)
+            held.append((claim_id, units))
             yield (
                 (path, pack["sha256"], size, pack["names"]),
                 claim_id,
@@ -1377,26 +1379,32 @@ def _decide_linear(
                 under.sent(),
                 sources,
                 timeout,
-                _time_left(run),
+                seconds,
             )
             job = next(pending, None)
 
+    waiting = True  # for the result of the first job of held, or for what the jobs raise
     try:
         while job is not None:
+            waiting = True
             for lines, counts, calls, timed_out in run.workers.run("decide_pack", admitted(), packs=count):
+                waiting = False
                 claim_id, units = held.popleft()
                 run.usage.solver_calls += calls - most(claim_id, units)
                 _time_left(run)
                 verdicts.update(counts)
-                if claim_id is None:
-                    continue
-                made = _put_records(run, claim_id, zip(units, lines, strict=True))
-                if timed_out:
-                    again.append((len(entries), len(made), claim_id, set(timed_out)))
-                entries += made
+                if claim_id is not None:
+                    made = _put_records(run, claim_id, zip(units, lines, strict=True))
+                    if timed_out:
+                        again.append((len(entries), len(made), claim_id, set(timed_out)))
+                    entries += made
+                waiting = True
     except BaseException:
-        # What was reserved for jobs whose results were not taken is released, so that a failed run is charged the
-        # same for any number of workers. Only a kill leaves it charged.
+        # So that a failed run is charged the same for any number of workers: the job that failed keeps all it
+        # reserved, since what it solved is not known, and what was reserved for jobs behind it is released. Only a
+        # kill leaves that charged.
+        if waiting and held:
+            held.popleft()
         run.usage.solver_calls -= sum(most(claim_id, units) for claim_id, units in held)
         raise
     shift = 0
@@ -1759,7 +1767,8 @@ def _charge_solver(run: Run, calls: int) -> None:
 
 
 def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
-    """Charge and make one call of the contract's re-decider. Raises command_not_allowed for any other command.
+    """Charge and make one call of the contract's re-decider, which gets at most the runtime left. Raises
+    command_not_allowed for any other command, and budget_exceeded when a timeout shortened so ran out.
 
     The audit and every replay give it the same claim, rebuilt from the sealed record: the checker's ClaimResult
     without population, which a record does not hold, and with the published values that Bettong read.
@@ -1776,7 +1785,15 @@ def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
         "assumptions": record["assumptions"],
         "derivation": {key: record["derivation"][key] for key in ("kind", "payload")},
     }
-    return call_adapter("lean", partial(lean.decide, _copy(claim)))
+    left = _time_left(run)
+    shortened = left < lean.timeout_seconds
+    if shortened:
+        lean = copy(lean)
+        lean.timeout_seconds = left
+    found = call_adapter("lean", partial(lean.decide, _copy(claim)))
+    if shortened and isinstance(found, SolverResult) and found.verdict == Verdict.TIMEOUT:
+        raise out_of_time()
+    return found
 
 
 def _solve(run: Run, payload: str, timeout_seconds: float) -> SolverResult:
@@ -1887,12 +1904,13 @@ def _replayer(run: Run) -> Replayer:
     return replayer(run.contract)
 
 
-def _second_checker(run: Run) -> tuple[tuple[str, ...], float] | None:
+def _second_checker(run: Run) -> tuple[tuple[str, ...], float, float] | None:
     """Return the command and timeout that also check declared decisions, when the engine is lean or both."""
     independent = run.contract["solver"]["independent"]
     if independent["engine"] not in ("lean", "both"):
         return None
-    return tuple(independent["command"]), independent["timeout_seconds"]
+    ends = time.monotonic() + _time_left(run)
+    return tuple(independent["command"]), independent["timeout_seconds"], ends
 
 
 def _population_of(run: Run, entries: Sequence[Mapping[str, Any]]) -> Iterator[tuple[str, str, int]]:
@@ -2080,22 +2098,20 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
     )
     _charge_solver(run, most)
     spent: list[int] = []
-    try:
-        controls = call_adapter(
-            name_of_set,
-            lambda: run_negative_controls(
-                None
-                if checker is None
-                else lambda claim_id, unit_ref, rows, contract: checker.check(
-                    claim_id, unit_ref, rows, dict(contract)
-                ),
-                run.adapters.controls,
-                run.contract,
-                spent=spent,
+    controls = call_adapter(
+        name_of_set,
+        lambda: run_negative_controls(
+            None
+            if checker is None
+            else lambda claim_id, unit_ref, rows, contract: checker.check(
+                claim_id, unit_ref, rows, dict(contract)
             ),
-        )
-    finally:
-        run.usage.solver_calls += sum(spent) - most
+            run.adapters.controls,
+            run.contract,
+            spent=spent,
+        ),
+    )
+    run.usage.solver_calls += sum(spent) - most  # a set that fails keeps all it reserved
     results: dict[str, Any] = {
         "golden": [asdict(case) for case in golden],
         "controls": controls,

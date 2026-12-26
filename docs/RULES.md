@@ -222,4 +222,5 @@ The audit says for each claim whether it is `linear` or `lab`.
   checks them with no solver and no lab code. When the contract asks for it, the proven checker in `lean/` checks
   them too. What this cannot show is that the rows are those of the source, or that the rule is the right one.
 - `lab`: the verdict rests on the lab's code. A second method re-decides what the checker wrote, not whether the
-  checker wrote the right thing.
+  checker wrote the right thing. A replay kit cannot find a `lab` verdict that was changed to `UNAVAILABLE`, or one
+  that carries another unit's formula.

@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import Any, Protocol
 
 from bettong.errors import BlockedError, PreconditionError, ValidationError
@@ -14,6 +15,8 @@ from bettong.solver import DECISIVE, SolverResult, Verdict, check_timeout
 
 _MAX_OUTPUT_BYTES = 1 << 20
 _ENVIRONMENT = ("PATH", "HOME", "LANG")
+_running: set[subprocess.Popen[bytes]] = set()  # started and not yet reaped
+_starting = threading.Lock()  # held from before a program starts until it is in _running
 
 
 class LeanAdapter(Protocol):
@@ -92,20 +95,40 @@ class LeanBridge:
         return SolverResult(verdict, engine="lean")
 
 
+def _kill_group(process: subprocess.Popen[bytes]) -> None:
+    if process.returncode is None:  # not reaped yet, so the group id is still this one
+        # shortcut: a descendant in a session of its own survives, and delays decide past the
+        # timeout while it holds stdout open; add a pid sandbox if one ever does
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+
+def kill_running() -> None:
+    """Kill every program that runs now, with its group, for a process that is about to end: the timer that would
+    have done it ends with the process, and no program starts afterwards. Not for the main thread while it is
+    inside _run, which would wait for itself.
+    """
+    _starting.acquire()  # never released
+    for process in list(_running):
+        _kill_group(process)
+
+
 def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tuple[int | None, bytes]:
     """Return the exit status, None after a timeout, and at most one byte over the output limit."""
     try:
         with tempfile.TemporaryFile() as stdin:
             stdin.write(payload)
             stdin.seek(0)
-            process = subprocess.Popen(
-                command,
-                stdin=stdin,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                env={name: os.environ[name] for name in _ENVIRONMENT if name in os.environ},
-                start_new_session=True,
-            )
+            with _starting:
+                process = subprocess.Popen(
+                    command,
+                    stdin=stdin,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env={name: os.environ[name] for name in _ENVIRONMENT if name in os.environ},
+                    start_new_session=True,
+                )
+                _running.add(process)
     except OSError as error:
         raise PreconditionError(
             f"the re-decider could not be started ({type(error).__name__})",
@@ -113,13 +136,7 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
             next_action="Build or install the binary named by the contract's independent command.",
         ) from error
 
-    def kill() -> None:
-        if process.returncode is None:  # not reaped yet, so the group id is still this one
-            # shortcut: a descendant in a session of its own survives, and delays decide past the
-            # timeout while it holds stdout open; add a pid sandbox if one ever does
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGKILL)
-
+    kill = partial(_kill_group, process)
     expired = threading.Event()
 
     def expire() -> None:
@@ -128,10 +145,10 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
 
     timer = threading.Timer(min(timeout_seconds, threading.TIMEOUT_MAX), expire)
     timer.daemon = True
-    timer.start()
     assert process.stdout is not None
     output = b""
     try:
+        timer.start()
         with process.stdout as stdout:
             output = stdout.read(_MAX_OUTPUT_BYTES + 1)
         if len(output) <= _MAX_OUTPUT_BYTES:
@@ -140,6 +157,7 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
         timer.cancel()
         kill()
         process.wait()
+        _running.discard(process)
     return (None if expired.is_set() else process.returncode), output
 
 

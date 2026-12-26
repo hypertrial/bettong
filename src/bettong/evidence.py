@@ -3,6 +3,7 @@
 import hashlib
 import pickle
 import re
+import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
@@ -389,8 +390,6 @@ def _check_pack_task(state: Any, job: Any) -> Any:
                 for at, (record, own) in enumerate(zip(records, outcomes, strict=True))
                 if _is_declared(record, under) and not (own and isinstance(own[3], BettongError))
             }
-            # shortcut: a worker that is stopped leaves its checker to finish its batch; end it from here if a
-            # checker ever runs long.
             for at, error in ask_second(passed, under).items():
                 outcomes[at] = _outcome(records[at], error)
         if population is not None:
@@ -538,17 +537,6 @@ def _after_counts(verdict: Verdict, population: Mapping[str, int]) -> Verdict:
     return Verdict.UNKNOWN if differ and verdict in (*DECISIVE, Verdict.TIMEOUT) else verdict
 
 
-def data_verdict(verdict: Verdict, data: UnitData) -> Verdict:
-    """Return what the data leave of a "lab" verdict: ERROR stays; else UNAVAILABLE when a number is not there,
-    else UNKNOWN when the data give a reason.
-    """
-    if verdict == Verdict.ERROR:
-        return verdict
-    if data.unavailable:
-        return Verdict.UNAVAILABLE
-    return Verdict.UNKNOWN if data.reason else verdict
-
-
 def after_rules(claim: Mapping[str, Any], data: UnitData) -> Verdict:
     """Return what a checker's verdict becomes under the rules, in their order.
 
@@ -556,9 +544,13 @@ def after_rules(claim: Mapping[str, Any], data: UnitData) -> Verdict:
     UNAVAILABLE by the data; then UNKNOWN by the data; then the population counts; then a SAT or UNSAT without
     any recomputed value is UNAVAILABLE. Raises KeyError or ValueError on a claim that is no ClaimResult.
     """
-    verdict = data_verdict(Verdict(claim["verdict"]), data)
-    if data.unavailable or data.reason:
+    verdict = Verdict(claim["verdict"])
+    if verdict == Verdict.ERROR:
         return verdict
+    if data.unavailable:
+        return Verdict.UNAVAILABLE
+    if data.reason:
+        return Verdict.UNKNOWN
     verdict = _after_counts(verdict, claim["population"])
     if verdict in DECISIVE and not any(claim["recomputed"].values()):
         return Verdict.UNAVAILABLE  # only a decision needs values to show
@@ -706,8 +698,9 @@ class Replayer(NamedTuple):
     linear: frozenset[str]  # the ids of the claims whose check is "linear"
     timeout: float  # solver.timeout_seconds of the contract
     packed: bytes  # rules pickled, once, for the workers
-    # command and timeout of the checker that a pack's replay asks too, when qualification or attestation set it
-    second: tuple[tuple[str, ...], float] | None = None
+    # The contract's checker, when qualification or attestation set it: command, timeout, and when the runtime
+    # budget ends by time.monotonic, which every process of the machine reads alike.
+    second: tuple[tuple[str, ...], float, float] | None = None
 
     def sent(self) -> tuple[Any, ...]:
         """Return what a job holds of this, for received in a worker."""
@@ -757,7 +750,7 @@ def check_held(record: Mapping[str, Any], rules: Rules) -> UnitData:
     """Refuse a record that does not follow from the rows it holds, and return what those rows say.
 
     The grain names the claim and nothing else, the rows are of exactly the claim's tables, one of them holds a
-    row of a reported table, reported is what they say, and the source is that of the published row. What the data allow a verdict to be is data_verdict's for a "lab" record, and declared_verdict's
+    row of a reported table, reported is what they say, and the source is that of the published row. What the data allow a verdict to be is after_rules' for a "lab" record, and declared_verdict's
     for a declared one: the caller's to compare.
 
     Raises ValidationError: rows_invalid, evidence_inconsistent (grain, published row, source), verdict_mismatch
@@ -782,9 +775,14 @@ def check_held(record: Mapping[str, Any], rules: Rules) -> UnitData:
 
 
 def check_lab(record: Mapping[str, Any], rules: Rules) -> None:
-    """check_held for a record of a "lab" claim, and its verdict, which the data bound (verdict_mismatch)."""
+    """check_held for a record of a "lab" claim, and its verdict, which the rules must leave as it is
+    (verdict_mismatch).
+    """
     data, verdict = check_held(record, rules), Verdict(record["verdict"])
-    if data_verdict(verdict, data) != verdict:
+    # The same rules as the check's. A record holds no population: a mismatch is in its subclaims, which
+    # check_evidence does not let stand beside a decisive verdict.
+    claim = {**record, "population": {"expected": 0, "observed": 0}}
+    if after_rules(claim, data) != verdict:
         raise _refused("verdict_mismatch", "the record does not follow from its rows")
 
 
@@ -876,19 +874,26 @@ def ask_second(records: Mapping[int, Mapping[str, Any]], under: Replayer) -> dic
     refusal. records maps any number to a record. It runs as few processes as the batch limits allow.
 
     Returns the refusal of each record that did not pass: verdict_mismatch (a certificate is not accepted), or the
-    errors of leanbridge.check_lines for every record of a process that gave no answers.
+    errors of leanbridge.check_lines for every record of a process that gave no answers. A process gets at most the
+    runtime left: raises PolicyDeniedError (budget_exceeded) when none is left, or it gave no answers in less than
+    the contract's timeout.
     """
     assert under.second is not None
-    command, timeout_seconds = under.second
+    command, timeout_seconds, ends = under.second
     refused: dict[int, BettongError] = {}
     lines: list[bytes] = []
     owners: list[int] = []
     size = 0
 
     def ask() -> None:
+        limit = min(timeout_seconds, ends - time.monotonic())
+        if limit <= 0:
+            raise out_of_time()
         try:
-            answers = check_lines(command, timeout_seconds, lines)
+            answers = check_lines(command, limit, lines)
         except BettongError as error:
+            if limit < timeout_seconds and time.monotonic() >= ends:
+                raise out_of_time() from error
             refused.update(dict.fromkeys(owners, error))
         else:
             for at, accepted in zip(owners, answers, strict=True):

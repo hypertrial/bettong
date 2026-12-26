@@ -536,7 +536,8 @@ prove `UNKNOWN` when inconclusive. The result's `unproven` says that some result
 `detail` is `missing_data`. With `contract`, a record of any kind made under another contract is
 `contract_mismatch`, and a `lab` record must follow from its rows too: they are of exactly the claim's tables,
 `reported` is what they say, the source is that of the published row, and missing or unclear data allow no verdict
-beyond `UNAVAILABLE` or `UNKNOWN` (`rows_invalid`, `evidence_inconsistent`, `verdict_mismatch`). `declared` records
+beyond `UNAVAILABLE` or `UNKNOWN`, and no `SAT` or `UNSAT` without a recomputed value (`rows_invalid`,
+`evidence_inconsistent`, `verdict_mismatch`). `declared` records
 also raise `rows_invalid` and `verdict_mismatch` when anything stored does not follow from the rows. A record alone, or
 a bare kit, cannot tell whether `source`, `subject.ref` and each row's `ref` and `source_sha256` are those of the
 source: a run compares them with its sources and rows, and a kit with a manifest pins them and cites the sources. Raises `ValidationError` `invalid_timeout`, `schema_invalid`,
@@ -565,7 +566,7 @@ time. It refuses them with the codes of `check_evidence`, `contract_mismatch`, `
 row) or `evidence_mismatch` (no records, two claims in one pack, out of order, or not the packs the audit lists).
 Packs that a `Run` or a replay kit reads also hold every `lab` record against its own rows: the grain names the claim
 and nothing else, the rows are of exactly the claim's tables with a row of a reported one, `reported` is what they say,
-`source` is that of the published row, and missing or unclear data allow no verdict beyond `UNAVAILABLE` or `UNKNOWN`
+`source` is that of the published row, the verdict is what the check's rules on data leave of it
 (`rows_invalid`, `evidence_inconsistent`, `verdict_mismatch`, `unit_too_large`). A `declared` record is held to the
 same by its replay. Packs given as objects are not: their rows are held only by `replay_evidence` with a contract.
 Packs given as objects are checked in full on every pass. Packs that Bettong reads itself, from a store or a kit, are
@@ -877,7 +878,8 @@ LeanBridge.decide(self, claim: Mapping[str, Any]) -> SolverResult
 Runs a pinned re-decider, such as Lean, once per claim, without a shell. The constructor stores the settings and
 runs nothing. It raises `ValidationError` `invalid_command` or `invalid_timeout`. `decide` sends the adapter's
 serialised claim on stdin and returns a result with engine `lean`. Exit status 0 with output that the adapter
-parses gives that verdict. A run past the timeout is killed and gives `TIMEOUT`. An adapter exception, another
+parses gives that verdict. A run past the timeout is killed, with its process group, and gives `TIMEOUT`; a
+grandchild in a session of its own survives the kill and, while it holds stdout open, delays the timeout. An adapter exception, another
 exit status, output over 1 MiB, or an unparsable result gives `ERROR`. Raises `PreconditionError`
 `redecider_missing` when the binary cannot be run. Side effects: one subprocess, given only `PATH`, `HOME` and
 `LANG`, and a temporary file for its stdin.
@@ -1324,7 +1326,8 @@ and of every golden unit of a `linear` claim, also goes to the program that `sol
 reads one JSON line for each and answers `true` or `false`, as `lean/` (`bettong-check`) does: no adapter, one process
 for a pack of records, within the command's `timeout_seconds`. `solver_calls` is charged one for each such record
 before the first call. A certificate it does not accept is `verdict_mismatch`, a program that cannot start
-`redecider_missing`, and another exit status, a time-out or anything but one answer for each line `redecider_failed`.
+`redecider_missing`, and another exit status, a time-out or anything but one answer for each line `redecider_failed`. This
+program and a lab's re-decider get at most the runtime left; a time-out so shortened is `budget_exceeded`.
 The golden run checks exactly the pairs of `regression.expected`: a unit of the
 golden file that no claim lists is `unexpected_unit`. The same gates apply again in `attest_publication` and, except
 the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError`

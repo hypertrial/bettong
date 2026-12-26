@@ -3,8 +3,15 @@
 Uses the tank lab of test_declared: "total" is a declared claim, "seen" a lab claim over the same units.
 """
 
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -32,13 +39,22 @@ from test_declared import (
     timing_out,
     with_decision,
     with_payload,
+    with_second,
 )
 
 import bettong.rules
 from bettong import pipeline, worker
 from bettong.canonical import canonical_json_bytes, seal_record
 from bettong.errors import BettongError
-from bettong.evidence import decide_record, received, replay_declared, replay_evidence, replayer
+from bettong.evidence import (
+    ask_second,
+    decide_record,
+    received,
+    replay_declared,
+    replay_evidence,
+    replayer,
+)
+from bettong.leanbridge import LeanBridge
 from bettong.linear import Answer
 from bettong.replaykit import verify_replay_kit
 from bettong.solver import SolverResult, Verdict, run_solver
@@ -86,6 +102,10 @@ def _not_published(record: Record, honest: Any) -> None:
     record["verdict"] = "UNAVAILABLE"
 
 
+def _nothing_recomputed(record: Record, honest: Any) -> None:
+    record["recomputed"] = dict.fromkeys(record["recomputed"])
+
+
 def _missing_but_decided(record: Record, honest: Any) -> None:
     record["verdict"] = "SAT"
     record["derivation"] = honest["u1"]["derivation"]
@@ -98,6 +118,7 @@ FORGED = {
     "no rows": ("u1", _no_rows, "rows_invalid"),
     "no published row": ("u1", _not_published, "evidence_inconsistent"),
     "decided on a missing number": ("u6", _missing_but_decided, "verdict_mismatch"),
+    "decided with nothing recomputed": ("u1", _nothing_recomputed, "verdict_mismatch"),
     "a note in the grain": ("u1", _value("subject.grain.note", "admitted"), "evidence_inconsistent"),
 }
 
@@ -290,6 +311,28 @@ def test_a_failed_run_is_charged_the_same_for_any_number_of_workers(
     assert charged[0] == charged[1] > 0
 
 
+def test_the_job_that_fails_keeps_what_it_reserved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What it solved is not known. One unit a pack and one reading: two calls reserved, one made."""
+    monkeypatch.setattr(worker, "_FEW", 1)
+    monkeypatch.setattr(pipeline, "PACK_UNITS", 1)
+    lab = make(tmp_path / "lab", {name: UNITS[name] for name in ("u1", "u5")}, claims=(ONE,))
+    lab.reach("validate_population")
+    for workers in (1, 2):
+        twin = copied(lab, tmp_path / str(workers))
+        with opened(twin, workers) as run:
+
+            def failing(*args: Any, real: Any = run.workers.run, **options: Any) -> Any:
+                results = real(*args, **options)
+                yield next(results)
+                raise OSError
+
+            with monkeypatch.context() as patch:
+                patch.setattr(run.workers, "run", failing)
+                with pytest.raises(BettongError):
+                    twin.advance(run, CHECK)
+            assert run.usage.solver_calls == 1 + 2
+
+
 def test_the_solver_calls_charged_are_those_made(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lab = make(tmp_path / "lab")
     lab.reach("build_audit_report")
@@ -307,6 +350,119 @@ def test_junk_for_controls_is_a_failed_adapter(tmp_path: Path, controls: Any) ->
     lab.adapters["controls"] = controls
     with opened(lab) as run:
         refused("adapter_failed", lab.phase, run, QUALIFY)
+
+
+# The second program
+
+
+# It answers until the file beside it is there; then one pack's process fails, if asked to, and the others sleep.
+PROGRAM = """import os, sys, time
+asked = sys.stdin.read()
+if os.path.exists(sys.argv[0] + ".arm"):
+    if FAIL and '"59/20"' in asked:
+        time.sleep(1)
+        sys.exit(4)
+    time.sleep(60)
+print(*["true"] * len(asked.splitlines()), sep="\\n")
+"""
+
+
+def _program(root: Path, fail: bool = False) -> Path:
+    program = root / "prog.py"
+    program.write_text(PROGRAM.replace("FAIL", str(fail)), encoding="utf-8")
+    return program
+
+
+def _alive(program: Path) -> list[int]:
+    listed = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True, check=True)
+    lines = [line.split(None, 1) for line in listed.stdout.splitlines()]
+    return [int(pid) for pid, command in lines if command.endswith(str(program))]
+
+
+def _gone(program: Path) -> bool:
+    end = time.monotonic() + 3
+    while (left := _alive(program)) and time.monotonic() < end:
+        time.sleep(0.05)
+    for pid in left:
+        os.kill(pid, signal.SIGKILL)
+    return not left
+
+
+def _asking(lab: Any, program: Path, patch: pytest.MonkeyPatch, then: Any = lambda: None) -> None:
+    """Arm the program after the golden units, which this process asks about itself."""
+    real = pipeline.run_negative_controls
+
+    def armed(*args: Any, **options: Any) -> Any:
+        Path(f"{program}.arm").touch()
+        then()
+        return real(*args, **options)
+
+    patch.setattr(pipeline, "run_negative_controls", armed)
+
+
+@pytest.mark.parametrize("how", ["a pack fails", "interrupted"])
+def test_no_second_program_outlives_its_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    monkeypatch.setattr(worker, "_FEW", 1)
+    monkeypatch.setattr(pipeline, "PACK_UNITS", 2)
+    program = _program(tmp_path, how == "a pack fails")
+    lab = with_second(tmp_path / "lab", [sys.executable, str(program)])
+    lab.reach("build_audit_report")
+    interrupt = threading.Timer(2, lambda: os.kill(os.getpid(), signal.SIGINT))
+    _asking(lab, program, monkeypatch, interrupt.start if how == "interrupted" else lambda: None)
+    with opened(lab, 2) as run:
+        failure = KeyboardInterrupt if how == "interrupted" else BettongError
+        with pytest.raises(failure):
+            lab.phase(run, QUALIFY)
+    assert _gone(program)
+
+
+def test_no_second_program_outlives_a_killed_parent(tmp_path: Path) -> None:
+    program = _program(tmp_path)
+    script = """import sys
+from pathlib import Path
+import pytest
+sys.path.insert(0, sys.argv[1])
+import test_held as T
+root = Path(sys.argv[2])
+patch = pytest.MonkeyPatch()
+patch.setattr(T.worker, "_FEW", 1)
+patch.setattr(T.pipeline, "PACK_UNITS", 2)
+lab = T.with_second(root / "lab", [sys.executable, str(root / "prog.py")])
+lab.reach("build_audit_report")
+T._asking(lab, root / "prog.py", patch)
+with T.opened(lab, 2) as run:
+    lab.phase(run, "qualify_investigation")
+"""
+    parent = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).parent), str(tmp_path)])
+    try:
+        end = time.monotonic() + 30
+        while len(_alive(program)) < 2 and parent.poll() is None and time.monotonic() < end:
+            time.sleep(0.05)
+        assert len(_alive(program)) == 2
+    finally:
+        parent.kill()
+        parent.wait()
+    assert _gone(program)
+
+
+def test_a_second_program_gets_no_more_than_the_runtime_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = _program(tmp_path)
+    Path(f"{program}.arm").touch()
+    command = [sys.executable, str(program)]
+    lab = with_second(tmp_path / "lab", command)
+    lab.reach(CHECK)
+    with opened(lab) as run:
+        record = next(r for r in every(run) if r["verdict"] == "SAT")
+        under = replayer(run.contract)._replace(second=(tuple(command), 30, time.monotonic() + 0.5))
+        refused("budget_exceeded", ask_second, {0: record}, under)
+        _short_of_time(monkeypatch)
+        lean = LeanBridge(command, 30, SimpleNamespace(serialize=lambda claim: "", parse=Verdict))
+        refused("budget_exceeded", pipeline._redecide, run, lean, record)
+    assert _gone(program)
 
 
 # Size
