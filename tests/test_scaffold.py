@@ -932,6 +932,8 @@ def test_agent_doc_names_only_what_the_source_has(tmp_path: Path) -> None:
     repo.mkdir()
     init_investigation(PLAIN, repo)
     doc = (repo / "BETTONG_AGENT.md").read_text(encoding="utf-8")
+    assert f"https://github.com/hypertrial/bettong/blob/v{bettong.__version__}/docs/EXAMPLE.md" in doc
+    assert not TOKEN.search(doc)
     spans = re.findall(r"`([^`\n]+)`", doc)
 
     verbs = set(re.findall(r"^    ([a-z-]+)\s{2,}", _lab_help("--help"), re.MULTILINE))

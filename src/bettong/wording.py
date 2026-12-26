@@ -7,6 +7,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from typing import Any
 
+from bettong import __version__
 from bettong.documents import _citations
 from bettong.exact import format_rational, parse_rational
 from bettong.rules import Rules, used_fields
@@ -274,7 +275,7 @@ def for_author(contract_part: Mapping[str, Any]) -> str:
         "\n".join(out)
         + "\n"
         + _ASKED
-        + "\nWorked example guide: https://github.com/hypertrial/bettong/blob/main/docs/EXAMPLE.md\n"
+        + f"\nWorked example guide: https://github.com/hypertrial/bettong/blob/v{__version__}/docs/EXAMPLE.md\n"
     )
 
 

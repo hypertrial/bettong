@@ -10,13 +10,14 @@ Bettong needs Python 3.12. Pin an exact published version in the consumer reposi
 extra when the investigation needs Z3.
 
 ```sh
-uv add "bettong[solver]==<version>"
+uv add "bettong[solver]==2.0.0"
 uv run --no-sync bettong capabilities
 uv run --no-sync bettong init <slug> --into <repo>
 ```
 
-The scaffold does not overwrite files. Follow its `BETTONG_AGENT.md`, then use the guides below. Keep data roots
-outside Git or in an ignored directory with no tracked descendants when a checkout has a remote.
+The scaffold reuses shared files without overwriting them. Existing guides may still link to an older release.
+Follow `BETTONG_AGENT.md` and the guides below. When the checkout has a remote, keep data roots outside Git or
+in an ignored directory with no tracked descendants.
 
 ## The pipeline
 
@@ -33,7 +34,8 @@ outside Git or in an ignored directory with no tracked descendants when a checko
 
 ## Try the synthetic example
 
-After `make setup`, run the invented widgets investigation into a new or empty directory.
+The guides and [widgets example](https://github.com/hypertrial/bettong/tree/v2.0.0/examples/synthetic-widgets)
+are in the release repository. From a checkout of `v2.0.0`, run `make setup` and use a new or empty output directory.
 
 ```sh
 uv run --no-sync python examples/synthetic-widgets/run_demo.py --out /tmp/bettong-demo --json
@@ -44,10 +46,12 @@ results are invented.
 
 ## Guides
 
-- [Adopt Bettong](docs/ADOPTION.md) for the full lab workflow.
-- [Write a rule](docs/RULES.md) for tables, readings and verdicts.
-- [Work the example](docs/EXAMPLE.md) for the independent author.
-- [Review contradictions](docs/REVIEW.md) for findings and restricted material.
-- [What escapes the checks](docs/LIMITS.md) for trust boundaries and practical limits.
-- [Move from 1.x](docs/MIGRATION.md) for compatibility and migration decisions.
-- [Architecture](docs/ARCHITECTURE.md), [API](docs/API.md) and [agent instructions](AGENTS.md) for details.
+- [Adopt Bettong](https://github.com/hypertrial/bettong/blob/v2.0.0/docs/ADOPTION.md) for the full lab workflow.
+- [Write a rule](https://github.com/hypertrial/bettong/blob/v2.0.0/docs/RULES.md) for tables, readings and verdicts.
+- [Work the example](https://github.com/hypertrial/bettong/blob/v2.0.0/docs/EXAMPLE.md) for the independent author.
+- [Review contradictions](https://github.com/hypertrial/bettong/blob/v2.0.0/docs/REVIEW.md) for findings and restricted material.
+- [What escapes the checks](https://github.com/hypertrial/bettong/blob/v2.0.0/docs/LIMITS.md) for trust boundaries and practical limits.
+- [Move from 1.x](https://github.com/hypertrial/bettong/blob/v2.0.0/docs/MIGRATION.md) for compatibility and migration decisions.
+- [Architecture](https://github.com/hypertrial/bettong/blob/v2.0.0/docs/ARCHITECTURE.md),
+  [API](https://github.com/hypertrial/bettong/blob/v2.0.0/docs/API.md) and
+  [agent instructions](https://github.com/hypertrial/bettong/blob/v2.0.0/AGENTS.md) for details.
