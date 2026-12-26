@@ -3,13 +3,15 @@
 import contextlib
 import hashlib
 import os
+import select
+import selectors
 import shutil
 import signal
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Mapping, Sequence
-from functools import partial
 from typing import Any, Protocol
 
 from bettong.errors import BlockedError, PreconditionError, ValidationError
@@ -17,7 +19,7 @@ from bettong.solver import DECISIVE, SolverResult, Verdict, check_timeout
 
 _MAX_OUTPUT_BYTES = 1 << 20
 _ENVIRONMENT = ("PATH", "HOME", "LANG")
-_running: set[subprocess.Popen[bytes]] = set()  # started and not yet reaped
+_running: dict[subprocess.Popen[bytes], threading.Lock] = {}  # started and not yet reaped
 _starting = threading.Lock()  # held from before a program starts until it is in _running
 
 
@@ -115,7 +117,7 @@ class LeanBridge:
         """Run the re-decider on claim and return its verdict, with engine "lean".
 
         Only exit status 0 with output the adapter turns into a Verdict counts. A run past the timeout is
-        killed, with the processes it started, and is TIMEOUT. An adapter exception, another exit status,
+        killed with its process group and is TIMEOUT. An adapter exception, another exit status,
         output over 1 MiB, or a parse result that is not a Verdict is ERROR. Output is never quoted in the
         detail, and stderr is discarded.
 
@@ -142,21 +144,40 @@ class LeanBridge:
         return SolverResult(verdict, engine="lean")
 
 
-def _kill_group(process: subprocess.Popen[bytes]) -> None:
-    if process.returncode is None:  # not reaped yet, so the group id is still this one
-        # shortcut: a descendant in a session of its own survives, and delays decide past the
-        # timeout while it holds stdout open; add a pid sandbox if one ever does
-        kill_group(process.pid)
+def wait_for_exit(process: subprocess.Popen[bytes], timeout: float | None) -> bool:
+    """Observe child exit without reaping it; the caller must not concurrently reap the child."""
+    if hasattr(os, "waitid"):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            flags = os.WEXITED | os.WNOWAIT
+            if deadline is not None:
+                flags |= os.WNOHANG
+            if os.waitid(os.P_PID, process.pid, flags) is not None:
+                return True
+            assert deadline is not None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(remaining, 0.01))
+    # kqueue reports exit without consuming the wait status on macOS.
+    with contextlib.closing(select.kqueue()) as queue:
+        event = select.kevent(
+            process.pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT
+        )
+        try:
+            return bool(queue.control([event], 1, timeout))
+        except ProcessLookupError:
+            # The child exited before registration. It cannot be reused before it is reaped.
+            return True
 
 
 def kill_running() -> None:
-    """Kill every program that runs now, with its group, for a process that is about to end: the timer that would
-    have done it ends with the process, and no program starts afterwards. Not for the main thread while it is
-    inside _run, which would wait for itself.
-    """
-    _starting.acquire()  # never released
-    for process in list(_running):
-        _kill_group(process)
+    """Kill running programs and their groups before this worker exits."""
+    _starting.acquire()  # never released: shutdown must not admit a new program
+    for process, lock in list(_running.items()):
+        with lock:
+            if process.returncode is None:
+                kill_group(process.pid)
 
 
 def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tuple[int | None, bytes]:
@@ -174,33 +195,76 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
                     env={name: os.environ[name] for name in _ENVIRONMENT if name in os.environ},
                     start_new_session=True,
                 )
-                _running.add(process)
+                lock = threading.Lock()
+                _running[process] = lock
     except OSError as error:
         raise _not_started(error) from error
 
-    kill = partial(_kill_group, process)
-    expired = threading.Event()
+    exited = threading.Event()
+    errors: list[BaseException] = []
 
-    def expire() -> None:
-        expired.set()
-        kill()
+    def observe() -> None:
+        try:
+            wait_for_exit(process, None)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            with lock:
+                kill_group(process.pid)
+                exited.set()
 
-    timer = threading.Timer(min(timeout_seconds, threading.TIMEOUT_MAX), expire)
-    timer.daemon = True
+    observer = threading.Thread(target=observe, daemon=True)
     assert process.stdout is not None
-    output = b""
+    output = bytearray()
+    expired = False
     try:
-        timer.start()
-        with process.stdout as stdout:
-            output = stdout.read(_MAX_OUTPUT_BYTES + 1)
-        if len(output) <= _MAX_OUTPUT_BYTES:
-            process.wait()
+        observer.start()
+        deadline = time.monotonic() + timeout_seconds
+        descriptor = process.stdout.fileno()
+        os.set_blocking(descriptor, False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(descriptor, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and not exited.is_set():
+                    expired = True
+                    break
+                if selector.get_map() and selector.select(max(0, min(remaining, 0.02))):
+                    try:
+                        chunk = os.read(descriptor, _MAX_OUTPUT_BYTES + 1 - len(output))
+                    except BlockingIOError:
+                        chunk = None
+                    if chunk:
+                        output.extend(chunk)
+                        if len(output) > _MAX_OUTPUT_BYTES:
+                            break
+                    elif chunk == b"":
+                        selector.unregister(descriptor)
+                elif not selector.get_map():
+                    exited.wait(max(0, min(remaining, 0.02)))
+                if exited.is_set():
+                    # Drain only bytes already available; an escaped descendant may retain the pipe.
+                    while len(output) <= _MAX_OUTPUT_BYTES:
+                        try:
+                            chunk = os.read(descriptor, _MAX_OUTPUT_BYTES + 1 - len(output))
+                        except BlockingIOError:
+                            break
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                    break
     finally:
-        timer.cancel()
-        kill()
-        process.wait()
-        _running.discard(process)
-    return (None if expired.is_set() else process.returncode), output
+        with lock:
+            kill_group(process.pid)
+        if observer.ident is not None:
+            observer.join()
+        with lock:
+            process.wait()
+            _running.pop(process, None)
+        process.stdout.close()
+    if errors:
+        raise errors[0]
+    return (None if expired else process.returncode), bytes(output)
 
 
 def check_lines(command: Sequence[str], timeout_seconds: float, lines: Sequence[bytes]) -> list[bool]:

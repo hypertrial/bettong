@@ -378,6 +378,16 @@ def test_a_changed_run_is_refused_by_the_time_it_ends(
 ) -> None:
     monkeypatch.setattr(store_module, "MAX_HELD", 4)
     monkeypatch.setattr(store_module, "MAX_MERGE", merge)
+    original = store._read_run
+    # Retain the generators as a traceback or debugger may do. Closing must not depend on collection.
+    readers = []
+
+    def track(run: tuple[Path, str, int]) -> Iterator[Item]:
+        reader = original(run)
+        readers.append(reader)
+        return reader
+
+    monkeypatch.setattr(store, "_read_run", track)
 
     def items() -> Iterator[Item]:
         yield from ((b"%02d" % number, b"x") for number in range(12))
@@ -385,6 +395,7 @@ def test_a_changed_run_is_refused_by_the_time_it_ends(
             run.write_bytes(CHANGES[change](run.read_bytes()))
 
     assert _code(list, store.sorted_lines(items())) == "object_corrupt"
+    assert readers and all(reader.gi_frame is None for reader in readers)
     assert _files(store.root) == {}
 
 

@@ -22,7 +22,14 @@ from bettong.canonical import (
 )
 from bettong.contracts import contract_content_sha256, validate_contract
 from bettong.documents import applying, compile_contract
-from bettong.errors import BettongError, BlockedError, PolicyDeniedError, ValidationError
+from bettong.errors import (
+    NOT_JUDGED,
+    BettongError,
+    BlockedError,
+    PolicyDeniedError,
+    PreconditionError,
+    ValidationError,
+)
 from bettong.leanbridge import check_lines
 from bettong.rules import (
     MAX_DECISION_BYTES,
@@ -362,6 +369,8 @@ def _check_pack_task(state: Any, job: Any) -> Any:
         with open(path, "rb") as handle:
             data = handle.read(size + 1)
     except OSError as failure:
+        if not kit and isinstance(failure, FileNotFoundError):
+            raise _missing_pack(Path(path)) from failure
         raise read_failure(Path(path), failure) from failure
     if sha256_hex(data) != digest:
         raise _changed(Path(path), kit)
@@ -386,20 +395,39 @@ def _check_pack_task(state: Any, job: Any) -> Any:
             return found, None, None
     if replay is not None:
         assert under is not None  # checked_packs replays only packs that have it
-        outcomes = [_replay_here(record, under, replay) for record in records]
-        if under.second is not None:
-            passed = {
-                at: record
-                for at, (record, own) in enumerate(zip(records, outcomes, strict=True))
-                if _is_declared(record, under) and not (own and isinstance(own[3], BettongError))
-            }
-            for at, error in ask_second(passed, under).items():
-                outcomes[at] = _outcome(records[at], error)
-        if population is not None:
-            for at in _other_rows(records, under.rules, *population):
-                # What a record's own replay already refuses is said first.
-                if (own := outcomes[at]) is None or not isinstance(own[3], BettongError):
-                    outcomes[at] = _outcome(records[at], _rows_not_read(at))
+        outcomes: list[Any] = []
+        deadline = under.second[2] if under.second is not None else None
+
+        def check_time() -> None:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise out_of_time()
+
+        try:
+            for record in records:
+                check_time()
+                outcomes.append(_replay_here(record, under, replay))
+            check_time()
+            if population is not None:
+                for at in _other_rows(records, under.rules, *population):
+                    # What a record's own replay already refuses is said first.
+                    if (own := outcomes[at]) is None or not isinstance(own[3], BettongError):
+                        outcomes[at] = _outcome(records[at], _rows_not_read(at))
+            if under.second is not None:
+                passed = {
+                    at: record
+                    for at, (record, own) in enumerate(zip(records, outcomes, strict=True))
+                    if _is_declared(record, under) and not (own and isinstance(own[3], BettongError))
+                }
+                check_time()
+                for at, refusal in ask_second(passed, under).items():
+                    outcomes[at] = _outcome(records[at], refusal)
+        except PolicyDeniedError as expired:
+            if expired.code == "budget_exceeded":
+                # Only inspect completed results. Starting another replay would exceed the budget.
+                completed = (own[3] for own in outcomes if own and isinstance(own[3], BettongError))
+                if reported := preferred_failure(completed):
+                    raise reported from expired
+            raise
         return found, None, outcomes
     return found, [{key: record[key] for key in keys} for record in records] if keys else None, None
 
@@ -431,6 +459,8 @@ def _other_rows(records: Sequence[Any], rules: "Rules", path: str, digest: str, 
         with open(path, "rb") as handle:
             data = handle.read(size + 1)
     except OSError as failure:
+        if isinstance(failure, FileNotFoundError):
+            raise _missing_pack(Path(path)) from failure
         raise read_failure(Path(path), failure) from failure
     if sha256_hex(data) != digest:
         raise _changed(Path(path), False)
@@ -505,6 +535,14 @@ def _not_acquired(at: int) -> ValidationError:
         f"record {at} of a pack names a source that the run did not acquire",
         code="evidence_mismatch",
         next_action="Run check_population and every phase after it again.",
+    )
+
+
+def _missing_pack(path: Path) -> PreconditionError:
+    return PreconditionError(
+        f"object is not in the store: {path}",
+        code="object_missing",
+        next_action="Ingest the object again, or correct the digest.",
     )
 
 
@@ -874,6 +912,17 @@ def check_lab(record: Mapping[str, Any], rules: Rules) -> None:
         raise _refused("verdict_mismatch", "the record does not follow from its rows")
 
 
+def preferred_failure(errors: Iterable[BettongError]) -> BettongError | None:
+    """A completed contradiction invalidates an attestation. Otherwise keep the first substantive failure."""
+    first = None
+    for error in errors:
+        if error.code == "verdict_mismatch":
+            return error
+        if first is None and error.code not in NOT_JUDGED:
+            first = error
+    return first
+
+
 def out_of_time() -> PolicyDeniedError:
     """The refusal of work that the runtime budget cut short: what is left undone is not UNKNOWN."""
     return PolicyDeniedError(
@@ -1023,13 +1072,14 @@ def ask_second(records: Mapping[int, Mapping[str, Any]], under: Replayer) -> dic
     def ask() -> None:
         limit = min(timeout_seconds, ends - time.monotonic())
         if limit <= 0:
-            raise out_of_time()
+            raise preferred_failure(refused.values()) or out_of_time()
         try:
             answers = check_lines(command, limit, lines)
         except BettongError as error:
-            if limit < timeout_seconds and time.monotonic() >= ends:
-                raise out_of_time() from error
-            refused.update(dict.fromkeys(owners, error))
+            if error.code == "redecider_failed" and limit < timeout_seconds and time.monotonic() >= ends:
+                raise (preferred_failure(refused.values()) or out_of_time()) from error
+            for at in owners:
+                refused.setdefault(at, error)  # an earlier batch may already have disproved this record
         else:
             for at, accepted in zip(owners, answers, strict=True):
                 if not accepted:
@@ -1041,6 +1091,8 @@ def ask_second(records: Mapping[int, Mapping[str, Any]], under: Replayer) -> dic
         owners.clear()
 
     for at, record in records.items():
+        if time.monotonic() >= ends:
+            raise preferred_failure(refused.values()) or out_of_time()
         claim_id = record["subject"]["grain"]["claim_id"]
         decision = loads_strict(record["derivation"]["payload"])
         for line in checker_questions(under.rules, claim_id, _values(record["rows"]), decision):

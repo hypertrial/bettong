@@ -85,6 +85,7 @@ from bettong.evidence import (
     made_under,
     not_effective,
     out_of_time,
+    preferred_failure,
     public_url,
     published_row,
     read_rows,
@@ -121,6 +122,7 @@ from bettong.schemas import raise_problems, validate_author_draft, validate_inst
 from bettong.second import (
     Differences,
     Second,
+    check_started_program,
     compare_pairs,
     compare_rows,
     compare_verdicts,
@@ -321,10 +323,10 @@ class Run:
         absolute. An investigation has one data root, which it shares with no other. The folder of contract_path
         holds the files of the second reader.
 
-        workers is the number of processes that check packs of evidence (None: the usable CPUs less two, at
-        least 1; with few packs, none are started). They import Bettong only: the lab's adapters run in this
-        process. A phase stops them when it ends. Results, errors and every stored byte are the same for any
-        number, which is stored nowhere.
+        workers is the number of processes checking evidence packs, from 1 to 256. None uses the usable
+        CPUs less two, clamped to that range. Few packs require no workers. Workers import Bettong only.
+        The lab's adapters run in this process. A phase stops its workers when it ends. Results, errors and
+        every stored byte are the same for any worker count. The count is not stored.
 
         The next phase is the one after state.phase in PHASES; register_sources when state.phase is empty or
         "open_correction". An exploratory run goes from build_audit_report to build_publication_candidate, and
@@ -598,6 +600,8 @@ def _phase[**P](
                             raise _separate_session()
                 _require_role(phase, run.actor)
                 inputs.update(_established(run, phase))
+                if phase in ("build_audit_report", "qualify_investigation"):
+                    _check_second_identity(run)
                 _time_left(run)
                 pins = phase in ("check_population", "qualify_investigation", "attest_publication")
                 if pins:
@@ -695,6 +699,25 @@ def _proofs(run: Run, phase: str) -> Iterator[dict[str, Any]]:
             and used.items() <= known.items()
         ):
             yield event
+
+
+def _check_second_identity(run: Run) -> None:
+    """Require the comparison and state to identify the current unlisted executable."""
+    settings = run.contract["second_reader"]
+    if "none_because" in settings:
+        return
+    if settings["command"][0] in {item["path"] for item in settings["files"]}:
+        program_sha256(run.folder, settings["files"])
+        return
+    pinned = run.state.digests.get("second_reader_program")
+    proof = next(_proofs(run, "compare_readers"), None)
+    if pinned is None or proof is None or proof["outputs"].get("second_reader_program") != pinned:
+        raise ValidationError(
+            "the comparison does not identify the second reader's program",
+            code="command_changed",
+            next_action="Run every phase again from compare_readers.",
+        )
+    check_started_program(settings["command"], pinned)
 
 
 def _time_left(run: Run) -> float:
@@ -1861,8 +1884,8 @@ def compare_readers(run: Run) -> PhaseResult:
     the rows it wrote), verdict_packs, and differences: for rows and for pairs the counts and the first 100 with
     their data. With none_because, the asset holds that reason, and no program runs. The raw files are hashed again
     after the program ran (object_corrupt). When the command's first word is not a listed file, the SHA-256 of the
-    program it led to is in the event's outputs as second_reader_program, and attest_publication runs that program
-    or none (command_changed).
+    program it led to is in the event's outputs as second_reader_program. Audit, qualification, attestation and
+    promotion check that identity (command_changed) before relying on it.
 
     The documents are checked again. With a worked example, both readers first read its raw files, and their rows
     must be those of the cases; what the audit keeps of the example is the asset, output "example".
@@ -2879,7 +2902,8 @@ def _replayed(
     """Yield (claim_id, unit_ref, digest, recorded verdict, ours, replay) of every record of the state's
     evidence, one checked pack at a time. ours tells a declared record, or one of a "linear" claim, which is to be
     replayed whatever its verdict. When checking against the population, a lab verdict is the one before
-    the headline drops late results so every reported decision has to replay. Declared records are replayed in the run's workers, and what rests on a solver's word once
+    the headline drops late results so every reported decision has to replay. Inconclusive lab records are
+    omitted in that mode. Declared records are replayed in the run's workers, and what rests on a solver's word once
     more in this process; replay() returns the result, or raises the error of the replay. With
     against_population, the rows of every record must be the unit's rows in the packs of rows (evidence_mismatch).
     """
@@ -2893,20 +2917,40 @@ def _replayed(
         population=_population_of(run, index["packs"]) if against_population else None,
     )
     for entry, items in packs:
+        claim_id = entry["claim_id"]
         for item in items:
-            if isinstance(item, dict):
-                raw_lab = against_population and entry["claim_id"] not in under.linear
-                yield (
-                    entry["claim_id"],
-                    item["subject"]["ref"],
-                    item["digest"],
-                    item["with_late"] if raw_lab else item["verdict"],
-                    entry["claim_id"] in under.linear,
-                    partial(_replay, run, item, under, raw_lab=raw_lab),
-                )
-            else:
-                unit, digest, recorded, found = item
-                yield entry["claim_id"], unit, digest, recorded, True, partial(_given, found)
+            found: ReplayResult | BettongError
+            try:
+                _time_left(run)
+                if isinstance(item, dict):
+                    ours = claim_id in under.linear
+                    raw_lab = against_population and not ours
+                    unit, digest = item["subject"]["ref"], item["digest"]
+                    recorded = item["with_late"] if raw_lab else item["verdict"]
+                    if raw_lab and recorded not in DECISIVE:
+                        continue  # Qualification does not ask the lab to replay inconclusive records.
+                    try:
+                        found = _replay(run, item, under, raw_lab=raw_lab)
+                    except BettongError as error:
+                        found = error
+                else:
+                    unit, digest, recorded, found = item
+                    ours = True
+                if isinstance(found, PolicyDeniedError) and found.code == "budget_exceeded":
+                    raise found
+            except PolicyDeniedError as expired:
+                # A completed finding belongs to its own record. Abort the pack without attributing it
+                # to the unit whose replay ran out of time.
+                if expired.code == "budget_exceeded":
+                    errors = (
+                        row[3]
+                        for row in items
+                        if not isinstance(row, dict) and isinstance(row[3], BettongError)
+                    )
+                    if failure := preferred_failure(errors):
+                        raise failure from expired
+                raise
+            yield claim_id, unit, digest, recorded, ours, partial(_given, found)
 
 
 def _given(found: ReplayResult | BettongError) -> ReplayResult:
@@ -3139,7 +3183,6 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
         if under.second is not None:  # one call for each declared record, charged before any is made
             _charge_solver(run, sum(e["records"] for e in audit["packs"] if e["claim_id"] in under.linear))
         for claim_id, _, digest, recorded, ours, replay in _replayed(run, under, against_population=True):
-            _time_left(run)
             # Every declared record: a stored UNKNOWN or UNAVAILABLE must follow from its rows too.
             if ours or recorded in DECISIVE:
                 found = replay()
@@ -3459,6 +3502,7 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
         )
     _hash_sources(run)
     _require_second_reader(run)  # before the long part
+    _check_second_identity(run)
     _check_sources_on_disk(run.folder, run.contract)
     if _has_example(run.contract):
         example = _read_example(run.folder, run.contract)
@@ -3602,6 +3646,8 @@ def promote_publication(run: Run, *, publication_dir: Path, allow_private: bool 
         edition = _edition(run, current)
         _fresh(run, edition, event=current)
     else:
+        # An unfinished predecessor can coexist with a newly attested correction.
+        _check_second_identity(run)
         edition = _judged_edition(run)
     if edition["restricted"]:
         if not allow_private:
@@ -3848,7 +3894,6 @@ def replay_evidence_records(run: Run) -> PhaseResult:
     contradiction: BettongError | None = None
     try:
         for claim_id, unit, digest, recorded, _, replay in _replayed(run, _replayer(run)):
-            _time_left(run)
             status: str
             try:
                 result = replay()

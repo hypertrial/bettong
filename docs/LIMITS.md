@@ -29,7 +29,17 @@ interpretation or underlying data are true. Read this guide alongside [the archi
 - Session identifiers are text. Use separate sessions with genuine independence for authors, operators, falsifiers
   and the attesting verifier.
 
+## External programs
+
+- Both external readers and re-deciders run trusted programs. Bettong stops helpers in their process group.
+  A helper that leaves the group or a program whose supervisor is forcibly killed can survive. Use a separate
+  sandbox for untrusted code. Executable hashes do not cover dependencies or a replacement restored between checks.
+- A second reader has an 8 GiB output limit and a 64 MiB line limit.
+
 ## Capacity and disclosure
+
+- Use 1 to 256 workers. With no explicit count, Bettong subtracts two from the usable CPU count and clamps
+  the result to that range.
 
 - `bettong check` gives a sizing explanation from available information. Unknown population sizes, controls, retries
   and source sizes need separate allowance. A hard kill can lose recorded spend for the interrupted phase.

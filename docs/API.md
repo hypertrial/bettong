@@ -196,10 +196,10 @@ in-memory changes are not pinned.
 contract's file; an argument of `command` that is a listed path stands for that file. Either the first word is a
 listed file, or it is an interpreter or program (an absolute path or a name on `PATH`) and the second word is a listed
 file, with nothing between them, so no option. No word after that file is an absolute path or holds `..`
-(`contract_invalid`). What a first word that is not listed is, is not judged, and a changed interpreter is not noticed
-from one investigation or comparison to the next; that it stayed the same between a comparison and its attestation is
-(see `compare_readers`). The interpreter that a listed file's first line names, and whatever a listed file calls, are
-not noticed at all. An exploratory contract may say `{"none_because": "why"}` instead; in another mode that is
+(`contract_invalid`). A listed first word needs the executable bit. For an unlisted first word, Bettong checks
+the executable's bytes before and after a successful run. Two virtual environments using the same Python binary
+have the same executable digest. That digest does not cover their installed packages, what a listed program
+loads or runs, or the interpreter named by its first line. An exploratory contract may say `{"none_because": "why"}` instead; in another mode that is
 `contract_invalid`, and `freeze_contract` turns an exploratory contract into a frozen one.
 
 `solver.independent` has `engine` `none` or `lean`, `command`, `timeout_seconds` and, with a command, the required
@@ -825,9 +825,9 @@ an exploratory contract is `kit_not_qualified`. Raises `ValidationError` `kit_to
 `source_invalid` or `attestation_mismatch`, and the codes of the validators it calls. Raises `PreconditionError`
 `file_missing` or `file_unreadable`. No side effects.
 
-`workers` is the number of processes that check the packs: `None` means the usable CPUs less two, at least 1. With
+`workers` is the number of processes that check the packs: `None` means the usable CPUs less two, bounded to 1 through 256. With
 fewer than four packs none are started. They import Bettong only, so `solver` and `adapter` run in this process, and
-the result and errors are the same for any number. Anything but `None` or an integer of at least 1 is
+the result and errors are the same for any number. Anything but `None` or an integer from 1 through 256 is
 `ValidationError` `usage_invalid`; a worker that ends without an answer is `BlockedError` `worker_failed`
 (retryable).
 
@@ -933,7 +933,7 @@ deep copies, so it cannot change the controls or the contract. A checker that ra
 its control with actual `ERROR`, as does one that returns no `ClaimResult`. `actual` is the verdict after the rules
 of `check_population`, without a second method: a control whose rows the data rules forbid cannot reach `SAT` or
 `UNSAT`, so a control that expects one of them fails. A `BettongError` propagates. Raises `PreconditionError` `no_negative_controls`
-when no control expects UNSAT, `ValidationError` `claim_unknown` or `rows_invalid` for a control that the contract
+when no control expects UNSAT. A golden unit alone cannot satisfy this requirement. Raises `ValidationError` `claim_unknown` or `rows_invalid` for a control that the contract
 cannot read, and `BlockedError` `checker_missing` for a control of a `lab` claim without a checker. A control of a
 `linear` claim is decided by Bettong. No side effects.
 
@@ -960,9 +960,10 @@ LeanBridge.decide(self, claim: Mapping[str, Any]) -> SolverResult
 Runs a pinned re-decider, such as Lean, once per claim, without a shell. The constructor stores the settings and
 runs nothing. It raises `ValidationError` `invalid_command` or `invalid_timeout`. `decide` sends the adapter's
 serialised claim on stdin and returns a result with engine `lean`. Exit status 0 with output that the adapter
-parses gives that verdict. A run past the timeout is killed, with its process group, and gives `TIMEOUT`; a
-grandchild in a session of its own survives the kill and, while it holds stdout open, delays the timeout. When the process that calls it is itself
-killed, the re-decider runs on without a timeout. An adapter exception, another
+parses gives that verdict. A run past the timeout gives `TIMEOUT`. Bettong
+stops the process group before reaping its leader, including on normal exit. A helper that starts another session
+can survive. Its open output pipe does not extend the deadline. If the calling process is killed, its re-decider
+can survive without a timeout. An adapter exception, another
 exit status, output over 1 MiB, or an unparsable result gives `ERROR`. Raises `PreconditionError`
 `redecider_missing` when the binary cannot be run. Side effects: one subprocess, given only `PATH`, `HOME` and
 `LANG`, and a temporary file for its stdin.
@@ -1360,7 +1361,9 @@ below the data root, with copies of its listed files and of the raw files, with 
 - `{"pairs": [claim_id, [unit_ref, ...]]}`: every unit each claim covers, with or without data;
 - `{"verdicts": [claim_id, {unit_ref: word}]}`: for `lab` claims, `SAT`, `UNSAT`, `UNKNOWN` or `UNAVAILABLE`.
 
-A claim may have several lines. Write at most 1,000 units or verdicts on a line: a line is parsed whole.
+A claim may have several lines. Write at most 1,000 units or verdicts on a line. Bettong accepts at most
+8 GiB for the output file and 64 MiB per line excluding its final newline. A larger output is
+`second_reader_invalid`.
 
 The rows of each unit must be the same multisets as ours, as text without the spaces at both ends (`1.5` and `1.50`
 differ: rounding is read from the text), and the pairs those of the frame. This first pass sets `verdicts` to
@@ -1369,8 +1372,11 @@ with `verdicts` true, compares rows and pairs again, and compares its verdicts w
 (`object_corrupt`).
 
 When the command's first word is not a listed file, the SHA-256 of the program it led to is in the event's outputs as
-`second_reader_program`. `attest_publication` starts that program or none (`command_changed`): a name on `PATH` that
-now leads to other bytes is refused. The ledger alone names it.
+`second_reader_program`. Before relying on that comparison for audit, qualification, attestation or promotion,
+Bettong requires the digest in both the matching comparison event and saved state, and checks the current
+executable. Restore the original program if it changed. If an old comparison lacks a digest, repeat
+`compare_readers` and all later phases. A missing or different pin gives `command_changed`. Finishing an
+interrupted publication that already has a promotion event uses the sealed edition.
 
 The asset holds `program_sha256`, `rows` by table, `pairs` by claim, `rows_sha256`,
 `verdict_packs` and `differences`: for rows and pairs the counts by table or claim and the first 100, with their data.
@@ -1765,7 +1771,7 @@ because its pipe is closed or it was closed at start, the log line has the code 
   repeated passes. The record ceiling is D times 16 MiB for uncompressed evidence. Size downloads, packs,
   scratch and the kit separately. The contract bytes budget applies to acquisitions, including retries.
 - `replay PATH [--solver {z3,none}] [--contract PATH] [--workers N]`: replays one evidence record saved as a JSON
-  file, or a replay kit. A `declared` record file needs `--contract`; a kit holds its own. `--workers` is the number of processes that check a kit's packs (default: the usable CPUs less two). For a kit
+  file, or a replay kit. A `declared` record file needs `--contract`; a kit holds its own. `--workers` is the number of processes that check a kit's packs (1 to 256, defaulting to the usable CPUs less two within those bounds). For a kit
   the data hold the counts of each claim (`claims`) and the first 20 records that were not verified (`unverified`),
   not every record, `unproven`, and `second_reader`, with a note that the kit does not hold the program and it was not
   run. Exit 0 only when verified, which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`

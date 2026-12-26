@@ -34,7 +34,7 @@ from typing import IO, Any, cast
 
 from bettong.canonical import canonical_json_bytes, digest_of, file_sha256, loads_strict
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
-from bettong.leanbridge import is_command, kill_group
+from bettong.leanbridge import is_command, kill_group, wait_for_exit
 from bettong.solver import DECISIVE, Verdict, check_timeout
 from bettong.store import Store, _open_no_follow, _remove_tree, sort_key
 
@@ -180,8 +180,8 @@ def run_second(
     sources are the registry entries of the raw files, each with "id" and "sha256"; tables and claims are
     those of a valid contract; store holds the raw files and is open for writing. tick is called while the output
     is read, sorted and, later, compared: it raises when the caller has no time left. A first word that is not a
-    listed path leads to a program that is hashed before it is started (Second.started_sha256) and, with pinned,
-    must have that SHA-256. What it is, is not judged.
+    listed path leads to a program that is hashed before it starts (Second.started_sha256) and again before
+    its output is used. Both hashes must agree with pinned when supplied. A listed first word must be executable.
 
     The program runs in a private copy of its files in the store's scratch folder, with the path of job.json as its last argument, only PATH,
     HOME, TMPDIR and LANG, and no standard input or output. job.json holds sources (each with the "path" of a
@@ -236,6 +236,8 @@ def run_second(
             timeout_seconds,
             private=private or any(source.get("restricted") for source in sources),
         )
+        if started is not None:
+            _started_sha256(first, command[0], started)
         fields = {table["id"]: tuple(item["id"] for item in table["fields"]) for table in tables}
         checks = {claim["id"]: claim["check"] for claim in claims}
         with _open_output(output) as handle:
@@ -519,7 +521,8 @@ def _wait(
     deadline = time.monotonic() + timeout_seconds
     with selectors.DefaultSelector() as selector:
         selector.register(descriptor, selectors.EVENT_READ)
-        while process.poll() is None:
+        # Keep the leader unreaped until _run signals its group, so its PID cannot be reused.
+        while not wait_for_exit(process, 0):
             if time.monotonic() > deadline:
                 return True
             with contextlib.suppress(FileNotFoundError):
@@ -791,6 +794,15 @@ def _started_sha256(path: str, name: str, pinned: str | None) -> str:
             next_action="Restore that program, or run every phase again from compare_readers.",
         )
     return found
+
+
+def check_started_program(command: Sequence[str], pinned: str) -> None:
+    """Check that an unlisted command still resolves to the pinned executable."""
+    name = command[0]
+    path = name if os.path.isabs(name) else (None if "/" in name else shutil.which(name))
+    if path is None:
+        raise _missing(name, "it is not on PATH or an absolute path")
+    _started_sha256(os.path.abspath(path), name, pinned)
 
 
 def _missing(name: str, detail: str) -> BlockedError:

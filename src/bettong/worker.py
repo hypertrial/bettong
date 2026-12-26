@@ -33,6 +33,7 @@ TASKS: dict[str, str] = {
     "compile_rules": "bettong.worker:_compile_rules",
     "decide_pack": "bettong.pipeline:_decide_pack_task",
 }
+MAX_WORKERS = 256
 _GRACE_SECONDS = 1.0
 _FEW = 4  # fewer packs than this are done sooner in this process than processes are started
 _PROTOCOL = pickle.HIGHEST_PROTOCOL
@@ -238,10 +239,10 @@ class Pool:
         Params: workers is the number of child processes; 1 means none, and tasks run in this process, with
         arguments and results copied the same way. setup is a task name and argument, run once in each worker
         as task(None, argument); what it returns is the first argument of every task.
-        Raises BettongError (internal) on workers below 1 or a setup that is not in TASKS.
+        Raises BettongError (internal) outside 1 to 256 workers or for a setup that is not in TASKS.
         """
-        if workers < 1:
-            raise _internal("a pool needs at least one worker")
+        if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
+            raise _internal(f"a pool needs 1 to {MAX_WORKERS} workers")
         self.workers = workers
         self._setup = None if setup is None else (_target(setup[0]), setup[1])
         # Made on entering, and only for children: it holds a descriptor, and a run in this process may be left
@@ -489,18 +490,18 @@ class Pool:
 
 
 def worker_count(workers: int | None) -> int:
-    """Return the number of processes to use: workers, or for None the usable CPUs less two, at least 1.
+    """Return the number of processes to use: workers, or for None the usable CPUs less two, bounded to 1 through 256.
 
-    Raises ValidationError (usage_invalid) for anything but None or an int of at least 1. No side effects.
+    Raises ValidationError (usage_invalid) for anything but None or an int from 1 to 256. No side effects.
     """
     if workers is None:
         usable = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-        return max(1, usable - 2)
-    if type(workers) is not int or workers < 1:  # type(), because True is an int
+        return min(MAX_WORKERS, max(1, usable - 2))
+    if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:  # type(), because True is an int
         raise ValidationError(
-            "workers is not a positive integer",
+            f"workers must be an integer from 1 to {MAX_WORKERS}",
             code="usage_invalid",
-            next_action="Pass the number of processes, at least 1, or leave it out.",
+            next_action=f"Pass a number from 1 to {MAX_WORKERS}, or leave it out.",
         )
     return workers
 
@@ -512,7 +513,7 @@ class Workers:
     """
 
     def __init__(self, count: int = 1) -> None:
-        self.count = count
+        self.count = worker_count(count)
         self.remembered: dict[str, Any] = {}
         self._pool: Pool | None = None
 

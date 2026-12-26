@@ -1464,6 +1464,38 @@ def test_a_newer_edition_is_not_corrected_under_an_older_contract(lab: Lab) -> N
     check_complete(lab)
 
 
+@pytest.mark.parametrize("correction", [False, True])
+def test_only_the_recorded_edition_can_finish_after_the_reader_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, correction: bool
+) -> None:
+    wrapper = tmp_path / "interpreter"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    reader = second_reader(tmp_path, units=list(CASES))
+    reader["command"][0] = str(wrapper)
+    lab = publishable(tmp_path, second_reader=reader)
+    lab.reach(ATTEST)
+    with lab.open() as run, monkeypatch.context() as patch:
+        kill_at(patch, os, "replace", 1)
+        with pytest.raises(Killed):
+            lab.phase(run, PROMOTE)
+    assert len(promotions(lab)) == 1 and published(lab) == {}
+    if correction:
+        with lab.open("session-correction") as run:
+            lab.phase(run, "open_correction", reason="the figure was mislabelled")
+        lab.adapters["formatter"] = SECOND
+        lab.reach(ATTEST)
+    wrapper.write_text(wrapper.read_text() + "# changed\n", encoding="utf-8")
+    with lab.open() as run:
+        if correction:
+            refused("command_changed", lab.phase, run, PROMOTE)
+            assert len(promotions(lab)) == 1 and published(lab) == {}
+        else:
+            lab.phase(run, PROMOTE)
+    if not correction:
+        check_complete(lab)
+
+
 def test_a_new_version_needs_a_correction_from_its_first_phase(ready: Lab) -> None:
     ready.reach(PROMOTE)
     with ready.open("session-2") as run:
@@ -2131,6 +2163,46 @@ def test_a_pack_damaged_between_the_audit_and_the_gate_is_no_gate_failure(
         code = "object_corrupt" if how == "changed" else "object_missing"
         refused(code, lab.phase, run, QUALIFY)
         assert "qualification" not in lab.ledger.events()[-1]["outputs"]
+
+
+@pytest.mark.parametrize("when", ["before", "inside"])
+@pytest.mark.parametrize("expected", ["budget_exceeded", "evidence_mismatch", "verdict_mismatch"])
+def test_completed_pack_failure_survives_expiry_before_first_replay(
+    at: At, monkeypatch: pytest.MonkeyPatch, expected: str, when: str
+) -> None:
+    lab = at("build_audit_report")
+    real = pipeline.checked_packs
+
+    def finished(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("need") != "replay":
+            yield from real(*args, **kwargs)
+            return
+        failure = ValidationError("already checked", code="evidence_mismatch")
+        first = {"subject": {"ref": "sample"}, "digest": "0" * 64, "verdict": "SAT", "with_late": "SAT"}
+        items: list[Any] = [first]
+        if expected != "budget_exceeded":
+            items.append(("later", "1" * 64, "SAT", failure))
+        if expected == "verdict_mismatch":
+            mismatch = ValidationError("contradiction", code="verdict_mismatch")
+            items.append(("last", "2" * 64, "SAT", mismatch))
+        if when == "before":
+            monkeypatch.setattr(pipeline, "_time_left", lambda _: exhausted())
+        yield {"claim_id": "mean"}, items
+
+    def exhausted() -> None:
+        raise PolicyDeniedError("expired", code="budget_exceeded")
+
+    monkeypatch.setattr(pipeline, "checked_packs", finished)
+
+    def deferred(*args: Any, **kwargs: Any) -> None:
+        if when == "before":
+            pytest.fail("replay started after expiry")
+        exhausted()
+
+    monkeypatch.setattr(pipeline, "_replay", deferred)
+    with lab.open() as run:
+        refused(expected, lab.phase, run, QUALIFY)
+        assert lab.ledger.events()[-1]["error"]["code"] == expected
 
 
 def test_a_replay_found_inconclusive_before_the_budget_runs_out_stays_a_finding(

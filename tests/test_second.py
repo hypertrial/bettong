@@ -163,6 +163,20 @@ def refused(kind: type[BettongError], code: str, call: Any) -> BettongError:
     return caught.value
 
 
+def test_unlisted_executable_is_rechecked_before_output(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = bench.folder / "executable"
+    executable.write_bytes(b"before")
+    files = bench.script("write()")
+
+    def change(*args: Any, **kwargs: Any) -> None:
+        executable.write_bytes(b"after")
+
+    monkeypatch.setattr(second, "_run", change)
+    refused(ValidationError, "command_changed", lambda: bench.run(files=files, command=[str(executable)]))
+
+
 # program_sha256
 
 

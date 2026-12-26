@@ -1328,13 +1328,17 @@ def test_no_number_means_the_usable_cpus_less_two(
     assert len(started) == children
 
 
-@pytest.mark.parametrize("workers", [0, -1, True, 2.0, "2"])
+@pytest.mark.parametrize("workers", [0, -1, True, 2.0, "2", 257])
 def test_what_is_no_number_of_workers_is_refused(at: Stage, kit: Path, workers: Any) -> None:
     refused("usage_invalid", opened, at(CHECK), workers)
     refused("usage_invalid", verify_replay_kit, kit, solver=fake_solver(), workers=workers)
 
 
-@pytest.mark.parametrize("flag", ["0", "-1", "two"])
+@pytest.mark.parametrize(
+    "flag",
+    ["0", "-1", "two", "257", "000257", "1" * 5000, "１２"],
+    ids=["zero", "negative", "text", "high", "padded", "huge", "unicode"],
+)
 def test_the_command_line_refuses_no_number_of_workers(
     kit: Path, flag: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
