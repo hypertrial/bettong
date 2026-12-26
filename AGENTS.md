@@ -77,11 +77,13 @@ Run `make help` for the list. Every target except `help` and `clean` starts with
 | `demo` | Runs the synthetic example into a new temporary folder | leaves the folder behind |
 | `verify` | `check`, `build`, `smoke`, `demo` | as those |
 | `lean` | Builds `lean/`, which checks every proof, then compares that checker with `linear.py`. Needs Lean; not part of `verify` | writes `lean/.lake/` |
-| `ci` | The same as `verify`. CI then fails if `git status` shows any change | as `verify` |
+| `ci` | The same as `verify` | as `verify` |
 | `clean` | Removes `build/`, `dist/`, `*.egg-info` and the cache folders; keeps `.venv/` and source | deletes files |
 
-Run `make check` before handing a change over. Run `make verify` once, at the end, as the CI gate. It runs the
-whole test suite and writes temporary folders, so do not run it in parallel with another full test run.
+Run `make check` before handing a change over. All checks run on your machine: GitHub runs none on a pull
+request. So run `make verify` once, at the end, on the exact commit to merge, and `make lean` as well when `lean/`,
+`linear.py` or `rules.py` changed. `git status` must show no change afterwards. `make verify` runs the whole test
+suite and writes temporary folders, so do not run it in parallel with another full test run.
 
 ## 5. Targeted tests
 
@@ -193,10 +195,9 @@ The public API is `bettong.__all__`, plus the names of `bettong.pipeline`, `bett
 
 1. In one pull request, set the version in `pyproject.toml`, `src/bettong/__init__.py` and `docs/API.md`, run
    `uv lock`, and add the version to `CHANGELOG.md`.
-2. CI runs on pull requests only, and once: when one is opened ready for review, or marked ready. A later push starts
-   nothing, so start it by hand: `gh workflow run ci.yml --ref <branch>`. Merge once it passes. Then tag the merged
-   commit on `main` and push the tag: `git tag -a v<version> -m "Bettong <version>"`, then
-   `git push origin v<version>`.
+2. Run `make verify` and `make lean` on the commit to release. Nothing on GitHub runs the Lean proofs. Merge once both
+   pass and `main` has not moved. Then tag the merged commit on `main` and push the tag:
+   `git tag -a v<version> -m "Bettong <version>"`, then `git push origin v<version>`.
 3. `.github/workflows/release.yml` checks the tag against the version, runs `make verify`, builds, and publishes to
    PyPI. It uses Trusted Publishing, so there is no token to store. PyPI never accepts the same version twice: fix a
    bad release with a new version.

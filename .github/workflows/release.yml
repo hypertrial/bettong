@@ -4,10 +4,6 @@ on:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
 permissions: {}
 jobs:
-  lean:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/lean.yml
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -40,7 +36,7 @@ jobs:
           if-no-files-found: error
   # Separate, so that no build or test code can reach the publishing credential.
   publish:
-    needs: [build, lean]
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
