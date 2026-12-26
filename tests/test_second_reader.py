@@ -42,7 +42,7 @@ from test_declared import with_second
 from test_lab_cli import OPERATOR, WINDOW, make_lab, phases, verb
 
 from bettong import pipeline, second, worker
-from bettong.canonical import digest_of, load_json, sha256_hex
+from bettong.canonical import canonical_json_bytes, digest_of, load_json, sha256_hex
 from bettong.contracts import load_contract
 from bettong.leanbridge import LeanBridge
 from bettong.ledger import STATEMENTS, Actor
@@ -71,7 +71,7 @@ note["stdin"] = sys.stdin.read()
 with open(plan_path + ".runs", "a", encoding="utf-8") as log:
     log.write(json.dumps(note) + "\\n")
 with open(plan_path + ".runs", encoding="utf-8") as log:
-    if sum(1 for _ in log) > 1:
+    if sum(1 for _ in log) > plan.get("after", 1):
         plan |= plan.get("later", {})
 do = plan.get("do", "")
 sys.stderr.write(plan.get("stderr", ""))
@@ -87,6 +87,8 @@ target = job["output"] + ".real" if do == "link" else job["output"]
 shas = {source["id"]: source["sha256"] for source in job["sources"]}
 with open(target, "w", encoding="utf-8") as output:
     for line in plan["lines"]:
+        if "verdicts" in line and not job.get("verdicts", True) and not plan.get("premature"):
+            continue
         if "rows" in line:
             line["rows"][2] = shas[line["rows"][2]]
         output.write(json.dumps(line) + "\\n")
@@ -436,7 +438,8 @@ def test_what_the_program_gets_and_that_writing_a_source_changes_nothing(
         held = [run.store.raw_path(item["sha256"]) for item in asset(run, "sources")]  # hashed here
         lab.advance(run, AUDIT)
 
-    (seen,) = ran(lab)
+    seen, audit_run = ran(lab)
+    assert not seen["job"]["verdicts"] and audit_run["job"]["verdicts"]
     assert "marker-not-for-the-program" not in json.dumps(seen["env"])
     assert {"PATH", "HOME", "TMPDIR", "LANG"} <= seen["env"].keys()
     assert seen["env"].keys() - {"PATH", "HOME", "TMPDIR", "LANG"} <= {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
@@ -559,7 +562,8 @@ def test_without_a_second_reader_nothing_is_ever_promoted(tmp_path: Path) -> Non
     assert manifest["status"] == "preliminary"
     assert (
         manifest["result"]
-        == f"1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. No second reader: {reason}"
+        == f"Bettong headline: {canonical_json_bytes(manifest['headline']).decode()}. Bettong knows only the runs in this ledger. "
+        f"1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. No second reader: {reason}"
     )
     with lab.open(**VERIFIER) as run:
         refused("exploratory_not_promotable", lab.phase, run, ATTEST)
@@ -646,6 +650,7 @@ def test_the_audit_and_the_headline_say_what_the_second_reader_agreed_on(tmp_pat
     with told.open() as run:
         manifest = asset(run, "manifest")
     assert manifest["result"] == (
+        f"Bettong headline: {canonical_json_bytes(manifest['headline']).decode()}. Bettong knows only the runs in this ledger. "
         "1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. A second reader read the raw files again and agreed on 6 rows, 3 pairs "
         "and 2 verdicts."
     )
@@ -674,8 +679,8 @@ def test_the_second_reader_gives_one_verdict_for_each_pair(tmp_path: Path, fault
         said["verdicts"]["widget-4"] = "SAT"
     tell(lab.root, said)
     with lab.open() as run:
-        lab.advance(run, "validate_population")
-        refused("second_reader_invalid", lab.phase, run, COMPARE)
+        lab.advance(run, CHECK)
+        refused("second_reader_invalid", lab.phase, run, AUDIT)
 
 
 @pytest.mark.parametrize("how", ["state", "file"])
@@ -685,7 +690,7 @@ def test_the_asset_second_cannot_be_replaced(tmp_path: Path, how: str) -> None:
     with lab.open() as run:
         lab.advance(run, CHECK)
         kept = asset(run, "second")
-        silent = {**kept, "verdict_packs": []}  # no verdict left to disagree with
+        silent = {**kept, "rows_sha256": "0" * 64}  # change the commitment to the first reading
         if how == "state":
             digests = {**run.state.digests, "second": run.store.put_asset(silent)}
             run.state = replace(run.state, digests=digests)
@@ -700,12 +705,12 @@ def test_the_asset_second_cannot_be_replaced(tmp_path: Path, how: str) -> None:
 # Attestation and promotion
 
 
-def test_only_comparison_and_attestation_run_the_program(tmp_path: Path) -> None:
+def test_only_comparison_audit_and_attestation_run_the_program(tmp_path: Path) -> None:
     lab = make(tmp_path / "lab")
     lab.reach(CANDIDATE)
-    assert len(ran(lab)) == 1
+    assert [r["job"]["verdicts"] for r in ran(lab)] == [False, True]
     lab.reach(PROMOTE)
-    assert len(ran(lab)) == 2
+    assert [r["job"]["verdicts"] for r in ran(lab)] == [False, True, True]
     with lab.open() as run:
         assert "second_reader_agrees" in asset(run, "attestation")["statements"]
 
@@ -727,11 +732,11 @@ SECOND_TIME: dict[str, tuple[dict[str, Any], str]] = {
 
 
 @pytest.mark.parametrize("answer", SECOND_TIME)
-def test_a_program_that_is_right_only_the_first_time_is_not_attested(tmp_path: Path, answer: str) -> None:
+def test_a_program_that_changes_at_attestation_is_not_attested(tmp_path: Path, answer: str) -> None:
     plan, code = SECOND_TIME[answer]
     lab = make(tmp_path / "lab")
-    tell(lab.root, **plan)
-    lab.reach(CANDIDATE)  # the first run is right
+    tell(lab.root, after=2, **plan)
+    lab.reach(CANDIDATE)  # both earlier runs are right
     with lab.open(**VERIFIER) as run:
         refused(code, lab.phase, run, ATTEST)
         assert not {"attestation", "attested"} & run.state.digests.keys()
@@ -739,7 +744,7 @@ def test_a_program_that_is_right_only_the_first_time_is_not_attested(tmp_path: P
     assert "attestation" not in outputs and ("reread" in outputs) is (code == "readers_disagree")
     with lab.open() as run:
         refused("phase_out_of_order", lab.phase, run, PROMOTE)
-    assert len(ran(lab)) == 2
+    assert len(ran(lab)) == 3
 
 
 def test_an_attestation_without_the_statement_promotes_nothing(

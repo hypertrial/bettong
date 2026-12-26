@@ -282,6 +282,10 @@ def test_each_verdict_of_the_cases_is_checked_at_qualification_and_the_audit_tel
             claim = super().check(claim_id, unit_ref, rows, contract)
             return claim | {"verdict": "SAT"} if unit_ref == "ex-max-off" else claim
 
+    project.draft["claims"][0]["checker_files"] = [
+        {"path": Path(__file__).name, "sha256": file_sha256(Path(__file__))}
+    ]
+    project.write()
     project.record()
     project.freeze()
     steps = Run(project, checker=Agrees(), replay=None)

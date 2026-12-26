@@ -417,7 +417,7 @@ def _bare_reading(reading: object) -> Any:
 
 
 def _bare_claim(claim: object) -> Any:
-    bare = _changed(_without(claim, "cites", "undated_because"), "expect", _bare_factor)
+    bare = _changed(_without(claim, "cites", "undated_because", "checker_files"), "expect", _bare_factor)
     return _changed(bare, "readings", _bare_reading)
 
 

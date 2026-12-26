@@ -9,7 +9,7 @@
     "documents", "example"
   ],
   "properties": {
-    "schema": {"const": "bettong.contract/3"},
+    "schema": {"const": "bettong.contract/4"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "version": {"type": "integer", "minimum": 1},
     "question": {"$ref": "#/$defs/text"},
@@ -27,7 +27,14 @@
         }
       }
     },
-    "claims": {"type": "array"},
+    "claims": {
+      "type": "array",
+      "items": {
+        "if": {"type": "object", "required": ["check"], "properties": {"check": {"const": "lab"}}},
+        "then": {"required": ["checker_files"], "properties": {"checker_files": {"$ref": "#/$defs/files"}}},
+        "else": {"not": {"type": "object", "required": ["checker_files"]}}
+      }
+    },
     "tables": {"type": "array"},
     "documents": {"type": "array"},
     "example": {
@@ -70,16 +77,7 @@
         "required": ["command", "files", "timeout_seconds"],
         "properties": {
           "command": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}},
-          "files": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["path", "sha256"],
-              "properties": {"path": {"$ref": "#/$defs/text"}, "sha256": {"$ref": "#/$defs/sha256"}}
-            }
-          },
+          "files": {"$ref": "#/$defs/files"},
           "timeout_seconds": {"type": "integer", "minimum": 1}
         }
       }
@@ -148,6 +146,16 @@
     "content_sha256": {"$ref": "#/$defs/sha256"}
   },
   "$defs": {
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256"],
+        "properties": {"path": {"$ref": "#/$defs/text"}, "sha256": {"$ref": "#/$defs/sha256"}}
+      }
+    },
     "text": {"type": "string", "minLength": 1},
     "count": {"type": "integer", "minimum": 0},
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},

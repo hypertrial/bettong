@@ -25,6 +25,7 @@ from lab import (
     records,
     refused,
     remembered_events,
+    sourced,
     write_json,
 )
 
@@ -215,8 +216,12 @@ def finish(lab: Lab, kit_dir: Path) -> dict[str, Any]:
             manifest=asset(run, "manifest"),
         )
         audit = asset(run, "audit")
+        digests = dict(run.state.digests)
+        # Each session links to its own synced ledger event. Its decisions must have identical inputs.
+        marker = next(event for event in lab.ledger.events() if event["phase"] == "results_started")
+        assert digests.pop("results_started") == marker["hash"]
         return {
-            "digests": dict(run.state.digests),
+            "digests": digests,
             "lines": [
                 line
                 for entry in index(run)
@@ -413,7 +418,7 @@ def test_a_row_of_a_unit_nobody_expects(tmp_path: Path, stray: str) -> None:
 def test_a_row_of_a_table_no_expected_claim_uses(tmp_path: Path, at: int) -> None:
     stray = {"unit_ref": UNITS[at], "table": "extra", "ref": "e", "values": {"mean": "2"}}
     lab = make(tmp_path / "lab", [*rows_of(UNITS), stray])
-    write_json(lab.contract_path, extra_contract())
+    write_json(lab.contract_path, sourced(lab.root, extra_contract()))
     lab.adapters["reader"] = Reader([("mean", unit) for unit in UNITS] + [("other", f"{SECRET}zz")])
     stop(lab, "out_of_frame")
 
@@ -476,7 +481,7 @@ class EitherTable(Checker):
 def test_a_pair_is_missing_by_the_reported_tables_of_its_own_claim(tmp_path: Path) -> None:
     extra = [{"unit_ref": unit, "table": "extra", "ref": "e", "values": {"mean": "2"}} for unit in UNITS[::5]]
     lab = make(tmp_path / "lab", [*rows_of(UNITS), *extra], claims=("mean", "other"))
-    write_json(lab.contract_path, extra_contract())
+    write_json(lab.contract_path, sourced(lab.root, extra_contract()))
     lab.adapters["checker"] = EitherTable()
     with lab.open() as run:
         lab.advance(run, "check_population")
@@ -808,6 +813,12 @@ def test_golden_rows_hold_none_of_the_readers_objects(tmp_path: Path) -> None:
 
 # Peak memory, run by hand
 
+
+class Undecided(Checker):
+    def check(self, claim_id, unit_ref, rows, contract):
+        return {**claim_result(*FEASIBLE, unit_ref=unit_ref, claim_id=claim_id), "verdict": "UNKNOWN"}
+
+
 MEMORY = """
 import json, resource, sys, time
 from pathlib import Path
@@ -818,10 +829,6 @@ units = int(sys.argv[3])
 budgets = {**t.exploratory_contract()["budgets"], "max_runtime_seconds": 10_000}
 many = {"units": "read", "many": [units, ["2", ["2"] * 24]], "timeout": 3600}
 lab = t.make(Path(sys.argv[2]), [], [f"u{n:07d}" for n in range(units)], budgets=budgets, program=many)
-
-class Undecided(t.Checker):
-    def check(self, claim_id, unit_ref, rows, contract):
-        return {**t.claim_result(*t.FEASIBLE, unit_ref=unit_ref, claim_id=claim_id), "verdict": "UNKNOWN"}
 
 class Generated(t.Reader):
     def decode(self, path, contract):
@@ -834,7 +841,7 @@ class Generated(t.Reader):
                        "values": {"n": str(reading), "reading": "2"}}
 
 lab.adapters["reader"] = Generated(lab.adapters["reader"].expected)
-lab.adapters["checker"] = Undecided()
+lab.adapters["checker"] = t.Undecided()
 report = {}
 with lab.open() as run:
     lab.phase(run, "register_sources")

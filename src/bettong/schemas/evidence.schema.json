@@ -5,10 +5,10 @@
   "additionalProperties": false,
   "required": [
     "schema", "digest", "investigation", "contract", "source", "subject", "reported", "recomputed",
-    "verdict", "subclaims", "assumptions", "derivation", "rows"
+    "verdict", "subclaims", "assumptions", "derivation", "rows", "late", "dropped", "with_late"
   ],
   "properties": {
-    "schema": {"const": "bettong.evidence/5"},
+    "schema": {"const": "bettong.evidence/6"},
     "digest": {"$ref": "#/$defs/sha256"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "contract": {
@@ -43,6 +43,9 @@
     "reported": {"$ref": "#/$defs/values"},
     "recomputed": {"$ref": "#/$defs/values"},
     "verdict": {"$ref": "#/$defs/verdict"},
+    "with_late": {"$ref": "#/$defs/verdict"},
+    "late": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
+    "dropped": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/sha256"}},
     "subclaims": {
       "type": "array",
       "items": {

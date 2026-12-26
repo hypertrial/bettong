@@ -112,6 +112,6 @@ with open(job["output"], "w", encoding="utf-8") as output:
         for at in range(0, len(expected), 1000):
             units_of_line = expected[at : at + 1000]
             write("pairs", claim["id"], units_of_line)
-            if claim["check"] == "lab":
+            if job["verdicts"] and claim["check"] == "lab":
                 words = {unit: said.get(unit) or decide(claim, read.get(unit, {})) for unit in units_of_line}
                 write("verdicts", claim["id"], words)

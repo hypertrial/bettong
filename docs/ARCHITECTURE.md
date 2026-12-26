@@ -50,6 +50,9 @@ One line each, in `src/bettong/`:
 - `ledger`: actors, the hash-chained ledger, the run state and attestations.
 - `solver`: verdicts, and the Z3 runner for SMT-LIB payloads.
 - `leanbridge`: runs a lab's external re-decider, and combines verdicts from several methods.
+- `headline`: streams the verdict-bearing counts used by the audit and replay kit.
+- `history`: matches readings and units against earlier ledger events.
+- `checker`: checks the pinned files of lab checkers.
 - `second`: runs the second reader on copies of its files and the raw files, sorts its output on disk, and compares
   it with our rows, pairs and verdicts.
 - `worker`: a pool of child processes that run Bettong's own tasks and give the results back in job order. It does
@@ -70,7 +73,8 @@ One line each, in `src/bettong/`:
 
 ## The phases
 
-The pipeline runs twelve phases in this order. Each phase appends one ledger event.
+The pipeline runs twelve phases in this order. Each phase appends a ledger event; `check_population` also writes
+a separate `results_started` marker before decisions.
 
 1. `freeze_contract` (operator): checks the documents, the quotes and the worked example, seals the contract in
    place and pins its hash in the ledger.
@@ -143,8 +147,8 @@ Every other check starts from the rows that the lab's reader handed over, so a r
 of them. The second reader is a program of its own, written from the raw format, that Bettong runs on copies of the raw
 files. Rows are compared as text, unit by unit, so two errors that would cancel in a total are both found, and the
 error names tables and claims. The run stops; neither side is taken as right. A `lab` claim has no rule in the
-contract, so the program also decides it itself. Its verdicts are in the store before the check, and are only compared
-afterwards. The verdicts of `linear` claims are not compared: the second reader checks the reading of the data, not the
+contract, so the program also decides it itself. Before the check it receives `verdicts: false` and must not emit
+verdicts. The audit runs it again with `verdicts: true`, compares rows and pairs again, then compares its verdicts. The verdicts of `linear` claims are not compared: the second reader checks the reading of the data, not the
 rule, and a wrong rule or limit in the contract passes it. The verifier runs the program again.
 
 The contract's command is a listed file, or an interpreter and a listed file as the second word, with no option between
@@ -158,6 +162,21 @@ It does not find a misunderstanding that both programs share: of the format, of 
 not a sandbox: the program runs as the same user, with the network and the disk, in a folder below the data root from
 which it could look into the store, and is limited in time and output. That is a guard against accidents, not against
 an author who wants to cheat. Its files are pinned by hash; what they call is not.
+
+### Results and history
+
+Before any decision, each `check_population` attempt fsyncs its own `results_started` event, including retries.
+It pins the inputs, contract, version and reading bases. An attempt proved to have completed no decisions does not
+count; without that proof it does. The earliest counting event containing a unit determines which readings were in
+time. Matching uses reading bases rather than names, against one best-matching earlier claim. Golden pairs count too.
+A new reading or a lower timeout is late; an omitted earlier reading can prevent a contradiction. Changed rows are
+counted separately. The sealed evidence retains these marks, and qualification, attestation and promotion check them
+against the ledger prefix. Missing earlier assets block the run.
+
+The audit and manifest include a headline with timely verdicts, reading and wider-limit counts and historical
+changes. The manifest places it before the lab text and includes it in the claim digest. A replay kit recounts what
+it can from records, but its history is as stated, not checked: it does not contain the ledger. Another ledger or
+folder, renamed units, or a direct call to `rules.decide` can hide prior exposure.
 
 ## Processes
 

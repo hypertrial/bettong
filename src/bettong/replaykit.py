@@ -9,7 +9,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from bettong.audit import Checked, gate_failures, recount
+from bettong.audit import Checked, ReaderCounts, gate_failures, recount
 from bettong.canonical import (
     canonical_json_bytes,
     digest_of,
@@ -25,14 +25,16 @@ from bettong.evidence import (
     Packs,
     ReplayAdapter,
     Replayer,
+    ReplayResult,
     checked_packs,
     replay_checked,
     replayer,
 )
+from bettong.headline import Headline
 from bettong.ledger import verify_attestation
 from bettong.publication import require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
-from bettong.solver import DECISIVE, Solver, check_timeout
+from bettong.solver import DECISIVE, Solver, Verdict, check_timeout
 from bettong.worker import Workers, worker_count
 
 _SUMS = "SHA256SUMS"
@@ -60,6 +62,7 @@ class KitResult:
     A kit is fully replayed only when at least one record is "verified" and every record with a recorded SAT or
     UNSAT is. The other recorded verdicts decide nothing and are always inconclusive.
 
+    headline is recounted from the records; its history is as stated, not checked (history_checked is False).
     second_reader is the audit's: what the second reader agreed on, checked against the contract and the manifest,
     or why there was none. The kit holds the hashes of the program's files (in contract.json), not the program,
     and nothing here runs it.
@@ -78,6 +81,8 @@ class KitResult:
     blocking: dict[str, str] | None
     unproven: dict[str, int]
     second_reader: dict[str, Any]
+    headline: dict[str, Any]
+    history_checked: bool
 
     @property
     def fully_replayed(self) -> bool:
@@ -237,6 +242,7 @@ def _verify(
     for entry, items in packs:
         claim_id = entry["claim_id"]
         for found in items:
+            unchecked_lab = False
             if isinstance(found, dict):  # a lab record: its solver and adapter run here
                 result = replay_checked(
                     found,
@@ -244,7 +250,13 @@ def _verify(
                     adapter=adapter,
                     timeout_seconds=timeout,
                     under=under,
+                    raw_lab=True,
                 )
+                unchecked_lab = found["with_late"] in DECISIVE and result.status != "verified"
+                if result.status == "verified" and found["verdict"] not in DECISIVE:
+                    result = ReplayResult(
+                        "inconclusive", Verdict(found["verdict"]), "only a late lab result was verified"
+                    )
                 unit, digest, recorded = found["subject"]["ref"], found["digest"], found["verdict"]
             else:
                 unit, digest, recorded, result = found
@@ -267,7 +279,7 @@ def _verify(
             }
             if len(unverified) < _UNVERIFIED:
                 unverified.append(item)
-            if blocking is None and recorded in DECISIVE:
+            if blocking is None and (recorded in DECISIVE or unchecked_lab):
                 blocking = item
     return KitResult(
         claim_digest=None if manifest is None else manifest["claim_digest"],
@@ -279,6 +291,8 @@ def _verify(
         blocking=blocking,
         unproven=unproven,
         second_reader=audit["second_reader"],
+        headline=audit["headline"],
+        history_checked=False,
     )
 
 
@@ -403,21 +417,29 @@ def _check_content(
         raise _refused("kit_audit_mismatch", "the kit does not hold exactly the packs that the audit lists")
 
     packs = kit_packs(folder, audit, workers, replayer(contract))
+    headline = Headline(contract)
     cited: set[tuple[str, str, str]] = set()  # the sources the records use
 
     def checked() -> Checked:
-        for entry, records in checked_packs(packs, contract=contract, listed=audit["packs"], need="counts"):
+        for entry, records in checked_packs(packs, contract=contract, listed=audit["packs"], need="records"):
+            for record in records:
+                headline.add(entry["claim_id"], record)
             require_public_urls([record["source"] for record in records])
             cited.update(_source_key(record["source"]) for record in records)
             yield entry, records
 
     try:
-        claims = recount(contract, checked(), audit["frame"]["expected"])
+        reader_counts = ReaderCounts(contract)
+        claims = recount(contract, checked(), audit["frame"]["expected"], reader_counts=reader_counts)
     except ValidationError as error:
         if error.code not in ("evidence_mismatch", "out_of_frame"):
             raise
         raise _refused("kit_audit_mismatch", f"the audit and the packs differ: {error.message}") from None
-    failed = sorted({failure["code"] for failure in gate_failures(audit, contract, claims)})
+    if headline.claims != audit["headline"]["claims"]:
+        raise _refused("kit_audit_mismatch", "the audit headline does not match its packs")
+    failed = sorted(
+        {failure["code"] for failure in gate_failures(audit, contract, claims, reader_counts=reader_counts)}
+    )
     if contract["mode"] == "exploratory":
         failed.append("exploratory_not_promotable")
     if "count_mismatch" in failed:

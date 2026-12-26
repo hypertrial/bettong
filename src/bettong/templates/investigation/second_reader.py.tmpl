@@ -5,15 +5,15 @@ two can be wrong only in different ways. contracts/__SLUG__-contract-v1.json nam
 second_reader: after every change, put the new hash there (a new version once the contract is frozen).
 
 Bettong runs it in a private folder with the path of job.json as its argument. job.json holds "sources" (the registry
-entry of each raw file, with "sha256" and the "path" of a copy), "tables" and "claims" of the contract, and "output",
-the file to write, one JSON object per line, at most 1,000 units or verdicts on a line:
+entry of each raw file, with "sha256" and the "path" of a copy), "tables" and "claims" of the contract,
+"verdicts" (whether verdicts are requested), and "output", the file to write, one JSON object per line, at most 1,000 units or verdicts on a line:
 
   {"rows": [unit_ref, table_id, source_sha256, [{field_id: text}, ...]]}
       every declared field of the table, as the text in the source and "" where it is left out; 1.5 is not 1.50
   {"pairs": [claim_id, [unit_ref, ...]]}
       every unit that each claim covers, with or without data
   {"verdicts": [claim_id, {unit_ref: word}]}
-      only for claims with check "lab": SAT, UNSAT, UNKNOWN or UNAVAILABLE, decided here by your own method
+      only when "verdicts" is true, for claims with check "lab": SAT, UNSAT, UNKNOWN or UNAVAILABLE, decided here by your own method
 """
 
 import json

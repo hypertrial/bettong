@@ -94,7 +94,7 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
     second_reader gives none_because, so no program runs.
     """
     contract: dict[str, Any] = {
-        "schema": "bettong.contract/3",
+        "schema": "bettong.contract/4",
         "investigation": "synthetic-widgets",
         "version": 1,
         "question": "Do the published widget means agree with the widget readings?",
@@ -106,6 +106,7 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
                 "description": "Published mean matches readings.",
                 "population_id": "widgets",
                 "check": "lab",
+                "checker_files": [{"path": "checker.py", "sha256": "0" * 64}],
                 "fields": ["published.mean", "readings.reading"],
             }
         ],

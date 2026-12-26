@@ -66,7 +66,9 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    `ADAPTERS` in `cli.py`.
    - The second reader is a program, not an adapter. Write it from the description of the raw format, with no code of
      the lab and without looking at the reader. Its docstring says what to print: every row as text, the units each
-     claim covers, and its own verdict for each pair of a `lab` claim, at most 1,000 units or verdicts on a line. It
+     claim covers, and, only when `job.json` has `verdicts: true`, its own verdict for each pair of a `lab` claim.
+     The first comparison sets it to false and rejects verdict lines; the audit requests them in a second run.
+     Write at most 1,000 units or verdicts on a line. It
      must decide every pair that the checker decides, and no other (`second_reader_undecided`). It checks the reading of
      the data, not the rule: the verdicts of `linear` claims are not compared. Put its SHA-256 in the contract's
      `second_reader.files` after every change. It may be in any language: name it in `second_reader.command`, which is a listed file, or an interpreter and
@@ -287,6 +289,14 @@ if __name__ == "__main__":
 
 ## Refusals and rules
 
+- For each `lab` claim list the checker and its loaded package helpers in `checker_files`, with paths relative to
+  the directory holding the top-level package or module and SHA-256 hashes. Run `bettong check --checker
+  MODULE:ATTRIBUTE` with the trusted checker; freeze and checker-running phases check the pins too. The pins do
+  not cover arguments, environment, interpreter, external packages or in-memory changes.
+- A new question on units whose results have been seen needs a new investigation. Keep the same ledger and store
+  across versions and sessions: late readings are excluded from headline verdicts, and a dropped reading can make
+  a contradiction UNKNOWN. Another ledger or folder, renamed units, or calling `rules.decide` in a script can hide
+  exposure. A replay kit cannot independently establish ledger history.
 - Freeze before outcomes. Never run real data before the freeze. Size budgets from the unit count and invented data.
 - One ledger and one data root per investigation. Never share a data root (`data_root_shared`). Give an absolute
   path for the data root.

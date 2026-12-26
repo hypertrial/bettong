@@ -146,7 +146,7 @@ effects.
 load_contract(path: Path) -> dict[str, Any]
 ```
 
-Reads a `bettong.contract/3` file, validates it and returns it. Raises `PreconditionError` `file_missing` or
+Reads a `bettong.contract/4` file, validates it and returns it. Raises `PreconditionError` `file_missing` or
 `file_unreadable`; `ValidationError` `invalid_json`; and the codes of `validate_contract`, such as
 `contract_invalid`, `rules_invalid`, `citation_not_found`, `contract_drift` and `contract_unsealed`. `documents`
 lists the manuals the rule comes from: `{"id", "title", "file", "sha256", "text", "text_sha256", "from", "to"}`, with
@@ -181,6 +181,13 @@ are `golden_too_large`. `publication.csv_columns` without
 `reported.` or `recomputed.` column that the row's claim does not use holds `not used`, as does a `reported.` column that
 no record has. `unavailable` means that there is no value: the source's text is missing or unreadable, or the published
 row is missing or repeated. No side effects.
+
+`lab` claims require `checker_files`: a nonempty list of `{path, sha256}` entries relative to the folder holding
+the top-level package or module of the checker class. Include the checker, package initializers and loaded helpers.
+Lab freeze and `bettong check --checker MODULE:ATTRIBUTE` check these files; phases that run the checker check
+them before and after execution. Missing or changed files give `checker_changed`; a loaded module of its package
+that is not listed gives `checker_file_unlisted`. Arguments, environment, interpreter, external packages and
+in-memory changes are not pinned.
 
 `second_reader` names another program that reads the raw files again (see `compare_readers`):
 `{"command": [...], "files": [{"path", "sha256"}], "timeout_seconds": N}`. A path is relative, to the folder of the
@@ -532,7 +539,7 @@ build_evidence(
 ) -> dict[str, Any]
 ```
 
-Returns a new sealed, schema-valid evidence record (`bettong.evidence/5`) for one checked claim. A record says
+Returns a new sealed, schema-valid evidence record (`bettong.evidence/6`) for one checked claim. A record says
 nothing about who made it: the evidence asset and the audit say that once, in `made_by`. `claim` is a `ClaimResult` (a TypedDict
 with `unit_ref`, `claim_id`, `verdict`, `recomputed`, `subclaims`, `assumptions`, `derivation` and `population`;
 any other field is `claim_invalid`). `reported` holds the published values, `{"table.field": value or null}`; in the
@@ -632,7 +639,7 @@ build_audit(
 ) -> dict[str, Any]
 ```
 
-Returns an audit report (`bettong.audit-report/5`) built from packs of evidence. `expected_refs` holds the expected
+Returns an audit report (`bettong.audit-report/6`) built from packs of evidence. `expected_refs` holds the expected
 `(claim_id, unit_ref)` pairs. `frame` holds `kind` and `window`, and gets `expected`, the number of expected pairs of
 each claim: `{claim_id: number}`. `made_by` holds `package`, `version`, `git_revision` and `actor`. The report has no
 row per record: `counts` is the total over the pairs, `claims` maps every claim of the contract to its own eight
@@ -829,6 +836,8 @@ KitResult(
     blocking: dict[str, str] | None,
     unproven: dict[str, int],
     second_reader: dict[str, Any],
+    headline: dict[str, Any],
+    history_checked: bool,
 ) -> None
 KitResult.fully_replayed -> bool   # property
 ```
@@ -840,6 +849,9 @@ kit needs no solver, so it cannot check them. Qualification and attestation deci
 `claim_id`, `unit_ref`, `digest`, `recorded` (the verdict the record holds), `status`, `verdict` and `detail`.
 `blocking` is the first record that holds SAT or UNSAT and was not verified, in the same form, or None.
 `fully_replayed` is True only when at least one record was verified and there is no blocking one.
+
+`headline` is recounted from the records; `history_checked` is false. The kit has no ledger history, so late,
+dropped, added and removed readings or units, changed data and earlier counts are as stated, not checked.
 
 `second_reader` is the audit's: what the second reader agreed on, checked against the contract and the manifest's
 claim digest, or why there was none. A kit holds the hashes of the program's files (in `contract.json`), not the
@@ -1332,7 +1344,7 @@ Runs the contract's second reader over the raw files, compares what it read with
 stores the asset `second`, before any claim is decided. The program runs in a private folder of the store's `scratch/`,
 below the data root, with copies of its listed files and of the raw files, with the path of `job.json` as its last argument, only `PATH`, `HOME`, `TMPDIR` and
 `LANG`, and no standard input or output. `job.json` holds `sources` (the registry entry of each raw file, with `id`,
-`sha256` and the `path` of a copy), `tables`, `claims` and `output`, the file it writes, one JSON object per line:
+`sha256` and the `path` of a copy), `tables`, `claims`, `verdicts` (a boolean) and `output`, the file it writes, one JSON object per line:
 
 - `{"rows": [unit_ref, table, source_sha256, [{field: text}, ...]]}`: every declared field, as text;
 - `{"pairs": [claim_id, [unit_ref, ...]]}`: every unit each claim covers, with or without data;
@@ -1341,8 +1353,9 @@ below the data root, with copies of its listed files and of the raw files, with 
 A claim may have several lines. Write at most 1,000 units or verdicts on a line: a line is parsed whole.
 
 The rows of each unit must be the same multisets as ours, as text without the spaces at both ends (`1.5` and `1.50`
-differ: rounding is read from the text), and the pairs those of the frame. Verdicts are only kept here;
-`build_audit_report` compares them. The raw files of the store are hashed again after the program ran
+differ: rounding is read from the text), and the pairs those of the frame. This first pass sets `verdicts` to
+false; a verdict line is `second_reader_invalid`. For `lab` claims, `build_audit_report` runs the program again
+with `verdicts` true, compares rows and pairs again, and compares its verdicts with the records. The raw files of the store are hashed again after the program ran
 (`object_corrupt`).
 
 When the command's first word is not a listed file, the SHA-256 of the program it led to is in the event's outputs as
@@ -1371,6 +1384,11 @@ cheat. At a million units of 24 rows each comparison takes minutes, the program'
 check_population(run: Run) -> PhaseResult
 ```
 
+After preconditions and before deciding any unit, every attempt writes and fsyncs a fresh `results_started` ledger
+event, including retries and exploratory runs. It pins the frame, units, observations, reading bases and an asset
+containing the contract and Bettong version. A failed attempt proven to have completed zero decisions does not count
+as exposure; an interrupted attempt without that proof does. Earlier missing assets block with `earlier_results_missing`.
+
 Checks every expected pair that is not missing, a pack of rows at a time, and stores the asset `evidence`: `{"made_by",
 "observations", "packs"}`. For each pack of rows and each claim with pairs in it, the sealed records are stored as one
 pack of evidence, by `unit_ref`; a pack also closes after the record that brings it to 256 MiB of lines. A record whose
@@ -1382,6 +1400,24 @@ pairs of `frame`, each once, and each pack's `names` are those of its rows. `dec
 Bettong reads the unit's text for the claim, gives the checker the values, and writes `reported` into the record
 itself: `{"table.field": value or null}` for every reported field the claim lists, null unless the table has exactly
 one row for the unit and its text is readable. Published columns are named after these, such as `reported.days.mean`.
+
+Each sealed record has `late` reading IDs and `dropped` earlier bases. All readings are decided, but `verdict`
+uses only those in time. Missing values needed only by a late reading do not remove a timely decision.
+`with_late` gives the result using all readings. With no timely reading the result is `UNKNOWN` with
+`declared_late`. A dropped earlier reading prevents an `UNSAT` and gives `UNKNOWN` with `reading_dropped`.
+The second reader compares the raw lab decisions. A decisive lab result must replay even when it was late.
+The audit counts a decision with a missing or invalid listed record cell once under `decided_with_gaps`.
+Qualification, attestation and promotion derive the marks from the ledger again and refuse a mismatch
+(`lateness_mismatch`). Coverage and published CSV use the headline verdict.
+
+For each unit, history starts at its earliest counting event in this investigation, across sessions and versions,
+including golden pairs. Bettong compares with the one earlier claim sharing the most reading bases; ties prefer the
+same claim ID, then the smallest ID. A basis hashes verdict-bearing declarations, used fields and table properties,
+cited documents' effective dates and, for `lab` claims, checker files. Names and descriptions alone do not change it.
+A lower timeout than an earlier one makes a reading late; a higher one does not. A new unit has no prior exposure.
+A new claim on seen units is marked `added_after_results` and its pairs are UNKNOWN in the headline; coverage can
+then block promotion. Changes to shared fields' row text are counted as `data_changed`, separately from lateness.
+Earlier verdict changes are reported as not recorded when no completed earlier check is available.
 
 A decisive checker verdict needs a second method to decide the same derivation: the solver for
 `smtlib`, the re-decider for `lean-input`, or the replay adapter for `exact`. When `solver.independent.engine` is
@@ -1433,9 +1469,15 @@ build_audit_report(run: Run, *, window: str) -> PhaseResult
 Audits the evidence against the pairs of the stored `frame`, and refuses (`frame_mismatch`) when the reader now
 expects others, and stores the asset `audit`. `window` describes the
 period covered. The frame kind follows the contract's mode. Low coverage is recorded here and stops
-`qualify_investigation`.
+`qualify_investigation`. The audit's `headline` counts units, fits, contradictions, undecided and unavailable
+pairs, fits per reading and the best single reading, reading dependence, late and dropped readings, verdict changes,
+contradictions at wider limits and decisions with missing values. Its history reports added claims, changed data,
+previously expected pairs that are no longer expected, and changes to promotion, golden verdicts and descriptions.
+The manifest places the headline before formatter text and includes it in the claim digest.
 
-Every claim is checked by now, so here the second reader's verdicts of `lab` claims are compared with the records,
+Every claim is checked by now. If there are `lab` claims and a second reader, this phase runs it again with
+`verdicts: true`, requires the same rows as the first pass, and stores `second_verdicts` as an output and audit input.
+The second reader's verdicts of `lab` claims are compared with the records,
 pair by pair: `SAT` against `UNSAT`, or a decided record without a verdict of the second reader, is a disagreement.
 The audit's `second_reader` counts for each `lab` claim the pairs that both decided alike (`agreed`), and those that
 only one side decided (`second_decides`, `first_decides`). Raises `ValidationError` `verdicts_disagree` (the counts and
@@ -1656,8 +1698,10 @@ because its pipe is closed or it was closed at start, the log line has the code 
   `--frame` writes an example with ids and nulls only
   (`file_exists` when FILE is there); `--example` is `record_example`, with `--role` `scaffolder` by default and the
   ledger of the investigation beside the contract's folder unless `--ledger` names one.
-- `check --repo PATH --data-dir PATH [--words] [--reader MODULE:ATTRIBUTE]` checks the repository and one
-  data root. Supply a trusted reader instance or a class with a no-argument constructor to compare raw
+- `check --repo PATH --data-dir PATH [--words] [--reader MODULE:ATTRIBUTE] [--checker MODULE:ATTRIBUTE]` checks the repository and one
+  data root. Supply a trusted checker instance or no-argument class with `--checker` to check the pinned
+  files of lab claims in the latest valid contract version per investigation. Older contracts and their frozen pins
+  are still validated; they may have used a different checker. Supply a trusted reader instance or a class with a no-argument constructor to compare raw
   example files with the cases before freezing. It runs that code locally on temporary copies named by
   SHA-256, once per distinct file content as in the pipeline, and removes the temporary store. A missing import gives
   `reader_unavailable`, a bad interface `reader_invalid`, and different rows `worked_example_mismatch`.

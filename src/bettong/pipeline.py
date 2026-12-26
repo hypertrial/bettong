@@ -15,6 +15,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
+from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
@@ -38,6 +39,7 @@ from bettong.canonical import (
     utc_now,
     write_atomic,
 )
+from bettong.checker import check_checker
 from bettong.compare import compare_rules, remarks
 from bettong.contracts import (
     contract_content_sha256,
@@ -91,6 +93,7 @@ from bettong.evidence import (
 )
 from bettong.example import check_example, example_files, missing_cases, own_problems, places
 from bettong.fetch import Transport, fetch_url
+from bettong.history import History, Marks, marker_outputs
 from bettong.leanbridge import LeanBridge, check_agreement, check_program
 from bettong.ledger import (
     ROLES,
@@ -242,6 +245,22 @@ class PhaseResult:
 
 
 @dataclass
+class _Attempt:
+    """One marker and what the coordinator knows about decisions returned before a failure."""
+
+    marker: str
+    history: History
+    decided: int = 0
+    outstanding: int = 0
+    local: bool = False
+
+
+# Jobs served by the coordinator itself can report partial progress even if they raise. A subprocess has
+# no such access. Never claim zero while a dispatched job could have made an unreported decision.
+_local_attempt: ContextVar[_Attempt | None] = ContextVar("local_attempt", default=None)
+
+
+@dataclass
 class Run:
     """One session's work under one contract. Open it with Run.open, and use it as a context manager.
 
@@ -276,6 +295,7 @@ class Run:
     _aside: bool = field(default=False, init=False, repr=False)
     # The re-decider's program, as this phase resolved and hashed it; None until the phase first starts it.
     _program: str | None = field(default=None, init=False, repr=False)
+    _attempt: _Attempt | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def open(
@@ -512,9 +532,15 @@ def _phase[**P](
         run._action = f"run {run.contract['mode']}"  # exploratory findings are tagged in the ledger
         run._kept, run._judged_on, run._then, run._aside, run._program = {}, None, None, False, None
         inputs = {"contract": run.state.contract_content_sha256}
+        run._attempt = None
         run._started = time.monotonic()
 
         def append(outputs: Mapping[str, str], error: BettongError | None = None) -> dict[str, Any]:
+            if run._attempt is not None:
+                inputs["results_started"] = run._attempt.marker
+                if error is not None:
+                    decided = None if run._attempt.outstanding else run._attempt.decided
+                    outputs = {**outputs, "decided": run.store.put_asset({"decided": decided})}
             return _append(
                 run.ledger,
                 run.contract,
@@ -540,7 +566,14 @@ def _phase[**P](
                 _require_role(phase, run.actor)
                 inputs.update(_established(run, phase))
                 _time_left(run)
-                result = work(run, *args, **kwargs)
+                pins = phase in ("check_population", "qualify_investigation", "attest_publication")
+                if pins:
+                    check_checker(run.contract, run.adapters.checker)
+                try:
+                    result = work(run, *args, **kwargs)
+                finally:
+                    if pins:
+                        check_checker(run.contract, run.adapters.checker)
                 if run._program is not None:  # still the program that was started, before anything has passed
                     check_program((run._program,), run.contract["solver"]["independent"]["command_sha256"])
                 _time_left(run)
@@ -568,6 +601,7 @@ def _phase[**P](
         try:
             return _guarded(phase, attempt, record)
         finally:
+            run._attempt = None
             run.workers.close()  # once the event is recorded: a Ctrl-C while they stop changes nothing in it
 
     return run_phase
@@ -1160,7 +1194,7 @@ def _read_example_twice(run: Run) -> tuple[dict[str, Any], str | None]:
             }
             for at, sha256 in enumerate(read)
         ]
-        second = _start_second(run, sources, None)
+        second = _start_second(run, sources, None, verdicts=False)
         started = second.started_sha256
         theirs: dict[str, list[tuple[str, str, Sequence[str]]]] = {sha256: [] for sha256 in read}
         for line in pack_lines(second, second.row_packs):
@@ -1752,7 +1786,7 @@ def compare_readers(run: Run) -> PhaseResult:
     The program (second.run_second) gets copies of its files and of the raw files, each with its registry entry,
     and the contract's tables and claims. The rows of each unit must be the same multisets, as text without the
     spaces at both ends (1.5 and 1.50 differ: rounding is read from the text), and the pairs it expects those of
-    the frame. Its verdicts of "lab" claims are kept, and compared only by build_audit_report.
+    the frame. No verdict is requested or accepted until build_audit_report.
 
     The asset holds program_sha256, rows by table and pairs by claim (both of the second reader), rows_sha256 (of
     the rows it wrote), verdict_packs, and differences: for rows and for pairs the counts and the first 100 with
@@ -1781,19 +1815,19 @@ def compare_readers(run: Run) -> PhaseResult:
     if "none_because" in settings:
         outputs["second"] = run.store.put_asset(settings)
         return PhaseResult("compare_readers", outputs, dict(settings))
-    second, outputs["second"] = _read_again(run, "second", pinned)
+    second, outputs["second"] = _read_again(run, "second", pinned, verdicts=False)
     if second.started_sha256 is not None:  # later comparisons of these readings start that program or none
         outputs["second_reader_program"] = second.started_sha256
     return PhaseResult("compare_readers", outputs, {"rows": second.rows, "pairs": second.pairs})
 
 
-def _read_again(run: Run, name: str, pinned: str | None = None) -> tuple[Second, str]:
+def _read_again(run: Run, name: str, pinned: str | None, *, verdicts: bool) -> tuple[Second, str]:
     """Run the second reader, compare its rows and pairs with ours, and store the result as an asset, whose digest
     is returned. Raises readers_disagree, with the asset as the output name, when they differ. A budget_exceeded
     from here says that it was at the second reader.
     """
     try:
-        return _run_and_compare(run, name, pinned)
+        return _run_and_compare(run, name, pinned, verdicts=verdicts)
     except PolicyDeniedError as error:
         if error.code != "budget_exceeded":
             raise
@@ -1804,7 +1838,9 @@ def _read_again(run: Run, name: str, pinned: str | None = None) -> tuple[Second,
         ) from None
 
 
-def _start_second(run: Run, sources: Sequence[Mapping[str, Any]], pinned: str | None) -> Second:
+def _start_second(
+    run: Run, sources: Sequence[Mapping[str, Any]], pinned: str | None, *, verdicts: bool
+) -> Second:
     """Run the contract's second reader over sources, within the time the phase has left."""
     settings = run.contract["second_reader"]
     left, limit = _time_left(run), settings["timeout_seconds"]
@@ -1820,6 +1856,7 @@ def _start_second(run: Run, sources: Sequence[Mapping[str, Any]], pinned: str | 
             run.store,
             partial(_time_left, run),
             pinned,
+            verdicts=verdicts,
         )
     except BlockedError as error:
         if error.code == "second_reader_timeout" and left < limit:
@@ -1828,10 +1865,10 @@ def _start_second(run: Run, sources: Sequence[Mapping[str, Any]], pinned: str | 
     return second
 
 
-def _run_and_compare(run: Run, name: str, pinned: str | None) -> tuple[Second, str]:
+def _run_and_compare(run: Run, name: str, pinned: str | None, *, verdicts: bool) -> tuple[Second, str]:
     registry = {source["id"]: source for source in _load(run, "registry")["sources"]}
     sources = [{**registry[item["id"]], **item} for item in _load(run, "sources")]
-    second = _start_second(run, sources, pinned)
+    second = _start_second(run, sources, pinned, verdicts=verdicts)
     _hash_sources(run)  # the program ran as we do: the files must still be those acquired
     units = _load(run, "units")["packs"]
     _check_frame(run, units)
@@ -1855,6 +1892,13 @@ def _run_and_compare(run: Run, name: str, pinned: str | None) -> tuple[Second, s
             code="readers_disagree",
             next_action=f"The asset {digest} holds the first differences. Find out which reader is wrong, and do "
             "not edit either to match. A corrected second reader needs a new contract version.",
+        )
+    if verdicts and asset["rows_sha256"] != _load(run, "second")["rows_sha256"]:
+        run._kept[name] = digest
+        raise ValidationError(
+            "the second reader's rows changed after the initial comparison",
+            code="readers_disagree",
+            next_action="Check the reader and run compare_readers again.",
         )
     return second, digest
 
@@ -1883,6 +1927,27 @@ def _counted(found: Mapping[str, Differences]) -> str:
         for what, differences in found.items()
         for name, sides in sorted(differences.counts.items())
     )
+
+
+def _begin_results(run: Run) -> _Attempt:
+    """Sync a fresh marker under the exact prefix used to judge this attempt before exposing any result."""
+    events = _events_of(run.ledger, run.contract["investigation"])
+    head = {"seq": events[-1]["seq"], "hash": events[-1]["hash"]} if events else {}
+    inputs = run.state.digests
+    history = History(run.store, events, run.contract, inputs)
+    started = run.store.put_asset({"version": bettong.__version__, "contract": run.contract})
+    marker = _append(
+        run.ledger,
+        run.contract,
+        run.actor,
+        "results_started",
+        run._action,
+        inputs={"contract": run.state.contract_content_sha256},
+        outputs=marker_outputs(run.contract, inputs, started),
+        expected_head=head,
+    )
+    run._attempt = _Attempt(marker["hash"], history)
+    return run._attempt
 
 
 @_phase
@@ -1950,6 +2015,7 @@ def check_population(run: Run) -> PhaseResult:
         raise checker_missing()
     sources = {source["sha256"]: source for source in _load(run, "sources")}
     missing, holding = _check_frame(run, _load(run, "units")["packs"])
+    attempt = _begin_results(run)
     entries: list[dict[str, Any]] = []
     verdicts: Counter[str] = Counter()
     if lab:
@@ -1963,7 +2029,11 @@ def check_population(run: Run) -> PhaseResult:
                 records = _records(run, rules, claim_id, checked, units, sources, verdicts, pack["sha256"])
                 entries += _put_records(run, claim_id, records)
     if linear:
-        entries += _decide_linear(run, holding, linear, sources, verdicts)
+        token = _local_attempt.set(attempt)
+        try:
+            entries += _decide_linear(run, holding, linear, sources, verdicts)
+        finally:
+            _local_attempt.reset(token)
     entries.sort(key=itemgetter("claim_id", "first"))
     made_by = {
         "package": "bettong",
@@ -2038,6 +2108,8 @@ def _decide_linear(
     entries of their packs. The main process alone writes, and charges the solver calls.
     """
     under = replayer(run.contract)
+    attempt = run._attempt
+    assert attempt is not None
     cap = run.policy.max_solver_calls
     timeout = run.contract["solver"]["timeout_seconds"]
 
@@ -2073,9 +2145,14 @@ def _decide_linear(
             size = len(
                 run.store.get_pack_bytes(pack["sha256"])
             )  # checked by the store; the worker reads it too
+            marks = None
+            if claim_id is not None and not attempt.history.uniform:
+                attempt.history.prepare(units)
+                marks = [attempt.history.marks(claim_id, unit) for unit in units]
             seconds = _time_left(run)
             _charge_solver(run, need)
             held.append((claim_id, units))
+            attempt.outstanding += 1
             yield (
                 (path, pack["sha256"], size, pack["names"]),
                 claim_id,
@@ -2084,6 +2161,7 @@ def _decide_linear(
                 sources,
                 timeout,
                 seconds,
+                marks,
             )
             job = next(pending, None)
 
@@ -2093,6 +2171,9 @@ def _decide_linear(
             waiting = True
             for lines, counts, calls, timed_out in run.workers.run("decide_pack", admitted(), packs=count):
                 waiting = False
+                if not attempt.local:
+                    attempt.decided += len(lines)
+                    attempt.outstanding -= 1
                 claim_id, units = held.popleft()
                 run.usage.solver_calls += calls - most(claim_id, units)
                 _time_left(run)
@@ -2138,7 +2219,15 @@ def _decided_again(
             unit = record["subject"]["ref"]
             if unit in slow:
                 verdicts[record["verdict"]] -= 1
-                record = _decide_here(run, under, claim_id, unit, record["rows"], sources)
+                record = _decide_here(
+                    run,
+                    under,
+                    claim_id,
+                    unit,
+                    record["rows"],
+                    sources,
+                    marks=(record["late"], record["dropped"]),
+                )
                 verdicts[record["verdict"]] += 1
             yield unit, _record_line(record, claim_id)
 
@@ -2149,7 +2238,11 @@ def _decide_pack_task(state: Any, job: Any) -> tuple[list[bytes], Counter[str], 
     Returns the lines of their records, their verdicts counted, the problems that went to the solver and the units
     whose decision says timeout. Writes nothing.
     """
-    (path, sha256, size, names), claim_id, unit_refs, sent, sources, timeout, seconds = job
+    (path, sha256, size, names), claim_id, unit_refs, sent, sources, timeout, seconds, marks = job
+    progress = _local_attempt.get()
+    if progress is not None:
+        progress.local = True
+        progress.outstanding -= 1
     under = received(sent)
     deadline = time.monotonic() + seconds
     try:
@@ -2176,14 +2269,24 @@ def _decide_pack_task(state: Any, job: Any) -> tuple[list[bytes], Counter[str], 
     _require_effective(
         under.rules, claim_id, unit_refs, units, sha256
     )  # before the first decision of the pack
-    for unit in unit_refs:
+    for at, unit in enumerate(unit_refs):
         left = deadline - time.monotonic()
         if left <= 0:
             raise out_of_time()
         rows = _claim_rows(under.rules, claim_id, _unpacked(under.rules, units[unit]))
+        late, dropped = marks[at] if marks else ((), ())
         record, decision = decide_record(
-            under, claim_id, unit, rows, sources, timeout_seconds=min(timeout, left)
+            under,
+            claim_id,
+            unit,
+            rows,
+            sources,
+            timeout_seconds=min(timeout, left),
+            late=late,
+            dropped=dropped,
         )
+        if progress is not None:
+            progress.decided += 1
         used, slow = solver_work(decision)
         calls += used
         if slow:
@@ -2200,12 +2303,17 @@ def _decide_here(
     unit_ref: str,
     rows: Mapping[str, Sequence[Mapping[str, Any]]],
     sources: Mapping[str, dict[str, str]],
+    *,
+    marks: Marks | None = None,
 ) -> dict[str, Any]:
     """Decide one "linear" claim for one unit in this process, charging its solver calls, and return its record."""
     most = 2 * len(under.rules.claims[claim_id].readings)
     _charge_solver(run, most)
     timeout = min(run.contract["solver"]["timeout_seconds"], _time_left(run))
-    record, decision = decide_record(under, claim_id, unit_ref, rows, sources, timeout_seconds=timeout)
+    late, dropped = marks or ([], [])
+    record, decision = decide_record(
+        under, claim_id, unit_ref, rows, sources, timeout_seconds=timeout, late=late, dropped=dropped
+    )
     run.usage.solver_calls += solver_work(decision)[0] - most
     return record
 
@@ -2263,6 +2371,8 @@ def _records(
     """Yield each unit with the line of its record, checking one unit at a time, and count the verdicts."""
     unit_refs = list(unit_refs)
     _require_effective(rules, claim_id, unit_refs, units, sha256)  # before the first decision of the pack
+    if run._attempt is not None:
+        run._attempt.history.prepare(unit_refs)
     for unit in unit_refs:
         _time_left(run)
         record = _check_unit(run, rules, claim_id, unit, _unpacked(rules, units[unit]), sources)
@@ -2393,6 +2503,8 @@ def _check_unit(
         "checker",
         lambda: checker.check(claim_id, unit_ref, _copy(data.rows), _copy(run.contract)),
     )
+    if run._attempt is not None:
+        run._attempt.decided += 1
     claim: ClaimResult = loads_strict(canonical_json_bytes(result))  # a copy the checker holds no part of
 
     raise_problems(
@@ -2401,6 +2513,8 @@ def _check_unit(
         code="claim_invalid",
         next_action="Correct the checker. A value that is missing or invalid must stay null, never blank.",
     )
+
+    late, dropped = run._attempt.history.marks(claim_id, unit_ref) if run._attempt else ([], [])
 
     def build(claim: ClaimResult, *, validate: bool = True) -> dict[str, Any]:
         return build_checked_evidence(
@@ -2413,6 +2527,8 @@ def _check_unit(
             rows=rows,
             validate=validate,
             out=out,
+            late=late if validate else (),
+            dropped=dropped if validate else (),
         )
 
     draft = build(claim, validate=False)  # refuses a malformed claim; the final record meets the schema
@@ -2677,7 +2793,8 @@ def _replayed(
 ) -> Iterator[tuple[str, str, str, str, bool, Callable[[], ReplayResult]]]:
     """Yield (claim_id, unit_ref, digest, recorded verdict, ours, replay) of every record of the state's
     evidence, one checked pack at a time. ours tells a declared record, or one of a "linear" claim, which is to be
-    replayed whatever its verdict. Those are replayed in the run's workers, and what rests on a solver's word once
+    replayed whatever its verdict. When checking against the population, a lab verdict is the one before
+    the headline drops late results so every reported decision has to replay. Declared records are replayed in the run's workers, and what rests on a solver's word once
     more in this process; replay() returns the result, or raises the error of the replay. With
     against_population, the rows of every record must be the unit's rows in the packs of rows (evidence_mismatch).
     """
@@ -2693,13 +2810,14 @@ def _replayed(
     for entry, items in packs:
         for item in items:
             if isinstance(item, dict):
+                raw_lab = against_population and entry["claim_id"] not in under.linear
                 yield (
                     entry["claim_id"],
                     item["subject"]["ref"],
                     item["digest"],
-                    item["verdict"],
+                    item["with_late"] if raw_lab else item["verdict"],
                     entry["claim_id"] in under.linear,
-                    partial(_replay, run, item, under),
+                    partial(_replay, run, item, under, raw_lab=raw_lab),
                 )
             else:
                 unit, digest, recorded, found = item
@@ -2733,24 +2851,48 @@ def build_audit_report(run: Run, *, window: str) -> PhaseResult:
     "disagreement" of the failed event), frame_mismatch when the reader now expects other pairs than the frame,
     and the errors of build_audit, the reader and every phase.
     """
-    audit = _audit(run, window)
-    data = {"counts": audit["counts"], "claims": audit["claims"]}
-    return PhaseResult("build_audit_report", {"audit": run.store.put_asset(audit)}, data)
+    outputs: dict[str, str] = {}
+    if _needs_verdicts(run):
+        _, outputs["second_verdicts"] = _read_again(
+            run, "second_verdicts", run.state.digests.get("second_reader_program"), verdicts=True
+        )
+    audit = _audit(run, window, outputs.get("second_verdicts"))
+    data = {"counts": audit["counts"], "claims": audit["claims"], "headline": audit["headline"]}
+    outputs["audit"] = run.store.put_asset(audit)
+    return PhaseResult("build_audit_report", outputs, data)
 
 
-def _audit(run: Run, window: str) -> dict[str, Any]:
+def _needs_verdicts(run: Run) -> bool:
+    return "none_because" not in run.contract["second_reader"] and any(
+        c["check"] == "lab" for c in run.contract["claims"]
+    )
+
+
+def _audit(run: Run, window: str, verdicts: str | None = None, *, verify: bool = False) -> dict[str, Any]:
     used = ("sources", "observations", "units", "frame", "evidence", "second")
+    inputs = {name: run.state.digests[name] for name in used}
+    if _needs_verdicts(run):
+        verdicts = verdicts or run.state.digests["second_verdicts"]
+        inputs["second_verdicts"] = verdicts
     index = _index(run)
     if index["observations"] != run.state.digests["observations"]:
         raise _packs_disagree("the evidence was made from other observations")
+    history = History.at(
+        run.store, _events_of(run.ledger, run.contract["investigation"]), run.contract, run.state.digests
+    )
+    report = history.report()
     audit = build_audit(
         contract=run.contract,
+        history=report,
+        inspect_pack=partial(history.inspect_pack, report, verify),
         frame={"kind": FRAME_KIND[run.contract["mode"]], "window": window},
         evidence=_evidence(run, index),
         expected_refs=_frame_pairs(run),
-        inputs={name: run.state.digests[name] for name in used},
+        inputs=inputs,
         made_by=index["made_by"],
-        second_reader=partial(_second_reader, run, index),  # compared once the evidence is counted
+        second_reader=partial(
+            _second_reader, run, index, verdicts=verdicts
+        ),  # compared once the evidence is counted
         example=_worked_facts(run),
     )
     if audit["packs"] != index["packs"]:
@@ -2762,15 +2904,17 @@ def _audit(run: Run, window: str) -> dict[str, Any]:
     return audit
 
 
-def _second_reader(run: Run, index: Mapping[str, Any], second: Second | None = None) -> dict[str, Any]:
+def _second_reader(
+    run: Run, index: Mapping[str, Any], second: Second | None = None, *, verdicts: str | None = None
+) -> dict[str, Any]:
     """Return the audit's second_reader, after comparing the verdicts of the "lab" claims with the records that
-    index lists. second is what the second reader has just written; None: what compare_readers kept of it.
+    index lists. second is what the second reader has just written; None: what the audit stored for the lab claims.
     """
     settings = run.contract["second_reader"]
     if "none_because" in settings:
         return dict(settings)
-    if second is None:  # of what compare_readers kept, only the verdicts are read again
-        kept = _load(run, "second")
+    if second is None:
+        kept = run.store.get_asset(verdicts) if verdicts else _load(run, "second")
         packs = tuple(kept["verdict_packs"])
         second = Second(kept["program_sha256"], kept["rows"], kept["pairs"], (), (), packs, {}, run.store)
         second = replace(second, tick=partial(_time_left, run))
@@ -2808,13 +2952,13 @@ def _verdicts(run: Run, entries: Sequence[Mapping[str, Any]]) -> Iterator[tuple[
     packs = _evidence(run, {"packs": entries})
     for entry, records in checked_packs(packs, contract=run.contract, listed=entries, need="counts"):
         for record in records:
-            yield entry["claim_id"], record["subject"]["ref"], record["verdict"]
+            yield entry["claim_id"], record["subject"]["ref"], record["with_late"]
 
 
 def _checked_audit(run: Run) -> dict[str, Any]:
     """Return the audit after building it again from the evidence and the pairs the reader expects now."""
     audit = _load(run, "audit")
-    again = _audit(run, audit["frame"]["window"])
+    again = _audit(run, audit["frame"]["window"], verify=True)
     differing = sorted(name for name in audit.keys() | again.keys() if audit.get(name) != again.get(name))
     if differing:
         raise ValidationError(
@@ -2896,7 +3040,7 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
         "controls": controls,
     }
     packs = _evidence(run, audit)
-    failures: list[dict[str, str]] = []
+    failures: list[dict[str, str]] | None = None
     replayed = 0
     unproven = {claim_id: 0 for claim_id, count in sorted(readings.items()) if count}
     try:
@@ -2920,10 +3064,11 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
     except (BettongError, KeyboardInterrupt) as error:
         code = error.code if isinstance(error, BettongError) else "interrupted"
         # Without what the gate had collected: what needs no pack is judged again.
-        failures = failures or [
-            *gate_failures(audit, run.contract, audit["claims"]),
-            *qualify(golden=golden, controls=controls).failures,
-        ]
+        if failures is None:
+            failures = [
+                *gate_failures(audit, run.contract, audit["claims"], readers_checked=False),
+                *qualify(golden=golden, controls=controls).failures,
+            ]
         if code not in NOT_JUDGED or not failures:
             raise
         # The error alone would look harmless, and hide the failures already found.
@@ -2991,7 +3136,7 @@ def _check_certificates(run: Run, under: Replayer, declared: list[dict[str, Any]
             raise refused
 
 
-def _replay(run: Run, record: Mapping[str, Any], under: Replayer) -> ReplayResult:
+def _replay(run: Run, record: Mapping[str, Any], under: Replayer, *, raw_lab: bool = False) -> ReplayResult:
     """Replay a record that has passed check_evidence, and run the re-decider too when it decided the record or
     the contract's engine is lean. A declared record is replayed against its rows alone, and decided once
     more, charged to solver_calls, when something in it rests on a solver's word. The checker that qualification and
@@ -3010,6 +3155,7 @@ def _replay(run: Run, record: Mapping[str, Any], under: Replayer) -> ReplayResul
         adapter=replay and (lambda copy: call_adapter("replay", partial(replay, copy))),
         timeout_seconds=timeout,
         under=under,
+        raw_lab=raw_lab,
     )
     result = judge()
     claim_id = record["subject"]["grain"]["claim_id"]
@@ -3255,7 +3401,9 @@ def _require_second_reader(run: Run) -> None:
 
 def _compare_again(run: Run) -> None:
     """Run the second reader in this session, and compare its rows, pairs and verdicts with the packs."""
-    second, _ = _read_again(run, "reread", run.state.digests.get("second_reader_program"))
+    second, _ = _read_again(
+        run, "reread", run.state.digests.get("second_reader_program"), verdicts=_needs_verdicts(run)
+    )
     audit = _load(run, "audit")
     if _second_reader(run, audit, second) != audit["second_reader"]:
         raise ValidationError(

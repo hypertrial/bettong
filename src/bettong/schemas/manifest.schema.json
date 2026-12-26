@@ -6,10 +6,11 @@
   "required": [
     "schema", "investigation", "status", "contract_content_sha256", "subject", "result", "example", "figure_alt",
     "limitation", "sources", "files", "claim_digest", "attestation", "supersedes",
-    "audit_content_sha256"
+    "audit_content_sha256", "headline"
   ],
   "properties": {
-    "schema": {"const": "bettong.manifest/4"},
+    "headline": {"anyOf": [{"$ref": "#/$defs/headline"}, {"type": "null"}]},
+    "schema": {"const": "bettong.manifest/5"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "status": {"enum": ["draft", "candidate", "preliminary", "attested", "promoted", "retired"]},
     "contract_content_sha256": {"$ref": "#/$defs/sha256"},
@@ -42,6 +43,7 @@
       "if": {"properties": {"status": {"const": "draft"}}, "required": ["status"]},
       "then": {
         "properties": {
+          "headline": {"type": "null"},
           "subject": {"type": "null"},
           "result": {"type": "null"},
           "example": {"type": "null"},
@@ -56,6 +58,7 @@
       },
       "then": {
         "properties": {
+          "headline": {"$ref": "#/$defs/headline"},
           "audit_content_sha256": {"$ref": "#/$defs/sha256"}
         }
       }
@@ -66,6 +69,79 @@
     }
   ],
   "$defs": {
+    "headline": {
+      "type": "object", "additionalProperties": false, "required": ["claims", "history"],
+      "properties": {
+        "claims": {"type": "object", "additionalProperties": {"$ref": "#/$defs/headline_claim"}},
+        "history": {"$ref": "#/$defs/history"}
+      }
+    },
+    "history": {
+      "type": "object", "additionalProperties": false,
+      "anyOf": [
+        {"maxProperties": 0},
+        {"required": ["claims", "no_longer_expected", "changes", "change_counts"]}
+      ],
+      "properties": {
+        "claims": {
+          "type": "object", "additionalProperties": {
+            "type": "object", "additionalProperties": false,
+            "required": ["added_after_results", "data_changed", "verdict_changed", "verdict_not_recorded"],
+            "properties": {
+              "added_after_results": {"type": "integer", "minimum": 0},
+              "data_changed": {"type": "integer", "minimum": 0},
+              "verdict_changed": {"type": "integer", "minimum": 0},
+              "verdict_not_recorded": {"type": "integer", "minimum": 0}
+            }
+          }
+        },
+        "no_longer_expected": {
+          "type": "object", "additionalProperties": {
+            "type": "object",
+            "propertyNames": {"enum": ["SAT", "UNSAT", "UNKNOWN", "ERROR", "TIMEOUT", "UNAVAILABLE", "missing", "not_recorded"]},
+            "additionalProperties": {"type": "integer", "minimum": 0}
+          }
+        },
+        "change_counts": {
+          "type": "object",
+          "propertyNames": {"enum": ["promotion", "golden", "descriptions", "meanings"]},
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
+        "changes": {
+          "type": "array", "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["version", "field", "before", "after"],
+            "properties": {
+              "version": {"type": "integer", "minimum": 1},
+              "field": {"enum": ["promotion", "golden", "descriptions", "meanings"]},
+              "before": {}, "after": {}
+            }
+          }
+        }
+      }
+    },
+    "headline_claim": {
+      "type": "object", "additionalProperties": false,
+      "required": ["units", "fits", "contradicts", "undecided", "unavailable", "best_single", "depends_on_reading", "late", "late_changes", "dropped", "firm", "fits_wider", "wider_undecided", "wider_not_checked", "decided_with_gaps", "fits_by_reading"],
+      "properties": {
+        "units": {"type": "integer", "minimum": 0},
+        "fits": {"type": "integer", "minimum": 0},
+        "contradicts": {"type": "integer", "minimum": 0},
+        "undecided": {"type": "integer", "minimum": 0},
+        "unavailable": {"type": "integer", "minimum": 0},
+        "best_single": {"type": "integer", "minimum": 0},
+        "depends_on_reading": {"type": "integer", "minimum": 0},
+        "late": {"type": "integer", "minimum": 0},
+        "late_changes": {"type": "integer", "minimum": 0},
+        "dropped": {"type": "integer", "minimum": 0},
+        "firm": {"type": "integer", "minimum": 0},
+        "fits_wider": {"type": "integer", "minimum": 0},
+        "wider_undecided": {"type": "integer", "minimum": 0},
+        "wider_not_checked": {"type": "integer", "minimum": 0},
+        "decided_with_gaps": {"type": "integer", "minimum": 0},
+        "fits_by_reading": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+      }
+    },
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"}
   }
 }

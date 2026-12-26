@@ -243,7 +243,7 @@ def stored(lab: Lab) -> dict[str, Any]:
 
 def assets(run: Any) -> Iterator[tuple[str, str]]:
     for name, digest in run.state.digests.items():
-        if name not in ("claim", "supersedes", "second_reader_program"):  # not assets
+        if name not in ("claim", "supersedes", "second_reader_program", "results_started"):  # not assets
             yield name, digest
 
 
@@ -344,7 +344,7 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
     assert [grain(record) for record in records] == list(VERDICTS)
     assert [record["verdict"] for record in records] == list(VERDICTS.values())
 
-    assert audit["schema"] == "bettong.audit-report/5"
+    assert audit["schema"] == "bettong.audit-report/6"
     assert audit["made_by"] == index["made_by"]
     assert "rows" not in audit
     zero = dict.fromkeys(("inconclusive", "unavailable", "missing", "blocked"), 0)
@@ -355,7 +355,9 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
     assert "expected_units" not in audit["frame"]
 
     assert made["csv"] == CSV
+    assert made["edition"]["headline"] == audit["headline"]
     assert made["edition"]["result"].startswith(
+        f"Bettong headline: {canonical_json_bytes(audit['headline']).decode()}. Bettong knows only the runs in this ledger. "
         "average/w1 extreme/w2 extreme/w4 The worked example covers 1 case. The ledger records 0 refused freezes. A second reader "
     )
 
@@ -1077,6 +1079,12 @@ def recounted(parts: dict[str, Any]) -> None:
         counts.update(processed=len(verdicts), compatible=verdicts.count("SAT"))
         counts.update(contradictory=verdicts.count("UNSAT"))
         counts["missing"] = audit["frame"]["expected"][claim] - len(verdicts)
+        audit["headline"]["claims"][claim].update(
+            units=len(verdicts),
+            fits=counts["compatible"],
+            contradicts=counts["contradictory"],
+            wider_not_checked=counts["contradictory"],
+        )
     for name in audit["counts"]:
         audit["counts"][name] = sum(counts[name] for counts in audit["claims"].values())
 

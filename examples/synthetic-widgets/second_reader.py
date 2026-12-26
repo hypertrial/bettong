@@ -1,11 +1,12 @@
 """The second reader of the synthetic widgets example: it reads widgets.csv again, with no code of lab.py.
 
 Bettong runs it with the path of job.json as its argument. job.json holds "sources" (each with its "sha256" and the
-"path" of a copy), "tables" and "claims" of the contract, and "output", the file to write, one JSON object per line:
+"path" of a copy), "tables" and "claims" of the contract, "verdicts" (whether verdicts are requested), and
+"output", the file to write, one JSON object per line:
 
   {"rows": [unit_ref, table, source_sha256, [{field: text}]]}   every field of the table, "" for a blank cell
   {"pairs": [claim_id, [unit_ref, ...]]}                        every unit the claim covers, with or without data
-  {"verdicts": [claim_id, {unit_ref: word}]}                    only claims with check "lab", decided here again
+  {"verdicts": [claim_id, {unit_ref: word}]}                    only when "verdicts" is true, for claims with check "lab"
 """
 
 import csv
@@ -52,7 +53,7 @@ def main(job_path):
                         readings.setdefault(unit, []).append(values["reading"])
         for claim in job["claims"]:
             write("pairs", claim["id"], UNITS)
-            if claim["check"] == "lab":  # "extremes" is the only one
+            if job["verdicts"] and claim["check"] == "lab":  # "extremes" is the only one
                 words = {unit: extremes(published.get(unit, {}), readings.get(unit, [])) for unit in UNITS}
                 write("verdicts", claim["id"], words)
 

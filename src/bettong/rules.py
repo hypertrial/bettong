@@ -842,6 +842,11 @@ def _entry(field: _Field, text: str) -> dict[str, str | None]:
     return {"raw": text, "value": format_rational(number), "status": "ok", "reason": ""}
 
 
+def missing_cell(field: _Field, text: str) -> bool:
+    """Return whether a cell is missing or invalid under its declared field."""
+    return _entry(field, text)["status"] != "ok"
+
+
 def _wanted(rules: Rules, claim: _Claim) -> dict[str, list[str]]:
     """Return by table the fields that are read for a claim: the listed ones and the keys, in declared order."""
     listed = set(claim.fields)  # a claim may list tens of thousands
@@ -1373,9 +1378,22 @@ def _overall(readings: list[dict[str, Any]]) -> tuple[str, str]:
     return "UNSAT", ""
 
 
-def _review(claim: _Claim, wider: list[str]) -> list[str]:
+def _headline(readings: list[dict[str, Any]], dropped: Sequence[str]) -> tuple[str, str]:
+    if not readings:
+        return "UNKNOWN", "declared_late"
+    verdict, reason = _overall(readings)
+    if verdict == "UNSAT" and dropped:
+        return "UNKNOWN", "reading_dropped"
+    return verdict, reason
+
+
+def _review(claim: _Claim, wider: list[str], late: Sequence[str] = ()) -> list[str]:
     """Return what to look at again in an UNSAT decision, sorted, given the results with wider radii."""
-    review = ["assumed_exact"] if any(reading.assumed_exact for reading in claim.readings) else []
+    review = (
+        ["assumed_exact"]
+        if any(reading.assumed_exact for reading in claim.readings if reading.id not in late)
+        else []
+    )
     if "fits" in wider:
         review.append("fits_wider")
     elif "undecided" in wider:
@@ -1389,6 +1407,8 @@ def decide(
     rows: Mapping[str, Sequence[Mapping[str, str]]],
     *,
     timeout_seconds: float,
+    late: Sequence[str] = (),
+    dropped: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Decide one claim for one unit: every reading, and after UNSAT every reading again with radii doubled.
 
@@ -1420,28 +1440,31 @@ def decide(
         found, used = _result(*_problem(rules, claim, reading, data, 1, seen), timeout_seconds)
         readings.append({"id": reading.id, **found, "wider": None})
         work += used
-    verdict, reason = _overall(readings)
+    timely = [entry for entry in readings if entry["id"] not in late]
+    verdict, reason = _headline(timely, dropped)
     review: list[str] = []
     if verdict == "UNSAT":
         for reading, entry in zip(claim.readings, readings, strict=True):
+            if reading.id in late:
+                continue
             entry["wider"], used = _result(*_problem(rules, claim, reading, data, 2, seen), timeout_seconds)
             wider_work += used
-        review = _review(claim, [entry["wider"]["result"] for entry in readings])
+        review = _review(claim, [entry["wider"]["result"] for entry in timely], late)
     decision = {"verdict": verdict, "reason": reason, "review": review, "readings": readings}
     if work + wider_work <= _MAX_CHECK_WORK and _within_bytes(decision):
         return decision
     if verdict == "UNSAT":  # first give up the wider certificates, which only say what to look at again
-        for entry in readings:
+        for entry in timely:
             if entry["wider"]["certificate"] is not None:
                 entry["wider"] = _undecided("certificate_too_large")
-        decision["review"] = _review(claim, [entry["wider"]["result"] for entry in readings])
+        decision["review"] = _review(claim, [entry["wider"]["result"] for entry in timely], late)
         if work <= _MAX_CHECK_WORK and _within_bytes(decision):
             return decision
     for entry in readings:  # no certificate is kept, so no reading can still be said to fit or fail
         if entry["certificate"] is not None:
             entry.update(_undecided("certificate_too_large"))
         entry["wider"] = None
-    verdict, reason = _overall(readings)
+    verdict, reason = _headline(timely, dropped)
     return {"verdict": verdict, "reason": reason, "review": [], "readings": readings}
 
 
@@ -1484,7 +1507,13 @@ def _holds(built: Problem | str, tested: bool, entry: dict[str, Any], work: list
 
 
 def check_decision(
-    rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, str]]], decision: object
+    rules: Rules,
+    claim_id: str,
+    rows: Mapping[str, Sequence[Mapping[str, str]]],
+    decision: object,
+    *,
+    late: Sequence[str] = (),
+    dropped: Sequence[str] = (),
 ) -> bool:
     """Return True when decision is what rules and rows give, rebuilding every Problem and checking every
     certificate. No solver runs, so an "undecided" for a solver's reason is taken as said.
@@ -1509,17 +1538,24 @@ def check_decision(
             and _holds(*_problem(rules, claim, reading, data, 1, seen), entry, work)
         ):
             return False
-    verdict, reason = _overall(entries)
+    if not set(late) <= {reading.id for reading in claim.readings}:
+        return False
+    timely = [entry for entry in entries if entry["id"] not in late]
+    verdict, reason = _headline(timely, dropped)
     review: list[str] = []
     if verdict == "UNSAT":
         for reading, entry in zip(claim.readings, entries, strict=True):
+            if reading.id in late:
+                if entry["wider"] is not None:
+                    return False
+                continue
             wider = entry["wider"]
             if not (
                 _has_keys(wider, "result", "reason", "certificate")
                 and _holds(*_problem(rules, claim, reading, data, 2, seen), wider, work)
             ):
                 return False
-        review = _review(claim, [entry["wider"]["result"] for entry in entries])
+        review = _review(claim, [entry["wider"]["result"] for entry in timely], late)
     elif any(entry["wider"] is not None for entry in entries):
         return False
     claimed = decision["review"]
@@ -1621,6 +1657,8 @@ def replay_decision(
     *,
     timeout_seconds: float | None,
     redone: list[dict[str, Any]] | None = None,
+    late: Sequence[str] = (),
+    dropped: Sequence[str] = (),
 ) -> tuple[str, str]:
     """Return what a decision someone else made is worth: (status, reason).
 
@@ -1645,7 +1683,7 @@ def replay_decision(
     """
     if timeout_seconds is not None:
         check_timeout(timeout_seconds)
-    if not check_decision(rules, claim_id, rows, decision):
+    if not check_decision(rules, claim_id, rows, decision, late=late, dropped=dropped):
         return "mismatch", "not_from_rows"
     assert type(decision) is dict  # check_decision said so
     status, reason = "verified", ""
@@ -1656,7 +1694,7 @@ def replay_decision(
         return status, reason
     if timeout_seconds is None:
         return status, "unproven"
-    again = decide(rules, claim_id, rows, timeout_seconds=timeout_seconds)
+    again = decide(rules, claim_id, rows, timeout_seconds=timeout_seconds, late=late, dropped=dropped)
     if redone is not None:
         redone.append(again)
     found = _results(again)
@@ -1724,6 +1762,28 @@ def only_readings(rules: Rules, claim_id: str, reading_ids: Collection[str]) -> 
     if not kept:  # a claim without readings is a "lab" claim
         raise _not_declared("reading", ", ".join(sorted(reading_ids)))
     return replace(rules, claims={**rules.claims, claim_id: replace(claim, readings=kept)})
+
+
+def timely_rules(rules: Rules, claim_id: str, late: Collection[str]) -> Rules | None:
+    """Return rules restricted to timely readings and their data, or None when all are late."""
+    claim = _claim_of(rules, claim_id)
+    kept = tuple(reading for reading in claim.readings if reading.id not in late)
+    if not kept:
+        return None
+    tables = {table for reading in kept for table in reading.tables}
+    fields = {cell for reading in kept for cell in reading.radius}
+    fields.update(
+        argument
+        for table, (kind, argument) in claim.expect.items()
+        if table in tables and kind == "count_field" and argument
+    )
+    subset = replace(
+        claim,
+        readings=kept,
+        tables=tuple(table for table in claim.tables if table in tables),
+        fields=dict.fromkeys(sorted(fields)),
+    )
+    return replace(rules, claims={**rules.claims, claim_id: subset})
 
 
 def used_fields(rules: Rules, claim_id: str) -> list[tuple[str, str]]:

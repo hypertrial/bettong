@@ -87,6 +87,7 @@ CLAIMS = [
         "description": "Published min and max match the readings.",
         "population_id": "widgets",
         "check": "lab",
+        "checker_files": [{"path": "lab.py", "sha256": file_sha256(Path(__file__))}],
         "fields": ["published.min", "published.max", "reading.reading"],
         "cites": _cites(QUOTE_EXTREMES, "rule 3"),
         "undated_because": _UNDATED,
@@ -301,7 +302,7 @@ def contract(golden_sha256: str) -> dict[str, Any]:
     Each claim reaches the coverage of 2/3 by two decided units of three.
     """
     return {
-        "schema": "bettong.contract/3",
+        "schema": "bettong.contract/4",
         "investigation": INVESTIGATION,
         "version": 1,
         "question": "Do the published count, min, mean and max of each invented widget match its readings?",

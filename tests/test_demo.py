@@ -282,8 +282,10 @@ def test_the_ledger_verifies_and_holds_the_twelve_phases_in_order(demo: Demo) ->
     ledger = Ledger(demo.out / "ledger.jsonl")
     ledger.verify()
     events = ledger.events()
-    assert [event["phase"] for event in events] == ["record_example", *PHASES]
-    assert [event["seq"] for event in events] == list(range(1, len(PHASES) + 2))
+    expected = ["record_example", *PHASES]
+    expected.insert(expected.index("check_population"), "results_started")
+    assert [event["phase"] for event in events] == expected
+    assert [event["seq"] for event in events] == list(range(1, len(expected) + 1))
     assert {event["status"] for event in events} == {"ok"}
 
 

@@ -1,13 +1,16 @@
 """Investigation contracts and data-source registries: loading, validation and content hashing."""
 
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import fields, is_dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from bettong.canonical import digest_of, load_json
-from bettong.documents import check_sources, rules_of
+from bettong.canonical import canonical_json_bytes, digest_of, load_json
+from bettong.documents import _cited, check_sources, rules_of
 from bettong.errors import ValidationError
 from bettong.exact import parse_rational
+from bettong.rules import used_fields
 from bettong.schemas import raise_problems, validate_instance
 from bettong.second import listed_sha256, path_problem
 
@@ -44,6 +47,8 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     population_ids = {item["id"] for item in contract["populations"]}
     claim_ids = {item["id"] for item in contract["claims"]}
     for index, claim in enumerate(contract["claims"]):
+        if claim["check"] == "lab":
+            listed_sha256(claim["checker_files"])
         if claim["population_id"] not in population_ids:
             problems.append(f"$.claims[{index}].population_id: unknown population")
     if not 0 <= parse_rational(contract["promotion"]["min_coverage"]) <= 1:
@@ -137,6 +142,139 @@ def rules_digest(contract: Mapping[str, Any]) -> str:
     Raises ValidationError (not_canonical). No side effects.
     """
     return digest_of({key: contract[key] for key in ("tables", "claims", "documents")})
+
+
+def _basis_value(value: Any) -> Any:
+    """Make compiled rule values canonical, retaining ordered tuples and sorting sets."""
+    if isinstance(value, Fraction):
+        return str(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return {field.name: _basis_value(getattr(value, field.name)) for field in fields(value)}
+    if isinstance(value, Mapping):
+        # Compiled counters and maps have string keys, except radius, handled by the caller.
+        return {key: _basis_value(item) for key, item in value.items()}
+    if isinstance(value, frozenset | set):
+        return sorted((_basis_value(item) for item in value), key=canonical_json_bytes)
+    if isinstance(value, tuple | list):
+        return [_basis_value(item) for item in value]
+    return value
+
+
+def _reading_cells(rules: Any, claim: Any, reading: Any) -> dict[str, set[str]]:
+    cells = set(reading.radius)
+    for _, terms in reading.equations:
+        for _, term in terms:
+            for item in (term, *term.times):
+                cells.update((item.table, name) for name, _, _ in item.where)
+    cells.update(
+        argument
+        for table, (kind, argument) in claim.expect.items()
+        if table in reading.tables and kind == "count_field"
+    )
+    result: dict[str, set[str]] = {table: set() for table in reading.tables}
+    for table, name in cells:
+        result.setdefault(table, set()).add(name)
+    return result
+
+
+def _with_keys_dates(
+    contract: Mapping[str, Any], claim: Mapping[str, Any], cells: dict[str, set[str]]
+) -> None:
+    for table in contract["tables"]:
+        if table["id"] in cells:
+            names = cells[table["id"]]
+            names.update(table["key"])
+            if "undated_because" not in claim and "date_field" in table:
+                names.add(table["date_field"])
+
+
+def reading_fields(contract: Mapping[str, Any], claim: str) -> dict[str, set[str]]:
+    """Return the table fields a claim uses, including keys and applicable date columns.
+
+    The contract must have passed validation. Raises as rules_of; no side effects.
+    """
+    rules = rules_of(contract["tables"], contract["claims"])
+    raw = next(item for item in contract["claims"] if item["id"] == claim)
+    cells: dict[str, set[str]] = {table: set() for table in rules.claim_tables(claim)}
+    for table, name in used_fields(rules, claim):
+        cells[table].add(name)
+    _with_keys_dates(contract, raw, cells)
+    return cells
+
+
+def reading_bases(contract: Mapping[str, Any]) -> dict[str, dict[str, str]]:
+    """Return claim and reading ids mapped to hashes of their verdict-bearing declarations.
+
+    The contract must have passed validation. Raises as rules_of and digest_of; no side effects.
+    """
+    rules = rules_of(contract["tables"], contract["claims"])
+    tables = {table["id"]: table for table in contract["tables"]}
+    documents = {doc["id"]: doc for doc in contract["documents"]}
+    result: dict[str, dict[str, str]] = {}
+    for raw in contract["claims"]:
+        claim = rules.claims[raw["id"]]
+        cited, _ = _cited(raw)
+        bases: dict[str, str] = {}
+        readings = (
+            [(reading.id, reading) for reading in claim.readings] if claim.readings else [("lab", None)]
+        )
+        for name, reading in readings:
+            if reading is None:
+                cells: dict[str, set[str]] = {table: set() for table in claim.tables}
+                for table, field in claim.fields:
+                    cells[table].add(field)
+                content: Any = {
+                    "fields": sorted(raw["fields"]),
+                    "checker_files": sorted(raw["checker_files"], key=lambda entry: entry["path"]),
+                }
+            else:
+                cells = _reading_cells(rules, claim, reading)
+                equations = []
+                for relation, terms in reading.equations:
+                    normalized = []
+                    for sign, term in terms:
+                        part = _basis_value(term)
+                        part["times"] = sorted(part["times"], key=canonical_json_bytes)
+                        normalized.append([sign, part])
+                    equations.append([relation, sorted(normalized, key=canonical_json_bytes)])
+                content = {
+                    "equations": sorted(equations, key=canonical_json_bytes),
+                    "unknowns": _basis_value(reading.unknowns),
+                    "uses": [
+                        [*cell, _basis_value(radius)] for cell, radius in sorted(reading.radius.items())
+                    ],
+                    "expect": {
+                        table: _basis_value((expect[0], None) if expect[0] == "unstated" else expect)
+                        for table, expect in claim.expect.items()
+                        if table in reading.tables
+                    },
+                }
+            _with_keys_dates(contract, raw, cells)
+            parts = {}
+            for table_id, names in cells.items():
+                table = tables[table_id]
+                compiled = rules.tables[table_id]
+                parts[table_id] = {
+                    "role": table["role"],
+                    "key": table["key"],
+                    "row_unit": _basis_value(compiled.row_unit),
+                    "date_field": table.get("date_field") if "undated_because" not in raw else None,
+                    "fields": {field: _basis_value(compiled.fields[field]) for field in sorted(names)},
+                }
+            spans = [documents[doc] for doc in cited[name]]
+            interval = (
+                None
+                if not spans
+                else [
+                    max((doc["from"] or "0001-01-01") for doc in spans),
+                    min((doc["to"] or "9999-12-31") for doc in spans),
+                ]
+            )
+            bases[name] = digest_of(
+                {"check": raw["check"], "content": content, "tables": parts, "interval": interval}
+            )
+        result[raw["id"]] = bases
+    return result
 
 
 def _command_problems(program: Mapping[str, Any]) -> Iterator[str]:

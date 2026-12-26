@@ -1,6 +1,7 @@
 """Publication manifests: evidence rows and CSV, derived text, figure and claim digest."""
 
 import hashlib
+import json
 import re
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -242,7 +243,8 @@ def build_manifest(
     are stored sorted, with the query and fragment of url dropped; files maps published names to SHA-256;
     audit is the audit report that the manifest is about, needed for every status but draft, which may have none.
     audit_content_sha256 covers all of it but made_by and inputs, so the digests of the packs of evidence too.
-    Unless the status is draft, result ends with the audit's sentence about the second reader (fields gives the
+    Unless the status is draft, the headline precedes the lab text and result ends with the audit's sentence
+    about the second reader (fields gives the
     text before it); attestation is the digest of the attestation; supersedes is the claim digest of the edition replaced.
     Not checked: that the audit agrees with the evidence, as the pipeline and verify_replay_kit do.
     Raises ValidationError: field_unknown (fields has a name outside FIELDS), source_invalid, contract_mismatch
@@ -257,14 +259,16 @@ def build_manifest(
         )
     validate_contract(contract)
     contract_sha256 = contract_content_sha256(contract)
+    audit_sha256 = None if audit is None else _audit_content_sha256(audit, contract_sha256)
     manifest = {
         **dict.fromkeys(FIELDS),
         **fields,
-        "schema": "bettong.manifest/4",
+        "schema": "bettong.manifest/5",
+        "headline": None if audit is None or status == "draft" else audit["headline"],
         "investigation": contract.get("investigation"),
         "status": status,
         "contract_content_sha256": contract_sha256,
-        "audit_content_sha256": None if audit is None else _audit_content_sha256(audit, contract_sha256),
+        "audit_content_sha256": audit_sha256,
         "sources": sorted(
             ({**source, "url": public_url(source.get("url", ""))} for source in sources), key=digest_of
         ),
@@ -281,11 +285,22 @@ def build_manifest(
 
 def lab_result(result: str | None, audit: Mapping[str, Any]) -> str | None:
     """Return result without the sentences about the second methods that build_manifest adds: the lab's own text."""
-    return (result or "").removesuffix(_added(audit)).removesuffix(" ") or None
+    return (result or "").removeprefix(_headline_text(audit) + " ").removesuffix(_added(audit)).removesuffix(
+        " "
+    ) or None
 
 
 def _with_second(text: str | None, audit: Mapping[str, Any]) -> str:
-    return f"{text} {_added(audit)}" if text else _added(audit)
+    prefix = _headline_text(audit)
+    return f"{prefix} {text} {_added(audit)}" if text else f"{prefix} {_added(audit)}"
+
+
+def _headline_text(audit: Mapping[str, Any]) -> str:
+    return (
+        "Bettong headline: "
+        + json.dumps(audit["headline"], sort_keys=True, separators=(",", ":"))
+        + ". Bettong knows only the runs in this ledger."
+    )
 
 
 def _added(audit: Mapping[str, Any]) -> str:
@@ -408,6 +423,10 @@ def validate_manifest(
             raise _refused(
                 "audit_mismatch", "the manifest was made from an audit with another frame or counts"
             )
+        if manifest["headline"] != audit["headline"] or not (manifest["result"] or "").startswith(
+            _headline_text(audit) + " "
+        ):
+            raise _refused("audit_mismatch", "headline does not match the audit")
         if not (manifest["result"] or "").endswith(_added(audit)):
             raise _refused("audit_mismatch", "result does not say what the audit says of the second methods")
     if evidence is None or contract is None or audit is None:

@@ -37,6 +37,7 @@ from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha2
 from bettong.contracts import contract_content_sha256
 from bettong.errors import BettongError
 from bettong.evidence import replay_evidence
+from bettong.headline import Headline
 from bettong.ledger import Actor
 from bettong.linear import Answer
 from bettong.pipeline import Run
@@ -365,6 +366,7 @@ def forge_candidate(run: Run, target: tuple[str, str], change: Change) -> None:
         made_by=old["made_by"],
         second_reader=old["second_reader"],
         example=old["example"],
+        history=old["headline"]["history"],
     )
     rows = evidence_rows(packs, contract=run.contract, listed=entries)
     columns = run.contract["publication"]["csv_columns"]
@@ -414,10 +416,18 @@ def rekit(
     """A copy of a kit with every record passed through change, and everything that names it written again."""
     shutil.copytree(source, out)
     audit = json.loads((out / "audit.json").read_bytes())
+    headline = Headline(contract or json.loads((out / "contract.json").read_bytes()))
+    headline_valid = True
     found: dict[str, list[str]] = {}
     for entry in audit["packs"]:
         path = out / "evidence" / f"{entry['sha256']}.jsonl"
         records = [change(json.loads(line)) for line in path.read_bytes().splitlines()]
+        for record in records:
+            try:
+                headline.add(entry["claim_id"], record)
+            except BettongError:
+                # Invalid decisions are refused before the verifier compares headlines.
+                headline_valid = False
         path.unlink()
         data = b"".join(canonical_json_bytes(record) + b"\n" for record in records)
         entry["sha256"] = sha256_hex(data)
@@ -430,6 +440,8 @@ def rekit(
             counts[COUNT_FOR[verdict]] += 1
     for name in COUNT_FOR.values():
         audit["counts"][name] = sum(counts[name] for counts in audit["claims"].values())
+    if headline_valid:
+        audit["headline"]["claims"] = headline.claims
     index = {name: audit[name] for name in ("made_by", "packs")}
     index["observations"] = audit["inputs"]["observations"]
     audit["inputs"]["evidence"] = digest_of(index)
@@ -640,6 +652,7 @@ def _unknown(reason: str) -> Change:
         ]
         with_decision(r, {"verdict": "UNKNOWN", "reason": reason, "review": [], "readings": readings})
         r["verdict"] = "UNKNOWN"
+        r["with_late"] = "UNKNOWN"
 
     return apply
 

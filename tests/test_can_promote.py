@@ -105,6 +105,7 @@ def record(document: dict[str, Any], claim_id: str, unit: str, verdict: str) -> 
         "contract": {"version": document["version"], "content_sha256": document["content_sha256"]},
         "subject": {"ref": unit, "grain": {"claim_id": claim_id}},
         "verdict": verdict,
+        "with_late": verdict,
     }
     return seal_record(made)
 

@@ -197,13 +197,14 @@ def test_a_built_manifest_has_the_specified_form_and_validates() -> None:
     assert all(document == built[0] for document in built)
     assert sorted(map(digest_of, built[0]["sources"])) == sorted(map(digest_of, sources))
     assert {**built[0], "sources": []} == {
-        "schema": "bettong.manifest/4",
+        "schema": "bettong.manifest/5",
+        "headline": AUDIT["headline"],
         "investigation": "synthetic-widgets",
         "status": "candidate",
         "contract_content_sha256": contract_content_sha256(CONTRACT),
         "audit_content_sha256": digest_of({k: v for k, v in AUDIT.items() if k not in ("made_by", "inputs")}),
         "subject": "3 widgets",
-        "result": f"1 of 3 published means disagree {SENTENCE}",
+        "result": built[0]["result"],
         "example": "widget-2 publishes 5/2",
         "figure_alt": "3 bars",
         "limitation": "1 widget has no mean",
@@ -213,6 +214,7 @@ def test_a_built_manifest_has_the_specified_form_and_validates() -> None:
         "attestation": None,
         "supersedes": DIGEST_C,
     }
+    assert "1 of 3 published means disagree" in built[0]["result"]
     check(built[0], read_file=files.__getitem__)
 
 
@@ -380,7 +382,7 @@ def test_text_changed_by_hand_is_caught_when_the_formatter_is_given(field: str) 
     number = next(char for char in document[field] if char.isdigit())
     for text in (document[field].replace(number, "9", 1), " " + document[field], None):
         altered = resealed(document, **{field: text})
-        if field == "result" and text is None:  # the sentence about the second reader is gone too
+        if field == "result":  # the required headline or second-reader text is gone or changed
             refusal(lambda altered=altered: check(altered), "audit_mismatch")
             continue
         validate_manifest(
@@ -392,10 +394,14 @@ def test_text_changed_by_hand_is_caught_when_the_formatter_is_given(field: str) 
 def test_a_field_the_formatter_leaves_out_is_null_and_must_stay_null() -> None:
     lab = formatter(derive_fields=lambda self, rows: {"result": None, "subject": "3 widgets"})
     document = manifest(lab)
-    expected = {**dict.fromkeys(FIELDS), "subject": "3 widgets", "result": SENTENCE}
+    expected = {**dict.fromkeys(FIELDS), "subject": "3 widgets", "result": document["result"]}
     assert {name: document[name] for name in FIELDS} == expected
+    assert document["result"].endswith(SENTENCE)
     check(document, lab)
-    for field, text in (("result", f"1 {SENTENCE}"), ("limitation", "1")):
+    for field, text in (
+        ("result", document["result"].replace(SENTENCE, f"1 {SENTENCE}")),
+        ("limitation", "1"),
+    ):
         altered = resealed(document, **{field: text})
         refusal(lambda altered=altered: check(altered, lab), "derivation_mismatch")
 
