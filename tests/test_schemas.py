@@ -298,7 +298,14 @@ def _assert_code(document: dict[str, Any], kind: str, code: str = "schema_invali
 def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
     schema = load_schema(kind)
     Draft202012Validator.check_schema(schema)
-    version = {"manifest": 4, "audit-report": 4, "evidence": 5, "contract": 2, "rules": 2}.get(kind, 1)
+    version = {
+        "manifest": 4,
+        "audit-report": 4,
+        "evidence": 5,
+        "contract": 2,
+        "rules": 2,
+        "attestation": 2,
+    }.get(kind, 1)
     assert schema["properties"]["schema"]["const"] == f"bettong.{kind}/{version}"
 
 

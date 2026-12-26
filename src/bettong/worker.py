@@ -219,7 +219,9 @@ class _Child:
         self.stdin, self.stdout = process.stdin.fileno(), process.stdout.fileno()
         self.job: int | None = None
         self.outbox = bytearray()
-        self.inbox = bytearray()
+        self.chunks: list[bytes] = []  # of the result being read, after its length
+        self.got = 0  # bytes in chunks
+        self.size: int | None = None  # of the result, once its length is read
         self.dead = False
 
 
@@ -461,7 +463,9 @@ class Pool:
             self._selector.unregister(child.stdin)
 
     def _read(self, child: _Child, done: _Outcomes) -> None:
-        chunk = os.read(child.stdout, 1 << 20)
+        chunk = os.read(
+            child.stdout, 1 << 16
+        )  # about what a pipe gives; a larger buffer is allocated to shrink
         if not chunk:
             child.dead = True
             for descriptor in (child.stdin, child.stdout):
@@ -471,11 +475,17 @@ class Pool:
                 done[child.job] = _worker_failed()
                 child.job = None
             return
-        child.inbox += chunk
-        if len(child.inbox) >= 8 and len(child.inbox) - 8 >= int.from_bytes(child.inbox[:8]):
+        # Chunks joined once: a buffer grown chunk by chunk left freed blocks of many sizes, which macOS kept, so
+        # that the main process grew by about a pack for every pack of records.
+        child.chunks.append(chunk)
+        child.got += len(chunk)
+        if child.size is None and child.got >= 8:
+            start = b"".join(child.chunks)
+            child.size, child.chunks, child.got = int.from_bytes(start[:8]), [start[8:]], child.got - 8
+        if child.size is not None and child.got >= child.size:
             assert child.job is not None
-            del child.inbox[:8]
-            done[child.job], child.inbox, child.job = child.inbox, bytearray(), None
+            done[child.job], child.job = b"".join(child.chunks), None
+            child.chunks, child.got, child.size = [], 0, None
 
 
 def worker_count(workers: int | None) -> int:

@@ -17,7 +17,6 @@ from bettong.canonical import (
     utc_now,
     write_atomic,
 )
-from bettong.contracts import replication_required
 from bettong.errors import PolicyDeniedError, PreconditionError, ValidationError
 from bettong.schemas import validate_instance
 
@@ -29,7 +28,7 @@ except ImportError:  # not a POSIX platform: importing still works, using a Ledg
 ROLES: tuple[str, ...] = ("operator", "verifier", "falsifier", "scaffolder")
 STATEMENTS: tuple[str, ...] = (
     "evidence_replayed",
-    "independent_replicated",
+    "second_reader_agrees",
     "regression_passed",
     "coverage_met",
 )
@@ -320,7 +319,7 @@ def build_attestation(
     """
     _require_verifier(actor.role)
     attestation = {
-        "schema": "bettong.attestation/1",
+        "schema": "bettong.attestation/2",
         "subject_digest": subject_digest,
         "actor": actor.to_dict(),
         "statements": list(statements),
@@ -329,16 +328,6 @@ def build_attestation(
     }
     validate_instance("attestation", attestation)
     return attestation
-
-
-def required_statements(contract: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return the STATEMENTS an attestation under a valid contract must make.
-
-    independent_replicated is left out unless replication_required(contract). No side effects.
-    """
-    if replication_required(contract):
-        return STATEMENTS
-    return tuple(name for name in STATEMENTS if name != "independent_replicated")
 
 
 def verify_attestation(
@@ -351,7 +340,7 @@ def verify_attestation(
     """Check that a verifier, in a session no operator used, attested statements about subject_digest.
 
     Params: operator_session_ids are the sessions that operated on the subject, taken from the ledger;
-    statements are those needed, from required_statements(contract), and extra ones attested are accepted.
+    statements are those needed, and extra ones attested are accepted.
     Raises ValidationError: schema_invalid, attestation_subject_mismatch, attestation_incomplete.
     Raises PolicyDeniedError: not_verifier, same_session, and operator_unknown when operator_session_ids is
     empty, a bare string, or has an entry that is not a non-empty string, because separation cannot then be

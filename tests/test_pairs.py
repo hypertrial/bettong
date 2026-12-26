@@ -151,30 +151,6 @@ class Checker:
         }
 
 
-class Recount:
-    """Counts straight from the source files, without Reader or Checker. says replaces what it finds."""
-
-    def __init__(self, says: Any = None, pairs: Any = PAIRS) -> None:
-        self.says, self.pairs = says, pairs
-
-    def recompute(self, source_refs: list[dict[str, str]], contract: Any) -> Any:
-        if self.says is not None:
-            return copy.deepcopy(self.says)
-        data = {}
-        for ref in source_refs:
-            data |= json.loads(Path(ref["path"]).read_text(encoding="utf-8"))
-        counts = {claim: {"expected": 0, "compatible": 0, "contradictory": 0} for claim in (AVG, TOP)}
-        for claim, name in self.pairs:
-            counts[claim]["expected"] += 1
-            published, readings = data.get(name, (None, []))
-            said = None if published is None else published[FIELD[claim]]
-            if said is not None and readings:
-                numbers = [parse_rational(reading) for reading in readings]
-                found = sum(numbers) / len(numbers) if claim == AVG else max(numbers)
-                counts[claim]["compatible" if parse_rational(said) == found else "contradictory"] += 1
-        return counts
-
-
 class Formatter:
     def derive_fields(self, rows: Iterator[dict[str, str]]) -> dict[str, str]:
         wrong = [f"{row['claim_id']}/{row['unit_ref']}" for row in rows if row["verdict"] == "UNSAT"]
@@ -209,9 +185,12 @@ def two(
     columns: list[str] = COLUMNS,
     minimum: str = "1/2",
     inconclusive: int = 0,
+    second: Mapping[str, Any] | None = None,
     **adapters: Any,
 ) -> Lab:
-    """A frozen lab with the two claims. adapters replace the lab's own."""
+    """A frozen lab with the two claims. second adds options to the second reader's, which expects PAIRS and gives
+    the true verdicts. adapters replace the lab's own.
+    """
     root.mkdir(exist_ok=True)
     lab = Lab(
         root,
@@ -231,12 +210,9 @@ def two(
             "golden_sha256": sha256_hex(json.dumps(golden).encode()),
             "expected": expected,
         },
-        promotion={
-            "min_coverage": minimum,
-            "max_inconclusive": inconclusive,
-            "require_independent_replication": True,
-        },
+        promotion={"min_coverage": minimum, "max_inconclusive": inconclusive},
         publication={"csv_columns": columns, "allow_preliminary": False},
+        second={"pairs": PAIRS, **(second or {})},
     )
     write_json(lab.golden_path, golden)
     write_json(lab.archive_path, data)
@@ -244,7 +220,6 @@ def two(
     lab.adapters = {
         "reader": Reader(),
         "checker": Checker(),
-        "independent": Recount(),
         "formatter": Formatter(),
         "solver": run_solver,
         "controls": (control(AVG, "UNSAT"),),
@@ -268,7 +243,7 @@ def stored(lab: Lab) -> dict[str, Any]:
 
 def assets(run: Any) -> Iterator[tuple[str, str]]:
     for name, digest in run.state.digests.items():
-        if name not in ("claim", "supersedes"):
+        if name not in ("claim", "supersedes", "second_reader_program"):  # not assets
             yield name, digest
 
 
@@ -380,7 +355,7 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
     assert "expected_units" not in audit["frame"]
 
     assert made["csv"] == CSV
-    assert made["edition"]["result"] == "average/w1 extreme/w2 extreme/w4"
+    assert made["edition"]["result"].startswith("average/w1 extreme/w2 extreme/w4 A second reader ")
 
     kit = tmp_path / "kit"
     build_replay_kit(
@@ -401,7 +376,7 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
 def test_a_result_that_names_another_claim_or_unit_is_refused(tmp_path: Path, wrong: dict[str, str]) -> None:
     lab = two(tmp_path, checker=Checker(**wrong))
     with lab.open() as run:
-        lab.advance(run, "validate_population")
+        lab.advance(run, "compare_readers")
         refused("claim_invalid", lab.phase, run, "check_population")
 
 
@@ -464,8 +439,8 @@ def answering(verdict: str, **says: Any) -> Checker:
 def test_only_a_decision_needs_values_to_show(tmp_path: Path, verdict: str, says: dict[str, Any]) -> None:
     """The unit is healthy. UNKNOWN and TIMEOUT stay, so max_inconclusive still counts them."""
     decisive = verdict in ("SAT", "UNSAT")
-    found = {TOP: {"expected": 3, "compatible": 1, "contradictory": 1}}  # without w2
-    lab = two(tmp_path, checker=answering(verdict, **says), independent=Recount(RECOUNT | found))
+    second = {"verdicts": {TOP: {"w2": "UNKNOWN"}}}  # the second reader leaves it open too
+    lab = two(tmp_path, checker=answering(verdict, **says), second=second)
     with lab.open() as run:
         lab.advance(run, "build_audit_report")
         if decisive:
@@ -501,7 +476,7 @@ def test_without_data_any_verdict_but_error_is_unavailable(
 def test_a_checker_cannot_state_a_reported_value(tmp_path: Path, value: str | None) -> None:
     lab = two(tmp_path, checker=Checker(reported={"median": value}))
     with lab.open() as run:
-        lab.advance(run, "validate_population")
+        lab.advance(run, "compare_readers")
         refused("claim_invalid", lab.phase, run, "check_population")
 
 
@@ -589,7 +564,7 @@ def test_the_recount_counts_pairs(promoted: dict[str, Any]) -> None:
 FRAME_CODE = "frame_mismatch"
 
 
-@pytest.mark.parametrize("phase", ["replicate_independent", "build_audit_report", "qualify_investigation"])
+@pytest.mark.parametrize("phase", ["build_audit_report", "qualify_investigation"])
 @pytest.mark.parametrize(
     "later",
     [[item for item in PAIRS if item != (TOP, "w4")], [*PAIRS, (TOP, "w1")]],
@@ -598,11 +573,10 @@ FRAME_CODE = "frame_mismatch"
 def test_the_reader_cannot_change_the_frame(tmp_path: Path, phase: str, later: list[Any]) -> None:
     data = {name: entry for name, entry in DATA.items() if name != "w4"}  # (TOP, "w4") is missing
     lab = two(tmp_path, data=data)
-    order = ["check_population", "replicate_independent", "build_audit_report", "qualify_investigation"]
+    order = ["check_population", "build_audit_report", "qualify_investigation"]
     with lab.open() as run:
         lab.advance(run, order[order.index(phase) - 1])
-    # The recount expects what the reader now does, so only the frame of validation can tell.
-    with lab.open(reader=Reader(later), independent=Recount(pairs=later)) as run:
+    with lab.open(reader=Reader(later)) as run:
         refused(FRAME_CODE, lab.phase, run, phase)
 
 
@@ -614,7 +588,7 @@ def test_the_reader_cannot_change_the_frame(tmp_path: Path, phase: str, later: l
 def test_the_verifiers_reader_cannot_change_the_frame(tmp_path: Path, later: list[Any]) -> None:
     lab = two(tmp_path)
     lab.reach("build_publication_candidate")
-    with lab.open(**VERIFIER, reader=Reader(later), independent=Recount(pairs=later)) as run:
+    with lab.open(**VERIFIER, reader=Reader(later)) as run:
         refused(FRAME_CODE, lab.phase, run, "attest_publication")
 
 
@@ -648,7 +622,7 @@ def test_a_claim_without_a_decided_unit_fails_any_minimum(tmp_path: Path) -> Non
 def test_a_claim_with_no_expected_pair_fails(tmp_path: Path) -> None:
     pairs = [item for item in PAIRS if item[0] == AVG]
     data = {name: entry for name, entry in DATA.items() if name != "w4"}
-    lab = two(tmp_path, data=data, reader=Reader(pairs), minimum="0", independent=Recount(pairs=pairs))
+    lab = two(tmp_path, data=data, reader=Reader(pairs), minimum="0", second={"pairs": pairs})
     assert qualification(lab) == {"claim_coverage_below_minimum"}
     assert stored(lab)["audit"]["frame"]["expected"].get(TOP, 0) == 0
 
@@ -659,13 +633,8 @@ def test_a_claim_with_no_expected_pair_fails(tmp_path: Path) -> None:
 )
 def test_inconclusive_and_blocked_stay_totals(tmp_path: Path, verdict: str, allowed: int, code: str) -> None:
     forced = {(AVG, "w2"): verdict, (TOP, "w3"): verdict}  # one of each claim
-    recount = Recount(
-        {
-            AVG: {"expected": 3, "compatible": 1, "contradictory": 1},
-            TOP: {"expected": 3, "compatible": 0, "contradictory": 2},
-        }
-    )
-    lab = two(tmp_path, checker=Checker(forced), inconclusive=allowed, independent=recount)
+    second = {"verdicts": {AVG: {"w2": "UNKNOWN"}, TOP: {"w3": "UNKNOWN"}}}  # open for both readers
+    lab = two(tmp_path, checker=Checker(forced), inconclusive=allowed, second=second)
     assert qualification(lab) == {code}
 
 
@@ -799,37 +768,42 @@ def claims_of(records: list[dict[str, Any]], **claims: str) -> list[dict[str, An
     ]
 
 
-def test_evidence_exchanged_within_a_unit_fails_the_recount(checked: Lab, tmp_path: Path) -> None:
-    """Every pair and every total is as before. Only the recount by claim can tell."""
-    lab = checked.copy(tmp_path / "lab")
+def test_evidence_exchanged_within_a_unit_disagrees_with_the_second_reader(tmp_path: Path) -> None:
+    """Every pair and every total is as before. Only the verdicts unit by unit can tell."""
+    truth: dict[str, dict[str, str]] = {}
+    for (claim, name), verdict in VERDICTS.items():
+        truth.setdefault(claim, {})[name] = verdict
+    lab = two(tmp_path, second={"verdicts": truth})
     with lab.open() as run:
+        lab.advance(run, "check_population")
         forge_evidence(run, lambda records: claims_of(records, average_w2=TOP, extreme_w2=AVG))
-        error = refused("replication_mismatch", lab.phase, run, "replicate_independent")
-    assert all(word in str(error) for word in (AVG, TOP, "compatible", "contradictory"))
+        error = refused("verdicts_disagree", lab.phase, run, "build_audit_report")
+    assert all(claim in str(error) for claim in (AVG, TOP))
 
 
 def test_evidence_moved_to_a_claim_that_does_not_list_the_unit(checked: Lab, tmp_path: Path) -> None:
     lab = checked.copy(tmp_path / "lab")
     with lab.open() as run:
         forge_evidence(run, lambda records: claims_of(records, average_w1=TOP, extreme_w4=AVG))
-        # The recount or the audit, whichever first holds the rows against the frame.
         refused("out_of_frame", lab.advance, run, "build_audit_report")
 
 
 @pytest.mark.parametrize(
-    ("change", "code"),
+    ("change", "phase", "code"),
     [
-        (lambda records: records[:-1], "replication_mismatch"),
-        (lambda records: [*records, records[0]], "duplicate_unit"),
+        (lambda records: records[:-1], "qualify_investigation", "not_qualified"),
+        (lambda records: [*records, records[0]], "build_audit_report", "duplicate_unit"),
     ],
 )
 def test_a_pair_removed_or_doubled_in_the_evidence(
-    checked: Lab, tmp_path: Path, change: Any, code: str
+    checked: Lab, tmp_path: Path, change: Any, phase: str, code: str
 ) -> None:
     lab = checked.copy(tmp_path / "lab")
     with lab.open() as run:
         forge_evidence(run, change)
-        refused(code, lab.phase, run, "replicate_independent")
+        if phase != "build_audit_report":
+            lab.phase(run, "build_audit_report")
+        refused(code, lab.phase, run, phase)
 
 
 def test_a_forged_audit_is_rebuilt_at_qualification(checked: Lab, tmp_path: Path) -> None:
@@ -887,36 +861,6 @@ def test_attestation_and_promotion_each_apply_the_coverage_of_each_claim(
             error = refused("not_promotable", lab.phase, run, "promote_publication")
             assert "claim_coverage_below_minimum" in str(error)
             assert not list(lab.publication_dir.iterdir())
-
-
-# The recount
-
-
-@pytest.mark.parametrize(
-    ("counts", "named"),
-    [
-        ({AVG: RECOUNT[TOP], TOP: RECOUNT[AVG]}, (AVG, TOP, "compatible", "contradictory")),
-        ({AVG: {**RECOUNT[AVG], "expected": 4}, TOP: {**RECOUNT[TOP], "expected": 2}}, ("expected",)),
-        ({AVG: RECOUNT[AVG]}, (TOP,)),
-        ({**RECOUNT, "ghost": RECOUNT[AVG]}, ()),
-        ({AVG: RECOUNT[AVG], TOP: {"expected": 3, "compatible": 1}}, (TOP, "contradictory")),
-        ({"expected": 6, "compatible": 3, "contradictory": 3}, ()),  # the shape of 1.x
-    ],
-)
-def test_a_recount_must_agree_claim_by_claim(
-    checked: Lab, tmp_path: Path, counts: Any, named: tuple[str, ...]
-) -> None:
-    lab = checked.copy(tmp_path / "lab")
-    with lab.open(independent=Recount(counts)) as run:
-        error = refused("replication_mismatch", lab.phase, run, "replicate_independent")
-    assert all(word in str(error) for word in named), error
-
-
-def test_the_verifier_recounts_claim_by_claim(tmp_path: Path) -> None:
-    lab = two(tmp_path)
-    lab.reach("build_publication_candidate")
-    with lab.open(**VERIFIER, independent=Recount({AVG: RECOUNT[TOP], TOP: RECOUNT[AVG]})) as run:
-        refused("replication_mismatch", lab.phase, run, "attest_publication")
 
 
 # Golden units and controls
@@ -1215,7 +1159,7 @@ def test_a_tampered_kit_is_refused(
 )
 def test_an_attested_kit_needs_every_claim_covered(tmp_path: Path, data: Any, pairs: Any) -> None:
     """The publication is made with the public builders, past the gates that the pipeline would apply."""
-    lab = two(tmp_path / "lab", data=data, reader=Reader(pairs), independent=Recount(pairs=pairs))
+    lab = two(tmp_path / "lab", data=data, reader=Reader(pairs), second={"pairs": pairs})
     with lab.open() as run:
         lab.advance(run, "build_audit_report")
     made = stored(lab)

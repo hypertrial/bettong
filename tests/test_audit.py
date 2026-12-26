@@ -1,4 +1,4 @@
-"""Audit reports: recounts from evidence packs, build_audit, the coverage gate and headline replication.
+"""Audit reports: recounts from evidence packs, build_audit, the coverage gate.
 
 Expected values are written out by hand, not taken from audit.py.
 Evidence records are the synthetic instance builder, sealed with seal_record. Assertions use error codes only.
@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from instances import DIGEST_B, contract, evidence, with_value, without
+from instances import DIGEST_B, contract, evidence, second_reader, with_value, without
 
 from bettong import audit
 from bettong.canonical import seal_record
@@ -97,6 +97,10 @@ def assemble(
         expected_refs=refs,
         inputs={"feed": DIGEST_B} if inputs is None else inputs,
         made_by=MADE_BY,
+        # After the evidence is checked, so that a record at fault is refused there and not here.
+        second_reader=lambda: second_reader(
+            doc, refs, [record for pack in evidence_packs for record in pack]
+        ),
     )
 
 
@@ -475,66 +479,6 @@ def test_empty_frame_with_a_positive_minimum_is_refused() -> None:
     refused("claim_coverage_below_minimum", lambda: check(report, doc, [], verdicts={}))
 
 
-# check_headline
-
-
-def test_matching_headline_passes(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
-    claims = base[1]["claims"]
-    audit.check_headline(claims, {CLAIM: {"expected": 3, "compatible": 1, "contradictory": 1}})
-    counted = {name: claims[CLAIM][name] for name in audit.COUNT_NAMES}
-    audit.check_headline(claims, {CLAIM: {**counted, "processed": 3}})
-
-
-@pytest.mark.parametrize(
-    "independent",
-    [
-        pytest.param({"expected": 4, "compatible": 1, "contradictory": 1}, id="expected-differs"),
-        pytest.param({"expected": 3, "compatible": 2, "contradictory": 1}, id="compatible-differs"),
-        pytest.param({"expected": 3, "compatible": 1, "contradictory": 0}, id="contradictory-differs"),
-        pytest.param({"expected": 3, "compatible": 1}, id="contradictory-missing"),
-        pytest.param({"compatible": 1, "contradictory": 1}, id="expected-missing"),
-        pytest.param({"expected": 3, "contradictory": 1}, id="compatible-missing"),
-        pytest.param({"expected": 3, "compatible": 1, "contradictory": 1, "bogus": 0}, id="unknown-key"),
-        pytest.param({"expected": 3, "compatible": True, "contradictory": 1}, id="bool-equal-to-count"),
-        pytest.param({"expected": 3.0, "compatible": 1, "contradictory": 1}, id="float-equal-to-count"),
-        pytest.param({"expected": 3, "compatible": 1, "contradictory": 1, "blocked": False}, id="bool-zero"),
-        pytest.param({"expected": 3, "compatible": 1, "contradictory": 1, "inconclusive": "1"}, id="string"),
-    ],
-)
-def test_headline_mismatch_is_refused(
-    base: tuple[dict[str, Any], dict[str, Any]], independent: dict[str, Any]
-) -> None:
-    refused("replication_mismatch", lambda: audit.check_headline(base[1]["claims"], {CLAIM: independent}))
-
-
-@pytest.mark.parametrize(
-    "independent",
-    [
-        pytest.param({}, id="claim-missing"),
-        pytest.param({CLAIM: 3}, id="counts-not-a-mapping"),
-        pytest.param({"expected": 3, "compatible": 1, "contradictory": 1}, id="totals-without-claims"),
-        pytest.param(
-            {CLAIM: {"expected": 3, "compatible": 1, "contradictory": 1}, "hunter2": {}}, id="extra"
-        ),
-    ],
-)
-def test_a_recount_of_other_claims_is_refused(
-    base: tuple[dict[str, Any], dict[str, Any]], independent: dict[str, Any]
-) -> None:
-    with pytest.raises(BettongError) as caught:
-        audit.check_headline(base[1]["claims"], independent)
-    assert caught.value.code == "replication_mismatch"
-    assert "hunter2" not in str(vars(caught.value))
-
-
-def test_a_headline_refusal_does_not_quote_unknown_names(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
-    counts = {"expected": 3, "compatible": 2, "contradictory": 1, "hunter2": 0}
-    with pytest.raises(BettongError) as caught:
-        audit.check_headline(base[1]["claims"], {CLAIM: counts})
-    assert f"{CLAIM}.compatible" in caught.value.message
-    assert "hunter2" not in str(vars(caught.value))
-
-
 # audit_failures
 
 
@@ -615,3 +559,15 @@ def test_a_frame_shrunk_to_hide_a_record_does_not_pass() -> None:
     doc = frozen_at("2/3", 1)
     report = with_value(build(doc, BASE_VERDICTS), ["frame", "expected", CLAIM], 2)
     assert "count_mismatch" in failed(with_value(report, ["counts", "expected"], 2), doc)
+
+
+@pytest.mark.parametrize(("mode", "codes"), [("exploratory", set()), ("frozen", {"second_reader_undecided"})])
+def test_only_an_exploratory_contract_may_leave_a_pair_to_one_reader(mode: str, codes: set[str]) -> None:
+    doc = contract() if mode == "exploratory" else frozen_at("2/3")
+    report = build(doc, BASE_VERDICTS)
+    block = report["second_reader"]
+    said = block["verdicts"]["count"]
+    one_less = {**said, "agreed": said["agreed"] - 1, "first_decides": 1}
+    report = {**report, "second_reader": {**block, "verdicts": {**block["verdicts"], "count": one_less}}}
+    found = {failure["code"] for failure in audit.gate_failures(report, doc, report["claims"])}
+    assert found & {"second_reader_undecided", "audit_mismatch"} == codes

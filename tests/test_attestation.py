@@ -7,8 +7,7 @@ import pytest
 from instances import ALL_STATEMENTS, DIGEST_A, DIGEST_B, TIMESTAMP, attestation, with_value, without
 
 from bettong.errors import BettongError, PolicyDeniedError, ValidationError
-from bettong.ledger import STATEMENTS, Actor, build_attestation, required_statements, verify_attestation
-from bettong.testing import frozen_contract
+from bettong.ledger import STATEMENTS, Actor, build_attestation, verify_attestation
 
 OPERATOR_SESSION = "session-operator-1"
 VERIFIER = Actor("verifier", "agent-verifier", "session-verifier-1")
@@ -95,18 +94,6 @@ def test_every_statement_is_required(missing: str) -> None:
     assert_code("attestation_incomplete", ValidationError, verify, record)
 
 
-@pytest.mark.parametrize("replicate", [True, False])
-def test_replication_statement_is_required_only_when_the_contract_needs_it(replicate: bool) -> None:
-    promotion = {"min_coverage": "1", "max_inconclusive": 0, "require_independent_replication": replicate}
-    needed = required_statements(frozen_contract(promotion=promotion))
-    assert list(needed) == [name for name in ALL_STATEMENTS if replicate or name != "independent_replicated"]
-    verify(build(statements=needed), statements=needed)
-    verify(build(), statements=needed)  # more than needed is accepted
-    for missing in needed:
-        lacking = build(statements=[name for name in ALL_STATEMENTS if name != missing])
-        assert_code("attestation_incomplete", ValidationError, verify, lacking, statements=needed)
-
-
 @pytest.mark.parametrize(
     "changes",
     [{"statements": ["looks_good"]}, {"subject_digest": "not-a-digest"}, {"ledger_ref": ""}],
@@ -121,7 +108,7 @@ def test_invalid_attestation_is_not_built(changes: dict[str, Any]) -> None:
     [
         None,
         {},
-        with_value(attestation(), ("schema",), "bettong.attestation/2"),
+        with_value(attestation(), ("schema",), "bettong.attestation/1"),
         with_value(attestation(), ("note",), "x"),
         with_value(attestation(), ("at",), "yesterday"),
         with_value(attestation(), ("statements",), [*ALL_STATEMENTS, "looks_good"]),

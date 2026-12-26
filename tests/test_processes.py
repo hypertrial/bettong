@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from lab import (
     Lab,
     Reader,
     adapters,
+    amiss,
     asset,
     fake_solver,
     patched,
@@ -66,9 +68,9 @@ from bettong.replaykit import build_replay_kit, verify_replay_kit
 from bettong.store import Store
 
 CHECK, AUDIT, QUALIFY = "check_population", "build_audit_report", "qualify_investigation"
-REPLICATE = "replicate_independent"
+COMPARE = "compare_readers"
 CANDIDATE, ATTEST, PROMOTE = "build_publication_candidate", "attest_publication", "promote_publication"
-STAGES = ["validate_population", CHECK, REPLICATE, AUDIT, QUALIFY, CANDIDATE, ATTEST, PROMOTE]
+STAGES = ["validate_population", COMPARE, CHECK, AUDIT, QUALIFY, CANDIDATE, ATTEST, PROMOTE]
 PACK_UNITS, FEW = pipeline.PACK_UNITS, worker._FEW  # the real ones
 TESTS = Path(__file__).parent
 Stage = Callable[[str], Lab]
@@ -128,7 +130,8 @@ def stages(tmp_path_factory: pytest.TempPathFactory) -> Stage:
                 if made:
                     lab = copied(list(made.values())[-1], root / "lab")
                 else:
-                    lab = make(root, columns=[*COLUMNS, "recomputed.late"], checker=Late())
+                    second = {"more": str(root / "amiss.json")}  # amiss() writes it
+                    lab = make(root, columns=[*COLUMNS, "recomputed.late"], checker=Late(), second=second)
                 lab.reach(name)
                 made[name] = lab
         return made[last]
@@ -219,7 +222,7 @@ def damaged(path: Path, other: Path, kind: str) -> Iterator[str]:
 )
 def test_a_pack_changed_after_its_full_check_is_refused(at: Stage, phase: str) -> None:
     """The phase succeeds first, so this process knows every pack; then one changes under it."""
-    before = {AUDIT: REPLICATE, QUALIFY: AUDIT, CANDIDATE: QUALIFY, ATTEST: CANDIDATE, PROMOTE: CANDIDATE}
+    before = {AUDIT: CHECK, QUALIFY: AUDIT, CANDIDATE: QUALIFY, ATTEST: CANDIDATE, PROMOTE: CANDIDATE}
     lab = at(before.get(phase, CHECK))
     who = VERIFIER if phase == ATTEST else {}
     if phase == PROMOTE:  # it can succeed only once: another pass over the evidence fills the memory
@@ -351,7 +354,7 @@ def test_a_pack_that_changes_between_two_reads_of_it_is_refused(
     at: Stage, eager: None, monkeypatch: pytest.MonkeyPatch, phase: str, workers: int
 ) -> None:
     """What takes its place is a sound pack of the same records, so only its digest gives it away."""
-    lab = at(REPLICATE)
+    lab = at(CHECK)
     with opened(lab, workers) as run:
         entry = entries(run)[1]
         other = [seal_record({**record, "assumptions": ["other"]}) for record in loaded(run, entry)]
@@ -513,6 +516,9 @@ def _other_sources(lab: Lab, run: Run) -> None:
 
 
 def _smaller_frame(lab: Lab, run: Run) -> None:
+    write_json(
+        lab.root / "amiss.json", {"skip": [unit(6)]}
+    )  # the second reader leaves out what the reader does
     run.adapters = replace(run.adapters, reader=fewer(lab.adapters["reader"], 6))
     run.state = replace(run.state, phase="acquire_sources")
 
@@ -545,7 +551,11 @@ def test_a_remembered_pack_is_held_against_what_the_run_has_now(
 ) -> None:
     """One run checks a pack, then makes its population again, and is offered that pack."""
     lab = at(CHECK)
-    if change is _other_second_source:
+    if change is _smaller_frame:
+        second = {"more": str(tmp_path / "small" / "amiss.json")}
+        lab = make(tmp_path / "small", columns=[*COLUMNS, "recomputed.late"], checker=Late(), second=second)
+        lab.reach(CHECK)
+    elif change is _other_second_source:
         lab = make(tmp_path / "two", columns=[*COLUMNS, "recomputed.late"], checker=Late())
         two_sources(lab)
         lab.reach(CHECK)
@@ -575,9 +585,11 @@ def fewer(reader: Any, units: int) -> Any:
     return patched(type(reader), expected_units=lambda self, contract: list(frame), decode=decode)
 
 
-def second_lab(root: Path, **changes: Any) -> Lab:
-    """A lab like that of the stages, checked, but for what changes says."""
-    lab = make(root, columns=[*COLUMNS, "recomputed.late"], checker=Late())
+def second_lab(root: Path, first: Lab, **changes: Any) -> Lab:
+    """A lab like first, a lab of the stages, checked, but for what changes says."""
+    command = json.loads(first.contract_path.read_text(encoding="utf-8"))["second_reader"]["command"]
+    second = {"more": json.loads(command[2])["more"]}  # the same command, so the same contract
+    lab = make(root, columns=[*COLUMNS, "recomputed.late"], checker=Late(), second=second)
     for name, value in changes.items():
         if name == "contract":
             contract = json.loads(lab.contract_path.read_text(encoding="utf-8"))
@@ -593,7 +605,8 @@ def second_lab(root: Path, **changes: Any) -> Lab:
             )
         else:
             lab.adapters["reader"] = fewer(lab.adapters["reader"], value)
-    lab.reach(CHECK)
+    with amiss(first, skip=[unit(changes["units"])]) if "units" in changes else nullcontext():
+        lab.reach(CHECK)
     return lab
 
 
@@ -611,7 +624,7 @@ def test_a_pack_checked_in_another_run_is_judged_again_in_this_one(
     """Both labs live in one process. The pack of the first is valid in itself, and was just checked."""
     changes, code = FOREIGN[foreign]
     first = at(CHECK)
-    second = second_lab(tmp_path / "second", **changes)
+    second = second_lab(tmp_path / "second", first, **changes)
     with opened(first) as run:
         first.advance(run, AUDIT)
         found = entries(run)
@@ -878,7 +891,7 @@ def whole_run(lab: Lab, kit: Path, workers: int, warm: bool, started: list[Any])
         made[name] = (result.outputs, result.data)
 
     with opened(lab, workers) as run:
-        for name in (CHECK, "replicate_independent", AUDIT, QUALIFY, CANDIDATE):
+        for name in (COMPARE, CHECK, AUDIT, QUALIFY, CANDIDATE):
             step(name, run)
     with opened(lab, workers, **VERIFIER) as run:
         step(ATTEST, run)
@@ -951,7 +964,7 @@ def test_walks_of_the_rows_at_once_give_the_same_with_workers(at: Stage, tmp_pat
             assert not has_children()
             manifest = asset(run, "manifest")
             found.append((result.outputs, manifest["result"]))
-    assert found[0] == found[1] and found[0][1] == "13 rows, twice"
+    assert found[0] == found[1] and found[0][1].startswith("13 rows, twice A second reader ")
 
 
 def test_an_unknown_csv_column_is_refused_alike(tmp_path: Path, eager: None) -> None:
@@ -1142,7 +1155,7 @@ def kill(started: list[Any]) -> None:
 def test_a_phase_cut_short_records_no_success_and_can_be_repeated(
     at: Stage, eager: None, started: list[Any], monkeypatch: pytest.MonkeyPatch, phase: str, how: str
 ) -> None:
-    lab = at({AUDIT: REPLICATE, CANDIDATE: QUALIFY, ATTEST: CANDIDATE, PROMOTE: ATTEST}[phase])
+    lab = at({AUDIT: CHECK, CANDIDATE: QUALIFY, ATTEST: CANDIDATE, PROMOTE: ATTEST}[phase])
     who = VERIFIER if phase == ATTEST else {}
     with opened(lab, 2, **who) as run:
         digests = dict(run.state.digests)
@@ -1205,7 +1218,7 @@ def test_a_kit_build_cut_short_writes_nothing(
 def test_the_budget_of_runtime_ends_while_the_packs_are_read(
     at: Stage, eager: None, started: list[Any], monkeypatch: pytest.MonkeyPatch, phase: str, workers: int
 ) -> None:
-    lab = at({AUDIT: REPLICATE, CANDIDATE: QUALIFY}[phase])
+    lab = at({AUDIT: CHECK, CANDIDATE: QUALIFY}[phase])
     clock = Clock()
     monkeypatch.setattr(pipeline.time, "monotonic", clock)
     with opened(lab, workers) as run:
@@ -1243,7 +1256,7 @@ def script_body(root: str) -> None:
 
 
 def test_a_lab_script_without_a_main_guard_is_not_run_again(at: Stage, tmp_path: Path) -> None:
-    lab = at(REPLICATE)
+    lab = at(CHECK)
     log, script = tmp_path / "runs", tmp_path / "lab_script.py"
     script.write_text(
         f"import sys\nsys.path.insert(0, {str(TESTS)!r})\n"
@@ -1339,7 +1352,7 @@ def test_a_bounded_memory_changes_nothing(
     at: Stage, monkeypatch: pytest.MonkeyPatch, eager: None, workers: int
 ) -> None:
     monkeypatch.setattr(evidence, "MAX_CHECKED", 3)  # of eight packs
-    lab = at(REPLICATE)
+    lab = at(CHECK)
     with opened(lab, workers) as run:
         for phase in (AUDIT, QUALIFY, CANDIDATE):
             lab.phase(run, phase)

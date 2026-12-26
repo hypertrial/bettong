@@ -22,7 +22,7 @@ from typing import Any, NamedTuple
 
 import lab
 import pytest
-from instances import data_sources, evidence, with_value, without
+from instances import data_sources, evidence, second_reader, with_value, without
 from lab import Formatter
 from test_lab_cli import FREEZE, OPERATOR, SLUG, Lab, make_lab, publish, snapshot, verb
 from test_lab_cli import run as run_lab
@@ -112,8 +112,8 @@ PUBLIC_NAMES = (
     "acquire_sources",
     "decode_population",
     "validate_population",
+    "compare_readers",
     "check_population",
-    "replicate_independent",
     "build_audit_report",
     "qualify_investigation",
     "build_publication_candidate",
@@ -217,6 +217,7 @@ def _audit(contract: dict[str, Any], records: list[dict[str, Any]]) -> dict[str,
         expected_refs=[("mean", record["subject"]["ref"]) for record in records],
         inputs={},
         made_by=MADE_BY,
+        second_reader=second_reader(contract, [("mean", r["subject"]["ref"]) for r in records], records),
     )
     index = {"made_by": MADE_BY, "observations": "0" * 64, "packs": audit["packs"]}
     return {**audit, "inputs": {"observations": "0" * 64, "evidence": digest_of(index)}}
@@ -260,10 +261,10 @@ def _attested_kit(base: Path) -> Path:
         audit=_audit(contract, records),
     )
     attestation = {
-        "schema": "bettong.attestation/1",
+        "schema": "bettong.attestation/2",
         "subject_digest": candidate["claim_digest"],
         "actor": {"role": "verifier", "agent_id": "agent-verifier", "session_id": "session-audit"},
-        "statements": ["evidence_replayed", "regression_passed", "coverage_met"],
+        "statements": ["evidence_replayed", "second_reader_agrees", "regression_passed", "coverage_met"],
         "ledger_ref": "seq:1",
         "at": TIMESTAMP,
     }
@@ -831,6 +832,7 @@ def _doctor_redecider_missing(base: Path, mp: pytest.MonkeyPatch, stack: context
             "required": False,
             "engine": "lean",
             "command": ["bettong-no-such-binary"],
+            "command_sha256": "0" * 64,
             "timeout_seconds": 10,
         },
     }
@@ -845,6 +847,7 @@ def _doctor_redecider_found(base: Path, mp: pytest.MonkeyPatch, stack: contextli
             "required": False,
             "engine": "lean",
             "command": [sys.executable],
+            "command_sha256": "0" * 64,
             "timeout_seconds": 10,
         },
     }
@@ -983,7 +986,7 @@ def test_init_reports_each_artifact_with_its_digest(
     assert run.code == 0
     env = run.envelope
     written = sorted(path.relative_to(repo).as_posix() for path in repo.rglob("*") if path.is_file())
-    assert len(written) == 15
+    assert len(written) == 16
     assert sorted(Path(item["path"]).relative_to(repo).as_posix() for item in env["artifacts"]) == written
     for item in env["artifacts"]:
         assert item["name"] == Path(item["path"]).name
@@ -1252,6 +1255,23 @@ def test_two_investigations_in_one_repo_both_pass(tmp_path: Path, capsys: pytest
     assert run.code == 0
     ledgers = [name for name in _checks(run) if name.endswith("ledger.jsonl")]
     assert ledgers == ["investigations/widget-audit/ledger.jsonl", "investigations/widgets/ledger.jsonl"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["import reader", "from widgets.reader import rows", "from widgets import reader", "  import widgets"],
+)
+def test_a_second_reader_that_imports_the_lab_is_a_warning_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], line: str
+) -> None:
+    repo = _scaffold(tmp_path)
+    program = repo / "contracts" / PLAIN / "second_reader.py"
+    program.write_text(program.read_text(encoding="utf-8") + line + "\n", encoding="utf-8")
+    run = invoke(capsys, ["check", "--repo", str(repo), "--data-dir", str(_data(tmp_path))])
+    assert (run.code, run.envelope["errors"]) == (0, [])
+    warned = [check for check in run.envelope["data"]["checks"] if check["status"] == "warn"]
+    assert [check["name"].rsplit(": ", 1)[1] for check in warned] == [f"{PLAIN}/second_reader.py"]
+    assert warned[0]["detail"].startswith("second_reader_imports_lab:")
 
 
 def test_a_promoted_lab_passes_with_its_saved_heads_compared(

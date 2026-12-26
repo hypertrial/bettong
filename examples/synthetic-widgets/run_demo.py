@@ -26,12 +26,12 @@ from bettong.pipeline import (
     build_audit_report,
     build_publication_candidate,
     check_population,
+    compare_readers,
     decode_population,
     freeze_contract,
     promote_publication,
     qualify_investigation,
     register_sources,
-    replicate_independent,
     validate_population,
 )
 from bettong.replaykit import build_replay_kit, verify_replay_kit
@@ -75,6 +75,7 @@ def demo(out: Path) -> CommandResult:
     publication, kit = folder / "publication", folder / "kit"
     publication.mkdir()
     contract_path.write_bytes(canonical_json_bytes(lab.contract(file_sha256(lab.GOLDEN))) + b"\n")
+    (folder / lab.SECOND_READER.name).write_bytes(lab.SECOND_READER.read_bytes())  # beside the contract
     registry_path.write_bytes(canonical_json_bytes(lab.registry()) + b"\n")
     freeze_contract(contract_path, ledger=Ledger(ledger_path), actor=OPERATOR)
 
@@ -96,8 +97,8 @@ def demo(out: Path) -> CommandResult:
                 partial(acquire_sources, run, [{"source_id": lab.SOURCE_ID, "path": str(lab.SOURCE)}]),
                 partial(decode_population, run),
                 partial(validate_population, run),
+                partial(compare_readers, run),
                 partial(check_population, run),
-                partial(replicate_independent, run),
                 partial(build_audit_report, run, window=WINDOW),
                 partial(qualify_investigation, run, golden_path=lab.GOLDEN),
                 partial(build_publication_candidate, run),

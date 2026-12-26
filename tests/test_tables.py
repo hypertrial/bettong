@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lab import Killed, kill_at, missing_pairs, refused, registry, stored_rows
+from lab import Killed, kill_at, missing_pairs, refused, registry, second_reader, stored_rows
 
 from bettong import pipeline
 from bettong.canonical import canonical_json_bytes, seal_record, sha256_hex
@@ -331,7 +331,13 @@ def test_rules_tell_the_tables_of_a_claim_of_both_kinds() -> None:
 
 
 def test_linear_claim_freezes_and_check_population_decides_it_without_lab_code(tmp_path: Path) -> None:
-    study = Study(tmp_path, [day(), hour()], tables=[DAYS, HOURS], claims=[LINEAR])
+    study = Study(
+        tmp_path,
+        [day(), hour()],
+        tables=[DAYS, HOURS],
+        claims=[LINEAR],
+        second_reader=second_reader(tmp_path, pairs=pairs(U, claims=(LINEAR["id"],))),
+    )
     actor = Actor("operator", "agent-operator", "session-freeze")
     pipeline.freeze_contract(study.contract_path, ledger=pipeline.Ledger(study.ledger), actor=actor)
     study.go()
@@ -999,6 +1005,7 @@ def frozen_study(
         claims=[CLAIMS[0]],
         checker=Checker(decides_by_mean),
         controls=controls,
+        second_reader=second_reader(root, pairs=pairs(U, claims=("mean",)), verdicts={"mean": {U: "SAT"}}),
         regression={"golden_ref": "golden.json", "golden_sha256": sha256, "expected": {"mean": expected}},
     )
     (root / "golden.json").write_text(json.dumps(golden), encoding="utf-8")

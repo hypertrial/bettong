@@ -44,7 +44,7 @@ A module may import only from modules in an earlier layer. Layers, from the code
 | 0 | `errors` | `BettongError` and its four subclasses; `call_adapter`, which turns adapter failures into codes |
 | 1 | `canonical`, `exact`, `solver` | canonical JSON, digests, seals; rationals; verdicts and `run_solver` |
 | 2 | `schemas`, `store`, `leanbridge`, `linear` | the JSON Schemas and their loader; the store; the re-decider subprocess; linear systems and their certificates |
-| 3 | `rules` | declared tables and claims; the one place that reads a unit's text into numbers |
+| 3 | `rules`, `second` | declared tables and claims, the one place that reads a unit's text into numbers; the second reader and the comparison with it |
 | 4 | `contracts`, `worker` | contract and registry validation, loading and hashing; Bettong's own tasks in child processes, such as the full check of a pack |
 | 5 | `ledger` | actors, the hash-chained ledger, `RunState`, attestations |
 | 6 | `evidence`, `scaffold` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates |
@@ -102,6 +102,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | linear systems and certificates | `tests/test_linear.py`, `tests/test_problems.py` |
 | declared rules | `tests/test_rules.py` |
 | text tables, from the reader to the evidence | `tests/test_tables.py` |
+| second reader | `tests/test_second.py`, with `tests/second_program.py` |
 | claims that share units | `tests/test_pairs.py` |
 | evidence | `tests/test_evidence.py`, `tests/test_evidence_packs.py` |
 | audit | `tests/test_audit.py` |

@@ -117,11 +117,15 @@ def make(
     claims: tuple[str, ...] = ("mean",),
     seed: int | None = None,
     second: Rows | None = None,
+    program: dict[str, Any] | None = None,
     **changes: Any,
 ) -> Lab:
-    """An exploratory lab whose reader yields rows from one source file, and second from another."""
+    """An exploratory lab whose reader yields rows from one source file, and second from another. program gives
+    options to the second reader's program, which reads the same files and expects units.
+    """
     root.mkdir()
-    lab = Lab(root, freeze=False, **claims_contract(*claims), **changes)
+    program = {"units": units, **(program or {})}
+    lab = Lab(root, freeze=False, second=program, **claims_contract(*claims), **changes)
     write_json(lab.archive_path, rows)  # type: ignore[arg-type]
     lab.requests = [{"source_id": "archive", "path": str(lab.archive_path)}]
     if second is not None:
@@ -440,6 +444,7 @@ def test_missing_pairs_are_counted_and_named_in_pair_order(
             for claim in sorted(claims)
             for at, unit in enumerate(UNITS)
         ]
+        lab.phase(run, "compare_readers")
         assert lab.phase(run, "check_population").data["missing"] == 12
         sizes = [len(pack_lines(run, digest_of_entry(entry))) for entry in index(run, "units")]
         assert sizes == [min(pack, 28 - start) for start in range(0, 28, pack)]
@@ -520,7 +525,7 @@ def test_a_record_that_no_kit_would_take_is_refused_when_it_is_made(
     monkeypatch.setattr(pipeline, "MAX_RECORD_BYTES", 100)
     lab = make(tmp_path / "lab", rows_of(UNITS))
     with lab.open() as run:
-        lab.advance(run, "validate_population")
+        lab.advance(run, "compare_readers")
         error = refused("record_too_large", lab.phase, run, "check_population")
         assert "evidence" not in run.state.digests
     assert_no_data(lab, error)
@@ -529,7 +534,7 @@ def test_a_record_that_no_kit_would_take_is_refused_when_it_is_made(
 def test_the_check_reads_one_pack_of_rows_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lab = make(tmp_path / "lab", rows_of(UNITS))
     with lab.open() as run:
-        lab.advance(run, "validate_population")
+        lab.advance(run, "compare_readers")
         rows_packs = [entry["sha256"] for entry in index(run)]
         read: list[str] = []
         seen: list[int] = []
@@ -563,6 +568,7 @@ def decoded(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, Lab]
         labs["check_population"] = labs["validate_population"].copy(root / "validated")
         with labs["check_population"].open() as run:
             labs["check_population"].phase(run, "validate_population")
+            labs["check_population"].phase(run, "compare_readers")
         yield labs
 
 
@@ -662,6 +668,7 @@ def test_a_lying_index_never_changes_a_result(
             return
         result = lab.phase(run, phase)
         if (phase, lie) == ("validate_population", "names"):  # no rows are read here: the check refuses it
+            lab.phase(run, "compare_readers")
             refused("frame_mismatch", lab.phase, run, "check_population")
             return
     assert result.outputs == truth.outputs
@@ -809,7 +816,8 @@ import test_streaming as t
 
 units = int(sys.argv[3])
 budgets = {**t.exploratory_contract()["budgets"], "max_runtime_seconds": 10_000}
-lab = t.make(Path(sys.argv[2]), [], [f"u{n:07d}" for n in range(units)], budgets=budgets)
+many = {"units": "read", "many": [units, ["2", ["2"] * 24]], "timeout": 3600}
+lab = t.make(Path(sys.argv[2]), [], [f"u{n:07d}" for n in range(units)], budgets=budgets, program=many)
 
 class Undecided(t.Checker):
     def check(self, claim_id, unit_ref, rows, contract):
@@ -821,7 +829,7 @@ class Generated(t.Reader):
         for n in range(units):
             unit = f"u{n * 7919 % units:07d}"
             yield {"unit_ref": unit, "table": "published", "ref": "p", "values": {"mean": "2"}}
-            for reading in range(24):
+            for reading in range(1, 25):
                 yield {"unit_ref": unit, "table": "readings", "ref": f"r{reading}",
                        "values": {"n": str(reading), "reading": "2"}}
 
@@ -832,7 +840,7 @@ with lab.open() as run:
     lab.phase(run, "register_sources")
     lab.phase(run, "acquire_sources")
     scale = 1 if sys.platform == "darwin" else 1024
-    for name in ("decode_population", "validate_population", "check_population"):
+    for name in ("decode_population", "validate_population", "compare_readers", "check_population"):
         start = time.monotonic()
         lab.phase(run, name)
         report[name] = round(time.monotonic() - start, 1)

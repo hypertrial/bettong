@@ -1,7 +1,9 @@
 """Bridge to an external re-decider, a lab's or that of lean/, and the rule for combining verdicts."""
 
 import contextlib
+import hashlib
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -35,6 +37,56 @@ class LeanAdapter(Protocol):
         ...
 
 
+def is_command(command: object) -> bool:
+    """Tell whether command is a binary and its arguments as separate strings, never a shell line."""
+    return (
+        not isinstance(command, str)
+        and isinstance(command, Sequence)
+        and bool(command)
+        and all(isinstance(part, str) and "\0" not in part for part in command)
+        and bool(command[0])
+    )
+
+
+def check_program(command: Sequence[str], sha256: str) -> str:
+    """Return the absolute path of the file that command's first word leads to, after checking its SHA-256. Start
+    that path, so that what runs is what was hashed.
+
+    For an interpreter that is the interpreter's hash, not the script's: command must name the checker itself.
+    Raises PreconditionError (redecider_missing: not found or not readable) and ValidationError (command_changed).
+    No side effects.
+    """
+    found = shutil.which(command[0])
+    try:
+        if found is None:
+            raise FileNotFoundError(command[0])
+        with open(found, "rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    except OSError as error:
+        raise _not_started(error) from error
+    if digest != sha256:
+        raise ValidationError(
+            "the program of solver.independent.command is not the one in the contract",
+            code="command_changed",
+            next_action="Restore the program, or list its new command_sha256 in a new contract version.",
+        )
+    return os.path.abspath(found)
+
+
+def _not_started(error: OSError) -> PreconditionError:
+    return PreconditionError(
+        f"the re-decider could not be started ({type(error).__name__})",
+        code="redecider_missing",
+        next_action="Build or install the binary named by the contract's independent command.",
+    )
+
+
+def kill_group(group: int) -> None:
+    """Send SIGKILL to every process of the group, if any is left. Side effects: kills them."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(group, signal.SIGKILL)
+
+
 def _error(detail: str) -> SolverResult:
     return SolverResult(Verdict.ERROR, detail, "lean")
 
@@ -48,12 +100,7 @@ class LeanBridge:
         Params: command is the binary and its arguments, never a shell line; timeout_seconds limits one
         run; adapter translates. Raises ValidationError (invalid_command, invalid_timeout).
         """
-        if (
-            isinstance(command, str)
-            or not command
-            or not all(isinstance(part, str) and "\0" not in part for part in command)
-            or not command[0]
-        ):
+        if not is_command(command):
             raise ValidationError(
                 "re-decider command is not a list of strings starting with a binary",
                 code="invalid_command",
@@ -99,8 +146,7 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
     if process.returncode is None:  # not reaped yet, so the group id is still this one
         # shortcut: a descendant in a session of its own survives, and delays decide past the
         # timeout while it holds stdout open; add a pid sandbox if one ever does
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
+        kill_group(process.pid)
 
 
 def kill_running() -> None:
@@ -130,11 +176,7 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
                 )
                 _running.add(process)
     except OSError as error:
-        raise PreconditionError(
-            f"the re-decider could not be started ({type(error).__name__})",
-            code="redecider_missing",
-            next_action="Build or install the binary named by the contract's independent command.",
-        ) from error
+        raise _not_started(error) from error
 
     kill = partial(_kill_group, process)
     expired = threading.Event()

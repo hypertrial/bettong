@@ -1,19 +1,19 @@
-"""Lab code for the synthetic widgets example: the reader, checker, recount, formatter, controls and contract.
+"""Lab code for the synthetic widgets example: the reader, checker, formatter, controls and contract.
 
 Every number is invented. The data describes nothing in the world. Read widgets.csv as the pattern for a lab:
 the reader hands over the text of each row, and the contract's tables say what the texts are. The claim "mean" is
 "linear": the contract states its rule and Bettong decides it. The claim "extremes" is "lab": the checker here
-compares one unit. Recount repeats the totals of both without using any of them.
+compares one unit. second_reader.py, which uses none of this, reads the raw file again.
 """
 
 import csv
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
-from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
 
+from bettong.canonical import file_sha256
 from bettong.evidence import ClaimResult
 from bettong.exact import format_rational, parse_rational, smt_real
 from bettong.pipeline import Adapters
@@ -24,6 +24,7 @@ from bettong.testing import unit_rows
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "widgets.csv"
 GOLDEN = HERE / "golden.csv"
+SECOND_READER = HERE / "second_reader.py"  # the contract names it by a path beside its own file
 SOURCE_ID = "widgets"
 INVESTIGATION = "synthetic-widgets"
 UNITS = ("widget-a", "widget-b", "widget-c")  # the frame: a unit missing from the file is audited as missing
@@ -184,40 +185,6 @@ class Checker:
         }
 
 
-class Recount:
-    """Repeats the totals from the raw file. It reads the CSV itself and shares no code with Reader or Checker."""
-
-    def recompute(
-        self, source_refs: list[dict[str, Any]], contract: dict[str, Any]
-    ) -> dict[str, dict[str, int]]:
-        published: dict[str, dict[str, str]] = {}
-        readings: dict[str, list[Fraction]] = {}
-        for ref in source_refs:
-            with open(ref["path"], newline="", encoding="utf-8") as handle:
-                for row in csv.DictReader(handle):
-                    if row["kind"] == "published":
-                        published[row["unit"]] = row
-                    elif row["kind"] == "reading":
-                        readings.setdefault(row["unit"], []).append(Fraction(row["reading"]))
-        totals = {
-            claim_id: {"expected": len(published), "compatible": 0, "contradictory": 0}
-            for claim_id in ("extremes", "mean")
-        }
-        for unit, row in published.items():
-            values = readings.get(unit, [])
-            if not values:
-                continue  # unavailable: counted in neither total
-            low, high = min(values), max(values)
-            count, mean = Fraction(len(values)), sum(values) / len(values)
-            same = {
-                "extremes": Fraction(row["min"]) == low and Fraction(row["max"]) == high,
-                "mean": Fraction(row["count"]) == count and Fraction(row["mean"]) == mean,
-            }
-            for claim_id, equal in same.items():
-                totals[claim_id]["compatible" if equal else "contradictory"] += 1
-        return totals
-
-
 class Formatter:
     """Fixed text and a fixed SVG for the evidence rows: the same rows always give the same bytes."""
 
@@ -286,7 +253,6 @@ def adapters() -> Adapters:
     return Adapters(
         reader=Reader(),
         checker=Checker(),
-        independent=Recount(),
         formatter=Formatter(),
         controls=CONTROLS,
     )
@@ -328,12 +294,12 @@ def contract(golden_sha256: str) -> dict[str, Any]:
         "solver": {
             "engine": "z3",
             "timeout_seconds": 10,
-            "independent": {
-                "required": True,
-                "engine": "second-implementation",
-                "command": [],
-                "timeout_seconds": 10,
-            },
+            "independent": {"required": False, "engine": "none", "command": [], "timeout_seconds": 10},
+        },
+        "second_reader": {
+            "command": ["python3", SECOND_READER.name],
+            "files": [{"path": SECOND_READER.name, "sha256": file_sha256(SECOND_READER)}],
+            "timeout_seconds": 30,
         },
         "regression": {
             "golden_ref": GOLDEN.name,
@@ -350,11 +316,7 @@ def contract(golden_sha256: str) -> dict[str, Any]:
             "max_solver_calls": 50,
         },
         "policy": {"allowed_hosts": [], "publish": True, "requires_verifier_attestation": True},
-        "promotion": {
-            "min_coverage": "2/3",
-            "max_inconclusive": 0,
-            "require_independent_replication": True,
-        },
+        "promotion": {"min_coverage": "2/3", "max_inconclusive": 0},
         "publication": {"csv_columns": COLUMNS, "allow_preliminary": False},
         "extensions": {},
     }

@@ -1,7 +1,7 @@
-"""Audit reports: verdict tallies recounted from evidence packs, coverage gates and headline reproduction."""
+"""Audit reports: verdict tallies recounted from evidence packs, and coverage gates."""
 
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from itertools import pairwise
 from typing import Any
@@ -10,7 +10,9 @@ from bettong.contracts import contract_content_sha256
 from bettong.errors import BettongError, ValidationError
 from bettong.evidence import checked_packs
 from bettong.exact import parse_rational
+from bettong.rules import compile_rules
 from bettong.schemas import validate_instance
+from bettong.second import listed_sha256
 
 Checked = Iterable[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]]  # what checked_packs yields
 
@@ -37,7 +39,6 @@ COUNT_NAMES = (
     "missing",
     "blocked",
 )
-_HEADLINE = ("expected", "compatible", "contradictory")
 
 
 def recount(
@@ -110,13 +111,18 @@ def build_audit(
     expected_refs: Collection[tuple[str, str]],
     inputs: Mapping[str, str],
     made_by: Mapping[str, Any],
+    second_reader: Mapping[str, Any] | Callable[[], Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Return an audit report built from packs of sealed evidence records.
 
     evidence gives the packs in the order of their index, read once; checked_packs says what each must be. made_by
     says who made them: package, version, git_revision and actor. frame gives kind and window; expected is set to
     the number of expected_refs of each claim. counts is the total over all pairs, claims the counts of each
-    claim, and packs the index entry of each pack. The result is validated against the audit-report schema.
+    claim, and packs the index entry of each pack. second_reader is what the second reader agreed on:
+    {"program_sha256", "rows" by table, "pairs" by claim, "verdicts": by "lab" claim agreed, second_decides and
+    first_decides}, or {"none_because"}; or a function that returns it, called once the evidence has been counted.
+    It is not checked here; gate_failures holds it against the contract.
+    The result is validated against the audit-report schema.
     Raises ValidationError: the errors of recount_frame and schema_invalid. No side effects.
     """
     entries: list[Mapping[str, Any]] = []
@@ -137,6 +143,7 @@ def build_audit(
         "packs": entries,
         "made_by": dict(made_by),
         "inputs": dict(inputs),
+        "second_reader": dict(second_reader() if callable(second_reader) else second_reader),
     }
     validate_instance("audit-report", audit)
     return audit
@@ -193,7 +200,11 @@ def gate_failures(
 
     Codes: those of check_coverage after its recount; missing_units (also an audit without records);
     blocked_units; inconclusive_overrun (against promotion.max_inconclusive); contract_mismatch, also for a frame
-    kind that is not FRAME_KIND of the contract's mode. Contradictory units never fail a gate. No side effects.
+    kind that is not FRAME_KIND of the contract's mode, and for a second_reader that is not the contract's: the
+    reason it gives, or the digest of its files, its tables, the expected pairs of each claim and the "lab" claims;
+    audit_mismatch, for its counts of rows and verdicts that the claims cannot have; and second_reader_undecided
+    (unless the contract is exploratory) when a "lab" pair was decided by one reader only. Contradictory units
+    never fail a gate. No side effects.
     """
     counts = _total(claims)
     failures = [failure_from(problem) for problem in _coverage_problems(audit, contract, claims)]
@@ -202,6 +213,8 @@ def gate_failures(
         failures.append(
             {"code": "contract_mismatch", "next_action": f"Rebuild the audit with frame kind {kind!r}."}
         )
+    if all(failure["code"] != "count_mismatch" for failure in failures):  # else its pairs say nothing
+        failures += _second_failures(audit["second_reader"], contract, claims)
     if any(found["missing"] > 0 for found in claims.values()) or not counts["processed"]:
         failures.append(
             {
@@ -232,41 +245,59 @@ def failure_from(error: BettongError) -> dict[str, str]:
     return {"code": error.code, "next_action": f"{error.next_action} ({error.message})"}
 
 
-def check_headline(
-    claims: Mapping[str, Mapping[str, int]], independent: Mapping[str, Mapping[str, int]]
-) -> None:
-    """Check that an independent recount reproduces the headline counts of every claim exactly.
-
-    claims are the audit's counts by claim id. independent must give the same claim ids, and for each one
-    expected, compatible and contradictory. Any other key must be a count name. Every value must be an int
-    (bool and float are refused) equal to the claim's count. Raises ValidationError (replication_mismatch),
-    naming the claims and counts that differ, on any difference, missing key or unknown key. No side effects.
+def _second_failures(
+    found: Mapping[str, Any], contract: Mapping[str, Any], claims: Mapping[str, Mapping[str, Any]]
+) -> list[dict[str, str]]:
+    """Return the gates that the audit's second_reader fails: contract_mismatch (not the contract's), audit_mismatch
+    (counts that the claims cannot have) and, unless the contract is exploratory, second_reader_undecided (a "lab"
+    pair that only one reader decided).
     """
-    problems: list[str] = []
-    unknown = 0
-    for claim_id, counts in claims.items():
-        given = independent.get(claim_id)
-        if not isinstance(given, Mapping):
-            problems.append(claim_id)
-            continue
-        differing = {name for name in _HEADLINE if name not in given}
-        differing |= {
-            name
-            for name in COUNT_NAMES
-            if name in given and (type(given[name]) is not int or counts.get(name) != given[name])
-        }
-        problems += [f"{claim_id}.{name}" for name in sorted(differing)]
-        unknown += len(given.keys() - set(COUNT_NAMES))
-    if extra := len(independent.keys() - claims.keys()):  # not named: they are the lab's text
-        problems.append(f"{extra} unknown claims")
-    if unknown:
-        problems.append(f"{unknown} unknown names")
-    if problems:
-        raise ValidationError(
-            f"independent recount differs from the audit on: {', '.join(problems)}",
-            code="replication_mismatch",
-            next_action="Find out why the independent recount disagrees. Do not edit either side to match.",
+    declared = contract["second_reader"]
+    if "none_because" in declared:
+        fits = dict(found) == dict(declared)
+    else:
+        fits = (
+            found.get("program_sha256") == listed_sha256(declared["files"])
+            and found["rows"].keys() == {table["id"] for table in contract["tables"]}
+            and found["pairs"] == {claim_id: counts["expected"] for claim_id, counts in claims.items()}
+            and found["verdicts"].keys()
+            == {claim_id for claim_id, counts in claims.items() if counts["check"] == "lab"}
         )
+    if not fits:
+        return [
+            {
+                "code": "contract_mismatch",
+                "next_action": "Rebuild the audit with the contract's second reader.",
+            }
+        ]
+    if "none_because" in declared:
+        return []
+    rules = compile_rules(contract["tables"], contract["claims"])
+    decided = {
+        claim_id: counts["compatible"] + counts["contradictory"] for claim_id, counts in claims.items()
+    }
+    # A decided pair has a row in every table of its claim, and each of ours is agreed or decided by us alone.
+    impossible = any(
+        found["rows"][table] < decided[claim_id]
+        for claim_id in claims
+        for table in rules.claim_tables(claim_id)
+    ) or any(
+        said["agreed"] + said["first_decides"] != decided[claim_id]
+        or said["second_decides"] > claims[claim_id]["expected"] - decided[claim_id]
+        for claim_id, said in found["verdicts"].items()
+    )
+    if impossible:
+        action = "Rebuild the audit: its second reader's counts do not fit its claims."
+        return [{"code": "audit_mismatch", "next_action": action}]
+    alone = sorted(
+        claim_id
+        for claim_id, said in found["verdicts"].items()
+        if said["first_decides"] or said["second_decides"]
+    )
+    if contract["mode"] == "exploratory" or not alone:
+        return []
+    action = f"Find out why only one reader decides pairs of {', '.join(alone)}, then fix that side."
+    return [{"code": "second_reader_undecided", "next_action": action}]
 
 
 def _total(claims: Mapping[str, Mapping[str, int]]) -> dict[str, int]:

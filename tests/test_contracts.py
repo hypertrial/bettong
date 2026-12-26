@@ -16,7 +16,6 @@ from bettong.contracts import (
     contract_content_sha256,
     load_contract,
     load_registry,
-    replication_required,
     validate_contract,
     validate_registry,
 )
@@ -186,52 +185,86 @@ def test_duplicate_id_within_a_section_is_refused(section: str, code: str) -> No
 
 
 @pytest.mark.parametrize(
-    ("fields", "valid"),
+    ("fields", "code"),
     [
-        ({"required": True, "engine": "none", "command": []}, False),
-        ({"required": False, "engine": "none", "command": []}, True),
-        ({"required": False, "engine": "lean", "command": []}, False),
-        ({"required": False, "engine": "both", "command": []}, False),
-        ({"required": False, "engine": "lean", "command": ["redecider", "--stdin"]}, True),
-        ({"required": True, "engine": "second-implementation", "command": []}, True),
+        ({"required": True, "engine": "none", "command": []}, "contract_invalid"),
+        ({"required": False, "engine": "none", "command": []}, None),
+        ({"required": False, "engine": "lean", "command": []}, "contract_invalid"),
+        ({"engine": "lean", "command": ["redecider", "--stdin"]}, "contract_invalid"),
+        ({"engine": "none", "command": ["redecider"]}, "contract_invalid"),
+        ({"engine": "lean", "command": ["redecider"], "command_sha256": DIGEST_B}, None),
+        ({"engine": "lean", "command": ["redecider"], "command_sha256": "0" * 63}, "schema_invalid"),
+        ({"engine": "second-implementation"}, "schema_invalid"),
+        ({"engine": "both"}, "schema_invalid"),
     ],
     ids=[
         "required-none",
         "optional-none",
         "lean-no-command",
-        "both-no-command",
-        "lean-command",
-        "second-impl",
+        "lean-unpinned",
+        "command-unpinned",
+        "lean-pinned",
+        "short-hash",
+        "second-implementation",
+        "both",
     ],
 )
-def test_independent_engine_rules(fields: dict[str, Any], valid: bool) -> None:
+def test_independent_engine_rules(fields: dict[str, Any], code: str | None) -> None:
     document = _independent(**fields)
-    if valid:
+    if code is None:
         validate_contract(document)
     else:
-        _assert_rejects(document, "contract_invalid")
+        _assert_rejects(document, code)
 
 
-@pytest.mark.parametrize("promotion", [False, True])
+def _program(*paths: str) -> dict[str, Any]:
+    files = [{"path": path, "sha256": DIGEST_B} for path in paths]
+    return {"command": ["python3", *paths], "files": files, "timeout_seconds": 5}
+
+
 @pytest.mark.parametrize(
-    ("required", "engine", "by_engine"),
+    ("second_reader", "code"),
     [
-        (False, "none", False),
-        (False, "lean", False),
-        (False, "second-implementation", False),
-        (False, "both", False),
-        (True, "lean", False),
-        (True, "second-implementation", True),
-        (True, "both", True),
+        (_program("second.py", "lib/read.py"), None),
+        ({"none_because": "no second format is known"}, None),
+        (_program("/second.py"), "contract_invalid"),
+        (_program("lib/./read.py"), "contract_invalid"),
+        (_program("second.py", "SECOND.py"), "contract_invalid"),
+        (_program(), "schema_invalid"),
+        ({**_program("second.py"), "command": []}, "schema_invalid"),
+        ({**_program("second.py"), "timeout_seconds": 0}, "schema_invalid"),
+        ({**_program("second.py"), "none_because": "both at once"}, "schema_invalid"),
+        ({"none_because": ""}, "schema_invalid"),
+        ({}, "schema_invalid"),
+    ],
+    ids=[
+        "program",
+        "none",
+        "absolute",
+        "dot",
+        "twice",
+        "no-files",
+        "no-command",
+        "no-time",
+        "both",
+        "empty-reason",
+        "empty",
     ],
 )
-def test_replication_is_required_by_the_promotion_rule_or_the_engine(
-    promotion: bool, required: bool, engine: str, by_engine: bool
-) -> None:
-    document = _independent(required=required, engine=engine, command=["recheck"])
-    document = with_value(document, ("promotion", "require_independent_replication"), promotion)
-    validate_contract(document)
-    assert replication_required(document) is (promotion or by_engine)
+def test_second_reader_rules(second_reader: dict[str, Any], code: str | None) -> None:
+    document = with_value(contract(), ("second_reader",), second_reader)
+    if code is None:
+        validate_contract(document)
+    else:
+        _assert_rejects(document, code)
+
+
+@pytest.mark.parametrize("mode", ["frozen", "prospective"])
+def test_only_an_exploratory_contract_may_have_no_second_reader(mode: str) -> None:
+    document = with_value(contract(), ("mode",), mode)
+    validate_contract(stamp(document))
+    document = with_value(document, ("second_reader",), {"none_because": "too much work"})
+    _assert_rejects(stamp(document), "contract_invalid")
 
 
 @pytest.mark.parametrize(
@@ -364,3 +397,42 @@ def test_duplicate_json_keys_in_a_file_are_refused(
     with pytest.raises(BettongError) as info:
         loader(path)
     assert info.value.code == "invalid_json"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["python3"],
+        ["python3", "other.py"],
+        ["python3", "second.py", "/opt/read.py"],
+        ["python3", "second.py", "--with=/opt/read.py"],
+        ["python3", "second.py", "../read.py"],
+        ["second.py", "../read.py"],
+        ["python3", "-c", "import read", "second.py"],
+        ["python3", "-cimport read", "second.py"],
+        ["python3", "-Bc", "import read", "second.py"],
+        ["python3", "-m", "read", "second.py"],
+        ["python3", "-S", "second.py"],
+    ],
+    ids=[
+        "no file",
+        "another file",
+        "absolute",
+        "absolute value",
+        "parent",
+        "parent after the file",
+        "inline",
+        "glued",
+        "bundled",
+        "module",
+        "any option",
+    ],
+)
+def test_the_second_readers_command_runs_its_listed_files(command: list[str]) -> None:
+    program = {**_program("second.py"), "command": command}
+    _assert_rejects(with_value(contract(), ["second_reader"], program), "contract_invalid")
+
+
+def test_the_second_readers_program_may_be_an_absolute_path_to_an_interpreter() -> None:
+    program = {**_program("second.py"), "command": ["/usr/bin/python3", "second.py"]}
+    validate_contract(with_value(contract(), ["second_reader"], program))

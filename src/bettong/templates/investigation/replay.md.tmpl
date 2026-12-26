@@ -34,7 +34,7 @@ with the reason.
 Run these in order, against the same contract version, with the data root in `__DATA_ENV__`:
 
 1. `fetch`: registers the sources and acquires the raw files. Each download host must be allowed.
-2. `audit --window W`: decodes, validates, checks and replicates the population, then builds the audit report.
+2. `audit --window W`: decodes and validates the population, compares the second reader with it, checks it, then builds the audit report.
 3. `qualify`, then `candidate`.
 
 Then compare the verdicts and digests with the promoted manifest in `publication/` and with `REPORT.md`.

@@ -292,7 +292,7 @@ def test_a_failed_run_is_charged_the_same_for_any_number_of_workers(
     monkeypatch.setattr(worker, "_FEW", 1)
     monkeypatch.setattr(pipeline, "PACK_UNITS", 1)
     lab = make(tmp_path / "lab", claims=(ONE,))
-    lab.reach("validate_population")
+    lab.reach("compare_readers")
     charged = []
     for workers in (1, 4):
         twin = copied(lab, tmp_path / str(workers))
@@ -318,7 +318,7 @@ def test_after_an_interrupt_all_that_was_reserved_stays_charged(
     monkeypatch.setattr(worker, "_FEW", 1)
     monkeypatch.setattr(pipeline, "PACK_UNITS", 1)
     lab = make(tmp_path / "lab", claims=(ONE,))
-    lab.reach("validate_population")
+    lab.reach("compare_readers")
     with opened(lab, 4) as run:
         then = []
 
@@ -534,3 +534,45 @@ def test_read_unit_reads_no_more_cells_than_its_limit(
 def test_a_worker_loads_the_rules_of_a_contract_once(made: tuple[Any, Path, list[Record]]) -> None:
     sent = replayer(_contract(made[0])).sent()
     assert received(sent).rules is received(sent).rules
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_a_checker_that_changes_while_a_phase_runs_passes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    monkeypatch.setattr(worker, "_FEW", 1)  # start workers however few the packs are
+    binary = tmp_path / "checker"
+    binary.write_text(
+        '#!/bin/sh\nwhile read -r line; do echo true; done\necho "#" >> "$0"\n', encoding="utf-8"
+    )
+    binary.chmod(0o755)
+    lab = with_second(tmp_path / "lab", [str(binary)])
+    lab.reach("build_audit_report")
+    with opened(lab, workers) as run:
+        refused("command_changed", lab.phase, run, QUALIFY)
+        assert "qualification" not in run.state.digests
+
+
+def test_the_file_that_was_hashed_is_the_one_started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker, shadow, tools = tmp_path / "marker", tmp_path / "shadow", tmp_path / "tools"
+    shadow.mkdir()
+    tools.mkdir()
+    (tools / "checker").write_text("#!/bin/sh\nwhile read -r line; do echo true; done\n", encoding="utf-8")
+    (tools / "checker").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shadow}{os.pathsep}{tools}{os.pathsep}{os.environ['PATH']}")
+    lab = with_second(tmp_path / "lab", ["checker"])
+    lab.reach("build_audit_report")
+    check_program = pipeline.check_program
+
+    def then_shadowed(command: Any, sha256: str) -> str:
+        found = check_program(command, sha256)
+        (shadow / "checker").write_text(
+            f'#!/bin/sh\necho >> "{marker}"\nwhile read -r line; do echo true; done\n', encoding="utf-8"
+        )
+        (shadow / "checker").chmod(0o755)
+        return found
+
+    monkeypatch.setattr(pipeline, "check_program", then_shadowed)
+    with opened(lab) as run:
+        lab.phase(run, QUALIFY)
+    assert not marker.exists()

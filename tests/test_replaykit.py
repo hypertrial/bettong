@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from instances import DIGEST_A, FEED_URL, TIMESTAMP, with_value
+from instances import DIGEST_A, FEED_URL, TIMESTAMP, second_reader, with_value
 
 from bettong import evidence, replaykit
 from bettong.audit import FRAME_KIND, build_audit
@@ -43,8 +43,7 @@ Parts = dict[str, Any]  # the keyword arguments of build_replay_kit
 SUMS = "SHA256SUMS"
 CASES = {"widget-1": FEASIBLE, "widget-2": INFEASIBLE, "widget-3": EMPTY}
 CONTRACT = frozen_contract()
-THREE = ["evidence_replayed", "regression_passed", "coverage_met"]
-ALL = [*THREE, "independent_replicated"]
+STATED = ["evidence_replayed", "second_reader_agrees", "regression_passed", "coverage_met"]
 
 
 MADE_BY = {
@@ -122,10 +121,10 @@ def relisted(parts: Parts, evidence: list[list[Any]]) -> Parts:
 
 def attest(manifest: dict[str, Any], **changes: Any) -> dict[str, Any]:
     return {
-        "schema": "bettong.attestation/1",
+        "schema": "bettong.attestation/2",
         "subject_digest": manifest["claim_digest"],
         "actor": {"role": "verifier", "agent_id": "agent-verifier", "session_id": "session-verifier"},
-        "statements": THREE,
+        "statements": STATED,
         "ledger_ref": "seq:1",
         "at": TIMESTAMP,
         **changes,
@@ -141,16 +140,16 @@ def make_parts(
     """A promoted investigation: contract, audit, packs of evidence, manifest and attestation that all agree."""
     records = records or [make_record(unit, contract) for unit in CASES]
     evidence = packed(records)
+    refs = [(r["subject"]["grain"]["claim_id"], r["subject"]["ref"]) for r in records]
+    refs += [("mean", f"absent-{n}") for n in range(missing)]
     audit = build_audit(
         contract=contract,
         frame={"kind": FRAME_KIND[contract["mode"]], "window": "synthetic window"},
         evidence=evidence,
-        expected_refs=[
-            *((r["subject"]["grain"]["claim_id"], r["subject"]["ref"]) for r in records),
-            *(("mean", f"absent-{n}") for n in range(missing)),
-        ],
+        expected_refs=refs,
         inputs={},
         made_by=MADE_BY,
+        second_reader=second_reader(contract, refs, records),
     )
     audit = evidenced(audit)
     _, files = derive_publication(evidence_rows(evidence), contract["publication"]["csv_columns"])
@@ -355,40 +354,6 @@ def test_a_pack_that_changes_while_it_is_verified_is_refused(kit: Path) -> None:
         return run_solver(payload, timeout)
 
     refusal(lambda: verify_replay_kit(kit, solver=changing), "kit_digest_mismatch")
-
-
-# replication
-
-
-@pytest.mark.parametrize(
-    ("promotion", "independent", "required"),
-    [
-        (False, {}, False),
-        (True, {}, True),
-        (False, {"required": True, "engine": "second-implementation"}, True),
-        (False, {"required": True, "engine": "both", "command": ["decide"]}, True),
-        (False, {"required": True, "engine": "lean", "command": ["decide"]}, False),
-        (False, {"required": False, "engine": "second-implementation"}, False),
-    ],
-)
-def test_three_statements_suffice_exactly_when_replication_is_not_required(
-    tmp_path: Path, promotion: bool, independent: dict[str, Any], required: bool
-) -> None:
-    base = with_value(CONTRACT, ["promotion", "require_independent_replication"], promotion)
-    independent = {**base["solver"]["independent"], **independent}
-    contract = frozen_contract(
-        promotion=base["promotion"], solver={**base["solver"], "independent": independent}
-    )
-    three, four = make_parts(contract), attested(make_parts(contract), statements=ALL)
-    build_replay_kit(tmp_path / "four", **four)
-    verify_replay_kit(tmp_path / "four")
-    by_hand = write_kit(tmp_path / "by-hand", three)
-    if required:
-        refusal(lambda: build_replay_kit(tmp_path / "three", **three), "attestation_incomplete")
-        refusal(lambda: verify_replay_kit(by_hand), "attestation_incomplete")
-    else:
-        build_replay_kit(tmp_path / "three", **three)
-        verify_replay_kit(by_hand)
 
 
 # forgeries: SHA256SUMS fits, so an inner check must refuse them, and a build must too
@@ -597,7 +562,7 @@ FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
     ),
     **{f"attested by {role}": ("not_verifier", actor_with(role=role)) for role in ("operator", "falsifier")},
     "attested by the maker of the evidence": ("same_session", actor_with(session_id="session-audit")),
-    "statement missing": ("attestation_incomplete", attestation_with(statements=THREE[1:])),
+    "statement missing": ("attestation_incomplete", attestation_with(statements=STATED[1:])),
 }
 
 
@@ -786,7 +751,7 @@ NARROW_FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
         for name, edits in RECORD_EDITS.items()
     },
     "counts and frame, consistently": (
-        "audit_mismatch",
+        "contract_mismatch",  # the second reader expected fewer pairs
         counts_with({"expected": 4, "missing": 1}, expected=4),
     ),
     "frame window": ("audit_mismatch", audit_with(["frame", "window"], "another window")),
@@ -1059,6 +1024,7 @@ def test_a_kit_is_fully_replayed_only_when_every_decisive_record_is_verified_and
         expected_refs=[("mean", unit) for unit in CASES],
         inputs={},
         made_by=MADE_BY,
+        second_reader=second_reader(CONTRACT, [("mean", unit) for unit in CASES], records),
     )
     audit = evidenced(audit)
     build_replay_kit(tmp_path / "kit", **{**parts, "evidence": evidence, "audit": audit})
@@ -1100,3 +1066,20 @@ def test_the_schema_of_a_kit_record_is_checked_once(kit: Path, monkeypatch: pyte
     monkeypatch.setattr(evidence, "validate_instance", counting)
     result = verify_replay_kit(kit, solver=run_solver)
     assert len(checked) == result.verified + result.inconclusive
+
+
+@pytest.mark.parametrize("edit", ["verdicts", "rows"])
+def test_a_kit_without_a_manifest_holds_the_second_readers_counts_to_the_audit(
+    tmp_path: Path, edit: str
+) -> None:
+    parts = make_parts()
+    del parts["manifest"], parts["attestation"]
+    verify_replay_kit(write_kit(tmp_path / "honest", parts))
+    block = parts["audit"]["second_reader"]
+    if edit == "rows":
+        counted = {**block, "rows": dict.fromkeys(block["rows"], 0)}
+    else:
+        said = block["verdicts"]["mean"]
+        counted = {**block, "verdicts": {"mean": {**said, "agreed": said["agreed"] + 1}}}
+    parts["audit"] = {**parts["audit"], "second_reader": counted}
+    refusal(lambda: verify_replay_kit(write_kit(tmp_path / "kit", parts)), "audit_mismatch")
