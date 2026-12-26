@@ -1,5 +1,5 @@
 {
-  "schema": "bettong.contract/2",
+  "schema": "bettong.contract/3",
   "investigation": "__SLUG__",
   "version": 1,
   "question": "TODO: state the question in one sentence.",
@@ -14,14 +14,17 @@
   "claims": [
     {
       "id": "main",
-      "description": "TODO: state what is checked for each unit.",
+      "description": "The published figure of a day against the record of that day.",
       "population_id": "main",
       "check": "linear",
-      "expect": {"records": {"unstated": "TODO: replace with keys, count or count_field, or say why none is known."}},
+      "expect": {"records": {"unstated": "The manual does not say how many lines a day has."}},
       "readings": [
         {
-          "id": "mean",
-          "description": "TODO: the published value is the mean of the records.",
+          "id": "as-written",
+          "description": "The rule as the manual states it.",
+          "cites": [
+            {"document": "manual", "quote": "The weight on the sheet is the mean of the weights", "place": "point 2"}
+          ],
           "uses": {
             "published.value": {"radius": {"printed": "text"}},
             "records.value": {"radius": {"constant": "0"}}
@@ -36,24 +39,41 @@
     {
       "id": "published",
       "role": "reported",
-      "description": "TODO: what the source publishes for one unit.",
+      "description": "What the press sheet publishes for one day.",
+      "undated_because": "The row of the sheet carries no date of its own.",
       "key": [],
       "fields": [
-        {"id": "value", "kind": "number", "meaning": "TODO", "unit": "TODO units", "missing": [""], "whole": false}
+        {"id": "value", "kind": "number", "meaning": "the published weight", "unit": "grams", "missing": [""], "whole": false}
       ]
     },
     {
       "id": "records",
       "role": "record",
-      "description": "TODO: the rows behind a published value.",
+      "description": "The lines of the press record.",
+      "date_field": "day",
       "row_unit": "records",
       "key": ["record_id"],
       "fields": [
-        {"id": "record_id", "kind": "text", "meaning": "TODO", "missing": [""]},
-        {"id": "value", "kind": "number", "meaning": "TODO", "unit": "TODO units", "missing": [""], "whole": false}
+        {"id": "record_id", "kind": "text", "meaning": "the record number", "missing": [""]},
+        {"id": "day", "kind": "text", "meaning": "the day of the line", "missing": [""]},
+        {"id": "value", "kind": "number", "meaning": "the weight of the line", "unit": "grams", "missing": [""], "whole": false}
       ]
     }
   ],
+  "documents": [
+    {
+      "id": "manual",
+      "title": "Widget press manual",
+      "file": "__SLUG__/manual.md",
+      "sha256": "__MANUAL_SHA256__",
+      "text": "__SLUG__/manual.txt",
+      "text_sha256": "__MANUAL_SHA256__",
+      "from": "2026-01-01",
+      "to": null,
+      "open_because": "The manual names no later edition."
+    }
+  ],
+  "example": {"none_because": "The worked example has not been recorded yet."},
   "solver": {
     "engine": "z3",
     "timeout_seconds": 30,

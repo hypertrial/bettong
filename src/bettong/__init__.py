@@ -5,7 +5,13 @@ __version__ = "2.0.0.dev0"  # first: the modules below read it
 from bettong.audit import build_audit, check_coverage
 from bettong.canonical import canonical_json_bytes, seal_record, sha256_hex, verify_seal
 from bettong.cli import capability_manifest
-from bettong.contracts import contract_content_sha256, load_contract, load_registry, validate_registry
+from bettong.contracts import (
+    contract_content_sha256,
+    load_contract,
+    load_registry,
+    rules_digest,
+    validate_registry,
+)
 from bettong.errors import (
     BettongError,
     BlockedError,
@@ -30,6 +36,7 @@ from bettong.pipeline import (
     open_correction,
     promote_publication,
     qualify_investigation,
+    record_example,
     register_sources,
     replay_evidence_record,
     replay_evidence_records,
@@ -92,10 +99,12 @@ __all__ = [
     "promote_publication",
     "qualify",
     "qualify_investigation",
+    "record_example",
     "register_sources",
     "replay_evidence",
     "replay_evidence_record",
     "replay_evidence_records",
+    "rules_digest",
     "run_negative_controls",
     "run_solver",
     "scale_to_integers",

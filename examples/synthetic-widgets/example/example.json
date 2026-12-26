@@ -1,0 +1,683 @@
+{
+  "schema": "bettong.example/1",
+  "author": {
+    "agent_id": "widgets-author",
+    "session_id": "author-session"
+  },
+  "documents": {
+    "manual": {
+      "from": "2026-01-01",
+      "to": null
+    }
+  },
+  "copies_confirmed": [
+    "manual"
+  ],
+  "rule": {
+    "tables": [
+      {
+        "id": "published",
+        "role": "reported",
+        "key": [],
+        "fields": [
+          {
+            "id": "count",
+            "kind": "number",
+            "unit": "readings",
+            "whole": true,
+            "missing": [
+              ""
+            ]
+          },
+          {
+            "id": "min",
+            "kind": "number",
+            "unit": "grams",
+            "whole": false,
+            "missing": [
+              ""
+            ]
+          },
+          {
+            "id": "mean",
+            "kind": "number",
+            "unit": "grams",
+            "whole": false,
+            "missing": [
+              ""
+            ]
+          },
+          {
+            "id": "max",
+            "kind": "number",
+            "unit": "grams",
+            "whole": false,
+            "missing": [
+              ""
+            ]
+          }
+        ]
+      },
+      {
+        "id": "reading",
+        "role": "record",
+        "key": [
+          "n"
+        ],
+        "row_unit": "readings",
+        "fields": [
+          {
+            "id": "n",
+            "kind": "text",
+            "missing": [
+              ""
+            ]
+          },
+          {
+            "id": "reading",
+            "kind": "number",
+            "unit": "grams",
+            "whole": false,
+            "missing": [
+              ""
+            ]
+          }
+        ]
+      }
+    ],
+    "claims": [
+      {
+        "id": "extremes",
+        "check": "lab",
+        "undated_because": "A widget record carries no date.",
+        "fields": [
+          "published.min",
+          "published.max",
+          "reading.reading"
+        ]
+      },
+      {
+        "id": "mean",
+        "check": "linear",
+        "undated_because": "A widget record carries no date.",
+        "expect": {
+          "reading": {
+            "unstated": "Only the published count says how many there are."
+          }
+        },
+        "readings": [
+          {
+            "id": "as-published",
+            "unknowns": {},
+            "uses": {
+              "published.count": {
+                "radius": {
+                  "constant": "0"
+                }
+              },
+              "published.mean": {
+                "radius": {
+                  "constant": "0"
+                }
+              },
+              "reading.reading": {
+                "radius": {
+                  "constant": "0"
+                }
+              }
+            },
+            "equations": [
+              {
+                "left": [
+                  {
+                    "field": "published.count"
+                  }
+                ],
+                "is": "=",
+                "right": [
+                  {
+                    "count": "reading"
+                  }
+                ]
+              },
+              {
+                "left": [
+                  {
+                    "field": "published.mean"
+                  }
+                ],
+                "is": "=",
+                "right": [
+                  {
+                    "mean": "reading.reading"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "rests_on": {
+    "extremes": {
+      "lab": {
+        "reading": [
+          {
+            "document": "manual",
+            "place": "rule 3"
+          }
+        ]
+      }
+    },
+    "mean": {
+      "as-published": {
+        "reading": [
+          {
+            "document": "manual",
+            "place": "rule 2"
+          }
+        ],
+        "equations": [
+          [
+            {
+              "document": "manual",
+              "place": "rule 2"
+            }
+          ],
+          [
+            {
+              "document": "manual",
+              "place": "rule 2"
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "objections": [],
+  "cases": [
+    {
+      "id": "mean-fits",
+      "claim": "mean",
+      "unit_ref": "ex-fits",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "1.0",
+            "mean": "2.0",
+            "max": "3.0"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "2",
+            "reading": "3.0"
+          }
+        ]
+      },
+      "verdict": "SAT",
+      "readings": {
+        "as-published": {
+          "outcome": "fits",
+          "equations": [
+            {
+              "left": {
+                "value": "2",
+                "low": "2",
+                "high": "2"
+              },
+              "right": {
+                "value": "2",
+                "low": "2",
+                "high": "2"
+              }
+            },
+            {
+              "left": {
+                "value": "2",
+                "low": "2",
+                "high": "2"
+              },
+              "right": {
+                "value": "2",
+                "low": "2",
+                "high": "2"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "mean-off",
+      "claim": "mean",
+      "unit_ref": "ex-mean-off",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "1.0",
+            "mean": "2.5",
+            "max": "3.0"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "2",
+            "reading": "3.0"
+          }
+        ]
+      },
+      "verdict": "UNSAT",
+      "readings": {
+        "as-published": {
+          "outcome": "contradicts",
+          "equations": [
+            {
+              "left": {
+                "value": "2",
+                "low": "2",
+                "high": "2"
+              },
+              "right": {
+                "value": "2",
+                "low": "2",
+                "high": "2"
+              }
+            },
+            {
+              "left": {
+                "value": "5/2",
+                "low": "5/2",
+                "high": "5/2"
+              },
+              "right": {
+                "value": "2",
+                "low": "2",
+                "high": "2"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "mean-no-count",
+      "claim": "mean",
+      "unit_ref": "ex-no-count",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "",
+            "min": "1.0",
+            "mean": "2.0",
+            "max": "3.0"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "2",
+            "reading": "3.0"
+          }
+        ]
+      },
+      "verdict": "UNAVAILABLE",
+      "readings": {
+        "as-published": {
+          "outcome": "unknown",
+          "equations": []
+        }
+      }
+    },
+    {
+      "id": "mean-no-mean",
+      "claim": "mean",
+      "unit_ref": "ex-no-mean",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "1.0",
+            "mean": "",
+            "max": "3.0"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "2",
+            "reading": "3.0"
+          }
+        ]
+      },
+      "verdict": "UNAVAILABLE",
+      "readings": {
+        "as-published": {
+          "outcome": "unknown",
+          "equations": []
+        }
+      }
+    },
+    {
+      "id": "mean-no-reading",
+      "claim": "mean",
+      "unit_ref": "ex-no-reading",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "1.0",
+            "mean": "2.0",
+            "max": "3.0"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "2",
+            "reading": ""
+          }
+        ]
+      },
+      "verdict": "UNKNOWN",
+      "readings": {
+        "as-published": {
+          "outcome": "unknown",
+          "equations": []
+        }
+      }
+    },
+    {
+      "id": "mean-no-number",
+      "claim": "mean",
+      "unit_ref": "ex-no-number",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "1.0",
+            "mean": "2.0",
+            "max": "3.0"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "",
+            "reading": "3.0"
+          }
+        ]
+      },
+      "verdict": "UNKNOWN",
+      "readings": {
+        "as-published": {
+          "outcome": "unknown",
+          "equations": []
+        }
+      }
+    },
+    {
+      "id": "ends-fit",
+      "claim": "extremes",
+      "unit_ref": "ex-fits",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "1.0",
+            "mean": "2.0",
+            "max": "3.0"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "2",
+            "reading": "3.0"
+          }
+        ]
+      },
+      "verdict": "SAT"
+    },
+    {
+      "id": "max-off",
+      "claim": "extremes",
+      "unit_ref": "ex-max-off",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "1.0",
+            "mean": "2.0",
+            "max": "3.1"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "2",
+            "reading": "3.0"
+          }
+        ]
+      },
+      "verdict": "UNSAT"
+    },
+    {
+      "id": "no-min",
+      "claim": "extremes",
+      "unit_ref": "ex-no-min",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "",
+            "mean": "2.0",
+            "max": "3.0"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "2",
+            "reading": "3.0"
+          }
+        ]
+      },
+      "verdict": "UNAVAILABLE"
+    },
+    {
+      "id": "no-max",
+      "claim": "extremes",
+      "unit_ref": "ex-no-max",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "1.0",
+            "mean": "2.0",
+            "max": ""
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "2",
+            "reading": "3.0"
+          }
+        ]
+      },
+      "verdict": "UNAVAILABLE"
+    },
+    {
+      "id": "ends-no-reading",
+      "claim": "extremes",
+      "unit_ref": "ex-no-reading",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "1.0",
+            "mean": "2.0",
+            "max": "3.0"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "2",
+            "reading": ""
+          }
+        ]
+      },
+      "verdict": "UNKNOWN"
+    },
+    {
+      "id": "ends-no-number",
+      "claim": "extremes",
+      "unit_ref": "ex-no-number",
+      "files": [
+        {
+          "name": "cases.csv",
+          "sha256": "381bb9d617f18984c4a1daad7e7e1d2c60fb10200751330ef1926124aadcdfbc",
+          "origin": "invented"
+        }
+      ],
+      "rows": {
+        "published": [
+          {
+            "count": "2",
+            "min": "1.0",
+            "mean": "2.0",
+            "max": "3.0"
+          }
+        ],
+        "reading": [
+          {
+            "n": "1",
+            "reading": "1.0"
+          },
+          {
+            "n": "",
+            "reading": "3.0"
+          }
+        ]
+      },
+      "verdict": "UNKNOWN"
+    }
+  ]
+}

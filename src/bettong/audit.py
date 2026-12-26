@@ -7,10 +7,10 @@ from itertools import pairwise
 from typing import Any
 
 from bettong.contracts import contract_content_sha256
+from bettong.documents import compile_contract
 from bettong.errors import BettongError, ValidationError
 from bettong.evidence import checked_packs
 from bettong.exact import parse_rational
-from bettong.rules import compile_rules
 from bettong.schemas import validate_instance
 from bettong.second import listed_sha256
 
@@ -112,6 +112,7 @@ def build_audit(
     inputs: Mapping[str, str],
     made_by: Mapping[str, Any],
     second_reader: Mapping[str, Any] | Callable[[], Mapping[str, Any]],
+    example: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return an audit report built from packs of sealed evidence records.
 
@@ -121,7 +122,10 @@ def build_audit(
     claim, and packs the index entry of each pack. second_reader is what the second reader agreed on:
     {"program_sha256", "rows" by table, "pairs" by claim, "verdicts": by "lab" claim agreed, second_decides and
     first_decides}, or {"none_because"}; or a function that returns it, called once the evidence has been counted.
-    It is not checked here; gate_failures holds it against the contract.
+    It is not checked here; gate_failures holds it against the contract. documents are the contract's, without
+    their files' names. example is what the ledger and compare_readers know of the worked example: {"sha256"} with
+    cases, reviewers, no_near_miss and, for a pinned version, other_session and refused; None: what the contract
+    says alone. gate_failures holds its sha256 or none_because against the contract.
     The result is validated against the audit-report schema.
     Raises ValidationError: the errors of recount_frame and schema_invalid. No side effects.
     """
@@ -134,7 +138,7 @@ def build_audit(
 
     claims = recount_frame(contract, listed(), expected_refs)
     audit = {
-        "schema": "bettong.audit-report/4",
+        "schema": "bettong.audit-report/5",
         "investigation": contract["investigation"],
         "contract_content_sha256": contract_content_sha256(contract),
         "frame": {**frame, "expected": {claim_id: counts["expected"] for claim_id, counts in claims.items()}},
@@ -144,9 +148,20 @@ def build_audit(
         "made_by": dict(made_by),
         "inputs": dict(inputs),
         "second_reader": dict(second_reader() if callable(second_reader) else second_reader),
+        "documents": _documents(contract),
+        "example": dict(_example_of(contract) if example is None else example),
     }
     validate_instance("audit-report", audit)
     return audit
+
+
+def _documents(contract: Mapping[str, Any]) -> list[dict[str, Any]]:
+    kept = ("id", "title", "sha256", "text_sha256", "from", "to")
+    return [{name: entry[name] for name in kept} for entry in contract["documents"]]
+
+
+def _example_of(contract: Mapping[str, Any]) -> dict[str, Any]:
+    return {name: value for name, value in contract["example"].items() if name != "file"}
 
 
 def check_coverage(
@@ -201,7 +216,8 @@ def gate_failures(
     Codes: those of check_coverage after its recount; missing_units (also an audit without records);
     blocked_units; inconclusive_overrun (against promotion.max_inconclusive); contract_mismatch, also for a frame
     kind that is not FRAME_KIND of the contract's mode, and for a second_reader that is not the contract's: the
-    reason it gives, or the digest of its files, its tables, the expected pairs of each claim and the "lab" claims;
+    reason it gives, or the digest of its files, its tables, the expected pairs of each claim and the "lab" claims,
+    and for documents or an example that are not the contract's;
     audit_mismatch, for its counts of rows and verdicts that the claims cannot have; and second_reader_undecided
     (unless the contract is exploratory) when a "lab" pair was decided by one reader only. Contradictory units
     never fail a gate. No side effects.
@@ -213,6 +229,17 @@ def gate_failures(
         failures.append(
             {"code": "contract_mismatch", "next_action": f"Rebuild the audit with frame kind {kind!r}."}
         )
+    stated = _example_of(contract)
+    kept = {name: audit["example"].get(name) for name in stated}
+    example = audit["example"]
+    incomplete = contract["mode"] != "exploratory" and (
+        example.get("other_session") is not True
+        or not example.get("cases")
+        or not {"reviewers", "no_near_miss", "refused"} <= example.keys()
+    )
+    if audit["documents"] != _documents(contract) or kept != stated or incomplete:
+        action = "Rebuild the audit with the contract's documents and worked example."
+        failures.append({"code": "contract_mismatch", "next_action": action})
     if all(failure["code"] != "count_mismatch" for failure in failures):  # else its pairs say nothing
         failures += _second_failures(audit["second_reader"], contract, claims)
     if any(found["missing"] > 0 for found in claims.values()) or not counts["processed"]:
@@ -272,7 +299,7 @@ def _second_failures(
         ]
     if "none_because" in declared:
         return []
-    rules = compile_rules(contract["tables"], contract["claims"])
+    rules = compile_contract(contract)
     decided = {
         claim_id: counts["compatible"] + counts["contradictory"] for claim_id, counts in claims.items()
     }

@@ -1,4 +1,4 @@
-"""The bettong command line: one JSON envelope per command, and the lab CLI that the scaffold generates."""
+"""The bettong command line and the lab CLI that the scaffold generates."""
 
 import argparse
 import contextlib
@@ -17,11 +17,13 @@ from dataclasses import dataclass, replace
 from functools import partial
 from importlib.resources import files
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, NoReturn
 
 import bettong
 from bettong.canonical import digest_of, file_sha256, load_json, read_failure, utc_now
 from bettong.contracts import contract_content_sha256, load_contract, load_registry
+from bettong.documents import compile_contract
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
 from bettong.evidence import check_evidence, replay_evidence, replayer
 from bettong.ledger import ROLES, Actor, Ledger, RunState
@@ -29,6 +31,11 @@ from bettong.pipeline import (
     Adapters,
     PhaseResult,
     Run,
+    _decoded_rows,
+    _example_differences,
+    _example_sources,
+    _mismatch,
+    _read_example,
     acquire_sources,
     attest_publication,
     build_audit_report,
@@ -36,11 +43,13 @@ from bettong.pipeline import (
     check_population,
     compare_readers,
     decode_population,
+    draft_contract,
     freeze_contract,
     frozen_as,
     open_correction,
     promote_publication,
     qualify_investigation,
+    record_example,
     register_sources,
     replay_evidence_records,
     validate_population,
@@ -49,10 +58,11 @@ from bettong.policy import Policy
 from bettong.publication import FormatterAdapter, validate_manifest
 from bettong.replaykit import kit_packs, verify_replay_kit
 from bettong.scaffold import init_investigation
-from bettong.schemas import KINDS, load_schema, validate_instance
+from bettong.schemas import KINDS, load_schema, validate_author_draft, validate_instance
 from bettong.solver import DECISIVE, Verdict, run_solver
 from bettong.store import Store
 from bettong.testing import SYNTHETIC_CASES, SYNTHETIC_EXPECTED, SyntheticCase, run_synthetic
+from bettong.wording import for_author, frame, in_words
 
 _BUDGETS = ("max_total_bytes", "max_objects", "max_runtime_seconds", "max_solver_calls")
 _UNDECIDED = (
@@ -161,7 +171,9 @@ def _stdout_discarded() -> Iterator[None]:
             os.close(saved)
 
 
-def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pretty: bool) -> int:
+def run_command(
+    name: str, work: Callable[[], CommandResult], *, debug: bool, pretty: bool, plain_key: str | None = None
+) -> int:
     """Run work, print its envelope on stdout, log one line on stderr, and return the exit code.
 
     This is the only place either CLI prints the envelope. While work runs, stdout (sys.stdout and file descriptor 1)
@@ -169,7 +181,7 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
 
     Params: name is the command name in the envelope; work returns the CommandResult, or raises; debug puts the
     traceback of an unexpected error into the log line; pretty indents the envelope (a terminal), otherwise it is
-    one line.
+    one line. plain_key prints that data field as text on success; failures still use an envelope.
 
     The envelope has status, command, bettong_version, artifacts (name, path, sha256), errors and data. A
     BettongError becomes its entry in errors. Any other exception becomes code "internal" with the type name only,
@@ -216,7 +228,11 @@ def run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pr
             ]
     code = _exit_code(errors)
     try:
-        text = _envelope(name, artifacts, errors, data, pretty)
+        text = (
+            data[plain_key].rstrip("\n")
+            if plain_key is not None and not errors
+            else _envelope(name, artifacts, errors, data, pretty)
+        )
     except (TypeError, ValueError):
         errors = [
             *errors,
@@ -322,7 +338,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     Params: argv defaults to sys.argv[1:]. Exit codes: 0 ok, 2 usage or validation, 5 precondition, 3 blocked,
     4 policy denied, 1 unexpected or otherwise (see run_command). --help prints argparse's help on stdout and
-    exits 0 through SystemExit; it is the only output that is not the envelope. Reads no stdin, prompts for nothing.
+    exits 0 through SystemExit. example --print uses plain text unless --json is given. Reads no stdin, prompts for nothing.
     Side effects: as the command's (see COMMANDS), the envelope on stdout and the log line on stderr.
     """
     arguments = sys.argv[1:] if argv is None else argv
@@ -349,7 +365,16 @@ def _dispatch(
     except ValidationError as error:  # raised by _Parser.error, so argparse writes nothing
         return run_command("usage", partial(_reraise, error), debug=False, pretty=pretty)
     command = commands[args.command]
-    return run_command(f"{prefix}{args.command}", partial(command.run, args), debug=args.debug, pretty=pretty)
+    plain_key = (
+        "for_author" if not prefix and args.command == "example" and args.print and not args.json else None
+    )
+    return run_command(
+        f"{prefix}{args.command}",
+        partial(command.run, args),
+        debug=args.debug,
+        pretty=pretty,
+        plain_key=plain_key,
+    )
 
 
 def _reraise(error: BaseException) -> CommandResult:
@@ -651,6 +676,8 @@ def _replay(args: argparse.Namespace) -> CommandResult:
             "second_reader": kit.second_reader,
             "second_reader_note": "The kit holds no second reader: its files are only named by their hashes in "
             "contract.json, and this replay did not run it.",
+            "unchecked_note": "Nothing here checks the quotes, the text copies, the sessions or the worked example: "
+            "the kit holds the quotes (contract.json) and no document.",
         }
         if kit.fully_replayed:
             return CommandResult(data)
@@ -722,8 +749,13 @@ def _check(args: argparse.Namespace) -> CommandResult:
     warning, second_reader_imports_lab, which fails nothing: it comes from a plain search of the text for import
     lines, so it is only a hint, and a program can reach the lab's code in other ways.
 
+    A description or meaning of a contract that holds a digit is a warning too, digits_in_text: it would reach the
+    author of the worked example. With --words, data["words"] holds each contract in words. With --reader,
+    the named trusted reader checks the rows of each existing worked example's raw files against its cases.
+
     Returns data.checks [{name, status: ok|warn|fail, detail}], and one error per failed check, with its code and
-    next_action. No file contents appear in an error or a check. Raises nothing itself. Side effects: none.
+    next_action. No file contents appear in an error or a check. Raises nothing itself. With --reader, runs the trusted
+    reader on temporary copies in a fresh store and removes the store afterwards.
     """
     repo = Path(args.repo).resolve()
     data_dir = Path(args.data_dir)
@@ -820,6 +852,12 @@ def _check(args: argparse.Namespace) -> CommandResult:
     for path in listed("contracts", repo / "contracts", "*.json"):
         if path.name == "data-sources.json":
             continue
+        try:
+            candidate = load_json(path)
+        except BettongError:
+            candidate = None  # load_contract reports malformed files
+        if isinstance(candidate, dict) and candidate.get("schema") == "bettong.example/1":
+            continue
         name = _rel(repo, path)
         if (contract := step(name, partial(load_contract, path))) is not None:
             contracts[name] = contract
@@ -827,7 +865,17 @@ def _check(args: argparse.Namespace) -> CommandResult:
                 f"{name}: pin", partial(_pinned, contract, events, ledgers), "pinned as its version requires"
             )
     lab = {"reader", *(path.stem for path in listed("src", repo / "src", "*", kind="any"))}
+    reader = step("reader", partial(_reader, args.reader)) if args.reader else None
     for name, contract in contracts.items():
+        example = contract.get("example", {})
+        if reader is not None and "file" in example and ((repo / name).parent / example["file"]).exists():
+            step(
+                f"{name}: example reader",
+                partial(_check_example_reader, (repo / name).parent, contract, reader),
+            )
+        if found := _digits(contract):
+            detail = f"digits_in_text: an author of a worked example reads these: {', '.join(found[:20])}"
+            checks.append({"name": f"{name}: descriptions", "status": "warn", "detail": detail})
         for entry in contract["second_reader"].get("files", []):
             path = (repo / name).parent / entry["path"]
             try:
@@ -952,7 +1000,122 @@ def _check(args: argparse.Namespace) -> CommandResult:
                 )
             ]
         record_many(_rel(repo, path), problems)
-    return CommandResult({"checks": checks}, errors=errors)
+    if not args.words:
+        return CommandResult({"checks": checks}, errors=errors)
+    words = {
+        name: f"{in_words(contract, compile_contract(contract))}\nNot for the example's author.\n"
+        for name, contract in contracts.items()
+    }
+    return CommandResult({"checks": checks, "words": words}, errors=errors)
+
+
+def _reader(spec: str) -> Any:
+    """Load the explicitly named trusted reader class or instance."""
+    module, _, attribute = spec.partition(":")
+    if not module or not attribute:
+        raise ValidationError(
+            "the reader is not module:attribute",
+            code="reader_invalid",
+            next_action="Name a reader as module:attribute.",
+        )
+    try:
+        target = getattr(importlib.import_module(module), attribute)
+        reader = target() if inspect.isclass(target) else target
+    except (Exception, SystemExit) as error:
+        raise PreconditionError(
+            f"the reader could not be loaded ({type(error).__name__})",
+            code="reader_unavailable",
+            next_action="Make the trusted reader importable and check module:attribute.",
+        ) from None
+    if not callable(getattr(reader, "decode", None)):
+        raise ValidationError(
+            "the reader has no decode method", code="reader_invalid", next_action="Name the lab's reader."
+        )
+    return reader
+
+
+def _check_example_reader(folder: Path, contract: Mapping[str, Any], reader: Any) -> None:
+    """Check the example's files and compare the trusted reader's rows with its cases."""
+    example = _read_example(folder, contract)
+    rules = compile_contract(contract)
+    read: dict[str, list[tuple[str, str, Sequence[str]]]] = {}
+    with TemporaryDirectory(prefix="bettong-example-") as root, Store(Path(root).resolve()) as store:
+        for sha256 in _example_sources(store, folder, contract, example):
+            read[sha256] = [
+                (
+                    row["unit_ref"],
+                    row["table"],
+                    [row["values"][key] for key in rules.tables[row["table"]].fields],
+                )
+                for row, _ in _decoded_rows(reader, dict(contract), rules, store, sha256)
+            ]
+    _read_example(folder, contract)  # a reader must not change its inputs
+    differences = _example_differences(rules, example, read, "reader")
+    if differences:
+        raise _mismatch(differences)
+
+
+def _digits(contract: Mapping[str, Any]) -> list[str]:
+    """Return where a description or meaning of a contract's tables and claims holds a digit, which may give a
+    number of the rule away to the author of a worked example.
+    """
+    texts = []
+    for table in contract["tables"]:
+        texts.append((f"tables.{table['id']}", table["description"]))
+        texts += [(f"tables.{table['id']}.{field['id']}", field["meaning"]) for field in table["fields"]]
+    for claim in contract["claims"]:
+        texts.append((f"claims.{claim['id']}", claim["description"]))
+        for reading in claim.get("readings", ()):
+            head = f"claims.{claim['id']}.{reading['id']}"
+            texts.append((head, reading["description"]))
+            texts += [(f"{head}.{name}", item["meaning"]) for name, item in reading["unknowns"].items()]
+    return [where for where, text in texts if any(map(str.isdigit, text))]
+
+
+def _example(args: argparse.Namespace) -> CommandResult:
+    """What the author of a worked example is told, its frame, or record the example: one of the three.
+
+    Raises ValidationError (usage) unless exactly one is asked for, and with --example without an agent and a
+    session; the errors of draft_contract and record_example; PreconditionError (file_exists, write_failed) for the
+    frame. Side effects: --frame writes a new file, --example appends to the ledger.
+    """
+    if sum((args.print, args.frame is not None, args.example is not None)) != 1:
+        raise _usage("give exactly one of --print, --frame and --example")
+    contract_path = Path(args.contract)
+    contract = draft_contract(contract_path)
+    if args.print:
+        return CommandResult({"for_author": for_author(contract)})
+    if args.frame is not None:
+        target = Path(args.frame)
+        try:
+            with open(target, "x", encoding="utf-8") as handle:
+                handle.write(json.dumps(frame(contract), indent=2) + "\n")
+        except FileExistsError:
+            raise PreconditionError(
+                f"the file exists already: {target}",
+                code="file_exists",
+                next_action="Name a new file: a frame is never written over an example.",
+            ) from None
+        except OSError as error:
+            raise PreconditionError(
+                f"cannot write {target}: {error.strerror}",
+                code="write_failed",
+                next_action="Name a new file in a folder that can be written to.",
+            ) from None
+        return CommandResult({"frame": str(target)}, artifacts=(target,))
+    if args.agent_id is None or args.session_id is None:
+        raise _usage("--example needs --agent-id and --session-id")
+    validate_author_draft(contract, recording=True)
+    default = contract_path.resolve().parent.parent / "investigations" / contract["investigation"]
+    ledger = Ledger(Path(args.ledger) if args.ledger else default / "ledger.jsonl")
+    actor = Actor(args.role, args.agent_id, args.session_id)
+    result = record_example(contract_path, Path(args.example), ledger=ledger, actor=actor)
+    note = "Recorded. Nothing was compared with the contract's rule: freeze does that."
+    return CommandResult({**result.outputs, "dropped": result.data["dropped"], "note": note})
+
+
+def _usage(message: str) -> ValidationError:
+    return ValidationError(message, code="usage_invalid", next_action="Run example --help to see the flags.")
 
 
 def _imports(text: str, names: set[str]) -> bool:
@@ -1661,9 +1824,43 @@ COMMANDS: dict[str, _Command] = {
                 {"required": True, "type": _path, "metavar": "PATH", "help": "the consumer repository"},
             ),
             _DATA_DIR,
+            (
+                ("--reader",),
+                {"metavar": "MODULE:ATTRIBUTE", "help": "trusted lab reader for the example's raw files"},
+            ),
+            (
+                ("--words",),
+                {
+                    "action": "store_true",
+                    "help": "also every contract in words, for reviewers, not for an example's author",
+                },
+            ),
         ),
-        outputs=("checks",),
-        exit_codes=(0, 1, 2, 5),
+        outputs=("checks", "words"),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+    ),
+    "example": _Command(
+        purpose="The worked example: print what its author is told, write its frame, or record it in the ledger.",
+        run=_example,
+        arguments=(
+            (("--contract",), {"required": True, "type": _path, "metavar": "PATH", "help": "the contract"}),
+            (("--print",), {"action": "store_true", "help": "what to tell the author"}),
+            (
+                ("--frame",),
+                {"type": _path, "metavar": "FILE", "help": "write an unfilled example.json there"},
+            ),
+            (("--example",), {"type": _path, "metavar": "FILE", "help": "record this example.json"}),
+            (
+                ("--ledger",),
+                {"type": _path, "metavar": "PATH", "help": "default: the investigation's, beside contracts/"},
+            ),
+            (("--agent-id",), {"metavar": "ID", "help": "the author; required with --example"}),
+            (("--session-id",), {"metavar": "ID", "help": "the author's session; required with --example"}),
+            (("--role",), {"choices": ROLES, "default": "scaffolder", "help": "role of this session"}),
+        ),
+        outputs=("for_author", "frame", "example", "rules_digest", "dropped", "note"),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+        side_effects=("writes a new file (--frame)", "appends one ledger event (--example)"),
     ),
     "replay": _Command(
         purpose="Re-derive the verdict of an evidence record or a replay kit. Exit 0 only when verified. "
@@ -1688,6 +1885,7 @@ COMMANDS: dict[str, _Command] = {
             "unverified",
             "unproven",
             "second_reader",
+            "unchecked_note",
         ),
         exit_codes=(0, 1, 2, 3, 4, 5),
         side_effects=("resets Z3's process-wide parameters while it solves",),

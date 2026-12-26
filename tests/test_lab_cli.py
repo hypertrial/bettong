@@ -36,6 +36,7 @@ from lab import (
     registry,
     second_reader,
     source_bytes,
+    sourced,
     write_json,
     write_redecider,
 )
@@ -101,7 +102,7 @@ def make_lab(base: Path) -> Lab:
     data.mkdir()
     program = second_reader(repo / "contracts", units=list(CASES))
     contract = exploratory_contract(investigation=SLUG, regression=golden_regression(), second_reader=program)
-    write_json(repo / f"contracts/{SLUG}-contract-v1.json", contract)
+    write_json(repo / f"contracts/{SLUG}-contract-v1.json", sourced(repo / "contracts", contract))
     write_json(repo / "contracts/data-sources.json", registry())
     write_json(repo / "config/exceptions.json", {"schema": "bettong.exceptions/1", "exceptions": []})
     (repo / "golden.json").write_text(json.dumps(GOLDEN), encoding="utf-8")
@@ -393,7 +394,10 @@ def test_the_default_contract_is_the_highest_numbered_version(tmp_path: Path) ->
     for version in (9, 10):
         write_json(
             lab.repo / f"contracts/{SLUG}-contract-v{version}.json",
-            exploratory_contract(investigation=SLUG, version=version, second_reader=program),
+            sourced(
+                lab.repo / "contracts",
+                exploratory_contract(investigation=SLUG, version=version, second_reader=program),
+            ),
         )
     # A name whose suffix is not a number is not a version, whatever its value.
     write_json(

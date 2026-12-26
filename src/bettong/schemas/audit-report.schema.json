@@ -5,10 +5,10 @@
   "additionalProperties": false,
   "required": [
     "schema", "investigation", "contract_content_sha256", "frame", "counts", "claims", "packs", "made_by", "inputs",
-    "second_reader"
+    "second_reader", "documents", "example"
   ],
   "properties": {
-    "schema": {"const": "bettong.audit-report/4"},
+    "schema": {"const": "bettong.audit-report/5"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "contract_content_sha256": {"$ref": "#/$defs/sha256"},
     "frame": {
@@ -59,6 +59,50 @@
       }
     },
     "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}},
+    "documents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "sha256", "text_sha256", "from", "to"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "title": {"type": "string", "minLength": 1},
+          "sha256": {"$ref": "#/$defs/sha256"},
+          "text_sha256": {"$ref": "#/$defs/sha256"},
+          "from": {"type": ["string", "null"]},
+          "to": {"type": ["string", "null"]}
+        }
+      }
+    },
+    "example": {
+      "type": "object",
+      "if": {"required": ["none_because"]},
+      "then": {"additionalProperties": false, "properties": {"none_because": {"type": "string", "minLength": 1}}},
+      "else": {
+        "additionalProperties": false,
+        "required": ["sha256"],
+        "properties": {
+          "sha256": {"$ref": "#/$defs/sha256"},
+          "cases": {"$ref": "#/$defs/count"},
+          "reviewers": {"type": "array", "items": {"type": "string"}},
+          "no_near_miss": {"$ref": "#/$defs/count"},
+          "other_session": {"type": "boolean"},
+          "refused": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["code", "detail"],
+              "properties": {
+                "code": {"enum": ["worked_example_mismatch", "example_objection"]},
+                "detail": {"type": "string"}
+              }
+            }
+          }
+        }
+      }
+    },
     "second_reader": {
       "type": "object",
       "if": {"required": ["none_because"]},

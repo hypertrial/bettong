@@ -35,11 +35,24 @@ def _verifier() -> dict[str, str]:
 def contract() -> dict[str, Any]:
     """Exploratory contract: unsealed, one population, claim, tolerance, rule and allowed host."""
     return {
-        "schema": "bettong.contract/2",
+        "schema": "bettong.contract/3",
         "investigation": INVESTIGATION,
         "version": 1,
         "question": "Do the published widget counts agree with the widget records?",
         "mode": "exploratory",
+        "documents": [
+            {
+                "id": "manual",
+                "title": "Widget manual",
+                "file": "manual.pdf",
+                "sha256": "0" * 64,
+                "text": "manual.txt",
+                "text_sha256": "0" * 64,
+                "from": "2000-01-01",
+                "to": "2999-12-31",
+            }
+        ],
+        "example": {"file": "example.json", "sha256": "0" * 64},
         "populations": [
             {"id": "widgets", "description": "All synthetic widgets.", "predicate": "kind == 'widget'"}
         ],
@@ -50,6 +63,8 @@ def contract() -> dict[str, Any]:
                 "population_id": "widgets",
                 "check": "lab",
                 "fields": ["published.count", "records.kind"],
+                "undated_because": "Widgets carry no date.",
+                "cites": [{"document": "manual", "quote": "A widget is what its records say.", "place": "1"}],
             }
         ],
         "tables": [
@@ -105,6 +120,20 @@ def contract() -> dict[str, Any]:
         "promotion": {"min_coverage": "2/3", "max_inconclusive": 0},
         "publication": {"csv_columns": ["claim_id", "unit_ref", "count"], "allow_preliminary": False},
         "extensions": {},
+    }
+
+
+def example_facts(contract: dict[str, Any]) -> dict[str, Any]:
+    """Synthetic facts of a worked example for direct audit builders."""
+    if "none_because" in contract["example"]:
+        return dict(contract["example"])
+    return {
+        "sha256": contract["example"]["sha256"],
+        "cases": 1,
+        "reviewers": [],
+        "no_near_miss": 0,
+        "other_session": True,
+        "refused": [],
     }
 
 
@@ -179,7 +208,7 @@ def evidence() -> dict[str, Any]:
 def audit_report() -> dict[str, Any]:
     """Audit of one pack, consistent with its counts (one compatible unit of one expected)."""
     return {
-        "schema": "bettong.audit-report/4",
+        "schema": "bettong.audit-report/5",
         "investigation": INVESTIGATION,
         "contract_content_sha256": DIGEST_A,
         "frame": {"kind": "confirmation", "expected": {"count": 1}, "window": "synthetic window"},
@@ -223,6 +252,8 @@ def audit_report() -> dict[str, Any]:
         },
         "inputs": {"feed": DIGEST_B},
         "second_reader": {"none_because": "A synthetic audit has no second reader."},
+        "documents": [],
+        "example": {"none_because": "A synthetic audit has no worked example."},
     }
 
 
@@ -347,6 +378,19 @@ def rules() -> dict[str, Any]:
     return {"schema": "bettong.rules/2", "tables": [], "claims": []}
 
 
+def example() -> dict[str, Any]:
+    return {
+        "schema": "bettong.example/1",
+        "author": {"agent_id": "author", "session_id": "session"},
+        "documents": {},
+        "copies_confirmed": [],
+        "rule": {"tables": [], "claims": []},
+        "rests_on": {},
+        "objections": [],
+        "cases": [],
+    }
+
+
 BUILDERS: dict[str, Callable[[], dict[str, Any]]] = {
     "contract": contract,
     "data-sources": data_sources,
@@ -359,6 +403,7 @@ BUILDERS: dict[str, Callable[[], dict[str, Any]]] = {
     "capability-manifest": capability_manifest,
     "run-state": run_state,
     "rules": rules,
+    "example": example,
 }
 
 

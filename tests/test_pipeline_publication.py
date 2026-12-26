@@ -60,6 +60,7 @@ from lab import (
     remembered_events,
     saved,
     second_reader,
+    sourced,
     two_claims,
     write_json,
     write_redecider,
@@ -246,7 +247,7 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     assert manifest["attestation"] == digest_of(attestation)
     rows = sum(compared["rows"].values())
     assert manifest["result"] == (
-        f"1 of 3 published means disagree A second reader read the raw files again and agreed on {rows} rows, 3 "
+        f"1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. A second reader read the raw files again and agreed on {rows} rows, 3 "
         "pairs and 2 verdicts."
     )
     assert {source["url"] for source in manifest["sources"]} == {FEED_URL, "local:archive"}
@@ -975,7 +976,7 @@ def change_data(lab: Lab) -> None:
 def new_version(lab: Lab, version: int = 2, *, freeze: bool = True, **changes: Any) -> None:
     second = json.loads(lab.contract_path.read_text(encoding="utf-8"))["second_reader"]
     changes = {"regression": golden_regression(), "second_reader": second, **changes}
-    contract = exploratory_contract(version=version, **changes)
+    contract = sourced(lab.root, exploratory_contract(version=version, **changes))
     write_json(lab.contract_path, contract)
     if freeze:
         lab.freeze()

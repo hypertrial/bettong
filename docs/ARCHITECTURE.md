@@ -38,6 +38,10 @@ One line each, in `src/bettong/`:
 - `exact`: exact rational parsing, formatting and scaling, and SMT-LIB literals.
 - `schemas`: the JSON Schema of each record kind, and validation against it.
 - `rules`: the tables and claims of a contract, and the one place that reads a unit's text into numbers.
+- `documents`: the manuals a contract cites, the quotes from them and the days on which they apply.
+- `wording`: a contract in words, and what the author of its worked example is told.
+- `compare`: the author's statement of the rule beside the contract's.
+- `example`: the cases of a worked example, and the values of both sides of an equation.
 - `contracts`: loading, validating and hashing contracts and source registries.
 - `policy`: the policy and budgets of a contract, the usage counters and the gate result.
 - `store`: the content-addressed store: originals, parser cache, assets (JSON, zip and packs of JSON lines), the latest
@@ -68,7 +72,8 @@ One line each, in `src/bettong/`:
 
 The pipeline runs twelve phases in this order. Each phase appends one ledger event.
 
-1. `freeze_contract` (operator): seals the contract in place and pins its hash in the ledger.
+1. `freeze_contract` (operator): checks the documents, the quotes and the worked example, seals the contract in
+   place and pins its hash in the ledger.
 2. `register_sources` (operator): reads the source registry.
 3. `acquire_sources` (operator): downloads or copies the raw files into the store.
 4. `decode_population` (operator): runs the reader over each raw file, sorts the rows on disk and stores them in
@@ -87,7 +92,14 @@ The pipeline runs twelve phases in this order. Each phase appends one ledger eve
 11. `attest_publication` (verifier): runs every check again in its own session, then signs the claim digest.
 12. `promote_publication` (operator or verifier): records the edition in the ledger, then writes the files.
 
-Side paths outside the order: `replay_evidence_record` and `replay_evidence_records` run in any role, and
+Before a contract is frozen, another session states its rule again from the documents, without having seen it, and
+works a few cases by hand (`record_example`, role `scaffolder`). Freezing compares the two statements; both readers
+read the cases' raw files at `compare_readers`, and qualification decides the cases.
+
+A claim whose tables are dated is decided under the readings whose documents cover the days of the unit's rows. Each
+record names the readings left out, and every check of the record, in a kit too, works that out again from its rows.
+
+Side paths outside the order: `record_example`, `replay_evidence_record` and `replay_evidence_records` run in any role, and
 `open_correction` runs as operator after a promotion. `replay_evidence_records` replays the whole evidence in one
 pass over its packs and records one event.
 
@@ -213,7 +225,13 @@ saved head, and continues. A phase out of order is refused (`phase_out_of_order`
 ## Trust model
 
 There are four roles: `operator`, `falsifier`, `verifier` and `scaffolder`. Each phase names the roles that may
-run it (`role_not_allowed` otherwise). The scaffolder role records only the `init` event.
+run it (`role_not_allowed` otherwise). The scaffolder role can initialize a project or record an example. Use a separate
+session for the example. The first successful freeze of a version pins an earlier record by event hash. Its
+author may do no other work in that investigation (`same_session`). A refused role or session check leaves
+the author eligible. A mismatch in any phase, including exploration, rules out changes from an author who
+had already attempted a record. A corrected contract can use the same file recorded again by the original author.
+The verifier checks both rules and derives the audit's example facts from the verified files and ledger.
+Promotion rechecks the author's history even when recovering from a failed publication write.
 
 There are no human gates. The verifier's attestation is the only sign-off. It is an agent's ledger event that
 signs the claim digest and four statements: `evidence_replayed`, `second_reader_agrees`, `regression_passed` and
@@ -235,6 +253,15 @@ Other points. Credentials come from a callable that the lab injects, and Bettong
 download host must be allowed by both the contract's policy and the source's endpoint hosts, over HTTPS only.
 Forged ledgers are out of scope: a hand-written promotion event cannot publish an edition that no attestation
 covers, but a forged event can publish one that was doubted.
+
+## What Bettong cannot catch
+
+- The same wrong idea in the contract and in the example: two sessions that misread a manual alike agree.
+- A wrong description or meaning in the contract that leads the author the same way. `check` warns about digits in them.
+- A word of the rule language that both misunderstand in a way no case shows.
+- A field or flag that neither declared, and a mistake that happens to agree in every case worked.
+- That a text copy is the manual, that a quote supports its reading, and that the author did not look at the
+  contract: sessions are self-declared. A replay kit checks none of the quotes, copies, sessions or the example.
 
 ## Known limits
 

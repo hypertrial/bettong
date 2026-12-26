@@ -1,4 +1,4 @@
-"""JSON Schemas for the eleven Bettong kinds.
+"""JSON Schemas for the twelve Bettong kinds.
 
 Field lists below are written out by hand, not taken from the schema files. Assertions use error codes only.
 """
@@ -127,6 +127,16 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "ledger_head",
     ),
     "rules": ("schema", "tables", "claims"),
+    "example": (
+        "schema",
+        "author",
+        "documents",
+        "copies_confirmed",
+        "rule",
+        "rests_on",
+        "objections",
+        "cases",
+    ),
 }
 
 # Paths to required fields inside nested closed objects.
@@ -300,9 +310,9 @@ def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
     Draft202012Validator.check_schema(schema)
     version = {
         "manifest": 4,
-        "audit-report": 4,
+        "audit-report": 5,
         "evidence": 5,
-        "contract": 2,
+        "contract": 3,
         "rules": 2,
         "attestation": 2,
     }.get(kind, 1)
@@ -311,7 +321,7 @@ def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
 
 def test_kinds_are_the_spec_kinds() -> None:
     assert sorted(KINDS) == sorted(REQUIRED_TOP)
-    assert len(KINDS) == 11
+    assert len(KINDS) == 12
 
 
 def test_unknown_kind_is_refused() -> None:
@@ -750,3 +760,60 @@ def test_a_bad_rules_instance_fails(path: tuple[str | int, ...], value: Any) -> 
     document = _rules_document()
     changed = without(document, path) if value is None else with_value(document, path, value)
     _assert_code(changed, "rules")
+
+
+@pytest.mark.parametrize(("low", "valid"), [("-3/4", True), ("2.50", True), ("1e3", False), (2, False)])
+def test_a_full_example_holds_its_numbers_as_text(low: object, valid: bool) -> None:
+    side = {"value": "1", "low": low, "high": "3"}
+    equation = {"left": side, "right": side, "unknowns": ["loss"]}
+    file = {"name": "u1.csv", "sha256": DIGEST_A, "origin": "invented"}
+    case = {"id": "one", "claim": "total", "unit_ref": "u1", "files": [file], "verdict": "SAT"}
+    case |= {"rows": {"tank": [{"total": "1"}]}}
+    case |= {"readings": {"plain": {"outcome": "fits", "equations": [equation]}}}
+    document = with_value(BUILDERS["example"](), ("cases",), [case])
+    if valid:
+        validate_instance("example", document)
+    else:
+        _assert_code(document, "example")
+
+
+@pytest.mark.parametrize(
+    ("rests", "valid"),
+    [
+        ({"reading": [{"document": "guide", "place": "1"}], "equations": [], "unknowns": {}}, True),
+        ({"reading": "not_found", "unknowns": {"loss": "not_found"}}, True),
+        ({"reading": []}, False),
+        ({"reading": "found"}, False),
+        ({"equations": []}, False),
+        ({"reading": [{"document": "guide"}]}, False),
+    ],
+)
+def test_an_example_says_where_each_part_of_its_rule_rests(rests: object, valid: bool) -> None:
+    document = with_value(BUILDERS["example"](), ("rests_on",), {"total": {"plain": rests}})
+    if valid:
+        validate_instance("example", document)
+    else:
+        _assert_code(document, "example")
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "value", "valid"),
+    [
+        ("contract", ("example",), {"none_because": "no manual"}, True),
+        ("contract", ("example",), {"file": "example/example.json", "sha256": "0" * 64}, True),
+        ("contract", ("example",), {"file": "example/example.json"}, False),
+        ("contract", ("example",), {"none_because": "no manual", "file": "example.json"}, False),
+        ("audit-report", ("example",), {"sha256": "0" * 64, "cases": 3, "refused": []}, True),
+        ("audit-report", ("example",), {"sha256": "0" * 64, "session_id": "session-1"}, False),
+        ("evidence", ("left_out",), ["as-published"], True),
+        ("evidence", ("left_out",), ["as-published", "as-published"], False),
+    ],
+    ids=lambda value: str(value)[:40],
+)
+def test_documents_examples_and_dates(kind: str, path: tuple[str, ...], value: Any, valid: bool) -> None:
+    document = BUILDERS[kind]()
+    document[path[0]] = value
+    if valid:
+        validate_instance(kind, document)
+    else:
+        _assert_code(document, kind)

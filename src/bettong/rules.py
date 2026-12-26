@@ -9,8 +9,9 @@ it is loaded.
 import math
 import re
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from fractions import Fraction
 from functools import lru_cache
 from typing import Any
@@ -149,10 +150,17 @@ class _Claim:
 
 @dataclass(frozen=True)
 class Rules:
-    """Checked rules, made by compile_rules. Reusable for any number of units, and picklable."""
+    """Checked rules, made by compile_rules. Reusable for any number of units, and picklable.
+
+    dates is empty unless bettong.documents.compile_contract filled it: for each dated claim its (table, field) date
+    columns and (reading, first day, last day) of each reading, days as ordinals.
+    """
 
     tables: dict[str, _Table]
     claims: dict[str, _Claim]
+    dates: dict[str, tuple[tuple[tuple[str, str], ...], tuple[tuple[str, int, int], ...]]] = dataclass_field(
+        default_factory=dict
+    )
 
     def claim_tables(self, claim_id: str) -> tuple[str, ...]:
         """Return the ids of the tables a claim uses, reported and record, in declared order.
@@ -1663,3 +1671,83 @@ def replay_decision(
     ):
         return status, "unproven"
     return status, again["reason"] if status == "inconclusive" else reason
+
+
+def reading_forms(
+    rules: Rules, claim_id: str, reading_id: str, rows: Mapping[str, Sequence[Mapping[str, str]]]
+) -> (
+    str
+    | tuple[
+        list[tuple[Any, Any, list[str]]], tuple[Value, ...], tuple[Extreme, ...], dict[int, Fraction | None]
+    ]
+):
+    """Return the two sides of each equation of a reading over one unit's rows, each side for itself.
+
+    Returns the reason build_problem gives when there is no Problem. Else (equations, values, extremes, printed):
+    each equation is (left, right, names of the unknowns left out of both), and each side is (factor of each value,
+    factor of each extreme, constant). values holds the limits of every number read that has a radius, extremes
+    what each maximum or minimum is over, and printed each value as its text gives it.
+
+    Raises ValidationError as build_problem. No side effects.
+    """
+    built = build_problem(rules, claim_id, reading_id, rows)
+    if isinstance(built, str):
+        return built
+    claim = rules.claims[claim_id]
+    reading = next(reading for reading in claim.readings if reading.id == reading_id)
+    data = _sorted_rows(rules, rows)
+    numbers = _Numbers(rules, reading, data, 1, sum(len(data[table]) for table in claim.tables) * claim.walks)
+    equations = []
+    for _, terms in reading.equations:
+        left, right = (
+            numbers.form(tuple((1, term) for sign, term in terms if sign == side and term.kind != "unknown"))
+            for side in (1, -1)
+        )
+        names = sorted({term.name for _, term in terms if term.kind == "unknown"})
+        equations.append((left, right, names))
+    printed = {
+        index: _parse(data[table][row][name])
+        for (table, name, row), index in numbers.cells.items()
+        if type(index) is int
+    }
+    return equations, tuple(numbers.values), tuple(Extreme(*key) for key in numbers.extremes), printed
+
+
+def only_readings(rules: Rules, claim_id: str, reading_ids: Collection[str]) -> Rules:
+    """Return rules in which a "linear" claim has only the named readings, such as those that apply on some dates.
+
+    Raises ValidationError: claim_unknown, and reading_unknown when none of the claim's readings is named. No side
+    effects.
+    """
+    claim = _claim_of(rules, claim_id)
+    kept = tuple(reading for reading in claim.readings if reading.id in reading_ids)
+    if not kept:  # a claim without readings is a "lab" claim
+        raise _not_declared("reading", ", ".join(sorted(reading_ids)))
+    return replace(rules, claims={**rules.claims, claim_id: replace(claim, readings=kept)})
+
+
+def used_fields(rules: Rules, claim_id: str) -> list[tuple[str, str]]:
+    """Return (table, field) of each field a claim uses, those only filtered on or counted by included, sorted.
+
+    Raises ValidationError (claim_unknown). No side effects.
+    """
+    rules.claim_tables(claim_id)  # claim_unknown
+    claim = rules.claims[claim_id]
+    filtered = {
+        (item.table, name)
+        for reading in claim.readings
+        for _, terms in reading.equations
+        for _, term in terms
+        for item in (term, *term.times)
+        for name, _, _ in item.where
+    }
+    counted = {argument for kind, argument in claim.expect.values() if kind == "count_field"}
+    return sorted(filtered.union(counted, claim.fields, *(reading.radius for reading in claim.readings)))
+
+
+def unit_powers(text: str) -> frozenset[tuple[str, int]]:
+    """Return a unit of compiled rules as its names with their powers, so that two spellings can be compared.
+
+    No errors and no side effects: text that is no unit, which compile_rules refuses, gives nothing.
+    """
+    return frozenset((name, power) for name, power in (_dimension(text, "", set()) or {}).items() if power)

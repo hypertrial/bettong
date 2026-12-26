@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Contracts now use `bettong.contract/3`. Declare missing codes for each date field. A missing or malformed
+  date makes an available pair `UNKNOWN` during both investigation and replay. Worked examples must cover
+  these codes. The freeze pins an independent author's record. Attestation repeats the rule and case checks
+  and verifies the example facts against the files and ledger.
+- `bettong example` accepts unfinished drafts. `--print` gives plain text by default. Use `--json` for the
+  envelope. `bettong check --reader MODULE:ATTRIBUTE` checks the example files with a trusted reader.
+
+- Breaking, with no conversion: a rule is held against its documents and a worked example before it is frozen. A
+  contract needs `documents` and `example`, `cites` on every reading and `lab` claim, and `undated_because` or
+  `date_field`; only an exploratory one may have none. A session that has not seen the contract states the rule again
+  and works cases by hand (`bettong example`, `record_example`, ledger event `record_example`), and
+  `freeze_contract` compares (`example_missing`, `same_session`, `worked_example_mismatch`, `example_objection`,
+  `example_incomplete`, `example_changed`, `document_changed`, `citation_not_found`). Both readers read the cases'
+  files, and qualification decides the cases. Dated claims apply only the readings in force (`no_date`,
+  `rule_not_effective`; `left_out` in `bettong.evidence/5`). The audit (`bettong.audit-report/5`) names the documents
+  and the example, and the manifest's `result` a sentence about it. New: `rules_digest`, `record_example`,
+  `bettong check --words`, the `digits_in_text` warning; `build_audit` takes `example`.
+- `bettong init` also writes an invented manual, a contract that quotes it, with a dated record table and a reading
+  `as-written` (was `mean`), and an unfilled `example/frame.json`; freeze refuses until another session has recorded
+  the example. New `docs/EXAMPLE.md`, the guide for that session.
 - Breaking, with no conversion: a second reader of the raw files replaces the independent recount. A contract needs
   `second_reader`: a program with the SHA-256 of its files, or, for an exploratory contract only, `none_because`. The
   new phase `compare_readers` (verb `compare-readers`), between `validate_population` and `check_population`, compares

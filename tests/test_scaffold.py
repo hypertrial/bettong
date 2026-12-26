@@ -36,10 +36,11 @@ from bettong.errors import (
     PreconditionError,
     ValidationError,
 )
-from bettong.ledger import Ledger
-from bettong.pipeline import PHASES, Adapters
+from bettong.ledger import Actor, Ledger
+from bettong.pipeline import PHASES, Adapters, freeze_contract
 from bettong.scaffold import InitResult, init_investigation
 from bettong.schemas import validate_instance
+from bettong.wording import frame
 
 ROOT = Path(__file__).resolve().parents[1]
 PLAIN = "widgets"
@@ -90,6 +91,9 @@ def expected_files(slug: str) -> set[str]:
         "publication/README.md",
         f"contracts/{slug}-contract-v1.json",
         f"contracts/{slug}/second_reader.py",
+        f"contracts/{slug}/manual.md",
+        f"contracts/{slug}/manual.txt",
+        f"contracts/{slug}/example/frame.json",
         f"investigations/{slug}/REPORT.md",
         f"investigations/{slug}/replay.md",
         f"investigations/{slug}/ledger.jsonl",
@@ -243,6 +247,35 @@ def test_contract_is_exploratory_with_zero_budgets_and_no_hosts(scaffolded: Scaf
     assert program["sha256"] == sha256_hex(path.read_bytes())
     # The all-zero placeholder digest blocks regression until a real digest is set.
     assert contract["regression"]["golden_sha256"] == "0" * 64
+
+
+def test_freeze_refuses_until_another_session_has_worked_the_example(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_investigation(PLAIN, repo)
+    path = repo / f"contracts/{PLAIN}-contract-v1.json"
+    contract = load_json(path)
+    assert "none_because" in contract["example"]
+    example = repo / "contracts" / PLAIN / "example" / "example.json"
+    unfilled = load_json(example.with_name("frame.json"))
+    assert unfilled == frame(contract)
+    assert not example.exists()
+    ledger = Ledger(repo / f"investigations/{PLAIN}/ledger.jsonl")
+    operator = Actor("operator", "operator-1", "session-1")
+    with pytest.raises(ValidationError) as caught:
+        freeze_contract(path, ledger=ledger, actor=operator)
+    assert caught.value.code == "contract_invalid"  # no golden verdict is expected yet
+    contract["regression"]["expected"] = {"main": {"golden-1": "SAT"}}
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    with pytest.raises(ValidationError) as caught:
+        freeze_contract(path, ledger=ledger, actor=operator)
+    assert caught.value.code == "contract_invalid"  # none_because is exploratory only
+    contract["example"] = {"file": f"{PLAIN}/example/example.json", "sha256": "0" * 64}
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    # The documents and the quotes are checked first, so this also shows that the manual holds its quote.
+    with pytest.raises(ValidationError) as caught:
+        freeze_contract(path, ledger=ledger, actor=operator)
+    assert caught.value.code == "example_changed"
 
 
 def test_registry_and_exceptions_are_valid_and_empty(scaffolded: Scaffolded) -> None:
@@ -569,9 +602,9 @@ def repo_with_user_files(tmp_path: Path) -> Path:
     "injection",
     [
         pytest.param(("mkdir", 1), id="mkdir-first"),
-        pytest.param(("mkdir", 8), id="mkdir-last"),
+        pytest.param(("mkdir", 10), id="mkdir-last"),
         pytest.param(("open", 1), id="open-first"),
-        pytest.param(("open", 14), id="open-ledger"),
+        pytest.param(("open", 18), id="open-ledger"),
     ],
 )
 def test_failed_write_part_way_leaves_nothing_new(

@@ -2,7 +2,8 @@
 
 This is the manual for agents who change this repository. It is normative: "must" is binding. To use Bettong in
 an investigation, read `docs/ADOPTION.md`. For the design, read `docs/ARCHITECTURE.md`. For signatures and error
-codes, read `docs/API.md`.
+codes, read `docs/API.md`. `docs/EXAMPLE.md` is what the author of a contract's worked example reads; a test runs its
+example.
 
 ## 1. What this repository is
 
@@ -45,9 +46,9 @@ A module may import only from modules in an earlier layer. Layers, from the code
 | 1 | `canonical`, `exact`, `solver` | canonical JSON, digests, seals; rationals; verdicts and `run_solver` |
 | 2 | `schemas`, `store`, `leanbridge`, `linear` | the JSON Schemas and their loader; the store; the re-decider subprocess; linear systems and their certificates |
 | 3 | `rules`, `second` | declared tables and claims, the one place that reads a unit's text into numbers; the second reader and the comparison with it |
-| 4 | `contracts`, `worker` | contract and registry validation, loading and hashing; Bettong's own tasks in child processes, such as the full check of a pack |
-| 5 | `ledger` | actors, the hash-chained ledger, `RunState`, attestations |
-| 6 | `evidence`, `scaffold` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates |
+| 4 | `worker`, `documents` | Bettong's own tasks in child processes, such as the full check of a pack; the cited documents, the quotes from them and their dates |
+| 5 | `contracts`, `ledger`, `wording`, `compare` | contract and registry validation, loading and hashing; actors, the hash-chained ledger, `RunState`, attestations; a contract in words and what the author of a worked example is told; the author's statement of the rule beside the contract's |
+| 6 | `evidence`, `scaffold`, `example` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates; the cases of a worked example |
 | 7 | `audit`, `publication` | verdict tallies and coverage; manifests, evidence CSV, claim digest |
 | 8 | `policy` | `Policy`, `Usage`, `GateResult`, `can_promote` |
 | 9 | `fetch`, `regression`, `replaykit` | bounded HTTPS fetch; golden checks, negative controls, `qualify`; replay kits |
@@ -103,6 +104,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | declared rules | `tests/test_rules.py` |
 | text tables, from the reader to the evidence | `tests/test_tables.py` |
 | second reader | `tests/test_second.py`, with `tests/second_program.py` |
+| worked example, documents and dates | `tests/test_example.py`, `tests/test_freeze_example.py`, `tests/test_example_guide.py` |
 | claims that share units | `tests/test_pairs.py` |
 | evidence | `tests/test_evidence.py`, `tests/test_evidence_packs.py` |
 | audit | `tests/test_audit.py` |

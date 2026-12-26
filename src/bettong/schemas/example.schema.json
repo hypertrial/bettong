@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bettong worked example",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "author", "documents", "copies_confirmed", "rule", "rests_on", "objections", "cases"
+  ],
+  "properties": {
+    "schema": {"const": "bettong.example/1"},
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent_id", "session_id"],
+      "properties": {"agent_id": {"$ref": "#/$defs/text"}, "session_id": {"$ref": "#/$defs/text"}}
+    },
+    "documents": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/slug"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to"],
+        "properties": {"from": {"$ref": "#/$defs/day"}, "to": {"$ref": "#/$defs/day"}}
+      }
+    },
+    "copies_confirmed": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/slug"}},
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tables", "claims"],
+      "properties": {
+        "tables": {"type": "array", "items": {"type": "object"}},
+        "claims": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "rests_on": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/slug"},
+      "additionalProperties": {
+        "type": "object",
+        "propertyNames": {"$ref": "#/$defs/slug"},
+        "additionalProperties": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reading"],
+          "properties": {
+            "reading": {"$ref": "#/$defs/places"},
+            "equations": {"type": "array", "items": {"$ref": "#/$defs/places"}},
+            "unknowns": {
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/id"},
+              "additionalProperties": {"$ref": "#/$defs/places"}
+            }
+          }
+        }
+      }
+    },
+    "objections": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["document", "place", "text"],
+        "properties": {
+          "document": {"$ref": "#/$defs/slug"},
+          "place": {"$ref": "#/$defs/text"},
+          "text": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "no_near_miss": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/slug"},
+      "additionalProperties": {
+        "type": "object",
+        "propertyNames": {"$ref": "#/$defs/slug"},
+        "additionalProperties": {"$ref": "#/$defs/text"}
+      }
+    },
+    "cases": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/case"}}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}(?!\\n)$"},
+    "slug": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}(?!\\n)$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
+    "number": {"type": "string", "maxLength": 1000, "pattern": "^-?[0-9]+(/0*[1-9][0-9]*|\\.[0-9]+)?(?!\\n)$"},
+    "day": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}(?!\\n)$"},
+    "places": {
+      "anyOf": [
+        {"const": "not_found"},
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["document", "place"],
+            "properties": {"document": {"$ref": "#/$defs/slug"}, "place": {"$ref": "#/$defs/text"}}
+          }
+        }
+      ]
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "sha256", "origin"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,254}(?!\\n)$"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "origin": {"enum": ["invented", "cut from a source"]}
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "claim", "unit_ref", "files", "rows", "verdict"],
+      "properties": {
+        "id": {"$ref": "#/$defs/slug"},
+        "claim": {"$ref": "#/$defs/slug"},
+        "unit_ref": {"$ref": "#/$defs/text"},
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/file"}
+        },
+        "rows": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/id"},
+          "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/row"}}
+        },
+        "readings": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/slug"},
+          "additionalProperties": {"$ref": "#/$defs/reading"}
+        },
+        "verdict": {"enum": ["SAT", "UNSAT", "UNKNOWN", "UNAVAILABLE"]}
+      }
+    },
+    "row": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {"type": "string"}
+    },
+    "reading": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["outcome", "equations"],
+      "properties": {
+        "outcome": {"enum": ["fits", "contradicts", "unknown", "not_effective"]},
+        "equations": {"type": "array", "items": {"$ref": "#/$defs/equation"}}
+      }
+    },
+    "equation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["left", "right"],
+      "properties": {
+        "left": {"$ref": "#/$defs/side"},
+        "right": {"$ref": "#/$defs/side"},
+        "unknowns": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}}
+      }
+    },
+    "side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "low", "high"],
+      "properties": {
+        "value": {"$ref": "#/$defs/number"},
+        "low": {"$ref": "#/$defs/number"},
+        "high": {"$ref": "#/$defs/number"}
+      }
+    }
+  }
+}

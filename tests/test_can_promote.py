@@ -16,6 +16,7 @@ from instances import (
     DIGEST_B,
     attestation,
     evidence,
+    example_facts,
     second_reader,
     with_value,
     without,
@@ -79,6 +80,7 @@ def valid(
     pairs += [("count", f"u{n}") for n in range(len(count))]
     audit = build_audit(
         contract=document,
+        example=example_facts(document),
         frame={"kind": kind, "window": "all"},
         evidence=packs,
         expected_refs=pairs,

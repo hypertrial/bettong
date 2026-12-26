@@ -43,8 +43,10 @@ from lab import (
     registry,
     remembered_events,
     saved,
+    sealed,
     second_reader,
     source_bytes,
+    sourced,
     stored_rows,
     write_json,
 )
@@ -258,7 +260,7 @@ def test_freeze_refuses_a_draft_that_leaves_a_claim_out_of_regression_and_touche
 
 def test_freeze_of_a_file_sealed_by_hand_adds_only_the_event(tmp_path: Path) -> None:
     lab = Lab(tmp_path, freeze=False)
-    write_json(lab.contract_path, frozen_contract(second_reader=second_reader(tmp_path)))
+    write_json(lab.contract_path, sealed(tmp_path, second_reader=second_reader(tmp_path)))
     before = lab.contract_path.read_bytes()
     with lab.open() as run:
         refused("phase_out_of_order", lab.phase, run, "register_sources")
@@ -273,16 +275,19 @@ EDITED = {"question": "An edited question?"}
 @pytest.mark.parametrize(
     ("edited", "code"),
     [
-        (lambda program: {**frozen_contract(second_reader=program), **EDITED}, "contract_drift"),
-        (lambda program: frozen_contract(second_reader=program, **EDITED), "contract_version_frozen"),
-        (lambda program: exploratory_contract(second_reader=program, **EDITED), "contract_version_frozen"),
+        (lambda root, program: {**sealed(root, second_reader=program), **EDITED}, "contract_drift"),
+        (lambda root, program: sealed(root, second_reader=program, **EDITED), "contract_version_frozen"),
+        (
+            lambda root, program: sealed(root, mode="exploratory", second_reader=program, **EDITED),
+            "contract_version_frozen",
+        ),
     ],
     ids=["old stamp", "new stamp", "exploratory again"],
 )
 def test_edited_frozen_contract_is_refused(
-    lab: Lab, edited: Callable[[dict[str, Any]], dict[str, Any]], code: str
+    lab: Lab, edited: Callable[[Path, dict[str, Any]], dict[str, Any]], code: str
 ) -> None:
-    write_json(lab.contract_path, edited(second_reader(lab.root)))
+    write_json(lab.contract_path, edited(lab.root, second_reader(lab.root)))
     before = lab.contract_path.read_bytes()
     error = refused(code, lab.freeze)
     assert lab.contract_path.read_bytes() == before
@@ -294,10 +299,10 @@ def test_edited_frozen_contract_is_refused(
 @pytest.mark.parametrize("version", [1, 2, 3])
 def test_prospective_needs_the_version_before_it(lab: Lab, version: int) -> None:
     changes = {"mode": "prospective", "version": version, "second_reader": second_reader(lab.root)}
-    write_json(lab.contract_path, exploratory_contract(**changes))
+    write_json(lab.contract_path, sourced(lab.root, exploratory_contract(**changes)))
     if version == 2:
         lab.freeze()
-        assert load_contract(lab.contract_path) == frozen_contract(**changes)
+        assert load_contract(lab.contract_path) == sealed(lab.root, **changes)
     else:
         refused("previous_version_not_frozen", lab.freeze)
         assert "content_sha256" not in json.loads(lab.contract_path.read_text())
@@ -307,7 +312,8 @@ def test_a_failed_freeze_of_the_version_before_does_not_count(tmp_path: Path) ->
     lab = Lab(tmp_path, freeze=False)
     refused("role_not_allowed", lab.freeze, "verifier")
     program = second_reader(tmp_path)
-    write_json(lab.contract_path, exploratory_contract(mode="prospective", version=2, second_reader=program))
+    changes = {"mode": "prospective", "version": 2, "second_reader": program}
+    write_json(lab.contract_path, sourced(tmp_path, exploratory_contract(**changes)))
     refused("previous_version_not_frozen", lab.freeze)
 
 
@@ -345,7 +351,8 @@ def test_every_wrong_role(tmp_path: Path) -> None:
 
 def version(lab: Lab, number: int, **changes: Any) -> dict[str, Any]:
     """An exploratory contract of this version, to be frozen in lab."""
-    return exploratory_contract(version=number, second_reader=second_reader(lab.root), **changes)
+    made = exploratory_contract(version=number, second_reader=second_reader(lab.root), **changes)
+    return sourced(lab.root, made)
 
 
 def test_a_new_contract_version_starts_clean(lab: Lab) -> None:
@@ -534,7 +541,7 @@ def test_crash_during_freeze(
     assert lab.contract_path.read_bytes() == before
     assert len(lab.ledger.events()) == events
     lab.freeze()
-    assert load_contract(lab.contract_path) == frozen_contract(second_reader=second_reader(tmp_path))
+    assert load_contract(lab.contract_path) == sealed(tmp_path, second_reader=second_reader(tmp_path))
     assert len(lab.ledger.events()) == 1
 
 

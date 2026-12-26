@@ -4,6 +4,7 @@ Templates are read from templates/investigation/ with importlib.resources. Token
 str.replace. Nothing is overwritten: slug files must not exist, and shared files must be valid when they do.
 """
 
+import json
 import keyword
 import os
 import re
@@ -21,11 +22,14 @@ from bettong.canonical import load_json, sha256_hex
 from bettong.errors import BettongError, PreconditionError, ValidationError
 from bettong.ledger import Actor, Ledger
 from bettong.schemas import validate_instance
+from bettong.wording import frame
 
 # (template file, destination relative to the repo). Tokens are replaced in the destination too.
 _TEMPLATES: tuple[tuple[str, str], ...] = (
     ("BETTONG_AGENT.md.tmpl", "BETTONG_AGENT.md"),
     ("contract.json.tmpl", "contracts/__SLUG__-contract-v1.json"),
+    ("manual.txt.tmpl", "contracts/__SLUG__/manual.md"),  # an invented manual and its text copy
+    ("manual.txt.tmpl", "contracts/__SLUG__/manual.txt"),
     ("second_reader.py.tmpl", "contracts/__SLUG__/second_reader.py"),
     ("data-sources.json.tmpl", "contracts/data-sources.json"),
     ("exceptions.json.tmpl", "config/exceptions.json"),
@@ -100,7 +104,11 @@ def init_investigation(slug: str, into: Path, *, data_env: str | None = None) ->
     }
     second = _fill(_template("second_reader.py.tmpl"), tokens)
     tokens["__SECOND_SHA256__"] = sha256_hex(second.encode())  # the contract pins the file written beside it
+    tokens["__MANUAL_SHA256__"] = sha256_hex(_fill(_template("manual.txt.tmpl"), tokens).encode())
     rendered = {_fill(dest, tokens): _fill(_template(name), tokens) for name, dest in _TEMPLATES}
+    contract = json.loads(rendered[f"contracts/{slug}-contract-v1.json"])
+    # The worked example is another session's work: the scaffold writes only its unfilled form.
+    rendered[f"contracts/{slug}/example/frame.json"] = json.dumps(frame(contract), indent=2) + "\n"
     shared = {*_SHARED_TEXT, *_SHARED_JSON}
     ledger_rel = f"investigations/{slug}/ledger.jsonl"
     rels = [*rendered, ledger_rel]
@@ -144,7 +152,8 @@ def init_investigation(slug: str, into: Path, *, data_env: str | None = None) ->
             f"Add bettong[solver]=={bettong.__version__} to the repo's dependencies, include bettong.mk from the "
             f"Makefile and merge .gitignore.bettong-snippet into .gitignore. Then implement Reader in "
             f"src/{module}/reader.py, contracts/{slug}/second_reader.py (its hash then goes into the contract) and "
-            "the rules of the claim in the contract, as BETTONG_AGENT.md describes."
+            "the rules of the claim in the contract, with your documents in place of the invented manual. Before "
+            "freeze, another session records a worked example. BETTONG_AGENT.md describes all of it."
         ),
     )
 

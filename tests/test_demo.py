@@ -282,8 +282,8 @@ def test_the_ledger_verifies_and_holds_the_twelve_phases_in_order(demo: Demo) ->
     ledger = Ledger(demo.out / "ledger.jsonl")
     ledger.verify()
     events = ledger.events()
-    assert [event["phase"] for event in events] == PHASES
-    assert [event["seq"] for event in events] == list(range(1, len(PHASES) + 1))
+    assert [event["phase"] for event in events] == ["record_example", *PHASES]
+    assert [event["seq"] for event in events] == list(range(1, len(PHASES) + 2))
     assert {event["status"] for event in events} == {"ok"}
 
 
@@ -328,7 +328,7 @@ def test_the_manifest_and_contract_pass_their_schemas_and_digests(demo: Demo) ->
     kit = demo.out / "kit"
     contract = json.loads((kit / "contract.json").read_text(encoding="utf-8"))
     validate_contract(contract)
-    frozen = Ledger(demo.out / "ledger.jsonl").events()[0]["outputs"]["contract"]
+    frozen = Ledger(demo.out / "ledger.jsonl").events()[1]["outputs"]["contract"]
     assert contract["content_sha256"] == contract_content_sha256(contract) == frozen
     assert contract["regression"]["golden_sha256"] == file_sha256(EXAMPLE / "golden.csv")
 

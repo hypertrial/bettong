@@ -22,7 +22,7 @@ from typing import Any, NamedTuple
 
 import lab
 import pytest
-from instances import data_sources, evidence, second_reader, with_value, without
+from instances import data_sources, evidence, example_facts, second_reader, with_value, without
 from lab import Formatter
 from test_lab_cli import FREEZE, OPERATOR, SLUG, Lab, make_lab, publish, snapshot, verb
 from test_lab_cli import run as run_lab
@@ -75,6 +75,7 @@ PUBLIC_NAMES = (
     "scale_to_integers",
     "load_contract",
     "contract_content_sha256",
+    "rules_digest",
     "load_registry",
     "validate_registry",
     "Policy",
@@ -119,6 +120,7 @@ PUBLIC_NAMES = (
     "build_publication_candidate",
     "attest_publication",
     "promote_publication",
+    "record_example",
     "replay_evidence_record",
     "replay_evidence_records",
     "open_correction",
@@ -212,6 +214,7 @@ MADE_BY = {
 def _audit(contract: dict[str, Any], records: list[dict[str, Any]]) -> dict[str, Any]:
     audit = build_audit(
         contract=contract,
+        example=example_facts(contract),
         frame={"kind": "confirmation", "window": "synthetic window"},
         evidence=[records],
         expected_refs=[("mean", record["subject"]["ref"]) for record in records],
@@ -722,7 +725,7 @@ def test_the_capability_manifest_validates_against_its_schema(capsys: pytest.Cap
 
 def test_the_manifest_lists_the_parser_commands_in_order(capsys: pytest.CaptureFixture[str]) -> None:
     names = [command["name"] for command in capability_manifest()["commands"]]
-    assert names == ["capabilities", "doctor", "init", "validate", "check", "replay"]
+    assert names == ["capabilities", "doctor", "init", "validate", "check", "example", "replay"]
     assert re.findall(r"^    ([a-z]+)  ", _help(capsys), re.MULTILINE) == names
 
 
@@ -986,7 +989,7 @@ def test_init_reports_each_artifact_with_its_digest(
     assert run.code == 0
     env = run.envelope
     written = sorted(path.relative_to(repo).as_posix() for path in repo.rglob("*") if path.is_file())
-    assert len(written) == 16
+    assert len(written) == 19
     assert sorted(Path(item["path"]).relative_to(repo).as_posix() for item in env["artifacts"]) == written
     for item in env["artifacts"]:
         assert item["name"] == Path(item["path"]).name

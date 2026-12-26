@@ -23,6 +23,7 @@ KINDS: tuple[str, ...] = (
     "capability-manifest",
     "run-state",
     "rules",
+    "example",
 )
 
 _MAX_PROBLEMS = 20
@@ -73,6 +74,18 @@ def _plain_rows(rows: object) -> bool:
         )
         for table, found in rows.items()
     )
+
+
+def validate_author_draft(draft: Any, *, recording: bool = False) -> None:
+    """Validate just the contract fields needed to prepare or record an example (schema_invalid)."""
+    fields = ["tables", "claims", "documents"]
+    if recording:
+        fields.append("investigation")
+    schema = {**load_schema("contract"), "required": fields}
+    part = {key: draft[key] for key in fields if key in draft} if isinstance(draft, dict) else draft
+    problems = [_describe(error) for error in Draft202012Validator(schema).iter_errors(part)]
+    problems.extend(f"{_location(path)}: float is not allowed" for path in _float_paths(part))
+    raise_problems("draft", problems, code="schema_invalid", next_action="Complete the listed draft fields.")
 
 
 def validate_instance(kind: str, instance: Any) -> None:

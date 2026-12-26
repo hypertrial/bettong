@@ -23,7 +23,12 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    the list. Run it once per slug. Then follow the Setup section of
    `BETTONG_AGENT.md`.
 
-3. Write the reader in `src/<module>/reader.py`; until then the stub blocks with `domain_adapter_missing`. State each
+3. Gather the documents that state the rule: the manual, its corrections, the layout of the files. Put them beside
+   the contract, each with a UTF-8 text copy, and list them under `documents` with both SHA-256, the first day `from`
+   and the last day `to`; `open_because` says why one of the two is `null`. They take the place of the scaffold's
+   invented manual. Compare each copy with its original: no program does.
+
+4. Write the reader in `src/<module>/reader.py`; until then the stub blocks with `domain_adapter_missing`. State each
    claim's rule in the contract, as [RULES.md](RULES.md) describes. Only a `lab` claim needs a checker, in
    `src/<module>/checker.py` (`BETTONG_AGENT.md` says how to add one).
    - `expected_units` returns a `(claim_id, unit_ref)` tuple for every unit that each claim covers, each pair once,
@@ -50,7 +55,14 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    - Give no `recomputed` value under the name of a record field that is null in every row (`claim_invalid`).
    - The subclaim ids `population`, `data:<reason>` and `method:<name>` are reserved.
 
-4. Write the second reader, `contracts/<slug>/second_reader.py`, and add the adapters that the contract needs, in
+   Quote the documents in every reading and `lab` claim: `cites`, with at least five words as they stand in the text
+   copy, and the `place` (`citation_not_found` otherwise). Date the data: each claim says `undated_because`, or each of
+   its tables names a `date_field` or says `undated_because`. A reading then applies to a unit when its documents cover
+   the date of each of its rows; a unit without a readable date is `UNKNOWN`, `no_date`, and a unit to which no reading
+   applies stops the phase (`rule_not_effective`). Names, descriptions and meanings never state the rule: the worked
+   example's author reads them.
+
+5. Write the second reader, `contracts/<slug>/second_reader.py`, and add the adapters that the contract needs, in
    `ADAPTERS` in `cli.py`.
    - The second reader is a program, not an adapter. Write it from the description of the raw format, with no code of
      the lab and without looking at the reader. Its docstring says what to print: every row as text, the units each
@@ -72,55 +84,81 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
      published value is UNAVAILABLE whatever the checker says. At least one must expect UNSAT. Every claim needs a control or golden unit that expects UNSAT and one that expects SAT.
      Otherwise qualify fails.
 
-5. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the
+6. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the
    reader, the rules or the checker, and the second methods, so they spend solver calls. Set `regression.golden_sha256` to its
    SHA-256, and `regression.expected` to `{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim.
    Bettong checks exactly those pairs, and refuses a golden unit that no claim lists (`unexpected_unit`). The zero placeholder blocks. `freeze` refuses a contract
    whose `expected` leaves out a claim (`contract_invalid`).
 
-6. Fill the contract, `contracts/<slug>-contract-v1.json`. Replace every TODO, and replace the `4/5` placeholder in
-   `promotion`. Declare in `tables` what a source holds, with each field's missing codes and unit, and give each claim
-   `check: "lab"` and the `fields` it uses. Keep `policy.allowed_hosts` empty for local files. Put the units under `extensions` as `x_...` keys,
+7. Fill the contract, `contracts/<slug>-contract-v1.json`. Replace every TODO, and replace the `4/5` placeholder in
+   `promotion`. Declare in `tables` what a source holds, with each field's missing codes and unit, and give each lab claim
+   `check: "lab"` and the `fields` it uses. For declared equations use `check: "linear"`. Keep `policy.allowed_hosts` empty for local files. Put the units under `extensions` as `x_...` keys,
    because the reader gets only the contract. Validate it with `bettong validate contract <file>`.
    Register each source in `contracts/data-sources.json`, and add one request per file to `REQUESTS` in
    `src/<module>/cli.py`. `fetch` refuses an empty `REQUESTS` (`request_invalid`).
 
-7. Set the budgets in the contract. Size them from the expected unit count and the golden unit count, with the
+8. Set the budgets in the contract. Size them from the expected unit count and the golden unit count, with the
    formulas in `BETTONG_AGENT.md`. Size them from invented data only. A budget of 0 allows nothing, so `fetch`
    stops with `budget_exceeded`. `max_objects` and `max_total_bytes` count acquired source files only: Bettong's
    packs of rows and of evidence are not charged, whatever their number.
 
-8. Freeze, before any real data is read: `python -m <module>.cli freeze --agent-id <id> --session-id <id>`. This
-   stamps the contract and pins its hash in the ledger. A frozen version never changes. A change is a new version
-   (step 15).
+9. Request the worked example once the tables, claims and documents are ready. The budgets, regression
+   and example entry can still be drafts. Give the author a fresh session dedicated to this one task.
+   It must have no access to the contract's contents, lab code or results. Give it
+   [EXAMPLE.md](EXAMPLE.md), the path of the contract, one raw file as a sample of the format, how a
+   unit is named, and a folder below the contract's, such as `contracts/<slug>/example/`. Nothing else. It states the
+   rule again in the [conventions](EXAMPLE.md#conventions) that both statements follow, works its cases, and records:
+   `bettong example --contract <file> --example <example.json> --agent-id <id> --session-id <id>`. The role is
+   `scaffolder`, and the event goes into the investigation's ledger.
 
-9. Check the repo. Unless the claim is a mean, first replace `SYNTHETIC` in `src/<module>/cli.py` with cases of your
-   own claim. Then run `make verify-fast`, which runs the synthetic test. It needs no data and must pass. Create an
-   empty data root outside the repo, set `<VAR>` to its absolute path, and run
-   `bettong doctor --data-dir <absolute path> --contract <file>` to check the data root and the store lock.
+   The raw files of its cases are in the source's format: `compare_readers` gives them to your reader and your second
+   reader, whose rows must be the rows of the cases, so tell the author the format in full. Qualification decides the
+   cases.
 
-10. Run the operator phases. Each verb needs `--agent-id`, `--session-id` and `--git-revision`:
+10. List the recorded file in the contract: `"example": {"file": <path below the contract's folder>, "sha256": <the
+    example value that the command printed>}`. An exploratory contract may say `{"none_because": "..."}` instead, and
+    then takes no `bettong example` command. Reviewers read the contract in words with `bettong check --words`, never
+    the author. Once the draft validates, run
+    `bettong check --repo . --data-dir <absolute-path> --reader <module>.reader:Reader`
+    with your trusted reader to catch file-format differences before freezing.
+
+11. Freeze, before any real data is read: `python -m <module>.cli freeze --agent-id <id> --session-id <id>`. This
+    stamps the contract and pins its hash in the ledger. A frozen version never changes. A change is a new version
+    (step 18). Freeze in a session that is not the example's author. It holds the documents, the quotes and the example
+    against the contract, and stops on any difference (`worked_example_mismatch`, `example_missing`, `example_changed`,
+    `document_changed`, `same_session`, `example_objection`, `example_incomplete`), naming places only. On a mismatch,
+    read the documents at those places and change the side that is wrong, never one to match the other. A changed
+    example needs a session that had never tried to record an example before the mismatch, including
+    mismatches during exploration, reader comparison and qualification. If the contract was wrong, have the
+    original session record the unchanged example again after the correction.
+
+12. Check the repo. Unless the claim is a mean, first replace `SYNTHETIC` in `src/<module>/cli.py` with cases of your
+    own claim. Then run `make verify-fast`, which runs the synthetic test. It needs no data and must pass. Create an
+    empty data root outside the repo, set `<VAR>` to its absolute path, and run
+    `bettong doctor --data-dir <absolute path> --contract <file>` to check the data root and the store lock.
+
+13. Run the operator phases. Each verb needs `--agent-id`, `--session-id` and `--git-revision`:
     `fetch` (registers the sources and acquires `REQUESTS`), then `audit --window <W>` (phases 4 to 8), `qualify`
     and `candidate`. A blocked result (exit 3) names its next action. Fix the cause, then run the verb again.
     The wiring below runs the same phases in Python.
 
-11. Run the verify tiers from the repo root. `make verify-fast` runs the synthetic test. `make verify` also runs
+14. Run the verify tiers from the repo root. `make verify-fast` runs the synthetic test. `make verify` also runs
     `doctor`, which fails when the solver or the re-decider is missing, and `bettong check` on the repo and the data
     root, and needs `<VAR>` set or `DATA_DIR=<absolute path>`.
     `make verify-release LAB_ARGS="..."` also replays every evidence record with the lab's adapters,
     the re-decider included.
 
-12. Attest in a separate verifier session: `python -m <module>.cli attest --agent-id <id> --session-id <new id>
+15. Attest in a separate verifier session: `python -m <module>.cli attest --agent-id <id> --session-id <new id>
     --git-revision <rev>`. The role defaults to verifier. Use a new session id that does nothing else. The verifier
     reruns every check and signs the candidate. A session that took part in another role or ran another phase is
     refused (`same_session`).
 
-13. Promote in a new operator session: `python -m <module>.cli promote --agent-id <id> --session-id <new id>
+16. Promote in a new operator session: `python -m <module>.cli promote --agent-id <id> --session-id <new id>
     --git-revision <rev>`. It writes `publication/<slug>-<claim16>.json`, the evidence CSV and the figure. Running it
     again finishes a promotion that was cut short. If it stops with `attestation_outdated`, a later event doubts the
-    attestation. Fix the cause, run steps 10 and 11 again, then attest again in step 12.
+    attestation. Fix the cause, run steps 13 and 14 again, then attest again in step 15.
 
-14. Build the replay kit, after `promote` and before any `correct`. No verb writes one or prints stored assets. The
+17. Build the replay kit, after `promote` and before any `correct`. No verb writes one or prints stored assets. The
     saved run state names each asset by digest, and a read-only `Store` loads them. This needs no adapters and no
     session, and records nothing. Run it from the repo root with `<VAR>` set:
 
@@ -151,7 +189,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
     `bettong replay` has no lab adapter, so records that need one are inconclusive (exit 3). Replay those with the
     lab's own `replay` verb.
 
-15. Correct a doubt. Never edit a promoted edition. Copy the contract to version N+1 with mode `exploratory` and no
+18. Correct a doubt. Never edit a promoted edition. Copy the contract to version N+1 with mode `exploratory` and no
     `content_sha256`, make the change, set the golden hash again if the golden file changed, and freeze it. Then run
     `correct --reason <text> --contract <new file>` before `fetch`. Run every phase from `fetch` again, then attest
     and promote, each in a new session. The reason goes into the ledger, so it holds no data.

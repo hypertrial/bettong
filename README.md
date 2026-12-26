@@ -61,7 +61,8 @@ uv run --no-sync bettong init <slug> --into <repo>
 
 The command writes the investigation's files and never overwrites one. Files that every investigation shares are
 reused when they are already there and valid. On any other collision it exits with code 5 and lists the files. It
-reports the next action: pin the Bettong version, include `bettong.mk`, and implement the reader stub and state the claim's rules.
+reports the next action: pin the Bettong version, include `bettong.mk`, implement the reader stub, state the claim's
+rules from your documents, and have another session work an example before the freeze.
 The data root is read from the environment variable `<MODULE>_DATA_DIR`, where `<MODULE>` is the slug in upper case
 with hyphens replaced by underscores. `--data-env` names another one.
 
@@ -84,6 +85,8 @@ and per claim, the promoted edition and the replay kit. The example makes no cla
 ## Read next
 
 - [docs/ADOPTION.md](https://github.com/hypertrial/bettong/blob/main/docs/ADOPTION.md): for a lab's agent. Pin, init, wire the adapters, freeze, verify, promote.
+- [docs/EXAMPLE.md](https://github.com/hypertrial/bettong/blob/main/docs/EXAMPLE.md): for the session that states a
+  contract's rule again and works its example, without having seen the contract.
 - [docs/ARCHITECTURE.md](https://github.com/hypertrial/bettong/blob/main/docs/ARCHITECTURE.md): the line between Bettong and a lab, the pipeline and the trust model.
 - [docs/RULES.md](https://github.com/hypertrial/bettong/blob/main/docs/RULES.md): how to write a rule, and what an UNKNOWN means.
 - [docs/API.md](https://github.com/hypertrial/bettong/blob/main/docs/API.md): every public name, with its signature, errors and side effects.

@@ -192,6 +192,7 @@ def verify_replay_kit(
     when there is an attestation, or the manifest is attested, promoted or retired, that the contract is not
     exploratory and the audit passes the gates, so that every claim is covered; the attestation, which must be
     about that manifest and from a session other than that of audit.made_by.
+    The kit cannot verify the document copies, quotes, session independence or worked example.
     Not checked, because the kit cannot show it: which units are missing (only how many), the manifest's
     text and figure (they need the lab's formatter), the ledger event the attestation names, and what the claim
     digest leaves out: the audit's made_by and inputs, the manifest's status and the attestation itself. So
@@ -425,7 +426,8 @@ def _check_content(
         raise _refused("audit_mismatch", "the second reader's counts in the audit do not fit its claims")
     if "contract_mismatch" in failed:
         raise _refused(
-            "contract_mismatch", "the audit's frame kind or second reader is not that of the contract"
+            "contract_mismatch",
+            "the audit's frame, second reader, documents or worked example do not match the contract",
         )
 
     if manifest is not None:

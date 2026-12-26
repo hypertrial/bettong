@@ -2,15 +2,25 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from bettong.canonical import file_sha256
+from bettong.documents import compile_contract
 from bettong.errors import BettongError, PreconditionError, ValidationError
-from bettong.evidence import ClaimResult, after_rules, check_claim, checker_missing, declared_verdict
+from bettong.evidence import (
+    NO_DATE,
+    ClaimResult,
+    after_rules,
+    check_claim,
+    checker_missing,
+    dated_rules,
+    declared_verdict,
+    left_out,
+)
 from bettong.policy import GateResult
-from bettong.rules import compile_rules, decide, read_unit, solver_work
+from bettong.rules import decide, read_unit, solver_work
 from bettong.solver import Verdict
 
 _MISSING = "MISSING"  # a pair the golden evaluation did not report; it never passes, whatever was expected
@@ -112,14 +122,26 @@ def run_negative_controls(
             code="no_negative_controls",
             next_action="Add a control with a contradictory input whose expected verdict is UNSAT.",
         )
-    rules = compile_rules(contract["tables"], contract["claims"])
+    rules = compile_contract(contract)
     results = []
     for control in controls:
         data = read_unit(rules, control.claim_id, control.rows)
+        out, undated = left_out(rules, control.claim_id, control.rows)
+        if undated:
+            data = replace(data, reason=data.reason or "no_date")
         if rules.claims[control.claim_id].readings:
             values = {table: [row["values"] for row in found] for table, found in control.rows.items()}
             timeout = contract["solver"]["timeout_seconds"]
-            decision = decide(rules, control.claim_id, values, timeout_seconds=timeout)
+            decision = (
+                NO_DATE
+                if undated
+                else decide(
+                    dated_rules(rules, control.claim_id, out),
+                    control.claim_id,
+                    values,
+                    timeout_seconds=timeout,
+                )
+            )
             if spent is not None:
                 spent.append(solver_work(decision)[0])
             actual = declared_verdict(data, decision).value

@@ -25,6 +25,13 @@ HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "widgets.csv"
 GOLDEN = HERE / "golden.csv"
 SECOND_READER = HERE / "second_reader.py"  # the contract names it by a path beside its own file
+MANUAL, MANUAL_TEXT = HERE / "manual.md", HERE / "manual.txt"  # the document and its text copy
+# Worked by hand from the manual alone, by a session other than the operator's. Its raw files lie beside it.
+EXAMPLE = HERE / "example" / "example.json"
+QUOTE_MEAN = "The published mean is the sum of those readings divided by their number."
+QUOTE_EXTREMES = (
+    "The published smallest and largest reading are the smallest and the largest of those readings."
+)
 SOURCE_ID = "widgets"
 INVESTIGATION = "synthetic-widgets"
 UNITS = ("widget-a", "widget-b", "widget-c")  # the frame: a unit missing from the file is audited as missing
@@ -41,6 +48,13 @@ def _field(name: str, meaning: str, unit: str = "", *, whole: bool = False) -> d
 
 
 # The two tables of the contract, one for each kind of row.
+_UNDATED = "A widget record carries no date."
+
+
+def _cites(quote: str, place: str) -> list[dict[str, str]]:
+    return [{"document": "manual", "quote": quote, "place": place}]
+
+
 TABLES = [
     {
         "id": "published",
@@ -74,12 +88,15 @@ CLAIMS = [
         "population_id": "widgets",
         "check": "lab",
         "fields": ["published.min", "published.max", "reading.reading"],
+        "cites": _cites(QUOTE_EXTREMES, "rule 3"),
+        "undated_because": _UNDATED,
     },
     {
         "id": "mean",
         "description": "Published count and mean match the readings.",
         "population_id": "widgets",
         "check": "linear",
+        "undated_because": _UNDATED,
         "expect": {
             "reading": {"unstated": "Only the published count says how many, and it is being checked."}
         },
@@ -87,6 +104,7 @@ CLAIMS = [
             {
                 "id": "as-published",
                 "description": "The count and the mean are those of the readings.",
+                "cites": _cites(QUOTE_MEAN, "rule 2"),
                 "uses": {
                     "published.count": {"radius": {"constant": "0"}},
                     "published.mean": _EXACT,
@@ -283,7 +301,7 @@ def contract(golden_sha256: str) -> dict[str, Any]:
     Each claim reaches the coverage of 2/3 by two decided units of three.
     """
     return {
-        "schema": "bettong.contract/2",
+        "schema": "bettong.contract/3",
         "investigation": INVESTIGATION,
         "version": 1,
         "question": "Do the published count, min, mean and max of each invented widget match its readings?",
@@ -319,4 +337,18 @@ def contract(golden_sha256: str) -> dict[str, Any]:
         "promotion": {"min_coverage": "2/3", "max_inconclusive": 0},
         "publication": {"csv_columns": COLUMNS, "allow_preliminary": False},
         "extensions": {},
+        "documents": [
+            {
+                "id": "manual",
+                "title": "Widget reporting manual",
+                "file": MANUAL.name,
+                "sha256": file_sha256(MANUAL),
+                "text": MANUAL_TEXT.name,
+                "text_sha256": file_sha256(MANUAL_TEXT),
+                "from": "2026-01-01",
+                "to": None,
+                "open_because": "The manual is the edition in force.",
+            }
+        ],
+        "example": {"file": f"{EXAMPLE.parent.name}/{EXAMPLE.name}", "sha256": file_sha256(EXAMPLE)},
     }
