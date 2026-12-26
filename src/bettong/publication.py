@@ -57,7 +57,8 @@ def evidence_rows(
 
     evidence gives the packs of records in the order of their index, and must be able to do so again: the result
     reads it once now, for the names of the columns, and again each time it is iterated, holding one pack at a
-    time. contract and listed are as in checked_packs, which checks every pack each time.
+    time. contract and listed are as in checked_packs, which compares them on every pass, and checks a pack in
+    full each time it is given as objects, but only once when Bettong reads it from disk itself.
 
     Columns are claim_id, unit_ref, verdict, then reported.<field> and recomputed.<field> for every field
     that any record has. A column that no record of the row's claim has is "not used". Any other value that is

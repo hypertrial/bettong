@@ -702,7 +702,9 @@ verify_replay_kit(
 ) -> KitResult
 ```
 
-Checks the kit from its folder alone, then replays every evidence record, holding one pack in memory. A record
+Checks the kit from its folder alone, then replays every evidence record. The calling process holds the records of
+one pack at a time and, with workers, what is kept of the records of the packs that wait their turn (at most twice
+the workers); each worker holds one pack too, so `workers=1` is the way to limit memory to one pack. A record
 whose solver or adapter is absent is inconclusive. A line over 16 MiB (a record, or one of the other files), a pack
 over 1 GiB or over 1,000,000 lines is refused before it is parsed (`kit_too_large`). The checks include regular files
 only, `SHA256SUMS` digests, one contract throughout, exactly the packs that `audit.packs` lists, the audit's counts

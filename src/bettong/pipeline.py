@@ -394,7 +394,12 @@ def _guarded[T](phase: str, work: Callable[[], T], record: Callable[[BettongErro
     except BaseException as error:
         raised = error
     # Outside the handler, so that a replaced exception, whose text can hold data, is not chained.
-    failure = raised
+    # A Ctrl-C that came while a finding was on its way out, as while workers stop, must not take its place in
+    # the record: an interrupt casts no doubt on an attestation.
+    cause: BaseException = raised
+    while isinstance(cause, KeyboardInterrupt) and cause.__context__ is not None:
+        cause = cause.__context__
+    failure = cause if isinstance(cause, BettongError) and cause.code not in NOT_JUDGED else raised
     if not isinstance(failure, BettongError):
         interrupted = not isinstance(raised, Exception)
         failure = BettongError(
@@ -498,7 +503,6 @@ def _phase[**P](
                 result = work(run, *args, **kwargs)
                 _time_left(run)
             finally:
-                run.workers.close()
                 _charge_runtime(run)
             head = append(result.outputs)
             if run._then is not None:
@@ -519,7 +523,10 @@ def _phase[**P](
                 run.state = replace(run.state, counters=run.usage.to_dict())
                 run.state.save(run.state_path)
 
-        return _guarded(phase, attempt, record)
+        try:
+            return _guarded(phase, attempt, record)
+        finally:
+            run.workers.close()  # once the event is recorded: a Ctrl-C while they stop changes nothing in it
 
     return run_phase
 

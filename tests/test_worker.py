@@ -683,7 +683,6 @@ def test_fifty_megabytes_both_ways(workers: int) -> None:
 
 @pytest.mark.parametrize("how", ["close", "break", "error in the loop", "KeyboardInterrupt"])
 def test_ending_early_leaves_nothing(how: str, tmp_path: Path) -> None:
-    open_before = descriptors()
     jobs = [(str(tmp_path), number, how == "close") for number in (0, 1)]
     error = {"error in the loop": RuntimeError, "KeyboardInterrupt": KeyboardInterrupt}.get(how)
     try:
@@ -695,14 +694,23 @@ def test_ending_early_leaves_nothing(how: str, tmp_path: Path) -> None:
                     raise error
                 break
             if how == "close":
-                run.close()
-                # gone when close returns, not only when the context is left
-                assert not children(os.getpid()) and descriptors() == open_before
+                run.close()  # the pool stays, for the next run; leaving the context stops the hanging job
     except (RuntimeError, KeyboardInterrupt) as caught:
         assert type(caught) is error
     else:
         assert error is None
     assert not [pid for pid in pids_in(tmp_path) if alive(int(pid))]
+
+
+def test_a_run_left_early_keeps_the_workers_for_the_next() -> None:
+    with worker.Pool(2) as pool:
+        run = pool.run("echo", range(20))
+        assert next(run) == 0
+        before = children(os.getpid())
+        run.close()
+        assert children(os.getpid()) == before
+        assert list(pool.run("echo", range(100, 120))) == list(range(100, 120))
+        assert children(os.getpid()) == before
 
 
 def test_two_pools_at_once(tmp_path: Path) -> None:
@@ -713,7 +721,8 @@ def test_two_pools_at_once(tmp_path: Path) -> None:
             list(worker.Pool(1).run("echo", [1]))  # not entered
         a.close()
         assert list(b) == ["right"] * 18
-        assert len(children(os.getpid())) == 2, "closing one pool touched the other"
+        assert list(left.run("state", range(3))) == ["left"] * 3, "closing one run touched its pool"
+        assert len(children(os.getpid())) == 4
     with worker.Pool(2) as outer:
         assert_worker_failed(failure(2, "die", ["killed"]))
         assert list(outer.run("echo", range(5))) == list(range(5))

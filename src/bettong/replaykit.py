@@ -159,7 +159,11 @@ def verify_replay_kit(
     adapter: ReplayAdapter | None = None,
     workers: int | None = None,
 ) -> KitResult:
-    """Check a kit using nothing but its folder, then replay every evidence record, holding one pack at a time.
+    """Check a kit using nothing but its folder, then replay every evidence record.
+
+    Memory: this process holds the records of one pack at a time and, with workers, what is kept of the records of
+    the packs that wait their turn (at most 2 * workers). Each worker holds one pack too. workers=1 limits it to
+    the one pack.
 
     Params: solver replays "smtlib" payloads, within the contract's timeout; adapter replays the lab's
     "lean-input" and "exact" payloads. A record whose solver or adapter is absent is inconclusive. workers is

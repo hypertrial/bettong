@@ -258,9 +258,12 @@ class Pool:
 
     def close(self) -> None:
         """Stop every child (terminate, a short wait, kill), wait for it, and close its pipes."""
+        self._open = False
+        self._runner = None
+        if not self._children:  # nothing that a Ctrl-C could leave behind, so it need not be held back
+            self._selector.close()
+            return
         with _no_interrupt():
-            self._open = False
-            self._runner = None
             # A child leaves the list only after all of this, so that a close that was cut short can be repeated.
             for child in self._children:
                 child.process.terminate()
@@ -283,7 +286,9 @@ class Pool:
         At most 2 * workers jobs are taken from jobs beyond the last result given out. The error raised is that
         of the first job in order that failed: the task's BettongError; BettongError (internal) for any other
         exception of a task; BlockedError (worker_failed, retryable) when a worker ended. An exception of jobs
-        itself is raised in its place in that order. An error, or closing the iterator early, closes the pool.
+        itself is raised in its place in that order. An error closes the pool. A run that is left early leaves it
+        open, so that nothing is done while the iterator is finalised, where a Ctrl-C would be lost; the next run
+        first takes in, and drops, the jobs still under way.
         Raises BettongError (internal) when name is not in TASKS, the pool is not open, or a run is unfinished.
         """
         return self._run(_target(name), jobs)
@@ -297,6 +302,8 @@ class Pool:
         taken = given = 0
         more = True
         try:
+            while any(child.job is not None for child in self._children):  # of a run that was left early
+                self._pump(-1, waiting, {})
             source = iter(jobs)
             while True:
                 while more and taken - given < 2 * self.workers:
@@ -333,6 +340,8 @@ class Pool:
                 if not ok:
                     raise value
                 yield value
+        except GeneratorExit:
+            raise
         except BaseException:
             self.close()
             raise

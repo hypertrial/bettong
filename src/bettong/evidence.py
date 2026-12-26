@@ -254,9 +254,10 @@ def _read_packs(
                 yield (path, digest, len(data), packs.kit, known is not None, keys, number, identity,
                        packs.acquired)  # fmt: skip
 
-    for found in packs.workers.run("check_pack", jobs(), packs=len(packs.entries)):
-        if packs.workers.count > 1:
-            packs.tick()
+    # When only records are wanted, a remembered pack is no work for a worker. The stated digests decide only how
+    # many processes are started.
+    work = len(packs.entries) if keys else sum(entry["sha256"] not in remembered for entry in packs.entries)
+    for found in packs.workers.run("check_pack", jobs(), packs=work):
         stated, digest, known = asked.popleft()
         checked: Any
         checked, records = found or (None, None)
@@ -276,6 +277,9 @@ def _read_packs(
                 raise _changed(file_of(stated), packs.kit)
             records = _parsed(file_of(stated), data, packs.kit, checked=True)
         yield first, None if entry is None else dict(entry), error, records
+        # Only once the pack is accepted: a refusal that is in hand wins over a budget that has just run out.
+        if packs.workers.count > 1:
+            packs.tick()
 
 
 def _check_pack_task(state: Any, job: Any) -> Any:

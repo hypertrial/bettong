@@ -51,12 +51,13 @@ from test_evidence_packs import (
     write_sums,
 )
 from test_lab_cli import FREEZE, OPERATOR, WINDOW, make_lab, verb
+from test_pipeline_publication import WRONG_CONTROL
 from test_worker import has_children
 
 from bettong import evidence, ledger, pipeline, worker
 from bettong.canonical import canonical_json_bytes, seal_record, sha256_hex
 from bettong.cli import main
-from bettong.errors import BettongError
+from bettong.errors import BettongError, BlockedError
 from bettong.ledger import Actor, RunState
 from bettong.pipeline import Run
 from bettong.policy import can_promote
@@ -1346,3 +1347,81 @@ def test_a_bounded_memory_changes_nothing(
     with opened(lab, workers, **VERIFIER) as run:
         lab.phase(run, ATTEST)
         assert len(run.workers.remembered) == 3
+
+
+# A Ctrl-C while the workers stop, and what is already in hand
+
+
+@pytest.mark.parametrize("code", ["not_qualified", "object_corrupt"])  # found by the phase, or by a worker
+def test_a_ctrl_c_while_the_workers_stop_does_not_hide_a_finding(
+    at: Stage, eager: None, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    lab = at(ATTEST)
+    terminate, sent = subprocess.Popen.terminate, []
+
+    def interrupted(process: subprocess.Popen[bytes]) -> None:
+        if not sent:
+            sent.append(process)
+            signal.raise_signal(signal.SIGINT)
+        terminate(process)
+
+    with opened(lab, 2, session="session-falsifier", role="falsifier") as run:
+        path = file_of(run, entries(run)[2])
+        intact, before = path.read_bytes(), run.usage.runtime_seconds
+        if code == "object_corrupt":
+            path.write_bytes(intact + b"\n")
+        else:
+            lab.adapters["controls"] = WRONG_CONTROL
+    with opened(lab, 2, session="session-falsifier", role="falsifier") as run:
+        monkeypatch.setattr(subprocess.Popen, "terminate", interrupted)
+        with pytest.raises((KeyboardInterrupt, BettongError)):
+            lab.phase(run, QUALIFY)
+        assert sent, "no worker was stopped"
+        assert run.usage.runtime_seconds > before
+    assert lab.ledger.events()[-1]["error"]["code"] == code
+    path.write_bytes(intact)
+    lab.adapters.pop("controls", None)
+    with opened(lab) as run:
+        refused("attestation_outdated", lab.phase, run, PROMOTE)
+
+
+def disk_packs(run: Run, listed: list[Any], processes: worker.Workers, **options: Any) -> evidence.Packs:
+    def path(digest: str) -> Path:
+        return run.store.root / "assets" / f"{digest}.jsonl"
+
+    return evidence.Packs(listed, run.store.get_pack_bytes, path, workers=processes, **options)
+
+
+def test_a_refused_pack_wins_over_a_budget_that_has_just_run_out(at: Stage, eager: None) -> None:
+    with opened(at(CHECK)) as run:
+        listed = entries(run)
+        first, second = loaded(run, listed[0])
+        forged = entry_of(run, [first, {**second, "assumptions": ["forged"]}])  # not sealed again
+
+        def late() -> None:
+            raise BlockedError("late", code="budget_exceeded")
+
+        processes = worker.Workers(2)
+        given = disk_packs(run, [forged, *listed[1:]], processes, tick=late)
+        try:
+            refused("seal_mismatch", lambda: list(evidence.checked_packs(given, contract=run.contract)))
+        finally:
+            processes.close()
+
+
+def test_packs_that_are_all_known_start_no_worker(at: Stage, eager: None, started: list[Any]) -> None:
+    with opened(at(CHECK)) as run:
+        processes = worker.Workers(2)
+        given = disk_packs(run, entries(run), processes)
+
+        def walk() -> list[Any]:  # records only, as a replay reads them
+            return list(evidence.checked_packs(given, contract=run.contract))
+
+        try:
+            first = walk()
+            assert started
+            processes.close()
+            started.clear()
+            assert walk() == first and not started
+        finally:
+            processes.close()
