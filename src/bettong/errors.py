@@ -30,13 +30,17 @@ class BettongError(Exception):
         self.message = message
         self.next_action = next_action
         self.retryable = retryable
+        # Console-only diagnostics stay out of to_dict() and therefore out of the ledger.
+        self._from_adapter = False
+        self.adapter_line: int | None = None
+        self.input_files: list[tuple[str, int | None]] = []
 
     def to_dict(self) -> dict[str, str | bool]:
-        """Return the error as a CLI envelope entry: code, message, next_action and retryable."""
+        """Return the recordable fields. Adapter advice and diagnostics may disclose lab inputs."""
         return {
             "code": self.code,
-            "message": self.message,
-            "next_action": self.next_action,
+            "message": "A lab adapter failed." if self._from_adapter else self.message,
+            "next_action": "Check the lab adapter." if self._from_adapter else self.next_action,
             "retryable": self.retryable,
         }
 
@@ -88,10 +92,21 @@ def call_adapter[T](name: str, call: Callable[[], T]) -> T:
     known = isinstance(caught, BettongError) and _CODE.fullmatch(str(caught.code))
     if isinstance(caught, BettongError) and known and caught.code not in NOT_JUDGED:
         kinds = (ValidationError, BlockedError, PolicyDeniedError, PreconditionError, BettongError)
-        raise next(kind for kind in kinds if isinstance(caught, kind))(
+        failure = next(kind for kind in kinds if isinstance(caught, kind))(
             f"{message} ({caught.code})",
             code=caught.code,
             next_action=str(caught.next_action),
             retryable=bool(caught.retryable),
         )
-    raise BettongError(message, code="adapter_failed", next_action=f"Correct the {name}, then run again.")
+    else:
+        failure = BettongError(
+            message, code="adapter_failed", next_action=f"Correct the {name}, then run again."
+        )
+    failure._from_adapter = True
+    trace = caught.__traceback__
+    while trace is not None:
+        if not str(trace.tb_frame.f_globals.get("__name__", "")).startswith("bettong."):
+            failure.adapter_line = trace.tb_lineno
+            break  # first lab frame, not a library that the lab called
+        trace = trace.tb_next
+    raise failure

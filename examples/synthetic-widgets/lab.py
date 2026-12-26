@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
 
-from bettong.canonical import file_sha256
+from bettong.canonical import load_json
 from bettong.evidence import ClaimResult
 from bettong.exact import format_rational, parse_rational, smt_real
 from bettong.pipeline import Adapters
@@ -28,107 +28,24 @@ SECOND_READER = HERE / "second_reader.py"  # the contract names it by a path bes
 MANUAL, MANUAL_TEXT = HERE / "manual.md", HERE / "manual.txt"  # the document and its text copy
 # Worked by hand from the manual alone, by a session other than the operator's. Its raw files lie beside it.
 EXAMPLE = HERE / "example" / "example.json"
-QUOTE_MEAN = "The published mean is the sum of those readings divided by their number."
-QUOTE_EXTREMES = (
-    "The published smallest and largest reading are the smallest and the largest of those readings."
-)
 SOURCE_ID = "widgets"
 INVESTIGATION = "synthetic-widgets"
-UNITS = ("widget-a", "widget-b", "widget-c")  # the frame: a unit missing from the file is audited as missing
-# Only a "lab" claim states recomputed values.
-COLUMNS = ["claim_id", "unit_ref", "verdict"]
-COLUMNS += [f"reported.published.{name}" for name in ("count", "min", "mean", "max")]
-COLUMNS += ["recomputed.min", "recomputed.max"]
+UNITS = ("widget-a", "widget-b", "widget-c")  # fixed frame includes units without data
 
 
-def _field(name: str, meaning: str, unit: str = "", *, whole: bool = False) -> dict[str, Any]:
-    """A field of TABLES: a number when it has a unit, else text. A blank cell is missing."""
-    number = {"kind": "number", "unit": unit, "whole": whole} if unit else {"kind": "text"}
-    return {"id": name, "meaning": meaning, "missing": [""], **number}
+def contract() -> dict[str, Any]:
+    """Load the draft with the author's file, checker, golden and second reader pins intact."""
+    return load_json(HERE / "contract.json")
 
 
-# The two tables of the contract, one for each kind of row.
-_UNDATED = "A widget record carries no date."
-
-
-def _cites(quote: str, place: str) -> list[dict[str, str]]:
-    return [{"document": "manual", "quote": quote, "place": place}]
-
-
-TABLES = [
-    {
-        "id": "published",
-        "role": "reported",
-        "description": "The published statistics of a unit.",
-        "key": [],
-        "fields": [
-            _field("count", "published number of readings", "readings", whole=True),
-            _field("min", "published smallest reading", "grams"),
-            _field("mean", "published mean reading", "grams"),
-            _field("max", "published largest reading", "grams"),
-        ],
-    },
-    {
-        "id": "reading",
-        "role": "record",
-        "description": "The readings of a unit.",
-        "row_unit": "readings",
-        "key": ["n"],
-        "fields": [_field("n", "number of the reading"), _field("reading", "one reading", "grams")],
-    },
-]
-
-
-# Two claims over the same units. Both compare exactly.
-_EXACT = {"radius": {"constant": "0"}, "exact_because": "The invented values are not rounded."}
-CLAIMS = [
-    {
-        "id": "extremes",
-        "description": "Published min and max match the readings.",
-        "population_id": "widgets",
-        "check": "lab",
-        "checker_files": [{"path": "lab.py", "sha256": file_sha256(Path(__file__))}],
-        "fields": ["published.min", "published.max", "reading.reading"],
-        "cites": _cites(QUOTE_EXTREMES, "rule 3"),
-        "undated_because": _UNDATED,
-    },
-    {
-        "id": "mean",
-        "description": "Published count and mean match the readings.",
-        "population_id": "widgets",
-        "check": "linear",
-        "undated_because": _UNDATED,
-        "expect": {
-            "reading": {"unstated": "Only the published count says how many, and it is being checked."}
-        },
-        "readings": [
-            {
-                "id": "as-published",
-                "description": "The count and the mean are those of the readings.",
-                "cites": _cites(QUOTE_MEAN, "rule 2"),
-                "uses": {
-                    "published.count": {"radius": {"constant": "0"}},
-                    "published.mean": _EXACT,
-                    "reading.reading": _EXACT,
-                },
-                "unknowns": {},
-                "equations": [
-                    {"left": [{"field": "published.count"}], "is": "=", "right": [{"count": "reading"}]},
-                    {
-                        "left": [{"field": "published.mean"}],
-                        "is": "=",
-                        "right": [{"mean": "reading.reading"}],
-                    },
-                ],
-            }
-        ],
-    },
-]
+def registry() -> dict[str, Any]:
+    """Load the registry for the one local source."""
+    return load_json(HERE / "data-sources.json")
 
 
 def rows_of(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
     """Yield the rows of CSV lines: the text of each cell, in the table that the kind column names."""
-    columns = {table["id"]: [field["id"] for field in table["fields"]] for table in TABLES}
+    columns = {table["id"]: [field["id"] for field in table["fields"]] for table in contract()["tables"]}
     rows = csv.DictReader(lines)
     for row in rows:
         kind = row["kind"]
@@ -269,87 +186,4 @@ CONTROLS = (
 
 def adapters() -> Adapters:
     """The lab's adapters, for every phase of the demo."""
-    return Adapters(
-        reader=Reader(),
-        checker=Checker(),
-        formatter=Formatter(),
-        controls=CONTROLS,
-    )
-
-
-def registry() -> dict[str, Any]:
-    """The data-sources registry: one local file and no hosts."""
-    return {
-        "schema": "bettong.data-sources/1",
-        "sources": [
-            {
-                "id": SOURCE_ID,
-                "owner": "invented owner",
-                "endpoint_hosts": [],
-                "terms_url": "not applicable: invented data",
-                "attribution": "Synthetic widgets",
-                "credentials": {"type": "none", "ref": ""},
-                "freshness": "static",
-                "last_reviewed": {"actor": "widgets-operator", "at": "2026-01-01T00:00:00Z"},
-            }
-        ],
-    }
-
-
-def contract(golden_sha256: str) -> dict[str, Any]:
-    """The contract draft. freeze_contract seals it as frozen, and the rest of the run reads that frozen file.
-
-    Each claim reaches the coverage of 2/3 by two decided units of three.
-    """
-    return {
-        "schema": "bettong.contract/4",
-        "investigation": INVESTIGATION,
-        "version": 1,
-        "question": "Do the published count, min, mean and max of each invented widget match its readings?",
-        "mode": "exploratory",
-        "populations": [{"id": "widgets", "description": "Invented widgets.", "predicate": "all"}],
-        "claims": CLAIMS,
-        "tables": TABLES,
-        "solver": {
-            "engine": "z3",
-            "timeout_seconds": 10,
-            "independent": {"required": False, "engine": "none", "command": [], "timeout_seconds": 10},
-        },
-        "second_reader": {
-            "command": ["python3", SECOND_READER.name],
-            "files": [{"path": SECOND_READER.name, "sha256": file_sha256(SECOND_READER)}],
-            "timeout_seconds": 30,
-        },
-        "regression": {
-            "golden_ref": GOLDEN.name,
-            "golden_sha256": golden_sha256,
-            "expected": {
-                "extremes": {"golden-1": "SAT", "golden-2": "SAT"},
-                "mean": {"golden-1": "SAT", "golden-2": "UNSAT"},
-            },
-        },
-        "budgets": {
-            "max_total_bytes": 100_000,
-            "max_objects": 10,
-            "max_runtime_seconds": 300,
-            "max_solver_calls": 50,
-        },
-        "policy": {"allowed_hosts": [], "publish": True, "requires_verifier_attestation": True},
-        "promotion": {"min_coverage": "2/3", "max_inconclusive": 0},
-        "publication": {"csv_columns": COLUMNS, "allow_preliminary": False},
-        "extensions": {},
-        "documents": [
-            {
-                "id": "manual",
-                "title": "Widget reporting manual",
-                "file": MANUAL.name,
-                "sha256": file_sha256(MANUAL),
-                "text": MANUAL_TEXT.name,
-                "text_sha256": file_sha256(MANUAL_TEXT),
-                "from": "2026-01-01",
-                "to": None,
-                "open_because": "The manual is the edition in force.",
-            }
-        ],
-        "example": {"file": f"{EXAMPLE.parent.name}/{EXAMPLE.name}", "sha256": file_sha256(EXAMPLE)},
-    }
+    return Adapters(reader=Reader(), checker=Checker(), formatter=Formatter(), controls=CONTROLS)

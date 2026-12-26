@@ -367,3 +367,19 @@ selection, submission and correction rules. Kits cannot independently reconstruc
 Restricted hashes remain restricted after later registry changes. A restricted candidate omits individual publication
 files and formatter output. Promotion and kits require private destinations and explicit consent to private output.
 Only a checked aggregate can be released publicly, under the disclosure and overlap rules in the review guide.
+
+
+### Checks at lab boundaries
+
+A compact worked example expands to the same checked object as the full form. The recorded digest covers the
+original authored bytes. No case or verdict is filled in from the contract. See [the author guide](EXAMPLE.md).
+
+The store's destination policy uses the local Git command with fixed read-only operations and no shell. It
+inspects the path before the writer opens, including existing store subdirectories that are separate checkouts.
+A checkout with a remote requires a wholly ignored, untracked directory. The demo and kit writer check their
+output paths as well. Read-only inspection remains available. Restricted destinations still require the
+separate privacy checks. These checks assume stable directories, Git configuration and a trusted local Git.
+
+The CLI builds kits through the same ledger checks as the library. It verifies the newly written directory with
+the same verification logic as replay. Generic kit creation loads no lab adapter. Errors, build status and
+verification counts have distinct meanings. See [the CLI reference](API.md#bettongcli).

@@ -364,24 +364,6 @@ def attestation() -> dict[str, Any]:
     }
 
 
-def exceptions() -> dict[str, Any]:
-    """Exceptions register with one entry, proposed by the operator and attested by a verifier."""
-    return {
-        "schema": "bettong.exceptions/1",
-        "exceptions": [
-            {
-                "id": "exc-1",
-                "kind": "synthetic-kind",
-                "locator": "row 1",
-                "description": "Synthetic exception.",
-                "justification": "Synthetic justification.",
-                "proposed_by": {"role": "operator", "agent_id": "agent-operator"},
-                "attested_by": _verifier(),
-            }
-        ],
-    }
-
-
 def capability_manifest() -> dict[str, Any]:
     """Capability manifest with one command, one module and the full verdict, mode and limit sets."""
     return {
@@ -444,7 +426,6 @@ BUILDERS: dict[str, Callable[[], dict[str, Any]]] = {
     "manifest": manifest,
     "ledger-event": ledger_event,
     "attestation": attestation,
-    "exceptions": exceptions,
     "capability-manifest": capability_manifest,
     "run-state": run_state,
     "rules": rules,

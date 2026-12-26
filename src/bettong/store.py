@@ -1,4 +1,4 @@
-"""Content-addressed private store: originals, parser cache, assets and publication pointers."""
+"""Content-addressed private store: originals, assets and publication pointers."""
 
 import hashlib
 import heapq
@@ -8,8 +8,8 @@ import secrets
 import shutil
 import stat
 import struct
-import sys
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+import subprocess
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from itertools import islice
 from pathlib import Path
@@ -18,7 +18,6 @@ from typing import IO, Any, Literal, Self
 
 from bettong.canonical import (
     canonical_json_bytes,
-    digest_of,
     file_sha256,
     load_json,
     loads_strict,
@@ -53,8 +52,104 @@ def sort_key(*parts: str) -> bytes:
     return "".join([part.replace("\0", "\0\1") + "\0\0" for part in parts]).encode("utf-8", "surrogatepass")
 
 
+def guard_git_destination(path: Path) -> None:
+    """Refuse a destination exposed to a remote-backed Git checkout before writing."""
+    try:
+        resolved = Path(path).resolve()
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env.update(
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_SYSTEM=os.devnull,
+            GIT_TERMINAL_PROMPT="0",
+            GIT_OPTIONAL_LOCKS="0",
+        )
+        for root in (resolved, *resolved.parents):
+            marker = root / ".git"
+            try:
+                marker.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            check = _git(root, env, "rev-parse", "--show-toplevel")
+            if check.returncode != 0 or Path(os.fsdecode(check.stdout).strip()).resolve() != root:
+                raise OSError("cannot inspect Git checkout")
+            remotes = _git(root, env, "remote")
+            if remotes.returncode != 0:
+                raise OSError("cannot inspect Git remotes")
+            if not remotes.stdout.strip():
+                continue
+            relative = resolved.relative_to(root).as_posix()
+            if relative == ".":
+                raise PolicyDeniedError(
+                    "destination is exposed to a remote-backed Git checkout",
+                    code="data_in_repository",
+                    next_action="Use a directory ignored by Git with no tracked files, or outside the checkout.",
+                )
+            tracked = _git(root, env, "ls-files", "-z", "--", ":(literal)" + relative)
+            if tracked.returncode != 0:
+                raise OSError("cannot inspect Git protection")
+            if tracked.stdout or not _ignored_directory(root, env, relative):
+                raise PolicyDeniedError(
+                    "destination is exposed to a remote-backed Git checkout",
+                    code="data_in_repository",
+                    next_action="Use a directory ignored by Git with no tracked files, or outside the checkout.",
+                )
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
+        raise PreconditionError(
+            "cannot confirm Git protection for destination",
+            code="git_check_failed",
+            next_action="Repair the Git checkout and retry, or use a destination outside Git.",
+        ) from error
+
+
+def _ignored_directory(root: Path, env: Mapping[str, str], relative: str) -> bool:
+    """Require Git to exclude the directory node. Child patterns can leave exceptions exposed."""
+
+    def ignored(path: str) -> bool:
+        answer = _git(root, env, "check-ignore", "--no-index", "-q", "--", path)
+        if answer.returncode not in (0, 1):
+            raise OSError("cannot inspect Git exclusions")
+        return answer.returncode == 0
+
+    directory = root / relative
+    if directory.exists():
+        return ignored(relative)
+    # Git cannot apply directory-only exclusions or negations to a missing node.
+    # A trailing slash is a preliminary test only. Probe the actual empty directory
+    # before writing any files. Remove only empty directories created by this call.
+    if not ignored(relative + "/"):
+        return False
+    created: list[Path] = []
+    try:
+        current = root
+        for part in Path(relative).parts:
+            current /= part
+            try:
+                current.mkdir(mode=0o700)
+            except FileExistsError:
+                if current.is_symlink() or not current.is_dir():
+                    raise
+            else:
+                created.append(current)
+        return ignored(relative)
+    finally:
+        for path in reversed(created):
+            path.rmdir()
+
+
+def _git(root: Path, env: Mapping[str, str], *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "-C", str(root), *args],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+
+
 class Store:
-    """A data root holding raw/<sha256>, cache/<parser_key>/<digest>, assets/<digest>.json|jsonl|zip and two
+    """A data root holding raw/<sha256>, assets/<digest>.json|jsonl|zip, a legacy cache and two
     pointers, plus scratch/ for the sorted runs of sorted_lines and the second reader's private folders.
 
     An instance is not thread-safe and must not be shared between threads.
@@ -75,7 +170,8 @@ class Store:
         Side effects of a writer: creates root and its folders when missing, takes the lock, and deletes
         temporary files a crashed writer left in the folders, and everything in scratch/.
         Raises PreconditionError (data_root_not_absolute, data_root_unsafe, data_root_missing for a reader,
-        file_unreadable, platform_unsupported, write_failed) and BlockedError (store_locked, retryable).
+        file_unreadable, platform_unsupported, write_failed, git_check_failed), PolicyDeniedError
+        (data_in_repository), and BlockedError (store_locked, retryable).
         """
         self.root = Path(root)
         self.max_total_bytes = max_total_bytes
@@ -108,6 +204,24 @@ class Store:
                     next_action="Correct the path, or open the store for writing once to create it.",
                 )
             return
+        guard_git_destination(self.root)
+        # An existing subdirectory can be a different checkout from the root.
+        # Inspect it before opening the lock or sweeping abandoned scratch files.
+        for name in (*_FOLDERS, "state"):
+            folder = self._entry(name, directory=True)
+            try:
+                (folder / ".git").lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise read_failure(folder, error) from error
+            guard_git_destination(folder)
+            if name == "scratch":
+                raise ValidationError(
+                    "scratch contains Git metadata",
+                    code="store_path_unsafe",
+                    next_action="Use a scratch directory dedicated to this store.",
+                )
         if fcntl is None:
             raise _unsupported("file locking needs a POSIX platform")
         try:
@@ -290,27 +404,6 @@ class Store:
         Raises PreconditionError (object_missing) and ValidationError (object_corrupt).
         """
         return self._read_asset(digest, ".zip")
-
-    @staticmethod
-    def parser_key(files: Sequence[Path], extra: Mapping[str, str] = {}) -> str:
-        """Return the cache key of a parser: a digest of the interpreter version, file contents and extra hashes.
-
-        files are bound by content and order, not by path. Raises PreconditionError (file_missing,
-        file_unreadable).
-        """
-        return digest_of(
-            {"python": sys.version, "files": [file_sha256(path) for path in files], "extra": dict(extra)}
-        )
-
-    def cache_put(self, key: str, data: bytes) -> str:
-        """Store data in cache/<key>/<digest> and return the digest. Raises the write errors of the class."""
-        return self._install([data], "cache", _checked_digest(key), known=sha256_hex(data))[0]
-
-    def cache_get(self, key: str, digest: str) -> bytes | None:
-        """Return cached bytes, or None when the entry is absent or corrupt."""
-        path = self._entry("cache", _checked_digest(key), _checked_digest(digest))
-        data = _read(path) if path.exists() else None
-        return data if data is not None and sha256_hex(data) == digest else None
 
     def set_pointer(
         self, name: Literal["latest", "candidate"], digest: str, validate: Callable[[Any], bool | None]

@@ -67,6 +67,20 @@ A case has `id`, `claim`, `unit_ref`, `files`, `rows` (the claim's tables, every
 `example.json` and holds, in the source's format, the rows of the cases that name it and no other unit. `origin` is
 `"invented"` or `"cut from a source"`. Two programs read your files later: their rows must be yours.
 
+## Compact authoring format
+
+The full `bettong.example/1` format shown below remains accepted. The optional `bettong.example-compact/1` format
+keeps the same independently authored rule, citations, cases, readings and verdicts. Put the file objects once in a
+root `files` list and refer to each by name in a case's `files` list. Every listed file must be used and names must be
+unique without regard to case. Each case can still use full row objects, or it can use arrays of raw cell texts in
+the exact order of the fields in the author's own table declaration. Each array must have one text per field.
+
+A worked equation can use a pair `[left, right]`. Each side is either a point string or a three-string array in
+`[value, low, high]` order. A point states equal value and bounds. This is only a shorter notation for explicit work.
+The author must still provide every case, reading, outcome, verdict, tolerance and bound. Nothing is inferred from
+the draft contract. Recording seals the original authored bytes, so changing their formatting changes their hash.
+Malformed or ambiguous compact input is refused. The scaffolded synthetic example shows the format in full.
+
 ## Working out a case
 
 - `value`: put in the numbers as printed. Rows keep the printed text: where 1 decimal is declared, `22` is not `22.0`.

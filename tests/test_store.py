@@ -22,7 +22,7 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-RAW, ZIP, PARSED = b"raw bytes", b"PK zip bytes", b"parsed"
+RAW, ZIP = b"raw bytes", b"PK zip bytes"
 ASSET = {"b": 1, "a": "é"}
 ASSET_BYTES = b'{"a":"\xc3\xa9","b":1}'  # canonical form, by hand
 KEY = "ab" * 32
@@ -30,7 +30,6 @@ ABSENT = "0" * 64
 RAW_FILE = f"raw/{_sha(RAW)}"
 ASSET_FILE = f"assets/{_sha(ASSET_BYTES)}.json"
 ZIP_FILE = f"assets/{_sha(ZIP)}.zip"
-CACHE_FILE = f"cache/{KEY}/{_sha(PARSED)}"
 LEFTOVER = f".{'f' * 32}.tmp"
 
 Operation = Callable[[Store], object]
@@ -38,21 +37,18 @@ READS: dict[str, Operation] = {
     RAW_FILE: lambda s: s.raw_path(_sha(RAW)).read_bytes(),
     ASSET_FILE: lambda s: s.get_asset(_sha(ASSET_BYTES)),
     ZIP_FILE: lambda s: s.get_asset_bytes(_sha(ZIP)),
-    CACHE_FILE: lambda s: s.cache_get(KEY, _sha(PARSED)),
     "latest.json": lambda s: s.get_pointer("latest"),
 }
 WRITES: dict[str, Operation] = {
     RAW_FILE: lambda s: s.ingest_stream([RAW]),
     ASSET_FILE: lambda s: s.put_asset(ASSET),
     ZIP_FILE: lambda s: s.put_asset_bytes(ZIP),
-    CACHE_FILE: lambda s: s.cache_put(KEY, PARSED),
     "latest.json": lambda s: s.set_pointer("latest", _sha(ASSET_BYTES), _accept),
 }
 CONTENTS = {
     RAW_FILE: RAW,
     ASSET_FILE: ASSET_BYTES,
     ZIP_FILE: ZIP,
-    CACHE_FILE: PARSED,
     "latest.json": b'{"digest":"%s"}' % _sha(ASSET_BYTES).encode(),
 }
 OBJECTS = [RAW_FILE, ASSET_FILE, ZIP_FILE]
@@ -120,14 +116,13 @@ def test_layout_is_digest_addressed_and_writes_are_deduplicated(store: Store, tm
     assert store.ingest_stream([RAW[:3], b"", RAW[3:]]) == (_sha(RAW), len(RAW))
     assert store.put_asset({"a": "é", "b": 1}) == _sha(ASSET_BYTES)
     assert store.put_asset_bytes(ZIP) == _sha(ZIP)
-    assert store.cache_put(KEY, PARSED) == _sha(PARSED)
     assert _files(store.root) == CONTENTS
-    after = {name: (store.root / name).stat().st_ino for name in OBJECTS + [CACHE_FILE]}
+    after = {name: (store.root / name).stat().st_ino for name in OBJECTS}
     assert after == {name: before[name] for name in after}
 
 
 def test_reads_return_what_was_stored(store: Store) -> None:
-    assert [read(store) for read in READS.values()] == [RAW, ASSET, ZIP, PARSED, _sha(ASSET_BYTES)]
+    assert [read(store) for read in READS.values()] == [RAW, ASSET, ZIP, _sha(ASSET_BYTES)]
     assert store.raw_path(_sha(RAW)) == store.root / RAW_FILE
     assert store.get_pointer("candidate") is None
 
@@ -159,15 +154,6 @@ def test_ingest_file_repairs_a_corrupt_object(store: Store, tmp_path: Path) -> N
     (store.root / RAW_FILE).write_bytes(b"tampered")
     assert store.ingest_file(source) == _sha(RAW)
     assert store.raw_path(_sha(RAW)).read_bytes() == RAW
-
-
-def test_corrupt_or_missing_cache_entry_is_absent(store: Store) -> None:
-    (store.root / CACHE_FILE).write_bytes(b"tampered")
-    assert store.cache_get(KEY, _sha(PARSED)) is None
-    store.cache_put(KEY, PARSED)
-    assert store.cache_get(KEY, _sha(PARSED)) == PARSED
-    assert store.cache_get(KEY, ABSENT) is None
-    assert store.cache_get("cd" * 32, _sha(PARSED)) is None  # another parser's key
 
 
 def test_file_changing_during_ingest_is_stored_under_its_final_digest(
@@ -241,9 +227,8 @@ def test_error_from_the_chunk_source_passes_through_and_leaves_nothing(store: St
         lambda s, source: s.ingest_file(source),
         lambda s, source: s.put_asset("xxxxx"),
         lambda s, source: s.put_asset_bytes(b"x" * 7),
-        lambda s, source: s.cache_put(KEY, b"x" * 7),
     ],
-    ids=["before-stream", "during-stream", "file", "asset", "zip", "cache"],
+    ids=["before-stream", "during-stream", "file", "asset", "zip"],
 )
 def test_total_cap_refuses_and_leaves_the_total_unchanged(
     root: Path, tmp_path: Path, write: Callable[[Store, Path], object]
@@ -387,9 +372,6 @@ def test_digests_keys_and_pointer_names_cannot_traverse(store: Store, value: Any
         lambda: store.raw_path(value),
         lambda: store.get_asset(value),
         lambda: store.get_asset_bytes(value),
-        lambda: store.cache_get(value, _sha(PARSED)),
-        lambda: store.cache_get(KEY, value),
-        lambda: store.cache_put(value, b"new"),
         lambda: store.set_pointer("latest", value, _accept),
     ]
     names: list[Callable[[], object]] = [
@@ -408,7 +390,7 @@ def test_digests_keys_and_pointer_names_cannot_traverse(store: Store, value: Any
 @pytest.mark.parametrize(
     ("plant", "name"),
     [(plant, name) for plant in ("file", "dangling", "fifo") for name in CONTENTS]
-    + [("folder", name) for name in (*OBJECTS, CACHE_FILE)],
+    + [("folder", name) for name in OBJECTS],
     ids=_name,
 )
 def test_planted_entry_is_refused(
@@ -524,7 +506,7 @@ def test_readonly_reads_beside_a_writer_and_refuses_every_write(store: Store, tm
     source.write_bytes(b"new bytes")
     before = _tree(store.root)
     with Store(store.root, readonly=True) as reader:
-        assert [read(reader) for read in READS.values()] == [RAW, ASSET, ZIP, PARSED, _sha(ASSET_BYTES)]
+        assert [read(reader) for read in READS.values()] == [RAW, ASSET, ZIP, _sha(ASSET_BYTES)]
         for write in (*WRITES.values(), lambda s: s.ingest_file(source)):
             with pytest.raises(PolicyDeniedError) as caught:
                 write(reader)
@@ -540,7 +522,6 @@ def test_readonly_creates_nothing(root: Path) -> None:
     root.mkdir()
     with Store(root, readonly=True) as reader:
         assert reader.get_pointer("latest") is None
-        assert reader.cache_get(KEY, ABSENT) is None
         with pytest.raises(PreconditionError) as caught:
             reader.raw_path(ABSENT)
         assert caught.value.code == "object_missing"
@@ -580,37 +561,19 @@ def test_without_fcntl_only_readonly_opens(root: Path) -> None:
     assert result.stdout == "platform_unsupported False\nFalse\nread\n"
 
 
-# --- parser key ---
-
-
-def test_parser_key_binds_content_order_extras_and_interpreter_but_not_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "moved").mkdir()
-    paths = [tmp_path / name for name in ("reader.py", "policy.json", "moved/renamed.py")]
-    for path, text in zip(paths, ("one", "two", "one"), strict=True):
-        path.write_text(text)
-    reader, policy, moved = paths
-
-    base = Store.parser_key([reader, policy], {"lock": ABSENT})
-    assert Store.parser_key([moved, policy], {"lock": ABSENT}) == base
-    keys = [
-        base,
-        Store.parser_key([policy, reader], {"lock": ABSENT}),
-        Store.parser_key([reader], {"lock": ABSENT}),
-        Store.parser_key([reader, policy]),
-        Store.parser_key([reader, policy], {"lock": KEY}),
-        Store.parser_key([reader, policy], {"tool": ABSENT}),
-    ]
-    with monkeypatch.context() as patch:
-        patch.setattr(sys, "version", "another interpreter")
-        keys.append(Store.parser_key([reader, policy], {"lock": ABSENT}))
-    reader.write_text("changed")
-    keys.append(Store.parser_key([reader, policy], {"lock": ABSENT}))
-    assert len(set(keys)) == len(keys)
-    with pytest.raises(PreconditionError) as caught:
-        Store.parser_key([tmp_path / "absent"])
-    assert caught.value.code == "file_missing"
+def test_existing_cache_is_preserved_and_counts_against_cap(root: Path) -> None:
+    cache = root / "cache" / KEY
+    cache.mkdir(parents=True)
+    (cache / "old").write_bytes(b"legacy")
+    (cache / LEFTOVER).write_bytes(b"temporary")
+    with Store(root, max_total_bytes=7) as store:
+        assert (cache / "old").read_bytes() == b"legacy"
+        assert not (cache / LEFTOVER).exists()
+        with pytest.raises(PolicyDeniedError) as caught:
+            store.ingest_stream([b"12"])
+        assert caught.value.code == "store_cap_exceeded"
+        store.ingest_stream([b"1"])
+    assert (cache / "old").read_bytes() == b"legacy"
 
 
 def test_the_lines_of_a_pack_are_encoded_a_thousand_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:

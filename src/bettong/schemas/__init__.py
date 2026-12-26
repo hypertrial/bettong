@@ -19,7 +19,6 @@ KINDS: tuple[str, ...] = (
     "manifest",
     "ledger-event",
     "attestation",
-    "exceptions",
     "capability-manifest",
     "run-state",
     "rules",

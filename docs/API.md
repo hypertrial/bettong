@@ -42,6 +42,8 @@ BettongError(message: str, *, code: str | None = None, next_action: str = '', re
 
 Base class of every error Bettong raises. `exit_code` is the CLI exit status for the class. `to_dict()` returns
 `code`, `message`, `next_action` and `retryable`. When `code` is None the class default applies.
+For an adapter failure, the Python exception retains the lab's advice. Its `to_dict()` and the ledger use
+generic text and advice. The public CLI may add an exception type, source line and input locations.
 
 ### `ValidationError`
 
@@ -353,9 +355,6 @@ Store.put_pack(self, lines: Iterable[bytes]) -> str
 Store.get_pack_bytes(self, digest: str) -> bytes
 Store.get_pack(self, digest: str) -> list[Any]
 Store.sorted_lines(self, items: Iterable[tuple[bytes, bytes]]) -> Iterator[tuple[bytes, bytes]]
-Store.parser_key(files: Sequence[Path], extra: Mapping[str, str] = {}) -> str
-Store.cache_put(self, key: str, data: bytes) -> str
-Store.cache_get(self, key: str, digest: str) -> bytes | None
 Store.set_pointer(
     self,
     name: Literal['latest', 'candidate'],
@@ -398,14 +397,18 @@ Store.get_pointer(self, name: Literal['latest', 'candidate']) -> str | None
   the iterator ends, is closed or fails. It needs a writer. A run is hashed as it is merged, so the caller must
   exhaust the iterator before it trusts anything that came from it. It raises only when iterated: `object_corrupt`
   for a changed run and the write errors below. Errors raised by the items pass through.
-- `parser_key` returns the cache key of a parser: a digest of the interpreter version, the files' contents in
-  order, and the extra hashes. Raises `PreconditionError` `file_missing` or `file_unreadable`.
-- `cache_put` stores bytes under a key and returns their digest. `cache_get` returns None when the entry is
-  absent or corrupt.
 - `set_pointer` points `latest` or `candidate` at an asset after `validate` accepts it. The swap is atomic. A
   failure leaves the old pointer in place. Raises `ValidationError` `invalid_pointer` or `pointer_refused`.
 - `get_pointer` returns the digest a pointer names, or None. Raises `ValidationError` `invalid_pointer`,
   `pointer_corrupt` or `invalid_json`.
+
+A writer checks the resolved data root before creating it. For each enclosing Git checkout with a remote, the
+directory must be ignored and have no tracked descendants. The same check covers a kit destination and the demo
+run directory. An exposed path gives `data_in_repository`. A failed Git inspection gives `git_check_failed`.
+A read-only Store can inspect an existing root. A private destination still needs mode 0700 outside Git.
+For an absent destination, a positive preliminary ignore check can require briefly creating empty directories
+to check directory-only exclusions and negations. These are removed before proceeding. Keep the checkout
+configuration stable during use.
 
 Every write raises `PolicyDeniedError` `store_readonly` on a read-only store, `PreconditionError` `store_closed`
 after `close()`, `PreconditionError` `write_failed` when the disk refuses, and `PolicyDeniedError`
@@ -1716,7 +1719,16 @@ The `bettong` command. Every command also takes `--json` and `--debug`. An empty
 (`usage_invalid`, exit 2), in a lab's own command line too. When stdout does not take the envelope, for example
 because its pipe is closed or it was closed at start, the log line has the code `write_failed`, and the exit code is not 0.
 
-- `capabilities`: prints the capability manifest.
+- `capabilities` prints the capability manifest.
+- `review` writes or submits independent findings. See [Review contradictions](REVIEW.md) for the arguments and roles.
+- `kit --contract FILE --ledger FILE --data-dir DIR --agent-id ID --session-id ID --out DIR
+  [--workers N] [--solver {none,z3}] [--allow-private]` opens the current run for writing, exports its checked audit,
+  then verifies the new kit. The default needs no solver. Use `--solver z3` for SMT and the lab's own `kit`
+  command for exact or Lean payloads that need its adapter. An inconclusive replay leaves the kit in place and
+  gives `replay_inconclusive` (exit 3). Missing methods for decisive records never count as verification.
+  The result uses the same fields as replay, including `verified`, `inconclusive` and `fully_replayed`. Private
+  output shows only the kind, privacy flag, overall replay status and limits. Use a new output directory.
+  Export can also give the errors of `Run.open`, `export_kit` and `verify_replay_kit`.
 - `doctor --data-dir PATH [--contract PATH]`: checks Python, the data directory, the store lock and a contract.
   Changes nothing.
 - `init SLUG --into PATH [--data-env VAR_NAME]`: scaffolds an investigation into a consumer repository. Refuses to
@@ -1729,7 +1741,8 @@ because its pipe is closed or it was closed at start, the log line has the code 
   unfinished drafts with valid tables, claims and documents. Recording also needs the investigation id.
   `--frame` writes an example with ids and nulls only
   (`file_exists` when FILE is there); `--example` is `record_example`, with `--role` `scaffolder` by default and the
-  ledger of the investigation beside the contract's folder unless `--ledger` names one.
+  ledger of the investigation beside the contract's folder unless `--ledger` names one. The optional
+  [compact form](EXAMPLE.md) expands into the full example before checking. The hash covers the original bytes.
 - `check --repo PATH --data-dir PATH [--words] [--reader MODULE:ATTRIBUTE] [--checker MODULE:ATTRIBUTE]` checks the repository and one
   data root. Supply a trusted checker instance or no-argument class with `--checker` to check the pinned
   files of lab claims in the latest valid contract version per investigation. Older contracts and their frozen pins
@@ -1737,10 +1750,20 @@ because its pipe is closed or it was closed at start, the log line has the code 
   example files with the cases before freezing. It runs that code locally on temporary copies named by
   SHA-256, once per distinct file content as in the pipeline, and removes the temporary store. A missing import gives
   `reader_unavailable`, a bad interface `reader_invalid`, and different rows `worked_example_mismatch`.
-  An adjacent `bettong.example/1` file is skipped when listing contracts. A check's `status` may be `warn`, which fails nothing: `second_reader_imports_lab`, when a listed file of a
+  An adjacent `bettong.example/1` or `bettong.example-compact/1` file is skipped when listing contracts. A check's `status` may be `warn`, which fails nothing: `second_reader_imports_lab`, when a listed file of a
   second reader imports the lab's package or a module named `reader`. It is a plain text search, so only a hint.
   `digits_in_text`, another warning: a description or meaning of a contract holds a digit, which would reach the
   example's author. `--words` adds `data.words`, each contract in words, which is not for the example's author.
+  `data.estimates` breaks down a fresh confirmatory pass by contract and claim. Supply `--pairs CLAIM=N`
+  and `--controls CLAIM=N` once per claim to override the last audit and qualification counts. A hint
+  applies to every contract with that claim id. Unknown ids, duplicates and invalid nonnegative counts
+  give `usage_invalid`. Null means an input was unavailable. Sensitive runs, failed checks and unverifiable saved audits omit the estimates.
+  For D expected pairs, G golden pairs, C controls, E worked cases, R readings and L equal to one for Lean
+  and zero otherwise, allow `(1+L)(3D+2G+E)` calls for lab claims and
+  `2R(D+2G+2C+E)+L(2D+2G+E)` for declared claims. The suggestion adds spent calls to this estimate.
+  It assumes no retry or timeout. Lab exact adapters can spend fewer calls. Budget extra for retries or
+  repeated passes. The record ceiling is D times 16 MiB for uncompressed evidence. Size downloads, packs,
+  scratch and the kit separately. The contract bytes budget applies to acquisitions, including retries.
 - `replay PATH [--solver {z3,none}] [--contract PATH] [--workers N]`: replays one evidence record saved as a JSON
   file, or a replay kit. A `declared` record file needs `--contract`; a kit holds its own. `--workers` is the number of processes that check a kit's packs (default: the usable CPUs less two). For a kit
   the data hold the counts of each claim (`claims`) and the first 20 records that were not verified (`unverified`),
@@ -1749,7 +1772,15 @@ because its pipe is closed or it was closed at start, the log line has the code 
   in the data (null without a manifest) with the publication or the ledger.
 
 A lab's own command line, from `lab_main`, has these verbs: `doctor`, `freeze`, `fetch`, `audit --window W`
-(which compares the readers), `compare-readers`, `qualify`, `candidate`, `attest`, `promote`, `correct --reason R`, `replay` and `demo`.
+(which compares the readers), `compare-readers`, `qualify`, `review`, `candidate`, `attest`, `promote`, `export-summary PATH`,
+`correct --reason R`, `kit --out DIR [--solver {lab,none}] [--allow-private]`, `replay` and `demo`.
+
+A request function runs on fetch only, before registration. It receives a copy of the parsed contract and the
+selected data directory. Failures give `adapter_failed` or the adapter's Bettong error. With no synthetic cases
+demo gives `no_synthetic_cases` (exit 5). Public reader and checker exceptions identify the exception type,
+lab line and up to five involved input hashes with one-based registry positions when known. This context stays
+out of the ledger. Private runs suppress it. Where the Lean method fails or contradicts the checker,
+`check_population` includes separate `lean.ERROR` and `lean.opposite_verdict` counts. Both block a decisive result.
 
 ### `capability_manifest`
 
@@ -1782,7 +1813,7 @@ lab_main(
     data_env: str,
     repo: Path,
     adapters: Adapters,
-    requests: Sequence[Mapping[str, Any]] = (),
+    requests: Sequence[Mapping[str, Any]] | Callable[[dict[str, Any], Path], Sequence[Mapping[str, Any]]] = (),
     credentials: Callable[[str], Mapping[str, str]] | None = None,
     synthetic: Mapping[str, SyntheticCase] = SYNTHETIC_CASES,
 ) -> int
@@ -1797,7 +1828,7 @@ for the data root, used when `--data-dir` is absent. `requests` are the sources 
 ### `run_command`
 
 ```python
-run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pretty: bool, plain_key: str | None = None) -> int
+run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pretty: bool, plain_key: str | None = None, sensitive: bool = False) -> int
 ```
 
 Runs `work`, prints its envelope on stdout, writes one log line on stderr, and returns the exit code. It is the only

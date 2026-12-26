@@ -96,7 +96,7 @@ class Result(NamedTuple):
 
 def make_lab(base: Path) -> Lab:
     """Lay out the toy lab under base: an exploratory contract "widgets" version 1 (not frozen yet), the registry,
-    the golden file, an empty exceptions file, a data root, and two local sources.
+    the golden file, a data root, and two local sources.
     """
     repo, data = base / "repo", base / "data"
     for folder in ("contracts", "config", "publication", f"investigations/{SLUG}"):
@@ -106,7 +106,6 @@ def make_lab(base: Path) -> Lab:
     contract = exploratory_contract(investigation=SLUG, regression=golden_regression(), second_reader=program)
     write_json(repo / f"contracts/{SLUG}-contract-v1.json", sourced(repo / "contracts", contract))
     write_json(repo / "contracts/data-sources.json", registry())
-    write_json(repo / "config/exceptions.json", {"schema": "bettong.exceptions/1", "exceptions": []})
     (repo / "golden.json").write_text(json.dumps(GOLDEN), encoding="utf-8")
     feed, archive = base / "feed.json", base / "archive.json"
     feed.write_bytes(source_bytes("feed"))

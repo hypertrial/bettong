@@ -1,6 +1,6 @@
 # Synthetic widgets: a worked example
 
-This example runs one small investigation through every phase of the Bettong pipeline, from `freeze_contract`
+This example runs one small investigation through every phase of the Bettong pipeline, from recording the example and `freeze_contract`
 to `promote_publication`, then builds a replay kit and checks it with the solver. To start a new lab, run
 `bettong init <slug> --into <repo>`. Read this example for how the adapters are written.
 
@@ -17,6 +17,9 @@ about the world: no real source, population, measurement or result is involved.
 - `mean` is a `linear` claim: the contract states its rule, Bettong decides it with no lab code, and anyone can check
   the result. `extremes` is a `lab` claim, so that the example also shows a checker; its verdict rests on that code.
   [Writing a rule](../../docs/RULES.md) says which to use.
+- The `as-published` reading checks exact equality. The `mean-tolerance` reading allows a difference of up
+  to one quarter gram, with no rounding grid. The half-gram discrepancy in `widget-b` still contradicts
+  both readings. It fits only if that limit is doubled and goes to review.
 - A reader that hands over the text of each cell, and contract tables that say what the texts are. Bettong reads
   them, so a blank is never zero and the published values in the evidence are the source's own.
 - A checker that compares the min and max exactly and writes an SMT-LIB payload that Z3 re-decides.
@@ -28,7 +31,8 @@ about the world: no real source, population, measurement or result is involved.
 - Three units: `widget-a` has several records and is SAT for both claims, `widget-b` has one record and is UNSAT for
   `mean` but SAT for `extremes`, and `widget-c` has no readings and is UNAVAILABLE. Each claim meets the coverage of
   2/3 on its own, by its two decided units.
-- Author, operator and verifier sessions: the verifier attests the candidate in its own session, then the operator promotes.
+- Author, operator, falsifier and verifier sessions: the falsifier reviews the contradiction, the verifier attests
+  the candidate in its own session, then the operator promotes.
 - A replay kit that anyone can check offline.
 
 ## Files
@@ -39,7 +43,9 @@ about the world: no real source, population, measurement or result is involved.
 | `manual.md`, `manual.txt` | The invented manual the rule comes from, and its text copy. |
 | `example/` | The worked example, `example.json`, and the raw file of its cases, `cases.csv`. |
 | `golden.csv` | Invented golden units for the regression check. |
-| `lab.py` | The two claims, Reader, Checker, Formatter, negative controls, registry and contract. |
+| `contract.json` | The two claims, tables, budget and pinned files in the draft. |
+| `data-sources.json` | The registry for the local CSV. |
+| `lab.py` | Reader, checker, formatter, negative controls and adapter wiring. |
 | `second_reader.py` | The second reader: what a lab writes so that a second program reads the raw files. |
 | `run_demo.py` | Runs all twelve phases into a folder you choose and prints one JSON envelope. |
 
@@ -79,8 +85,9 @@ kit's `manifest.json`, each with its SHA-256), `errors` and `data`:
   `*-evidence.csv` holds one row per claim and unit, and `*-figure.svg` is the figure.
 - `kit/`: the replay kit. `evidence/` holds the packs of records, one record per line, next to `audit.json`, `manifest.json`,
   `attestation.json` and `SHA256SUMS`. Anyone can check it offline with
-  `uv run --no-sync bettong replay <kit folder>`. Exit 0 means that the records replay. Compare `claim_digest` and
-  `status` in its data with the manifest in `publication/` to know that the kit is the published claim.
+  `uv run --no-sync bettong replay <kit folder>`. Check the verified and inconclusive counts: unavailable records
+  remain inconclusive even when all decided records replay. Compare `claim_digest` and `status` in its data with
+  the manifest in `publication/` to know that the kit is the published claim.
 
 ## Determinism
 
@@ -99,8 +106,27 @@ The kit's evidence records, audit and contract are the same in every run. The cl
 attestation, which is why it stays the same. Two runs in the same second can match by chance, so compare runs
 made a second or more apart.
 
-## Three sessions in one process
+## Code size and boundaries
 
-The example's author, the operator and the verifier run here as three sessions of one Python process, which only this
-demo does. The verifier's session is a separate `Actor` with its own session id, and it runs no other phase. A real author or verifier is a
-separate agent session, started fresh, that only attests. It is not a function call in the operator's process.
+The table counts nonblank Python lines excluding comments and docstrings. Imports, constants and closing
+brackets count. For other files it counts every line. The draft pins the checker, second reader, golden file,
+manual, text copy and worked example. A change to one of them requires a new draft with the corresponding hash.
+
+| Item | Lines |
+| --- | ---: |
+| Lab adapters, controls and wiring | 140 |
+| Independent reader | 41 |
+| Contract | 198 |
+| Registry | 15 |
+| Worked example with both readings | 219 |
+| Worked example raw rows, including header | 28 |
+| Population and golden CSVs, including headers | 9 and 6 |
+| Manual and text copy | 10 each |
+| Demo orchestration and scripted roles | 183 |
+
+## Four sessions in one process
+
+The author, operator, falsifier and verifier run as four sessions of one Python process for this synthetic demo.
+The falsifier reviews the selected contradiction and the verifier only attests the candidate. Each uses a separate
+`Actor` and session id. An actual investigation must use independent agent sessions with the required separation
+of duties; a function call in the operator's process does not establish that independence.

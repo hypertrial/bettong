@@ -73,6 +73,16 @@ def test_a_bettong_error_keeps_its_fields(error: type[BettongError], kind: type[
     assert (found.next_action, found.retryable) == ("Update the reader.", True)
 
 
+def test_lab_advice_is_private_even_without_a_python_source_location() -> None:
+    found = raised(BlockedError(SECRET, code="feed_changed", next_action=SECRET, retryable=True))
+    assert found.next_action == SECRET
+    for line in (found.adapter_line, None):
+        found.adapter_line = line
+        assert SECRET not in str(found.to_dict())
+        assert found.to_dict()["code"] == "feed_changed"
+        assert found.to_dict()["retryable"] is True
+
+
 def test_a_keyboard_interrupt_passes_through() -> None:
     interrupt = KeyboardInterrupt()
     with pytest.raises(KeyboardInterrupt) as caught:

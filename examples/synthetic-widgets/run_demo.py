@@ -14,7 +14,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
 
-from bettong.canonical import canonical_json_bytes, file_sha256
+from bettong.canonical import canonical_json_bytes
 from bettong.cli import CommandResult, run_command
 from bettong.errors import BlockedError, PreconditionError, ValidationError
 from bettong.evidence import Packs
@@ -40,6 +40,7 @@ from bettong.pipeline import (
 )
 from bettong.replaykit import verify_replay_kit
 from bettong.solver import run_solver
+from bettong.store import guard_git_destination
 
 sys.dont_write_bytecode = True  # keeps __pycache__ out of this folder, which must not change
 import lab  # noqa: E402
@@ -74,12 +75,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 def demo(out: Path) -> CommandResult:
     """Freeze, run every phase, promote, then build and verify a replay kit, all under out."""
     folder = out.resolve()
+    guard_git_destination(folder)
     _require_empty(folder)
     contract_path, registry_path = folder / "contract.json", folder / "data-sources.json"
     ledger_path, data_root = folder / "ledger.jsonl", folder / "data"
     publication, kit = folder / "publication", folder / "kit"
     publication.mkdir()
-    contract_path.write_bytes(canonical_json_bytes(lab.contract(file_sha256(lab.GOLDEN))) + b"\n")
+    contract_path.write_bytes(canonical_json_bytes(lab.contract()) + b"\n")
     (folder / lab.SECOND_READER.name).write_bytes(lab.SECOND_READER.read_bytes())  # beside the contract
     registry_path.write_bytes(canonical_json_bytes(lab.registry()) + b"\n")
     for name in (lab.MANUAL, lab.MANUAL_TEXT):
@@ -125,12 +127,12 @@ def demo(out: Path) -> CommandResult:
                     {
                         "entry": entry["entry"],
                         "finding": "rule-holds",
-                        "because": "The manual states that these weights are exact.",
+                        "because": "The half gram difference exceeds the allowed quarter gram.",
                         "cites": [
                             {
                                 "document": "manual",
-                                "place": "4",
-                                "quote": "All weights are printed as measured, without rounding.",
+                                "place": "6",
+                                "quote": "The published mean may differ from the exact mean by up to a quarter gram, inclusive.",
                             }
                         ],
                     }

@@ -80,31 +80,6 @@ def scale_to_integers(values: Sequence[Fraction]) -> tuple[int, list[int]]:
     return scale, [value.numerator * (scale // value.denominator) for value in exact]
 
 
-def interval(center: Fraction, radius: Fraction) -> tuple[Fraction, Fraction]:
-    """Return the bounds (center - radius, center + radius).
-
-    Raises ValidationError (invalid_rational when an argument is not a Fraction or int,
-    negative_radius when radius is below zero).
-    """
-    center, radius = _exact(center), _exact(radius)
-    if radius < 0:
-        raise ValidationError(
-            "interval radius is negative",
-            code="negative_radius",
-            next_action="Supply a radius of zero or more.",
-        )
-    return center - radius, center + radius
-
-
-def contains(bounds: tuple[Fraction, Fraction], value: Fraction) -> bool:
-    """Return True when value lies in the closed interval bounds, endpoints included.
-
-    Raises ValidationError (invalid_rational) when a bound or value is not a Fraction or int.
-    """
-    lower, upper, point = (_exact(item) for item in (*bounds, value))
-    return lower <= point <= upper
-
-
 def smt_real(value: Fraction) -> str:
     """Return value as an SMT-LIB real term, such as "5.0", "(/ 1.0 2.0)" or "(- (/ 3.0 4.0))".
 
