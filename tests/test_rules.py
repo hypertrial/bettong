@@ -670,7 +670,7 @@ def equal_pair(**field: Any) -> Any:
         ("1e001", "10"),
         ("6/4", "3/2"),
         ("-6/4", "-3/2"),
-        ("0" * 999 + "5", "5"),
+        ("0" * 639 + "5", "5"),
     ],
 )
 def test_text_that_is_a_number(text: str, value: str) -> None:
@@ -681,7 +681,7 @@ def test_text_that_is_a_number(text: str, value: str) -> None:
 
 BAD_TEXT = ["<5", "1,234", "NaN", "nan", "inf", "-inf", " 5", "5 ", "5\n", "\t5", "1_000", "0x10", "5%"]
 BAD_TEXT += [".", "+", "--5", "e3", "1e", "1e1000", "1/0", "1/", "/2", "1.2.3", "\u0665", "\uff15", ""]
-BAD_TEXT += ["0" * 1000 + "5"]
+BAD_TEXT += ["0" * 640 + "5", "1/" + "0" * 640 + "5", "1e640", "1e-640", "9" * 320 + "." + "9" * 321]
 
 
 @pytest.mark.parametrize("text", BAD_TEXT, ids=ascii)
@@ -2492,7 +2492,7 @@ def too_large(rules: Any, rows: dict, reason: str) -> dict:
 
 @pytest.mark.parametrize(
     ("limit", "value"),
-    [("MAX_CLAIM_ROWS", 2), ("_MAX_ROW_BITS", 4), ("_MAX_ROW_WALKS", 0)],
+    [("MAX_CLAIM_ROWS", 2), ("_MAX_PASS_BITS", 4), ("_MAX_ROW_WALKS", 0)],
 )
 def test_a_problem_over_a_limit_is_not_tried(monkeypatch: pytest.MonkeyPatch, limit: str, value: int) -> None:
     rules = two_claims()
@@ -2667,7 +2667,7 @@ def test_a_result_rewritten_as_a_solvers_reason_is_found_out(monkeypatch: pytest
 
 def test_long_numerators_make_a_problem_too_large(monkeypatch: pytest.MonkeyPatch) -> None:
     rules = one_total(printed(0), printed(0))
-    monkeypatch.setattr(bettong.rules, "_MAX_ROW_BITS", 100)
+    monkeypatch.setattr(bettong.rules, "_MAX_PASS_BITS", 200)
     assert run(rules, unit_of("5", "2", "3"))["verdict"] == "SAT"
     assert outcome(rules, unit_of("5", "2", str(10**40))) == unknown("problem_too_large")
 
@@ -2678,13 +2678,15 @@ def test_the_size_counted_is_not_below_the_bytes_written(monkeypatch: pytest.Mon
     assert not bettong.rules._within_bytes(value)
 
 
-def test_what_is_read_of_a_number_follows_the_digit_limit() -> None:
+@pytest.mark.parametrize("limit", [640, 4300, 0])
+def test_a_text_is_read_the_same_whatever_the_digit_limit(limit: int) -> None:
     before = sys.get_int_max_str_digits()
     try:
-        sys.set_int_max_str_digits(4300)
-        assert bettong.rules._parse("1e700") is not None
-        sys.set_int_max_str_digits(640)
-        assert bettong.rules._parse("1e700") is None  # not remembered from before
+        sys.set_int_max_str_digits(limit)
+        for text in ["7" * 640, "0" * 639 + "5", "1e639", "." + "3" * 499]:
+            assert bettong.rules._value_of(text) is not None, len(text)
+        for text in ["7" * 641, "0" * 700 + "5", "1e640", "1e-640", "9" * 320 + "." + "9" * 321]:
+            assert bettong.rules._value_of(text) is None, len(text)
     finally:
         sys.set_int_max_str_digits(before)
 
@@ -2749,10 +2751,26 @@ def test_rules_over_a_cap_are_refused(within: dict, over_it: dict, where: str) -
 
 def test_long_numbers_together_make_a_problem_too_large() -> None:
     rules = equal_pair()
-    short, long = str(10**300), str(10**320)
-    assert outcome(rules, {"tank": [{"a": f"1/{short}", "b": f"1/{short}"}]}) == SAT
-    for a, b in [(f"1/{long}", "1"), (long, "1"), (f"1/{10**200 + 1}", f"1/{10**200 + 3}")]:
+    long = f"1/{10**600}"
+    assert outcome(rules, {"tank": [{"a": long, "b": long}]}) == SAT
+    for a, b in [(f"1/{10**500 + 1}", f"1/{10**500 + 3}"), (str(10**600), f"1/{10**400 + 1}")]:
         assert outcome(rules, {"tank": [{"a": a, "b": b}]}) == unknown("problem_too_large"), (a, b)
+
+
+def test_long_factors_make_a_problem_too_large() -> None:
+    table = reported(num("a", unit="1"), num("b", unit="1"))
+    product = f("tank.a", times=[f("tank.a")] * 5)
+    rules = rules_for([table], reading({"tank.a": EXACT, "tank.b": EXACT}, eq(product, f("tank.b"))))
+    assert outcome(rules, {"tank": [{"a": str(10**100), "b": str(10**600)}]}) == SAT
+    assert outcome(rules, {"tank": [{"a": str(10**200), "b": "1"}]}) == unknown("problem_too_large")
+
+
+def test_rules_that_take_too_many_bytes_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    capped()
+    monkeypatch.setattr(bettong.rules, "_MAX_RULES_BYTES", 100)
+    with pytest.raises(ValidationError) as info:
+        capped()
+    assert info.value.code == "rules_invalid"
 
 
 def test_each_table_is_judged_once_and_each_reading_by_its_own_tables() -> None:

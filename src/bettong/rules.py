@@ -8,7 +8,6 @@ it is loaded.
 
 import math
 import re
-import sys
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -46,14 +45,18 @@ _SOLVER_REASONS = (
 _MAX_CASES = 1000  # solve_problem's default
 
 # What a rule set may declare. Reading a unit costs in proportion to these, whoever wrote the rules.
+_MAX_RULES_BYTES = 1 << 20  # tables and claims as canonical JSON: loading takes in proportion to it
 _MAX_READINGS = 16  # in a claim
 _MAX_TERMS = 100  # in the equations of a reading, factors aside
 _MAX_FACTORS = 8  # in a term
 _MAX_KEY_COLUMNS = 8  # of a table
 _MAX_NUMBER_CHARS = 200  # of a number written in a rule
-# Of the common denominator of the numbers written in one reading; and of that of the numbers it reads, together
-# with their longest numerator. About 300 digits: sums over longer ones take time that grows with the square.
-_MAX_NUMBER_BITS = 1024
+_MAX_CONSTANT_BITS = 1024  # of the common denominator of the numbers written in one reading
+# Of a sum, and of the common denominator of the numbers read together with their longest numerator: about what
+# linear can write (1,000 characters). Sums take time that grows with it.
+_MAX_NUMBER_BITS = 3300
+_DIGITS = 640  # no setting of the interpreter refuses to read or write an integer of so many digits
+_DIGIT_RUN = re.compile("[0-9]+")
 # What the keys or the expectation of a record table can say against it, the first one first.
 _TABLE_REASONS = (
     "missing_key",
@@ -67,9 +70,9 @@ _TABLE_REASONS = (
 # What a check will take on. Honest units stay far below each; together they bound the work on a stranger's record.
 MAX_DECISION_BYTES = 1 << 20  # one decision as canonical JSON
 MAX_CLAIM_ROWS = 100_000  # one unit's rows in all the tables of a claim
-_MAX_ROW_BITS = 1 << 24  # rows, times the bits of the longest numerator and of the common denominator read
 # Rows, times the sums and such over them with their weights and filters, twice for wider radii.
 _MAX_ROW_WALKS = 500_000
+_MAX_PASS_BITS = 150_000_000  # the same passes, times the bits of the longest number that one of them handles
 _ONE_CELL = ("constant", "unknown", "field")  # the terms that go over no rows
 _MAX_CERTIFICATE_BITS = 4000  # the bits of the common denominator of one certificate's numbers
 _MAX_CHECK_WORK = 2_000_000  # the units that check_answer counts, over all the certificates of one decision
@@ -135,7 +138,8 @@ class _Claim:
     expect: dict[str, tuple[str, Any]]
     readings: tuple[_Reading, ...]  # empty when the lab checks the claim
     tables: tuple[str, ...]  # in declared order
-    fields: tuple[_Cell, ...]  # what a lab claim lists, or the cells the readings of a linear one use
+    # In order: what a lab claim lists, or the cells the readings of a linear one use.
+    fields: dict[_Cell, None]
     walks: int = 0  # how often, at most, checking a decision goes over the rows
 
 
@@ -249,33 +253,30 @@ def _reading_content(reading: _Reading) -> tuple[frozenset[Any], ...]:
     return tuple(frozenset(part.items()) for part in (reading.radius, reading.unknowns, equations))
 
 
-def _derivative(terms: _Terms, cell: _Cell) -> _Terms:
-    """Return what changing one published value alone changes in terms: each place it stands, taken out."""
-    found = []
+def _derivatives(terms: _Terms) -> dict[_Cell, list[tuple[int, _Term]]]:
+    """Return, for each published value in terms, what changing it alone changes: each place it stands, taken out."""
+    found: dict[_Cell, list[tuple[int, _Term]]] = {}
     for sign, term in terms:
-        if term.kind == "field" and (term.table, term.name) == cell:
-            found.append((sign, replace(_ONE, times=term.times)))
+        if term.kind == "field":
+            found.setdefault((term.table, term.name), []).append((sign, replace(_ONE, times=term.times)))
         for index, factor in enumerate(term.times):
-            if factor.kind == "field" and (factor.table, factor.name) == cell:
-                found.append((sign, replace(term, times=term.times[:index] + term.times[index + 1 :])))
-    return tuple(found)
+            if factor.kind == "field":
+                rest = replace(term, times=term.times[:index] + term.times[index + 1 :])
+                found.setdefault((factor.table, factor.name), []).append((sign, rest))
+    return found
 
 
 def _tests(equations: tuple[tuple[str, _Terms], ...]) -> tuple[tuple[_Terms, ...], ...]:
     """Return, for each published value that the data could leave without effect, its derivatives."""
-    cells = {
-        (item.table, item.name)
-        for _, terms in equations
-        for _, term in terms
-        for item in (term, *term.times)
-        if item.kind == "field"
-    }
-    tests = []
-    for cell in sorted(cells):
-        derivatives = tuple(d for _, terms in equations if (d := _derivative(terms, cell)))
-        if not any(len(d) == 1 and d[0][1] == _ONE for d in derivatives):  # that one always has an effect
-            tests.append(derivatives)
-    return tuple(tests)
+    by_cell: dict[_Cell, list[_Terms]] = {}
+    for _, terms in equations:
+        for cell, derivative in _derivatives(terms).items():
+            by_cell.setdefault(cell, []).append(tuple(derivative))
+    return tuple(
+        tuple(derivatives)
+        for _, derivatives in sorted(by_cell.items())
+        if not any(len(d) == 1 and d[0][1] == _ONE for d in derivatives)  # that one always has an effect
+    )
 
 
 class _ReadingCompiler:
@@ -487,7 +488,7 @@ def _expectation(
 
 
 def _lab_claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: set[str]) -> _Claim:
-    cells: list[_Cell] = []
+    cells: dict[_Cell, None] = {}
     for index, ref in enumerate(raw["fields"]):
         table_id, _, name = ref.partition(".")
         if table_id not in tables or name not in tables[table_id].fields:
@@ -495,11 +496,11 @@ def _lab_claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, proble
         elif (table_id, name) in cells:
             problems.add(f"{path}.fields[{index}]: {ref!r} is listed twice")
         else:
-            cells.append((table_id, name))
+            cells[table_id, name] = None
     if not any(tables[table].reported and tables[table].fields[name].number for table, name in cells):
         problems.add(f"{path}.fields: no number field of a reported table")
     used = {table for table, _ in cells}
-    return _Claim({}, (), tuple(table for table in tables if table in used), tuple(cells))
+    return _Claim({}, (), tuple(table for table in tables if table in used), cells)
 
 
 def _over_caps(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) -> set[str]:
@@ -537,11 +538,11 @@ def _over_caps(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) -> se
                 numbers(at, unknown, "min", "max")
             common = 1
             for text in {item.get("constant", "0") for item in written}:
-                if len(text) <= _MAX_NUMBER_CHARS and common.bit_length() <= _MAX_NUMBER_BITS:
+                if len(text) <= _MAX_NUMBER_CHARS and common.bit_length() <= _MAX_CONSTANT_BITS:
                     common = math.lcm(common, parse_rational(text).denominator)
-            if common.bit_length() > _MAX_NUMBER_BITS:
+            if common.bit_length() > _MAX_CONSTANT_BITS:
                 problems.add(
-                    f"{at}: its constants have a common denominator of more than {_MAX_NUMBER_BITS} bits"
+                    f"{at}: its constants have a common denominator of more than {_MAX_CONSTANT_BITS} bits"
                 )
     return problems
 
@@ -578,7 +579,7 @@ def _claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: 
     cells = {cell for reading in readings for cell in reading.radius}
     cells.update(argument for kind, argument in expect.values() if kind == "count_field" and argument)
     used_tables = tuple(table for table in tables if table in touched)
-    return _Claim(expect, readings, used_tables, tuple(sorted(cells)), walks)
+    return _Claim(expect, readings, used_tables, dict.fromkeys(sorted(cells)), walks)
 
 
 def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) -> Rules:
@@ -586,10 +587,18 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
 
     A table that no claim uses is a problem, as is a "lab" claim without a number field of a reported table. Caps:
     16 readings in a claim, 100 terms in a reading, 8 factors in a term, 8 key columns in a table, 200 characters in
-    a number written in a rule, and 1024 bits for the common denominator of those written in one reading.
+    a number written in a rule, 1024 bits for the common denominator of those written in one reading, and 1 MiB of
+    canonical JSON for the tables and claims together.
     Raises ValidationError: schema_invalid when the rules break the rules schema, else rules_invalid, listing each
     problem by its path, at most 20; rules over a cap are refused with only the caps listed. No side effects.
     """
+    try:
+        size = len(canonical_json_bytes([tables, claims]))
+    except ValidationError:  # not JSON: the schema says what is wrong
+        size = 0
+    if size > _MAX_RULES_BYTES:  # first: the checks below take in proportion to the size
+        over = [f"$: the tables and claims take more than {_MAX_RULES_BYTES} bytes"]
+        raise_problems("rule set", over, code="rules_invalid", next_action="Declare less in one rule set.")
     validate_instance("rules", {"schema": "bettong.rules/2", "tables": tables, "claims": claims})
     problems = _over_caps(tables, claims)  # first: nothing larger than the caps is compiled
     raise_problems("rule set", problems, code="rules_invalid", next_action="Correct the listed rules.")
@@ -618,27 +627,31 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
 def _parse(text: str) -> Fraction | None:
     """Return the exact value of a number as written in the data, or None when text is not a number.
 
-    A number whose lowest terms take more than 1000 characters is not one either.
+    A text with more than 640 digits in a row is not one, nor a number whose numerator or denominator has more, or
+    whose lowest terms take more than 1000 characters. The interpreter's digit limit changes none of this.
     """
     if len(text) > 1000:
         return None
-    # Only short texts are remembered, so that the memory stays small. What is read depends on the digit limit too.
-    return _parsed(text, sys.get_int_max_str_digits()) if len(text) <= 100 else _value_of(text)
+    # Only short texts are remembered, so that the memory stays small.
+    return _parsed(text) if len(text) <= 100 else _value_of(text)
 
 
 def _value_of(text: str) -> Fraction | None:
     if not _NUMBER.fullmatch(text):
         return None
+    if len(text) > _DIGITS and max(map(len, _DIGIT_RUN.findall(text))) > _DIGITS:  # before any int() of it
+        return None
     try:
         number = Fraction(text)
-        return number if len(str(number)) <= 1000 else None
-    except (ZeroDivisionError, ValueError):
+    except ZeroDivisionError:
         return None
+    # Asked before str(), which a lowered digit limit also stops.
+    if max(abs(number.numerator), number.denominator) >= 10**_DIGITS:
+        return None
+    return number if len(str(number)) <= 1000 else None
 
 
-@lru_cache(maxsize=1 << 14)
-def _parsed(text: str, digit_limit: int) -> Fraction | None:
-    return _value_of(text)
+_parsed = lru_cache(maxsize=1 << 14)(_value_of)
 
 
 def _half_unit(text: str, declared: int | None) -> Fraction | None:
@@ -926,9 +939,9 @@ class _Numbers:
     A value read is a Fraction when exact, else the number of its Value, and None when a reason was added.
     """
 
-    def __init__(self, rules: Rules, reading: _Reading, data: _Data, widen: int) -> None:
+    def __init__(self, rules: Rules, reading: _Reading, data: _Data, widen: int, passes: int) -> None:
         self.tables, self.reading, self.data, self.widen = rules.tables, reading, data, widen
-        self.common, self.longest, self.rows = 1, 0, sum(len(data[table]) for table in reading.tables)
+        self.common, self.longest, self.passes = 1, 0, passes  # passes: all that a decision makes over rows
         self.reasons: set[str] = set()
         self.values: list[Value] = []
         self.extremes: dict[tuple[str, tuple[int, ...]], int] = {}
@@ -939,8 +952,23 @@ class _Numbers:
         """Return the sum of terms: the factors of values, those of extremes, and the constant."""
         values: dict[int, Fraction] = {}
         extremes: dict[int, Fraction] = {}
-        constant = sum((self.term(term, sign, values, extremes) for sign, term in terms), Fraction())
+        constant = Fraction()
+        for sign, term in terms:
+            constant = self.bounded(constant + self.term(term, sign, values, extremes))
         return values, extremes, constant
+
+    def bounded(self, number: Fraction) -> Fraction:
+        """Return number, and note problem_too_large when it is too long to go on with."""
+        if max(number.numerator.bit_length(), number.denominator.bit_length()) > _MAX_NUMBER_BITS:
+            self.reasons.add("problem_too_large")
+        return number
+
+    def too_slow(self, bits: int) -> bool:
+        """Return True, and note problem_too_large, when every pass over rows cannot be that many bits long."""
+        if bits * self.passes <= _MAX_PASS_BITS:
+            return False
+        self.reasons.add("problem_too_large")
+        return True
 
     def problem(self) -> Problem | str:
         equations = []
@@ -965,9 +993,11 @@ class _Numbers:
         self, term: _Term, sign: int, values: dict[int, Fraction], extremes: dict[int, Fraction]
     ) -> Fraction:
         """Add sign * term to the factors of values and extremes, and return what it adds to the constant."""
+        if "problem_too_large" in self.reasons:  # nothing more is worked out, so no number grows any longer
+            return Fraction()
         scale = Fraction(sign)
         for factor in term.times:
-            scale *= self.term(factor, 1, {}, {})  # exact, so all of it is constant
+            scale = self.bounded(scale * self.term(factor, 1, {}, {}))  # exact, so all of it is constant
         kind = term.kind
         if kind == "constant":
             return scale * term.number
@@ -975,7 +1005,7 @@ class _Numbers:
             index = self.unknowns.setdefault(term.name, len(self.values))
             if index == len(self.values):
                 self.values.append(self.reading.unknowns[term.name])
-            values[index] = values.get(index, Fraction()) + scale
+            values[index] = self.bounded(values.get(index, Fraction()) + scale)
             return Fraction()
         if kind == "field":
             cells = [self.read(term.table, term.name, 0)]
@@ -994,22 +1024,26 @@ class _Numbers:
             members = tuple(sorted(cell for cell in cells if type(cell) is int))
             if len(members) == len(cells):
                 index = self.extremes.setdefault((kind, members), len(self.extremes))
-                extremes[index] = extremes.get(index, Fraction()) + scale
+                extremes[index] = self.bounded(extremes.get(index, Fraction()) + scale)
             return Fraction()
         if kind == "mean":
             scale /= len(cells)
         weights: list[int | Fraction | None] = [Fraction(1)] * len(cells)
         if term.weight:
             weights = [self.read(term.table, term.weight, row) for row in chosen]
-        constant = Fraction()
+        length = scale.numerator.bit_length() + scale.denominator.bit_length()
+        if kind != "field" and self.too_slow(self.common.bit_length() + self.longest + length):
+            return Fraction()
+        total = Fraction()  # of the exact cells: added up first, and multiplied by scale once
         for cell, weight in zip(cells, weights, strict=True):
             if cell is None or not isinstance(weight, Fraction):
                 continue
             if isinstance(cell, Fraction):
-                constant += scale * weight * cell
+                total = self.bounded(total + (weight * cell if term.weight else cell))
             else:
-                values[cell] = values.get(cell, Fraction()) + scale * weight
-        return constant
+                factor_of = scale * weight if term.weight else scale
+                values[cell] = self.bounded(values[cell] + factor_of if cell in values else factor_of)
+        return scale * total
 
     def select(self, term: _Term) -> list[int]:
         """Return the rows that pass every filter. A dropped row is examined no further, so order is free."""
@@ -1073,8 +1107,9 @@ class _Numbers:
                 self.common = math.lcm(self.common, part.denominator)
             self.longest = max(self.longest, part.numerator.bit_length())
         bits = self.common.bit_length() + self.longest
-        if bits > _MAX_NUMBER_BITS or bits * self.rows > _MAX_ROW_BITS:
+        if bits > _MAX_NUMBER_BITS:
             self.reasons.add("problem_too_large")
+        if self.too_slow(bits) or "problem_too_large" in self.reasons:
             return None
         if reason := _limit_reason(field, number, radius):
             self.reasons.add(reason)
@@ -1122,9 +1157,12 @@ def _problem(
         return "problem_too_large", False
     if reason := _shape(rules, claim, reading, data, seen):
         return reason, False
-    numbers = _Numbers(rules, reading, data, widen)
+    numbers = _Numbers(rules, reading, data, widen, rows * claim.walks)
     built = numbers.problem()
-    return built, not isinstance(built, str) and numbers.tested()
+    tested = not isinstance(built, str) and numbers.tested()
+    if "problem_too_large" in numbers.reasons:  # a derivative can be past a limit when the equations are not
+        return "problem_too_large", False
+    return built, tested
 
 
 def build_problem(

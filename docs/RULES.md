@@ -158,11 +158,16 @@ A rule that is unclear is refused (`schema_invalid` or `rules_invalid`), so that
 ## Caps
 
 At load: 16 readings in a claim, 100 terms in a reading, 8 factors in a term, 8 key columns in a table, 200
-characters in a number written in a rule, and 1,024 bits for the common denominator of those in one reading.
+characters in a number written in a rule, 1,024 bits for the common denominator of those in one reading, and 1 MiB
+of canonical JSON for all tables and claims.
 
-For each unit: 100,000 rows in the tables of a claim, about 500,000 passes over rows (fewer rows when a reading has
-many sums and filters), numbers with about 300 digits in common, 1,000 cases for maxima and minima, and 1 MiB for a
-decision. Past a cap the unit is `UNKNOWN`, never decided.
+For each unit: 100,000 rows in the tables of a claim; about 500,000 passes over rows (fewer rows when a reading has
+many sums and filters); 150 million for those passes times the bits of the longest number one of them handles (the
+common denominator of the numbers read, their longest numerator, and the factors of a sum), which leaves room for
+thousands of fractions with denominators up to 1,000; 3,300 bits, about 1,000 characters, for one such number; 1,000
+cases for maxima and minima; and 1 MiB for a decision. Past a cap the unit is `UNKNOWN`, never decided.
+
+A text with more than 640 digits, written out or as a value (`1e700`), is not a number.
 
 Two limits to plan for, when the records are rounded:
 
