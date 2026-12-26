@@ -72,8 +72,9 @@ The pipeline runs twelve phases in this order. Each phase appends one ledger eve
    packs of whole units, so that they are never all in memory. It refuses a row that is there twice.
 5. `validate_population` (operator): checks the units of the packs against the expected pairs: no row outside the
    frame.
-6. `check_population` (operator): runs the checker on each pair of claim and unit, and a second method for each
-   decisive verdict, and stores the records in packs, one for each pack of rows and claim.
+6. `check_population` (operator): decides each pair of a `linear` claim from its rows, or runs the checker on a pair
+   of a `lab` claim and a second method for each decisive verdict, and stores the records in packs, one for each pack
+   of rows and claim.
 7. `replicate_independent` (operator or falsifier): runs the recount and compares its totals.
 8. `build_audit_report` (operator): counts the verdicts from the packs, checks coverage and writes the audit.
 9. `qualify_investigation` (operator or falsifier): runs the gates that need no attestation.
@@ -85,7 +86,12 @@ Side paths outside the order: `replay_evidence_record` and `replay_evidence_reco
 `open_correction` runs as operator after a promotion. `replay_evidence_records` replays the whole evidence in one
 pass over its packs and records one event.
 
-A decisive verdict (SAT or UNSAT) needs a second method for its derivation: `smtlib` goes to the solver,
+A `declared` record, of a `linear` claim, holds the unit's rows and the decision. Its second method is the check
+that every replay makes: the decision follows from the rows under the contract's rules, and the verdict and reported
+values from both. No solver runs for that check. An `UNKNOWN` that the solver gave a reason for is decided again
+inside the pipeline.
+
+A decisive verdict (SAT or UNSAT) of a `lab` claim needs a second method for its derivation: `smtlib` goes to the solver,
 `lean-input` to the Lean bridge, and `exact` to the lab's replay adapter. `check_agreement` combines the results.
 An ERROR, or a SAT and an UNSAT together, gives ERROR. When `solver.independent.engine` is `lean` or `both`, the
 Lean bridge decides every decisive unit too. A record that it decided is decided by it again at each replay inside
@@ -119,10 +125,10 @@ or call, do their own full check. Records that a caller gives as objects are che
 
 The full check, and the cutting down of records to what a pass needs, run in child processes that import Bettong only;
 with one worker, or fewer than four packs, in the main process. A worker gets the path of a pack and the digest the
-main process computed, refuses other bytes, and writes nothing. The main process reads and hashes every pack first,
-decides what holds across packs, keeps the totals and touches the ledger. The reader, checker, replay, formatter and
-re-decider run in the main process. Results, errors, events and every stored byte are the same for any number of
-workers.
+main process computed, refuses other bytes, and writes nothing. Workers also decide the units of `linear` claims and
+check `declared` records. The main process reads and hashes every pack first, decides what holds across packs, keeps
+the totals, and alone writes the ledger. Everything of the lab runs there too: the reader, checker, replay, formatter
+and re-decider. Results, errors, events and every stored byte are the same for any number of workers.
 
 ## Modes
 
@@ -235,6 +241,9 @@ Solver and concurrency:
 Replay kits, publication and budgets:
 
 - A kit shows how many units are missing, not which ones.
+- A record holds the rows its verdict rests on. Qualification and attestation compare them with the packs of rows that
+  the run read; a kit holds no such packs, so offline nothing shows that a row was left out or changed before the
+  record was sealed. Compare the kit's `claim_digest` with the published one.
 - `bettong replay` has no re-decider, so it verifies `smtlib` records with the solver alone, also when the contract
   requires a re-decider. The lab's own `replay` verb runs both.
 - A kit cannot check the manifest's text or figure without the lab's formatter, nor the ledger event that the

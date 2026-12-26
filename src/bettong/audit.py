@@ -42,15 +42,19 @@ _HEADLINE = ("expected", "compatible", "contradictory")
 
 def recount(
     contract: Mapping[str, Any], packs: Checked, expected: Mapping[str, int]
-) -> dict[str, dict[str, int]]:
+) -> dict[str, dict[str, Any]]:
     """Return the eight counts of each claim of contract, in the contract's order, counted from the packs.
 
     packs are those of checked_packs, and expected the number of pairs each claim has to cover. Each record counts
     once under COUNT_FOR. missing is expected less the records, negative when there are more records than that.
+    Each claim also has "check", the contract's "linear" or "lab": whose word its verdicts are.
     Raises ValidationError (out_of_frame: a pack of a claim that the contract does not have) and the errors of
     checked_packs. No side effects.
     """
-    claims = {claim["id"]: dict.fromkeys(COUNT_NAMES, 0) for claim in contract["claims"]}
+    claims: dict[str, dict[str, Any]] = {
+        claim["id"]: {**dict.fromkeys(COUNT_NAMES, 0), "check": claim["check"]}
+        for claim in contract["claims"]
+    }
     for entry, records in packs:
         counts = claims.get(entry["claim_id"])
         if counts is None:
@@ -66,7 +70,7 @@ def recount(
 
 def recount_frame(
     contract: Mapping[str, Any], packs: Checked, expected_refs: Collection[tuple[str, str]]
-) -> dict[str, dict[str, int]]:
+) -> dict[str, dict[str, Any]]:
     """Return what recount returns, against the frame expected_refs, of (claim_id, unit_ref) pairs.
 
     missing is the expected pairs with no record, so expected equals compatible + contradictory + inconclusive +
@@ -124,7 +128,7 @@ def build_audit(
 
     claims = recount_frame(contract, listed(), expected_refs)
     audit = {
-        "schema": "bettong.audit-report/3",
+        "schema": "bettong.audit-report/4",
         "investigation": contract["investigation"],
         "contract_content_sha256": contract_content_sha256(contract),
         "frame": {**frame, "expected": {claim_id: counts["expected"] for claim_id, counts in claims.items()}},

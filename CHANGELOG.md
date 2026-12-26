@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Breaking, with no conversion: claims with `check: "linear"` run. `check_population` decides them without lab code, in
+  the worker processes, and every replay (qualification, attestation, promotion, batch and single replay, replay kits)
+  checks that the verdict follows from the rows in the record. `bettong.evidence/5` replaces `refs` with `rows`, the
+  text rows of the claim's tables, also for `lab` claims, and adds the derivation kind `declared`;
+  `bettong.audit-report/4` says per claim whether it is `linear` or `lab`. `Adapters.checker` is optional,
+  `build_evidence` takes `rows`, `replay_evidence` takes `contract`, `bettong replay` takes `--contract`, and
+  `KitResult` has `unproven`. New: `checker_missing`; `linear_not_wired` is gone. A unit whose rows make its record
+  larger than 16 MiB is `record_too_large`. Qualification and attestation refuse (`evidence_mismatch`) a record whose
+  rows are not those of the packs of rows, and their asset gets `unproven`. Every solver and re-decider charge is saved
+  in the run state before the call.
 - Packs of evidence are checked in several processes, and in full once for a session: a later pass reads and hashes
   the bytes again and compares. Records given as objects are checked in full every time, and attestation and kit
   verification do their own full check. New: `Run.open`, `verify_replay_kit` and `build_replay_kit` take `workers`,

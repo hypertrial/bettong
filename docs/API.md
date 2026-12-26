@@ -480,16 +480,20 @@ build_evidence(
     reported: Mapping[str, str | None],
     source: Mapping[str, Any],
     subject: Mapping[str, Any],
-    refs: Sequence[str] = (),
+    rows: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]
 ```
 
-Returns a new sealed, schema-valid evidence record (`bettong.evidence/4`) for one checked claim. A record says
+Returns a new sealed, schema-valid evidence record (`bettong.evidence/5`) for one checked claim. A record says
 nothing about who made it: the evidence asset and the audit say that once, in `made_by`. `claim` is a `ClaimResult` (a TypedDict
 with `unit_ref`, `claim_id`, `verdict`, `recomputed`, `subclaims`, `assumptions`, `derivation` and `population`;
 any other field is `claim_invalid`). `reported` holds the published values, `{"table.field": value or null}`; in the
 pipeline Bettong reads them from the source. `source` holds `id`, `url`, `sha256` and `ref`. `subject`
-holds `ref`, equal to the claim's `unit_ref`, and `grain`. The query and fragment of the URL are dropped.
+holds `ref`, equal to the claim's `unit_ref`, and `grain`. The query and fragment of the URL are dropped. `rows` is the
+text the result rests on, `{table: [{"ref", "source_sha256", "values"}]}`; in the pipeline it is every row of the
+claim's tables for the unit, and every `source_sha256` must be a source of the run and of the replay kit. A
+`ClaimResult` cannot be of a `linear` claim, nor have derivation kind `declared` (`claim_invalid`): Bettong writes
+those records itself.
 
 If the population counts differ, `SAT`, `UNSAT` and `TIMEOUT` become `UNKNOWN`, and a `population` subclaim records
 both counts. `derivation` holds `kind` and `payload`, and a subclaim `id`, `verdict` and `detail`; any other key is
@@ -506,16 +510,24 @@ replay_evidence(
     solver: Callable[[str, float], SolverResult] | None = None,
     adapter: Callable[[Mapping[str, Any]], Verdict] | None = None,
     timeout_seconds: float = 30,
+    contract: Mapping[str, Any] | None = None,
 ) -> ReplayResult
 ```
 
-Checks the record's integrity, then derives its verdict again from its payload. `solver` re-runs `smtlib` payloads
+Checks the record's integrity, then derives its verdict again from its payload. A `declared` record, the record of a
+`linear` claim, is checked against the rows it holds and the rules of `contract`, without a solver: its decision must
+follow from the rows, and its verdict and `reported` from the decision and the rows. Without `contract` it is
+`inconclusive`. `solver` re-runs `smtlib` payloads
 within `timeout_seconds`. `adapter` is the lab's re-decider for `lean-input` and `exact` payloads, and receives a
 copy of the whole record.
 
 Returns a `ReplayResult` with status `verified` only when a decisive verdict is derived again and equals the
-recorded one. Otherwise the status is `inconclusive`: the record is not decisive, the solver or adapter is absent,
-or the re-derivation is not decisive. Raises `ValidationError` `invalid_timeout`, `schema_invalid`,
+recorded one; for a `declared` record also when `UNSAT` or `SAT` follows from its rows. Otherwise the status is
+`inconclusive`: the record is not decisive, the solver or adapter is absent, or the re-derivation is not decisive.
+The `detail` of a `declared` record is `unproven` when some result in it is only the solver's word, which only a new
+decision could check (such a record can be `verified`); else empty when verified, and `missing_data` or why the rows
+prove `UNKNOWN` when inconclusive. `declared` records also raise `contract_mismatch` (another contract than the record's), `rows_invalid` and
+`verdict_mismatch` when anything stored does not follow from the rows. Raises `ValidationError` `invalid_timeout`, `schema_invalid`,
 `not_canonical`, `seal_mismatch`, `payload_mismatch`, `evidence_inconsistent` or `verdict_mismatch`. A
 `BettongError` from the solver or the adapter passes through; any other exception gives `inconclusive`. No side effects of its own.
 
@@ -551,11 +563,11 @@ build_audit(
 ) -> dict[str, Any]
 ```
 
-Returns an audit report (`bettong.audit-report/3`) built from packs of evidence. `expected_refs` holds the expected
+Returns an audit report (`bettong.audit-report/4`) built from packs of evidence. `expected_refs` holds the expected
 `(claim_id, unit_ref)` pairs. `frame` holds `kind` and `window`, and gets `expected`, the number of expected pairs of
 each claim: `{claim_id: number}`. `made_by` holds `package`, `version`, `git_revision` and `actor`. The report has no
 row per record: `counts` is the total over the pairs, `claims` maps every claim of the contract to its own eight
-counts, and `packs` lists each pack as `{claim_id, first, last, records, sha256}`, where `sha256` is that of its
+counts and its `check` (`linear` or `lab`), and `packs` lists each pack as `{claim_id, first, last, records, sha256}`, where `sha256` is that of its
 records as canonical JSON lines. Raises `ValidationError` with the codes of the packs above, `duplicate_unit` (a pair
 listed twice in `expected_refs`), `out_of_frame` or `schema_invalid`. No side effects.
 
@@ -731,16 +743,19 @@ the result and errors are the same for any number. Anything but `None` or an int
 KitResult(
     claim_digest: str | None,
     status: str | None,
-    claims: dict[str, dict[str, int]],
+    claims: dict[str, dict[str, Any]],
     verified: int,
     inconclusive: int,
     unverified: tuple[dict[str, str], ...],
     blocking: dict[str, str] | None,
+    unproven: dict[str, int],
 ) -> None
 KitResult.fully_replayed -> bool   # property
 ```
 
-`claims` holds the eight counts of each claim, recounted from the packs. `verified` and `inconclusive` count records.
+`claims` holds the eight counts and the `check` of each claim, recounted from the packs. `unproven` counts, for each
+`linear` claim, the records in which some result rests on the solver's word, whether they count as verified or not: a
+kit needs no solver, so it cannot check them. Qualification and attestation decide such units again. `verified` and `inconclusive` count records.
 `unverified` holds the first 20 records that were not verified, in the order of `(claim_id, unit_ref)`, each with
 `claim_id`, `unit_ref`, `digest`, `recorded` (the verdict the record holds), `status`, `verdict` and `detail`.
 `blocking` is the first record that holds SAT or UNSAT and was not verified, in the same form, or None.
@@ -799,7 +814,7 @@ without `unit_ref`, `{table: [{"ref", "values"}]}`, and is read as real data is.
 
 ```python
 run_negative_controls(
-    checker: Callable[[str, str, dict[str, list[dict[str, Any]]], Mapping[str, Any]], ClaimResult],
+    checker: Callable[[str, str, dict[str, list[dict[str, Any]]], Mapping[str, Any]], ClaimResult] | None,
     controls: Sequence[NegativeControl],
     contract: Mapping[str, Any],
 ) -> list[dict[str, Any]]
@@ -811,7 +826,8 @@ its control with actual `ERROR`, as does one that returns no `ClaimResult`. `act
 of `check_population`, without a second method: a control whose rows the data rules forbid cannot reach `SAT` or
 `UNSAT`, so a control that expects one of them fails. A `BettongError` propagates. Raises `PreconditionError` `no_negative_controls`
 when no control expects UNSAT, `ValidationError` `claim_unknown` or `rows_invalid` for a control that the contract
-cannot read, and `BlockedError` `linear_not_wired` for a control of a `linear` claim. No side effects.
+cannot read, and `BlockedError` `checker_missing` for a control of a `lab` claim without a checker. A control of a
+`linear` claim is decided by Bettong. No side effects.
 
 ### `qualify`
 
@@ -1047,7 +1063,7 @@ the audit's. `counts` holds at least `expected`, `compatible` and `contradictory
 ```python
 Adapters(
     reader: ReaderAdapter,
-    checker: CheckerAdapter,
+    checker: CheckerAdapter | None = None,
     independent: IndependentAdapter | None = None,
     lean: LeanBridge | None = None,
     formatter: FormatterAdapter | None = None,
@@ -1058,7 +1074,8 @@ Adapters(
 ```
 
 The lab code, and the second methods, that a run uses. Each field is described in its docstring. A phase that
-needs a missing `lean`, `replay` or `independent` adapter is blocked, not skipped.
+needs a missing `checker` (a contract with a `lab` claim: `checker_missing`), `lean`, `replay` or `independent`
+adapter is blocked, not skipped.
 
 ### `PhaseResult`
 
@@ -1201,6 +1218,13 @@ A decisive checker verdict needs a second method to decide the same derivation: 
 `lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named
 `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`.
 
+A `linear` claim runs no lab code: Bettong decides it from the contract's readings and the unit's rows, in the run's
+worker processes, a pack of rows and claim at a time, and checks each decision before it stores it. Its record has
+derivation kind `declared`, holds the decision as payload and the rows, and needs no second method (one that asks for
+a Lean method is `second_method_missing` in this version). A unit is `UNAVAILABLE` by the same rule 2 as below, for
+every number that a reading uses. A unit whose solver timed out is decided once more, alone, after the others. Records
+of `lab` claims hold the rows too. The results and stored bytes are the same for any number of workers.
+
 The checker's verdict then goes through these rules, in this order. Golden units, negative controls and synthetic
 cases go through them too.
 
@@ -1221,8 +1245,10 @@ blank, when it is given for a `table.field` of a record table that is null in ev
 in every row of every listed record table that has it; null means no value. A record's `source` names one file: with reported tables
 from several files that is a known limit.
 
-Solver and re-decider calls are charged to `solver_calls` before they run. Raises `BlockedError` `linear_not_wired`
-(a claim's `check` is `linear`, which this version cannot yet decide) or `second_method_missing`, `PolicyDeniedError`
+Solver and re-decider calls are charged to `solver_calls` before they run; for `linear` claims the most a pack can need
+is reserved before it is decided, and settled with the true number afterwards. The run state is saved with every
+charge before the call it pays for, so a process that is killed leaves it spent. Raises `BlockedError` `checker_missing`
+or `second_method_missing`, `PolicyDeniedError`
 `command_not_allowed` or `budget_exceeded`, `ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of
 `build_evidence`, the adapters and every phase.
 
@@ -1260,7 +1286,11 @@ Runs every gate that needs no attestation, and stores the asset `qualification`.
 from the packs of evidence, and never trusts a stored count. A record of another source than the run acquired, or an evidence asset that is not an index of packs, is
 `evidence_mismatch`,
 here and in every later phase. The gates are those of `can_promote`, applied to an audit rebuilt from the evidence,
-plus a replay of every decisive record. The golden run checks exactly the pairs of `regression.expected`: a unit of the
+plus a replay of every decisive record and of every `declared` record. A `declared` record in which some result
+rests on the solver's word is decided again, and a different result is `verdict_mismatch`. The rows of every record,
+`lab` or `declared`, must be exactly the unit's rows of the claim's tables in the packs of rows
+(`evidence_mismatch`). The asset's `unproven` counts, per `linear` claim, the verified records in which deciding again
+did not come to the solver's every word, such as a second time-out. The golden run checks exactly the pairs of `regression.expected`: a unit of the
 golden file that no claim lists is `unexpected_unit`. The same gates apply again in `attest_publication` and, except
 the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError`
 `not_qualified`, naming every failed code. That is also the code when the budget or an interrupt cuts the replay short
@@ -1287,7 +1317,8 @@ attest_publication(run: Run, *, golden_path: Path) -> PhaseResult
 ```
 
 Verifier only. It runs every check again in the verifier's session, using this session's adapters: the audit, the
-replay of each decisive record, the golden regression, the negative controls, the independent recount, and the
+replay of each decisive record and each `declared` record, the comparison of every record's rows with the packs of
+rows, the golden regression, the negative controls, the independent recount, and the
 manifest. Then it signs the candidate's claim digest. It stores the assets `verification`, `attestation` and
 `attested`. The session that `audit.made_by` names may not attest, whatever the ledger says (`same_session`). The raw
 files are hashed again. The observations and the checker's results are not recomputed; they rest on the operator.
@@ -1324,7 +1355,8 @@ is the record's own digest (`invalid_digest` for anything else in form). It is l
 evidence asset that the ledger names, the newest first, so records of earlier editions are found too
 (`object_missing`). Each pack is hashed once per call. A pack or evidence asset that cannot be read is passed over;
 when the record is not found elsewhere, its error is raised, since it may hold the record. The result's data holds `status`, `verdict` and `detail`, as in
-`ReplayResult`. An inconclusive replay is not an error. The event names the record's digest, also when the replay
+`ReplayResult`. A `declared` record is checked against the contract of the run, and what rests on the solver's word
+is decided again. An inconclusive replay is not an error. The event names the record's digest, also when the replay
 fails. Raises the errors of the store, `replay_evidence`, the solver, the re-decider and the replay adapter, and every
 phase. When
 the re-decider decided the record, or `solver.independent.engine` is `lean` or `both`, it must derive the verdict again too: a different
@@ -1412,10 +1444,10 @@ because its pipe is closed or it was closed at start, the log line has the code 
   `--formatter`, a file in the kit's `evidence/` that its audit does not list is `kit_unlisted_file`.
 - `check --repo PATH --data-dir PATH`: collects every problem in a consumer repository and one data root. Changes
   nothing.
-- `replay PATH [--solver {z3,none}] [--workers N]`: replays one evidence record saved as a JSON file, or a replay
-  kit. `--workers` is the number of processes that check a kit's packs (default: the usable CPUs less two). For a kit
+- `replay PATH [--solver {z3,none}] [--contract PATH] [--workers N]`: replays one evidence record saved as a JSON
+  file, or a replay kit. A `declared` record file needs `--contract`; a kit holds its own. `--workers` is the number of processes that check a kit's packs (default: the usable CPUs less two). For a kit
   the data hold the counts of each claim (`claims`) and the first 20 records that were not verified (`unverified`),
-  not every record. Exit 0 only when verified, which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
+  not every record, and `unproven`. Exit 0 only when verified, which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
   in the data (null without a manifest) with the publication or the ledger.
 
 A lab's own command line, from `lab_main`, has these verbs: `doctor`, `freeze`, `fetch`, `audit --window W`,
@@ -1558,7 +1590,7 @@ A named tuple: one claim of one synthetic unit for `run_synthetic`, with its con
 
 ```python
 run_synthetic(
-    checker: CheckerAdapter,
+    checker: CheckerAdapter | None,
     solver: Callable[[str, float], SolverResult] = run_solver,
     cases: Mapping[str, SyntheticCase] = SYNTHETIC_CASES,
     replay: Callable[[Mapping[str, Any]], Verdict] | None = None,
@@ -1569,7 +1601,8 @@ Runs a lab's checker on each case, and returns each case's verdict as `{case nam
 rows are read as in the pipeline, and each result goes through `build_evidence` and the rules of `check_population`,
 so a case whose rows the data rules forbid cannot reach `SAT` or `UNSAT`. Each decisive verdict is derived again by
 `replay_evidence`. A decisive verdict that is not verified becomes `ERROR`. A result that names another claim or unit
-than its case is `claim_invalid`. Raises the `BettongError` from the reading, the checker, the solver, the adapter or
+than its case is `claim_invalid`. A case of a `linear` claim is decided by Bettong and checked as a record is; it
+needs no checker (`checker_missing` for a `lab` claim without one). Raises the `BettongError` from the reading, the checker, the solver, the adapter or
 `build_evidence`, unchanged. Writes nothing. Side effects: whatever the checker, solver and adapter do.
 
 ### `StubResponse`

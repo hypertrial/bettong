@@ -124,7 +124,7 @@ def evidence() -> dict[str, Any]:
     """Sealed evidence record with one SAT subclaim and an smtlib derivation."""
     payload = "(assert true)"
     record = {
-        "schema": "bettong.evidence/4",
+        "schema": "bettong.evidence/5",
         "investigation": INVESTIGATION,
         "contract": {"version": 1, "content_sha256": DIGEST_A},
         "source": {"id": "feed", "url": FEED_URL, "sha256": DIGEST_B, "ref": "row 1"},
@@ -139,7 +139,7 @@ def evidence() -> dict[str, Any]:
             "payload_ref": sha256_hex(payload.encode("utf-8")),
             "payload": payload,
         },
-        "refs": [],
+        "rows": {"published": [{"ref": "row 1", "source_sha256": DIGEST_B, "values": {"count": "2"}}]},
     }
     return seal_record(record)
 
@@ -147,7 +147,7 @@ def evidence() -> dict[str, Any]:
 def audit_report() -> dict[str, Any]:
     """Audit of one pack, consistent with its counts (one compatible unit of one expected)."""
     return {
-        "schema": "bettong.audit-report/3",
+        "schema": "bettong.audit-report/4",
         "investigation": INVESTIGATION,
         "contract_content_sha256": DIGEST_A,
         "frame": {"kind": "confirmation", "expected": {"count": 1}, "window": "synthetic window"},
@@ -171,6 +171,7 @@ def audit_report() -> dict[str, Any]:
                 "unavailable": 0,
                 "missing": 0,
                 "blocked": 0,
+                "check": "lab",
             }
         },
         "packs": [

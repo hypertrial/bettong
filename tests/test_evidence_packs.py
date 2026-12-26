@@ -218,7 +218,7 @@ def test_the_index_the_records_and_the_audit_say_what_the_text_says(at: At) -> N
         assert "validator" not in record
         assert seal_record(record) == record
         assert "session" not in json.dumps(record)
-    assert audit["schema"] == "bettong.audit-report/3"
+    assert audit["schema"] == "bettong.audit-report/4"
     assert "rows" not in audit
     assert (audit["packs"], audit["made_by"]) == (index["packs"], index["made_by"])
     assert audit["frame"]["expected"] == {"mean": 7, "other": 6}

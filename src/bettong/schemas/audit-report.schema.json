@@ -7,7 +7,7 @@
     "schema", "investigation", "contract_content_sha256", "frame", "counts", "claims", "packs", "made_by", "inputs"
   ],
   "properties": {
-    "schema": {"const": "bettong.audit-report/3"},
+    "schema": {"const": "bettong.audit-report/4"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "contract_content_sha256": {"$ref": "#/$defs/sha256"},
     "frame": {
@@ -21,7 +21,7 @@
       }
     },
     "counts": {"$ref": "#/$defs/counts"},
-    "claims": {"type": "object", "additionalProperties": {"$ref": "#/$defs/counts"}},
+    "claims": {"type": "object", "additionalProperties": {"$ref": "#/$defs/claim_counts"}},
     "packs": {
       "type": "array",
       "items": {
@@ -60,6 +60,25 @@
     "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}}
   },
   "$defs": {
+    "claim_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "expected", "processed", "compatible", "contradictory", "inconclusive", "unavailable", "missing", "blocked",
+        "check"
+      ],
+      "properties": {
+        "expected": {"$ref": "#/$defs/count"},
+        "processed": {"$ref": "#/$defs/count"},
+        "compatible": {"$ref": "#/$defs/count"},
+        "contradictory": {"$ref": "#/$defs/count"},
+        "inconclusive": {"$ref": "#/$defs/count"},
+        "unavailable": {"$ref": "#/$defs/count"},
+        "missing": {"$ref": "#/$defs/count"},
+        "blocked": {"$ref": "#/$defs/count"},
+        "check": {"enum": ["linear", "lab"]}
+      }
+    },
     "counts": {
       "type": "object",
       "additionalProperties": false,

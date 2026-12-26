@@ -494,8 +494,11 @@ def test_crash_around_the_event(
         if phase != HERE[0]:
             lab.advance(run, HERE[HERE.index(phase) - 1])
         before = run.state.digests
+        saves = 0
+        if (phase, name) == ("check_population", "save"):  # one before each solver call goes through
+            saves = sum(verdict in ("SAT", "UNSAT") for verdict in VERDICTS.values())
         with monkeypatch.context() as patch, pytest.raises(Killed):
-            kill_at(patch, owner, name)
+            kill_at(patch, owner, name, after=saves)
             lab.phase(run, phase)
     assert [event["phase"] for event in lab.ledger.events()].count(phase) == events
     with lab.open("session-2") as run:

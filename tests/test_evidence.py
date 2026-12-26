@@ -8,6 +8,7 @@ import copy
 import json
 import traceback
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -47,6 +48,9 @@ def claim(**changes: Any) -> dict[str, Any]:
     }
 
 
+ROWS = {"published": [{"ref": "row 1", "source_sha256": DIGEST_B, "values": {"count": "2"}}]}
+
+
 def arguments(**changes: Any) -> dict[str, Any]:
     return {
         "contract": two_claims(),
@@ -54,7 +58,7 @@ def arguments(**changes: Any) -> dict[str, Any]:
         "reported": {"count": "2"},
         "source": {"id": "feed", "url": FEED_URL, "sha256": DIGEST_B, "ref": "row 1"},
         "subject": {"ref": "widgets-day-1", "grain": {"day": "2026-01-01"}},
-        "refs": [DIGEST_C],
+        "rows": deepcopy(ROWS),
         **changes,
     }
 
@@ -85,7 +89,7 @@ def test_record_carries_the_claim_and_is_stamped_from_the_contract() -> None:
     record = build_evidence(**arguments(contract=document))
     assert verify_seal(record)
     assert record == {
-        "schema": "bettong.evidence/4",
+        "schema": "bettong.evidence/5",
         "digest": record["digest"],
         "investigation": document["investigation"],
         "contract": {"version": 3, "content_sha256": document["content_sha256"]},
@@ -98,7 +102,7 @@ def test_record_carries_the_claim_and_is_stamped_from_the_contract() -> None:
             "payload": COMPATIBLE,
             "payload_ref": sha256_hex(COMPATIBLE.encode()),
         },
-        "refs": [DIGEST_C],
+        "rows": ROWS,
     }
     document["question"] = "Altered after the freeze?"
     refusal(lambda: build_evidence(**arguments(contract=document)), "contract_drift")
@@ -195,7 +199,7 @@ ALTERATIONS: list[tuple[tuple[str | int, ...], Any]] = [
     (("subclaims", 0, "verdict"), "UNSAT"),
     (("assumptions",), []),
     (("derivation", "payload"), CONTRADICTORY),
-    (("refs",), []),
+    (("rows",), {}),
 ]
 
 
@@ -447,9 +451,9 @@ def test_a_source_that_is_no_mapping_or_has_no_url_is_refused(source: Any) -> No
     refusal(lambda: build_evidence(**arguments(source=source)), "source_invalid")
 
 
-@pytest.mark.parametrize("refs", [None, DIGEST_C, 5, {DIGEST_C: 1}, [1]], ids=repr)
-def test_refs_must_be_a_sequence_of_strings(refs: Any) -> None:
-    refusal(lambda: build_evidence(**arguments(refs=refs)), "claim_invalid")
+@pytest.mark.parametrize("rows", [DIGEST_C, 5, [1]], ids=repr)
+def test_rows_must_be_a_mapping(rows: Any) -> None:
+    refusal(lambda: build_evidence(**arguments(rows=rows)), "claim_invalid")
 
 
 def test_missing_values_stay_null_and_numbers_are_refused() -> None:
@@ -468,7 +472,7 @@ def test_arguments_are_neither_changed_nor_shared() -> None:
     given["reported"]["count"] = "9"
     given["claim"]["subclaims"][0]["verdict"] = "UNSAT"
     given["subject"]["grain"]["day"] = "2026-01-02"
-    given["refs"].clear()
+    given["rows"]["published"].clear()
     assert verify_seal(record)
 
 

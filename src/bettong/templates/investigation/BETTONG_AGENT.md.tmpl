@@ -80,8 +80,8 @@ new version. Before you freeze, set and check:
   for each unit, `key` empty) or `record` (rows told apart by `key`, with `row_unit` naming what one row is). Each
   field is `number` (with `unit` and `whole`) or `text`, and lists in `missing` the exact texts that mean no value.
   A claim has `check: "lab"` and lists in `fields` every `table.field` it depends on, at least one a number field of a
-  reported table. A table that no claim uses is refused (`rules_invalid`). `check: "linear"` cannot be run yet
-  (`linear_not_wired`).
+  reported table. A table that no claim uses is refused (`rules_invalid`). A claim with `check: "linear"` states
+  its `readings` instead: Bettong decides it, and it needs no checker.
 - `promotion`. `min_coverage` is the share of units decided (SAT or UNSAT) that publication needs of each claim on its
   own, and each claim needs at least one decided unit. `max_inconclusive` is the most inconclusive results allowed,
   over all claims. A unit without records is UNAVAILABLE and lowers coverage. The scaffold's `4/5` is a placeholder.

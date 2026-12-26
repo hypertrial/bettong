@@ -8,9 +8,9 @@ from typing import Any
 
 from bettong.canonical import file_sha256
 from bettong.errors import BettongError, PreconditionError, ValidationError
-from bettong.evidence import ClaimResult, after_rules, check_claim
+from bettong.evidence import ClaimResult, after_rules, check_claim, checker_missing, declared_verdict
 from bettong.policy import GateResult
-from bettong.rules import compile_rules, read_unit
+from bettong.rules import compile_rules, decide, read_unit
 from bettong.solver import Verdict
 
 _MISSING = "MISSING"  # a pair the golden evaluation did not report; it never passes, whatever was expected
@@ -85,21 +85,23 @@ def check_golden(
 
 
 def run_negative_controls(
-    checker: Callable[[str, str, dict[str, list[dict[str, Any]]], Mapping[str, Any]], ClaimResult],
+    checker: Callable[[str, str, dict[str, list[dict[str, Any]]], Mapping[str, Any]], ClaimResult] | None,
     controls: Sequence[NegativeControl],
     contract: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
     """Run checker on each control and return {"name", "claim_id", "expected", "actual", "passed"} for each.
 
-    checker has the parameters of CheckerAdapter.check. It receives what read_unit makes of the control's rows,
+    checker has the parameters of CheckerAdapter.check, and may be None when no control is of a "lab" claim. A
+    control of a "linear" claim runs no lab code: rules.decide decides its rows, and "actual" is
+    evidence.declared_verdict, as for real data. The checker receives what read_unit makes of the control's rows,
     and a copy of the contract, so it cannot alter the controls or the contract. "actual" is the checker's verdict
     after the rules (evidence.after_rules), as for real data, so a control whose rows the data rules forbid cannot
     reach SAT or UNSAT. A control passes only when actual equals its expected verdict. A checker that raises a
     non-Bettong exception, or returns a result that check_claim refuses (no ClaimResult of the control's claim
     and unit), fails its control with actual "ERROR"; a BettongError that the checker raises propagates. Raises
     PreconditionError (no_negative_controls) when no control expects UNSAT, since then the harness cannot show
-    that it catches a contradiction, and the errors of read_unit (claim_unknown, rows_invalid,
-    linear_not_wired) and compile_rules. No side effects.
+    that it catches a contradiction, BlockedError (checker_missing), and the errors of read_unit (claim_unknown,
+    rows_invalid), compile_rules and decide. No side effects, but those of decide.
     """
     if not any(control.expected == Verdict.UNSAT for control in controls):
         raise PreconditionError(
@@ -111,20 +113,29 @@ def run_negative_controls(
     results = []
     for control in controls:
         data = read_unit(rules, control.claim_id, control.rows)
-        claim: Any
-        try:
-            claim = checker(control.claim_id, control.unit_ref, data.rows, deepcopy(contract))
-        except BettongError:
-            raise
-        except Exception:
-            claim = None
-        try:  # the same result that the pipeline would take
-            subject = {"ref": control.unit_ref, "grain": {"claim_id": control.claim_id}}
-            check_claim(claim, contract, subject)
-            actual = after_rules(claim, data).value
+        if rules.claims[control.claim_id].readings:
+            values = {table: [row["values"] for row in found] for table, found in control.rows.items()}
+            timeout = contract["solver"]["timeout_seconds"]
+            decision = decide(rules, control.claim_id, values, timeout_seconds=timeout)
+            actual = declared_verdict(data, decision).value
             passed = actual == control.expected
-        except Exception:
-            actual, passed = "ERROR", False
+        else:
+            if checker is None:
+                raise checker_missing()
+            claim: Any
+            try:
+                claim = checker(control.claim_id, control.unit_ref, data.rows, deepcopy(contract))
+            except BettongError:
+                raise
+            except Exception:
+                claim = None
+            try:  # the same result that the pipeline would take
+                subject = {"ref": control.unit_ref, "grain": {"claim_id": control.claim_id}}
+                check_claim(claim, contract, subject)
+                actual = after_rules(claim, data).value
+                passed = actual == control.expected
+            except Exception:
+                actual, passed = "ERROR", False
         results.append(
             {
                 "name": control.name,

@@ -10,7 +10,8 @@ import os
 import pickle
 import re
 import time
-from collections import Counter, defaultdict
+from bisect import bisect_right
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from copy import deepcopy
@@ -56,13 +57,19 @@ from bettong.evidence import (
     ClaimResult,
     Packs,
     ReplayAdapter,
+    Replayer,
     ReplayResult,
     after_rules,
     build_checked_evidence,
     check_evidence,
     checked_packs,
+    checker_missing,
+    decide_record,
     public_url,
+    published_row,
+    read_rows,
     replay_checked,
+    replayer,
 )
 from bettong.fetch import Transport, fetch_url
 from bettong.leanbridge import LeanBridge, check_agreement
@@ -86,10 +93,10 @@ from bettong.publication import (
     validate_manifest,
 )
 from bettong.regression import NegativeControl, check_golden, qualify, run_negative_controls
-from bettong.rules import Rules, compile_rules, linear_not_wired, read_unit
+from bettong.rules import Rules, compile_rules, solver_work
 from bettong.schemas import raise_problems, validate_instance
 from bettong.solver import DECISIVE, Solver, SolverResult, Verdict, run_solver
-from bettong.store import Store, sort_key
+from bettong.store import Store, pack_values, sort_key
 from bettong.worker import Workers, worker_count
 
 # The canonical order, and the roles that may run each phase.
@@ -184,8 +191,8 @@ class IndependentAdapter(Protocol):
 class Adapters:
     """The lab code, and the second methods, that a run uses.
 
-    reader decodes source files. checker checks each claim of each unit. independent recounts the totals of
-    each claim; it is needed when
+    reader decodes source files. checker checks each "lab" claim of each unit; a contract whose claims are all
+    "linear" needs none. independent recounts the totals of each claim; it is needed when
     the contract requires replication. lean is the LeanBridge for lean-input payloads, and for engine lean or
     both. formatter derives publication text and the figure. solver decides smtlib payloads, by run_solver
     unless replaced. replay re-derives lean-input and exact payloads. controls are the negative controls of
@@ -196,7 +203,7 @@ class Adapters:
     """
 
     reader: ReaderAdapter
-    checker: CheckerAdapter
+    checker: CheckerAdapter | None = None
     independent: IndependentAdapter | None = None
     lean: LeanBridge | None = None
     formatter: FormatterAdapter | None = None
@@ -1145,8 +1152,18 @@ def check_population(run: Run) -> PhaseResult:
     observations (the digest of the rows' asset) and packs, each with claim_id, first, last, records and sha256,
     sorted by (claim_id, first).
 
-    Bettong reads the unit's text for the claim, gives the checker the values, and writes the published ones
-    into the record itself. The record's refs holds the digest of the unit's rows of the claim's tables.
+    A record holds rows: for each table of its claim, the unit's rows as {"ref", "source_sha256", "values"}, with
+    every value as the source's text. Its reported holds the published values as Bettong read them.
+
+    A "linear" claim runs no lab code. Bettong decides it with rules.decide, in the run's workers, a pack of rows
+    and a claim to a job, and checks its own decision. The record's derivation has kind "declared" and the
+    decision as canonical JSON; recomputed, subclaims and assumptions are empty. The verdict is UNAVAILABLE when a
+    number that the claim needs is not there (as below, with the cells that its readings use), else that of the
+    decision. A unit whose decision says "timeout" is decided once more after all jobs, alone, and that counts.
+    Before a job, solver_calls is charged two for each reading and unit, and then settled with the number of
+    problems that went to the solver. The records are the same for any number of workers.
+
+    For a "lab" claim Bettong reads the unit's text, gives the checker the values, and writes the record.
 
     The checker's verdict never stands alone. When it is SAT or UNSAT, a second method decides the same
     derivation: the solver for smtlib, the re-decider for lean-input, the replay adapter for exact. When
@@ -1168,60 +1185,39 @@ def check_population(run: Run) -> PhaseResult:
     pairs are its pairs, each once, the packs of rows follow each other, and each pack's names are those of its
     rows. contract_drift when run.contract was changed.
 
-    Raises BlockedError (linear_not_wired, when a claim's check is "linear", and second_method_missing),
+    Raises BlockedError (checker_missing, when a claim's check is "lab" and Adapters has no checker;
+    second_method_missing, also for a "linear" claim when solver.independent.engine is lean or both),
     PolicyDeniedError (command_not_allowed when the re-decider's
-    command or timeout is not the contract's, budget_exceeded), ValidationError (engine_mismatch when the solver
+    command or timeout is not the contract's, budget_exceeded), PreconditionError (solver_missing),
+    ValidationError (record_too_large, engine_mismatch when the solver
     is not the contract's, claim_invalid and the other errors of build_evidence), and the errors of the adapters
     and every phase.
     """
     rules = _rules(run)
-    if any(claim["check"] == "linear" for claim in run.contract["claims"]):
-        raise linear_not_wired()
-    sources = {source["sha256"]: source for source in _load(run, "sources")}
-    listed = _load(run, "units")
-    missing, holding = _check_frame(run, listed["packs"])
-    # For each claim, its units with data still to be checked, and the first of them.
     # The claims are the contract's: an index of units that names none would leave every pair unchecked.
     claims = sorted(claim["id"] for claim in run.contract["claims"])
-    waiting = {claim: _present(run, holding.get(claim, []), claim) for claim in claims}
-    ahead = {claim_id: next(units, None) for claim_id, units in waiting.items()}
+    linear = [claim for claim in claims if rules.claims[claim].readings]
+    lab = [claim for claim in claims if not rules.claims[claim].readings]
+    if lab and run.adapters.checker is None:
+        raise checker_missing()
+    if linear:
+        _require_no_second_method(run)
+    sources = {source["sha256"]: source for source in _load(run, "sources")}
+    missing, holding = _check_frame(run, _load(run, "units")["packs"])
     entries: list[dict[str, Any]] = []
     verdicts: Counter[str] = Counter()
-    previous: str | None = None
-    for pack in _load(run, "observations")["packs"]:
-        packed = run.store.get_pack(pack["sha256"])
-        units = {unit: list(found) for unit, found in groupby(packed, key=itemgetter(0))}
-        names = [[unit, sorted({line[1] for line in found})] for unit, found in units.items()]
-        if names != run.store.get_pack(pack["names"]):  # validate_population judged from these
-            raise _packs_disagree("the names of a pack are not those of its rows")
-        # By their rows, not by what the index says of them: a pack listed twice or out of turn goes unseen below.
-        if previous is not None and names[0][0] <= previous:
-            raise _packs_disagree("the packs of rows do not follow each other")
-        previous = names[-1][0]
-        for claim_id, pending in waiting.items():
-            checked: list[str] = []
-            while (unit := ahead[claim_id]) is not None and unit <= previous:
-                if unit not in units:
-                    raise _packs_disagree("a unit with data has no rows in the packs")
-                checked.append(unit)
-                ahead[claim_id] = next(pending, None)
-            if not checked:
-                continue
-            records = _records(run, rules, claim_id, checked, units, sources, verdicts)
-            while (first := next(records, None)) is not None:
-                taken: list[str] = []  # the units of this pack
-                sha256 = run.store.put_pack(_full_pack(first, records, taken))
-                entries.append(
-                    {
-                        "claim_id": claim_id,
-                        "first": taken[0],
-                        "last": taken[-1],
-                        "records": len(taken),
-                        "sha256": sha256,
-                    }
-                )
-    if any(unit is not None for unit in ahead.values()):
-        raise _packs_disagree("a unit with data has no rows in the packs")
+    if lab:
+        for pack, turns in _turns(run, holding, lab):
+            packed = run.store.get_pack(pack["sha256"])
+            units = {unit: list(found) for unit, found in groupby(packed, key=itemgetter(0))}
+            names = [[unit, sorted({line[1] for line in found})] for unit, found in units.items()]
+            if names != run.store.get_pack(pack["names"]):  # validate_population judged from these
+                raise _packs_disagree("the names of a pack are not those of its rows")
+            for claim_id, checked in turns:
+                records = _records(run, rules, claim_id, checked, units, sources, verdicts)
+                entries += _put_records(run, claim_id, records)
+    if linear:
+        entries += _decide_linear(run, holding, linear, sources, verdicts)
     entries.sort(key=itemgetter("claim_id", "first"))
     made_by = {
         "package": "bettong",
@@ -1233,6 +1229,211 @@ def check_population(run: Run) -> PhaseResult:
     outputs = {"evidence": run.store.put_asset(index)}
     data = {"missing": missing, "verdicts": {verdict.value: verdicts[verdict] for verdict in Verdict}}
     return PhaseResult("check_population", outputs, data)
+
+
+def _turns(
+    run: Run, holding: Mapping[str, list[str]], claims: Sequence[str]
+) -> Iterator[tuple[dict[str, Any], list[tuple[str, list[str]]]]]:
+    """Yield each pack of rows with the units with data of each of claims that are in it, after checking by the
+    packs' names that the packs follow each other and, at the end, that every unit with data was in one.
+    """
+    # For each claim, its units with data still to be checked, and the first of them.
+    waiting = {claim: _present(run, holding.get(claim, []), claim) for claim in claims}
+    ahead = {claim_id: next(units, None) for claim_id, units in waiting.items()}
+    previous: str | None = None
+    for pack in _load(run, "observations")["packs"]:
+        names = [unit for unit, _ in run.store.get_pack(pack["names"])]
+        # By their rows, not by what the index says of them: a pack listed twice or out of turn goes unseen below.
+        if previous is not None and names[0] <= previous:
+            raise _packs_disagree("the packs of rows do not follow each other")
+        previous = names[-1]
+        units = set(names)
+        turns = []
+        for claim_id, pending in waiting.items():
+            checked: list[str] = []
+            while (unit := ahead[claim_id]) is not None and unit <= previous:
+                if unit not in units:
+                    raise _packs_disagree("a unit with data has no rows in the packs")
+                checked.append(unit)
+                ahead[claim_id] = next(pending, None)
+            if checked:
+                turns.append((claim_id, checked))
+        yield pack, turns
+    if any(unit is not None for unit in ahead.values()):
+        raise _packs_disagree("a unit with data has no rows in the packs")
+
+
+def _put_records(run: Run, claim_id: str, records: Iterator[tuple[str, bytes]]) -> list[dict[str, Any]]:
+    """Store the records of one claim and pack of rows, and return the entries of their packs."""
+    entries = []
+    while (first := next(records, None)) is not None:
+        taken: list[str] = []  # the units of this pack
+        sha256 = run.store.put_pack(_full_pack(first, records, taken))
+        entries.append(
+            {
+                "claim_id": claim_id,
+                "first": taken[0],
+                "last": taken[-1],
+                "records": len(taken),
+                "sha256": sha256,
+            }
+        )
+    return entries
+
+
+def _require_no_second_method(run: Run) -> None:
+    """Refuse a "linear" claim when the contract wants the re-decider too: it cannot check declared claims yet."""
+    if run.contract["solver"]["independent"]["engine"] in ("lean", "both"):
+        raise _second_method_missing(["lean"])
+
+
+def _decide_linear(
+    run: Run,
+    holding: Mapping[str, list[str]],
+    claims: Sequence[str],
+    sources: Mapping[str, dict[str, str]],
+    verdicts: Counter[str],
+) -> list[dict[str, Any]]:
+    """Decide the "linear" claims in the run's workers, store the records in the order of the jobs, and return the
+    entries of their packs. The main process alone writes, and charges the solver calls.
+    """
+    under = replayer(run.contract)
+    cap = run.policy.max_solver_calls
+    timeout = run.contract["solver"]["timeout_seconds"]
+
+    def jobs() -> Iterator[tuple[dict[str, Any], str | None, list[str]]]:
+        for pack, turns in _turns(run, holding, claims):
+            # A pack without a unit to decide is still read, to check its names.
+            work: Sequence[tuple[str | None, list[str]]] = turns or [(None, [])]
+            for claim_id, units in work:
+                yield pack, claim_id, units
+
+    def most(claim_id: str | None, units: Sequence[str]) -> int:
+        return 0 if claim_id is None else 2 * len(under.rules.claims[claim_id].readings) * len(units)
+
+    pending = jobs()
+    job = next(pending, None)
+    held: deque[tuple[str | None, list[str]]] = deque()
+    entries: list[dict[str, Any]] = []
+    again: list[tuple[int, set[str]]] = []  # entries with units whose decision says timeout
+    count = len(_load(run, "observations")["packs"]) * len(claims)
+
+    def admitted() -> Iterator[tuple[Any, ...]]:
+        nonlocal job
+        while job is not None:
+            pack, claim_id, units = job
+            need = most(claim_id, units)
+            # Reserved before the job starts. One that does not fit waits until those under way are settled,
+            # so that the number of workers does not decide which run is over budget.
+            if held and run.usage.solver_calls + need > cap:
+                return
+            _charge_solver(run, need)
+            held.append((claim_id, units))
+            size = len(
+                run.store.get_pack_bytes(pack["sha256"])
+            )  # checked by the store; the worker reads it too
+            path = str(run.store.root / "assets" / f"{pack['sha256']}.jsonl")
+            yield (
+                (path, pack["sha256"], size, pack["names"]),
+                claim_id,
+                units,
+                under,
+                sources,
+                timeout,
+                _time_left(run),
+            )
+            job = next(pending, None)
+
+    while job is not None:
+        for lines, counts, calls, timed_out in run.workers.run("decide_pack", admitted(), packs=count):
+            claim_id, units = held.popleft()
+            run.usage.solver_calls += calls - most(claim_id, units)
+            _time_left(run)
+            verdicts.update(counts)
+            if claim_id is None:
+                continue
+            for entry in _put_records(run, claim_id, zip(units, lines, strict=True)):
+                if slow := {unit for unit in timed_out if entry["first"] <= unit <= entry["last"]}:
+                    again.append((len(entries), slow))
+                entries.append(entry)
+    for at, slow in again:  # alone now: a unit may have run out of time only because the others were running
+        entry = entries[at]
+        records = run.store.get_pack(entry["sha256"])
+        for number, record in enumerate(records):
+            unit = record["subject"]["ref"]
+            if unit in slow:
+                verdicts[record["verdict"]] -= 1
+                records[number] = _decide_here(run, under, entry["claim_id"], unit, record["rows"], sources)
+                verdicts[records[number]["verdict"]] += 1
+        entries[at] = {**entry, "sha256": run.store.put_pack(map(canonical_json_bytes, records))}
+    return entries
+
+
+def _decide_pack_task(state: Any, job: Any) -> tuple[list[bytes], Counter[str], int, list[str]]:
+    """The task "decide_pack" of bettong.worker: read one pack of rows, and decide one "linear" claim for units.
+
+    Returns the lines of their records, their verdicts counted, the problems that went to the solver and the units
+    whose decision says timeout. Writes nothing.
+    """
+    (path, sha256, size, names), claim_id, unit_refs, under, sources, timeout, seconds = job
+    deadline = time.monotonic() + seconds
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(size + 1)
+    except OSError as failure:
+        raise read_failure(Path(path), failure) from failure
+    if sha256_hex(data) != sha256:
+        raise ValidationError(
+            f"{Path(path).name} changed while it was read",
+            code="object_corrupt",
+            next_action="Keep other processes away from the folder, then run again.",
+        )
+    packed = pack_values(Path(path), data)
+    units = {unit: list(found) for unit, found in groupby(packed, key=itemgetter(0))}
+    hasher = hashlib.sha256()
+    for unit, found in units.items():
+        hasher.update(canonical_json_bytes([unit, sorted({line[1] for line in found})]) + b"\n")
+    if hasher.hexdigest() != names:  # validate_population judged from these
+        raise _packs_disagree("the names of a pack are not those of its rows")
+    lines: list[bytes] = []
+    verdicts: Counter[str] = Counter()
+    calls, timed_out = 0, []
+    for unit in unit_refs:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise PolicyDeniedError(
+                "the runtime budget ran out while units were decided",
+                code="budget_exceeded",
+                next_action="Stop, or raise budgets.max_runtime_seconds in a new contract version.",
+            )
+        rows = _claim_rows(under.rules, claim_id, _unpacked(under.rules, units[unit]))
+        record, decision = decide_record(
+            under, claim_id, unit, rows, sources, timeout_seconds=min(timeout, left)
+        )
+        used, slow = solver_work(decision)
+        calls += used
+        if slow:
+            timed_out.append(unit)
+        verdicts[record["verdict"]] += 1
+        lines.append(_record_line(record, claim_id))
+    return lines, verdicts, calls, timed_out
+
+
+def _decide_here(
+    run: Run,
+    under: Replayer,
+    claim_id: str,
+    unit_ref: str,
+    rows: Mapping[str, Sequence[Mapping[str, Any]]],
+    sources: Mapping[str, dict[str, str]],
+) -> dict[str, Any]:
+    """Decide one "linear" claim for one unit in this process, charging its solver calls, and return its record."""
+    most = 2 * len(under.rules.claims[claim_id].readings)
+    _charge_solver(run, most)
+    timeout = min(run.contract["solver"]["timeout_seconds"], _time_left(run))
+    record, decision = decide_record(under, claim_id, unit_ref, rows, sources, timeout_seconds=timeout)
+    run.usage.solver_calls += solver_work(decision)[0] - most
+    return record
 
 
 def _check_frame(run: Run, packs: Sequence[str]) -> tuple[int, dict[str, list[str]]]:
@@ -1289,15 +1490,34 @@ def _records(
         _time_left(run)
         record = _check_unit(run, rules, claim_id, unit, _unpacked(rules, units[unit]), sources)
         verdicts[record["verdict"]] += 1
-        line = canonical_json_bytes(record)
-        if len(line) > MAX_RECORD_BYTES:
-            raise ValidationError(
-                f"an evidence record of claim {claim_id} is larger than {MAX_RECORD_BYTES} bytes, which no "
-                "replay kit takes",
-                code="record_too_large",
-                next_action="Keep less text in the checker's result and in the fields the claim lists.",
-            )
-        yield unit, line
+        yield unit, _record_line(record, claim_id)
+
+
+def _record_line(record: Mapping[str, Any], claim_id: str) -> bytes:
+    line = canonical_json_bytes(record)
+    if len(line) > MAX_RECORD_BYTES:
+        raise ValidationError(
+            f"an evidence record of claim {claim_id} is larger than {MAX_RECORD_BYTES} bytes, which no "
+            "replay kit takes",
+            code="record_too_large",
+            next_action="Keep less text in the tables of the claim and in the checker's result, or have the reader "
+            "name smaller units.",
+        )
+    return line
+
+
+def _claim_rows(
+    rules: Rules, claim_id: str, items: Sequence[Mapping[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
+    """Return what a record holds of a unit's rows: each table of the claim, with its rows in the order given."""
+    return {
+        table: [
+            {key: item[key] for key in ("ref", "source_sha256", "values")}
+            for item in items
+            if item["table"] == table
+        ]
+        for table in rules.claim_tables(claim_id)
+    }
 
 
 def _full_pack(
@@ -1347,27 +1567,16 @@ def _check_unit(
     items: Sequence[dict[str, Any]],
     sources: Mapping[str, dict[str, str]],
 ) -> dict[str, Any]:
-    """Return the sealed evidence record of one claim of one unit, given the unit's validated rows."""
-    tables = rules.claim_tables(claim_id)
-    # Ordered by place, so that the reader's order changes nothing.
-    rows = sorted(
-        (item for item in items if item["table"] in tables),
-        key=lambda item: (item["table"], item["source_sha256"], item["ref"]),
-    )
-    data = read_unit(
-        rules,
-        claim_id,
-        {
-            table: [{"ref": row["ref"], "values": row["values"]} for row in rows if row["table"] == table]
-            for table in tables
-        },
-    )
-    # shortcut: a record's source names one file, though reported tables may come from several; until the rows
-    # themselves are stored.
-    published = next(row for row in rows if rules.tables[row["table"]].reported)
+    """Return the sealed evidence record of one "lab" claim of one unit, given the unit's validated rows."""
+    checker = run.adapters.checker
+    assert checker is not None  # every phase that comes here has refused that
+    rows = _claim_rows(rules, claim_id, items)
+    data = read_rows(rules, claim_id, rows)
+    published = published_row(rules, rows)
+    assert published is not None  # a pair is checked only when a reported table has a row
     result = call_adapter(
         "checker",
-        lambda: run.adapters.checker.check(claim_id, unit_ref, _copy(data.rows), _copy(run.contract)),
+        lambda: checker.check(claim_id, unit_ref, _copy(data.rows), _copy(run.contract)),
     )
     claim: ClaimResult = loads_strict(canonical_json_bytes(result))  # a copy the checker holds no part of
 
@@ -1386,7 +1595,7 @@ def _check_unit(
             reported=data.reported,
             source={**sources[published["source_sha256"]], "ref": published["ref"]},
             subject={"ref": unit_ref, "grain": {"claim_id": claim_id}},  # refuses another claim or unit
-            refs=[digest_of(rows)],
+            rows=rows,
             validate=validate,
         )
 
@@ -1482,6 +1691,14 @@ def _with_verdict(name: str, found: Any) -> SolverResult:
     return SolverResult(Verdict.ERROR, "the method did not return a verdict", name)
 
 
+def _charge_solver(run: Run, calls: int) -> None:
+    """Charge solver calls and save the counters before any of them is made, so that a process that is killed
+    leaves them spent. Raises as Usage.charge and RunState.save.
+    """
+    run.usage.charge(run.policy, solver_calls=calls)
+    replace(run.state, counters=run.usage.to_dict()).save(run.state_path)
+
+
 def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
     """Charge and make one call of the contract's re-decider. Raises command_not_allowed for any other command.
 
@@ -1489,7 +1706,7 @@ def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
     without population, which a record does not hold, and with the published values that Bettong read.
     """
     _require_contract_command(run, lean)
-    run.usage.charge(run.policy, solver_calls=1)
+    _charge_solver(run, 1)
     claim = {
         "unit_ref": record["subject"]["ref"],
         "claim_id": record["subject"]["grain"]["claim_id"],
@@ -1505,7 +1722,7 @@ def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
 
 def _solve(run: Run, payload: str, timeout_seconds: float) -> SolverResult:
     """Charge and make one solver call. Every solver verdict the pipeline uses comes from here."""
-    run.usage.charge(run.policy, solver_calls=1)
+    _charge_solver(run, 1)
     found = call_adapter("solver", partial(run.adapters.solver, payload, timeout_seconds))
     engine = run.contract["solver"]["engine"]
     if not isinstance(found, SolverResult):
@@ -1602,11 +1819,66 @@ def _evidence(run: Run, index: Mapping[str, Any]) -> Packs:
     )
 
 
-def _checked_evidence(run: Run) -> Iterator[Sequence[Mapping[str, Any]]]:
-    """Yield the records of the state's evidence, one checked pack at a time."""
+def _replayer(run: Run) -> Replayer:
+    """Return what replaying this contract's records needs, after _rules' check that it is still the contract."""
+    _rules(run)
+    under = replayer(run.contract)
+    if under.linear:
+        _require_no_second_method(run)
+    return under
+
+
+def _population_of(run: Run, entries: Sequence[Mapping[str, Any]]) -> Iterator[tuple[str, str, int]]:
+    """Yield for each entry of an evidence index the pack of rows that its records come from, as (path, sha256,
+    bytes), each hashed by the store first. A worker compares the records' rows with it.
+    """
+    packs = _load(run, "observations")["packs"]
+    firsts = [run.store.get_pack(pack["names"])[0][0] for pack in packs]
+    for entry in entries:
+        first = entry.get("first")  # one that is wrong finds other rows, and is refused
+        sha256 = packs[max(0, bisect_right(firsts, first) - 1) if isinstance(first, str) else 0]["sha256"]
+        size = len(run.store.get_pack_bytes(sha256))
+        yield str(run.store.root / "assets" / f"{sha256}.jsonl"), sha256, size
+
+
+def _replayed(
+    run: Run, under: Replayer, *, against_population: bool = False
+) -> Iterator[tuple[str, str, str, str, bool, Callable[[], ReplayResult]]]:
+    """Yield (claim_id, unit_ref, digest, recorded verdict, ours, replay) of every record of the state's
+    evidence, one checked pack at a time. ours tells a declared record, or one of a "linear" claim, which is to be
+    replayed whatever its verdict. Those are replayed in the run's workers, and what rests on a solver's word once
+    more in this process; replay() returns the result, or raises the error of the replay. With
+    against_population, the rows of every record must be the unit's rows in the packs of rows (evidence_mismatch).
+    """
     index = _index(run)
-    for _, records in checked_packs(_evidence(run, index), contract=run.contract, listed=index["packs"]):
-        yield records
+    packs = checked_packs(
+        _evidence(run, index),
+        contract=run.contract,
+        listed=index["packs"],
+        need="replay",
+        replay=(under, True),
+        population=_population_of(run, index["packs"]) if against_population else None,
+    )
+    for entry, items in packs:
+        for item in items:
+            if isinstance(item, dict):
+                yield (
+                    entry["claim_id"],
+                    item["subject"]["ref"],
+                    item["digest"],
+                    item["verdict"],
+                    entry["claim_id"] in under.linear,
+                    partial(_replay, run, item, under),
+                )
+            else:
+                unit, digest, recorded, found = item
+                yield entry["claim_id"], unit, digest, recorded, True, partial(_given, found)
+
+
+def _given(found: ReplayResult | BettongError) -> ReplayResult:
+    if isinstance(found, BettongError):
+        raise found
+    return found
 
 
 def _recount(run: Run, expected: Sequence[tuple[str, str]]) -> dict[str, Any] | None:
@@ -1702,7 +1974,9 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     """Run every gate that needs no attestation, and store the asset "qualification".
 
     The gates are those of can_promote, on an audit rebuilt from the evidence, and a replay of every decisive
-    record. The asset holds golden, controls, replay (the number of records replayed) and failures.
+    record and every declared one. The rows of every record must be those of the packs of rows. The asset holds
+    golden, controls, replay (the number of records replayed), unproven (by "linear" claim, the verified records in
+    which deciding again did not come to every word) and failures.
 
     The golden file must be one the reader can decode. regression.expected gives, by claim id, the verdict of
     each of its units; exactly those pairs are checked, like any other, second methods included, and a unit
@@ -1711,7 +1985,8 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     Raises BlockedError (not_qualified) naming every failed code, also when the replay is cut short after a
     failure was found: then the code that stopped it is named too. The asset is kept, and its digest is in the
     outputs of the blocked event. Raises PreconditionError (golden_drift, no_negative_controls),
-    ValidationError (audit_mismatch, frame_mismatch, verdict_mismatch), and the errors of check_population and every phase.
+    ValidationError (audit_mismatch, frame_mismatch, verdict_mismatch, evidence_mismatch), and the errors of
+    check_population and every phase.
     """
     results = _evaluate(run, "qualification", golden_path)
     return PhaseResult("qualify_investigation", run._kept, results)
@@ -1720,11 +1995,18 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
 def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
     """Compute every result that can be computed again, store them as the output name, and stop on a failure."""
     audit, checker = _checked_audit(run), run.adapters.checker
+    readings = {claim["id"]: len(claim.get("readings", ())) for claim in run.contract["claims"]}
+    if checker is None and not all(readings.values()):
+        raise checker_missing()
     golden = check_golden(run.contract, golden_path, partial(_golden_outcomes, run))
+    # A control of a "linear" claim is decided by Bettong: its calls are charged at their most, two a reading.
+    _charge_solver(run, sum(2 * readings.get(control.claim_id, 0) for control in run.adapters.controls))
     controls = call_adapter(
         "set of negative controls",
         lambda: run_negative_controls(
-            lambda claim_id, unit_ref, rows, contract: checker.check(
+            None
+            if checker is None
+            else lambda claim_id, unit_ref, rows, contract: checker.check(
                 claim_id, unit_ref, rows, dict(contract)
             ),
             run.adapters.controls,
@@ -1738,15 +2020,22 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
     packs = _evidence(run, audit)
     failures: list[dict[str, str]] = []
     replayed = 0
+    unproven = {claim_id: 0 for claim_id, count in sorted(readings.items()) if count}
     try:
         gate = can_promote(run.contract, audit, results, None, run.policy, evidence=packs).failures
         failures = [failure for failure in gate if failure["code"] != "attestation_missing"]
-        for record in chain.from_iterable(_checked_evidence(run)):
-            if record["verdict"] in DECISIVE:
-                found = _replay(run, record)
+        under = _replayer(run)
+        for claim_id, _, digest, recorded, ours, replay in _replayed(run, under, against_population=True):
+            _time_left(run)
+            # Every declared record: a stored UNKNOWN or UNAVAILABLE must follow from its rows too.
+            if ours or recorded in DECISIVE:
+                found = replay()
                 replayed += 1
-                if found.status != "verified":
-                    action = f"Make {record['digest']} replay: {found.detail}"
+                # Proven, but deciding again did not come to every word of it: it ran out of time again.
+                if claim_id in unproven and (found.status, found.detail) == ("verified", "unproven"):
+                    unproven[claim_id] += 1
+                if recorded in DECISIVE and found.status != "verified":
+                    action = f"Make {digest} replay: {found.detail}"
                     failures.append({"code": "replay_inconclusive", "next_action": action})
     except (BettongError, KeyboardInterrupt) as error:
         code = error.code if isinstance(error, BettongError) else "interrupted"
@@ -1764,7 +2053,7 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
                 "next_action": "Not every record was replayed. Fix the other failures, then run it again.",
             }
         )
-    results |= {"replay": replayed, "failures": failures}
+    results |= {"replay": replayed, "unproven": unproven, "failures": failures}
     run._kept = {name: run.store.put_asset(results)}
     _stop_on(failures, "not_qualified", f"The asset {run._kept[name]} lists what to do for each.")
     return results
@@ -1794,18 +2083,27 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
         next_action="Remove the unit from the golden file, or list it in regression.expected.",
     )
     units = _population(rules, rows, pairs)
+    under = replayer(run.contract)
+    if under.linear:
+        _require_no_second_method(run)
     verdicts: dict[str, dict[str, str]] = {}
     for claim_id, unit in pairs:
-        items = units.get(unit, [])
+        # Ordered by place, so that the reader's order changes nothing.
+        items = sorted(units.get(unit, []), key=itemgetter("table", "source_sha256", "ref"))
         if _is_published(rules, claim_id, items):
-            record = _check_unit(run, rules, claim_id, unit, items, {sha256: source})
+            if claim_id in under.linear:
+                claim_rows = _claim_rows(rules, claim_id, items)
+                record = _decide_here(run, under, claim_id, unit, claim_rows, {sha256: source})
+            else:
+                record = _check_unit(run, rules, claim_id, unit, items, {sha256: source})
             verdicts.setdefault(claim_id, {})[unit] = record["verdict"]
     return verdicts
 
 
-def _replay(run: Run, record: Mapping[str, Any]) -> ReplayResult:
+def _replay(run: Run, record: Mapping[str, Any], under: Replayer) -> ReplayResult:
     """Replay a record that has passed check_evidence, and run the re-decider too when it decided the record or
-    the contract's engine is lean or both.
+    the contract's engine is lean or both. A declared record is replayed against its rows alone, and decided once
+    more, charged to solver_calls, when something in it rests on a solver's word.
 
     The record is verified only when both derive its verdict again. Raises BlockedError (second_method_missing)
     without a re-decider in Adapters, PreconditionError (redecider_missing) without its binary, ValidationError
@@ -1813,12 +2111,21 @@ def _replay(run: Run, record: Mapping[str, Any]) -> ReplayResult:
     """
     replay, lean = run.adapters.replay, run.adapters.lean
     timeout = min(run.contract["solver"]["timeout_seconds"], _time_left(run))
-    result = replay_checked(
+    judge = partial(
+        replay_checked,
         record,
         solver=partial(_solve, run),
         adapter=replay and (lambda copy: call_adapter("replay", partial(replay, copy))),
         timeout_seconds=timeout,
+        under=under,
     )
+    result = judge()
+    claim_id = record["subject"]["grain"]["claim_id"]
+    if claim_id in under.linear:
+        if result.detail != "unproven":
+            return result
+        _charge_solver(run, 2 * len(under.rules.claims[claim_id].readings))
+        return judge(again=True)
     needs_lean = run.contract["solver"]["independent"]["engine"] in ("lean", "both") or any(
         item["id"] == "method:lean" for item in record["subclaims"]
     )
@@ -2265,7 +2572,7 @@ def replay_evidence_record(run: Run, digest: str) -> PhaseResult:
     record = _find_record(run, digest)
     check_evidence(record)
     run._aside, run._kept = True, {"replayed": digest}
-    result = _replay(run, record)
+    result = _replay(run, record, _replayer(run))
     run._action = f"replay {result.status}"
     data = {"status": result.status, "verdict": result.verdict.value, "detail": result.detail}
     return PhaseResult("replay_evidence_record", {"replayed": digest}, data)
@@ -2304,37 +2611,37 @@ def replay_evidence_records(run: Run) -> PhaseResult:
     failure: BettongError | None = None  # of the first record whose replay raised
     contradiction: BettongError | None = None
     try:
-        for records in _checked_evidence(run):
-            for record in records:
-                status: str
-                try:
-                    result = _replay(run, record)
-                    status, verdict, detail = result.status, result.verdict.value, result.detail
-                except BettongError as error:
-                    if error.code in NOT_JUDGED:  # about the run, not this record: budget_exceeded
-                        raise
-                    status, verdict, detail = "failed", record["verdict"], error.code
-                    failure = failure or error
-                    if error.code == "verdict_mismatch":
-                        contradiction = error
-                report[status] += 1
-                if status == "verified":
-                    continue
-                item = {
-                    "claim_id": record["subject"]["grain"]["claim_id"],
-                    "unit_ref": record["subject"]["ref"],
-                    "digest": record["digest"],
-                    "recorded": record["verdict"],
-                    "status": status,
-                    "verdict": verdict,
-                    "detail": detail,
-                }
-                if len(report["unverified"]) < _UNVERIFIED:
-                    report["unverified"].append(item)
-                if report["blocking"] is None and Verdict(record["verdict"]) in DECISIVE:
-                    report["blocking"] = item
-                if contradiction is not None:  # now: an event written later could be lost with the process
-                    raise contradiction
+        for claim_id, unit, digest, recorded, _, replay in _replayed(run, _replayer(run)):
+            _time_left(run)
+            status: str
+            try:
+                result = replay()
+                status, verdict, detail = result.status, result.verdict.value, result.detail
+            except BettongError as error:
+                if error.code in NOT_JUDGED:  # about the run, not this record: budget_exceeded
+                    raise
+                status, verdict, detail = "failed", recorded, error.code
+                failure = failure or error
+                if error.code == "verdict_mismatch":
+                    contradiction = error
+            report[status] += 1
+            if status == "verified":
+                continue
+            item = {
+                "claim_id": claim_id,
+                "unit_ref": unit,
+                "digest": digest,
+                "recorded": recorded,
+                "status": status,
+                "verdict": verdict,
+                "detail": detail,
+            }
+            if len(report["unverified"]) < _UNVERIFIED:
+                report["unverified"].append(item)
+            if report["blocking"] is None and Verdict(recorded) in DECISIVE:
+                report["blocking"] = item
+            if contradiction is not None:  # now: an event written later could be lost with the process
+                raise contradiction
     except BaseException as error:
         stop = "internal" if isinstance(error, Exception) else "interrupted"  # as _guarded names them
         report["stopped"] = error.code if isinstance(error, BettongError) else stop

@@ -210,7 +210,7 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     lab.ledger.verify(saved(run)["ledger_head"])
 
     assert audit["frame"] == {"kind": "confirmation", "expected": {"mean": 3}, "window": "synthetic window"}
-    assert audit["claims"] == {"mean": audit["counts"]}
+    assert audit["claims"] == {"mean": audit["counts"] | {"check": "lab"}}
     counted = {name: number for name, number in audit["counts"].items() if number}
     assert counted == {"expected": 3, "processed": 3, "compatible": 1, "contradictory": 1, "unavailable": 1}
     assert attestation["statements"] == list(THREE)
@@ -2229,3 +2229,62 @@ def test_an_evidence_asset_that_is_no_index_is_named(at: At, change: Callable[[A
         lab.phase(run, "replicate_independent")  # without an adapter it reads no evidence
         refused("evidence_mismatch", lab.phase, run, "build_audit_report")
         refused("evidence_mismatch", lab.phase, run, "replay_evidence_record", digest="a" * 64)
+
+
+MEAN_AS_ROWS = {
+    "id": "mean",
+    "description": "Published mean is the mean of the readings.",
+    "population_id": "widgets",
+    "check": "linear",
+    "expect": {"readings": {"unstated": "synthetic"}},
+    "readings": [
+        {
+            "id": "plain",
+            "description": "plain",
+            "uses": {
+                "published.mean": {"radius": {"constant": "0"}},
+                "readings.reading": {"radius": {"constant": "0"}},
+            },
+            "unknowns": {},
+            "equations": [
+                {"left": [{"field": "published.mean"}], "is": "=", "right": [{"mean": "readings.reading"}]}
+            ],
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize("changes", [{}, {"claims": [MEAN_AS_ROWS]}], ids=["lab", "linear"])
+def test_qualification_compares_the_rows_with_the_packs_of_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changes: dict[str, Any]
+) -> None:
+    """A record built from other rows than the run read, consistent in itself, is refused."""
+    claim_rows = pipeline._claim_rows
+
+    def shortened(*args: Any) -> Any:
+        found = claim_rows(*args)
+        found["readings"] = found["readings"][:-1]  # and everything after it derived from what is left
+        return found
+
+    lab = publishable(tmp_path, **changes)
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "_claim_rows", shortened)
+        lab.reach("build_audit_report")
+    refused("evidence_mismatch", lab.reach, "qualify_investigation")
+
+
+def test_a_verdict_that_was_not_confirmed_word_for_word_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As when a solver runs out of time again: the verdict is proven, and the asset says how often."""
+    replayed = pipeline._replayed
+
+    def timed_out_again(*args: Any, **options: Any) -> Any:
+        for *item, replay in replayed(*args, **options):
+            yield (*item, lambda replay=replay: replace(replay(), detail="unproven"))
+
+    monkeypatch.setattr(pipeline, "_replayed", timed_out_again)
+    lab = publishable(tmp_path, claims=[MEAN_AS_ROWS])
+    lab.reach("qualify_investigation")
+    with lab.open() as run:
+        assert asset(run, "qualification")["unproven"] == {"mean": 2}

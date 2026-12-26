@@ -19,13 +19,14 @@ from bettong.canonical import (
     write_atomic,
 )
 from bettong.contracts import contract_content_sha256, validate_contract
-from bettong.errors import PreconditionError, ValidationError
+from bettong.errors import BettongError, PreconditionError, ValidationError
 from bettong.evidence import (
     MAX_RECORD_BYTES,
     Packs,
     ReplayAdapter,
     checked_packs,
     replay_checked,
+    replayer,
 )
 from bettong.ledger import required_statements, verify_attestation
 from bettong.publication import require_public_urls, validate_manifest
@@ -49,7 +50,9 @@ _UNVERIFIED = 20  # pairs that a result lists
 class KitResult:
     """Outcome of verify_replay_kit. Only the records counted in verified had their verdict derived again.
 
-    claims holds the eight counts of each claim, recounted from the packs. inconclusive is the records that were
+    claims holds the eight counts of each claim, recounted from the packs, and its "check", "linear" or "lab":
+    whose word its verdicts are. unproven holds, for each "linear" claim, the records in which some result is
+    undecided for a solver's reason, which nothing here can show: no solver is run for them. inconclusive is the records that were
     not verified. unverified holds the first 20 of them, in the order of (claim_id, unit_ref): claim_id, unit_ref,
     digest, recorded (the verdict in the record), status, verdict and detail, the last three as in ReplayResult.
     blocking is the first record with a recorded SAT or UNSAT that was not verified, in the same form, or None.
@@ -63,11 +66,12 @@ class KitResult:
 
     claim_digest: str | None
     status: str | None
-    claims: dict[str, dict[str, int]]
+    claims: dict[str, dict[str, Any]]
     verified: int
     inconclusive: int
     unverified: tuple[dict[str, str], ...]
     blocking: dict[str, str] | None
+    unproven: dict[str, int]
 
     @property
     def fully_replayed(self) -> bool:
@@ -166,7 +170,9 @@ def verify_replay_kit(
     the one pack.
 
     Params: solver replays "smtlib" payloads, within the contract's timeout; adapter replays the lab's
-    "lean-input" and "exact" payloads. A record whose solver or adapter is absent is inconclusive. workers is
+    "lean-input" and "exact" payloads. A record whose solver or adapter is absent is inconclusive. A "declared"
+    record needs neither, and imports no solver: it is checked against its own rows (evidence.replay_declared),
+    in the workers. workers is
     the number of processes that check the packs (None: the usable CPUs less two, at least 1; with few packs,
     none are started). They import Bettong only: solver and adapter run in this process. The result and the
     errors are the same for any number.
@@ -191,7 +197,8 @@ def verify_replay_kit(
     kit_missing_file, kit_unlisted_file, kit_digest_mismatch, invalid_json, contract_mismatch,
     kit_audit_mismatch, duplicate_unit, kit_not_qualified, kit_source_uncited, source_invalid,
     attestation_mismatch, usage_invalid (workers), and the codes of validate_contract, check_evidence,
-    validate_manifest, verify_attestation (also PolicyDeniedError) and replay_evidence.
+    validate_manifest, verify_attestation (also PolicyDeniedError) and replay_evidence, replay_declared among
+    them. kit_source_uncited also covers the source of any row in a record.
     Raises BlockedError (worker_failed, retryable) when a worker process ends without an answer.
     Raises PreconditionError: file_missing (no kit_dir) and file_unreadable. No side effects.
     """
@@ -212,26 +219,49 @@ def _verify(
     verified = inconclusive = 0
     unverified: list[dict[str, str]] = []
     blocking: dict[str, str] | None = None
-    packs = checked_packs(kit_packs(kit_dir, audit, workers), contract=contract, listed=audit["packs"])
-    for entry, records in packs:
-        for record in records:
-            result = replay_checked(record, solver=solver, adapter=adapter, timeout_seconds=timeout)
+    under = replayer(contract)
+    unproven = {claim["id"]: 0 for claim in contract["claims"] if claim["id"] in under.linear}
+    packs = checked_packs(
+        kit_packs(kit_dir, audit, workers),
+        contract=contract,
+        listed=audit["packs"],
+        need="replay",
+        replay=(under, False),
+    )
+    for entry, items in packs:
+        claim_id = entry["claim_id"]
+        for found in items:
+            if isinstance(found, dict):  # a lab record: its solver and adapter run here
+                result = replay_checked(
+                    found,
+                    solver=solver,
+                    adapter=adapter,
+                    timeout_seconds=timeout,
+                    under=under,
+                )
+                unit, digest, recorded = found["subject"]["ref"], found["digest"], found["verdict"]
+            else:
+                unit, digest, recorded, result = found
+                if isinstance(result, BettongError):
+                    raise result
+            if claim_id in unproven and result.detail == "unproven":
+                unproven[claim_id] += 1
             if result.status == "verified":
                 verified += 1
                 continue
             inconclusive += 1
             item = {
-                "claim_id": entry["claim_id"],
-                "unit_ref": record["subject"]["ref"],
-                "digest": record["digest"],
-                "recorded": record["verdict"],
+                "claim_id": claim_id,
+                "unit_ref": unit,
+                "digest": digest,
+                "recorded": recorded,
                 "status": result.status,
                 "verdict": result.verdict.value,
                 "detail": result.detail,
             }
             if len(unverified) < _UNVERIFIED:
                 unverified.append(item)
-            if blocking is None and record["verdict"] in DECISIVE:
+            if blocking is None and recorded in DECISIVE:
                 blocking = item
     return KitResult(
         claim_digest=None if manifest is None else manifest["claim_digest"],
@@ -241,6 +271,7 @@ def _verify(
         inconclusive=inconclusive,
         unverified=tuple(unverified),
         blocking=blocking,
+        unproven=unproven,
     )
 
 
@@ -336,7 +367,7 @@ def _find_files(kit_dir: Path) -> set[str]:
 
 def _check_content(
     folder: Path, files: Mapping[str, bytes], digests: Mapping[str, str], workers: Workers
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, dict[str, dict[str, int]]]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, dict[str, dict[str, Any]]]:
     """Check that the kit's documents and the packs in folder are valid and agree. Return the contract, the
     audit, the manifest and the counts of each claim, recounted from the packs.
     """
@@ -388,7 +419,8 @@ def _check_content(
             raise _refused(
                 "kit_not_qualified", f"the publication is attested, but fails the gates: {', '.join(failed)}"
             )
-        if not cited <= {_source_key(source) for source in manifest["sources"]}:
+        uncited_rows = packs.cited - {source["sha256"] for source in manifest["sources"]}
+        if uncited_rows or not cited <= {_source_key(source) for source in manifest["sources"]}:
             raise _refused("kit_source_uncited", "the manifest does not cite a source that the evidence uses")
     # inputs names the digest of the evidence index, whose made_by and packs the audit repeats.
     inputs = audit["inputs"]

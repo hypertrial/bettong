@@ -1,5 +1,6 @@
 """Bettong's JSON Schemas: loading them, and validating instances against them."""
 
+import re
 from collections.abc import Iterable, Iterator
 from functools import cache
 from importlib.resources import files
@@ -26,6 +27,7 @@ KINDS: tuple[str, ...] = (
 
 _MAX_PROBLEMS = 20
 _MAX_NAME = 80
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 @cache
@@ -44,6 +46,35 @@ def load_schema(kind: str) -> dict[str, Any]:
     return loads_strict((files(__name__) / f"{kind}.schema.json").read_bytes())
 
 
+@cache
+def _validator(kind: str) -> Draft202012Validator:
+    return Draft202012Validator(load_schema(kind))
+
+
+def _plain_rows(rows: object) -> bool:
+    """Return True when rows is what the evidence schema's "rows" allows.
+
+    The same rule as in the schema, read by hand: jsonschema takes about a millisecond for each record's rows.
+    False says nothing: the schema then judges, and names what is wrong.
+    """
+    return type(rows) is dict and all(
+        type(table) is str
+        and type(found) is list
+        and all(
+            type(row) is dict
+            and len(row) == 3
+            and type(ref := row.get("ref")) is str
+            and ref != ""
+            and type(sha256 := row.get("source_sha256")) is str
+            and _SHA256.fullmatch(sha256) is not None
+            and type(values := row.get("values")) is dict
+            and all(type(name) is str and type(text) is str for name, text in values.items())
+            for row in found
+        )
+        for table, found in rows.items()
+    )
+
+
 def validate_instance(kind: str, instance: Any) -> None:
     """Check instance against the schema for kind, and reject every Python float outside contract extensions.
 
@@ -53,9 +84,10 @@ def validate_instance(kind: str, instance: Any) -> None:
     """
     problems: set[str] = set()
     schema = load_schema(kind)
+    if kind == "evidence" and type(instance) is dict and _plain_rows(instance.get("rows")):
+        instance = {**instance, "rows": {}}  # checked above, so only the rest is left
     try:
-        validator = Draft202012Validator(schema)
-        problems.update(_describe(error) for error in validator.iter_errors(instance))
+        problems.update(_describe(error) for error in _validator(kind).iter_errors(instance))
     except RecursionError:
         problems.add("$: nested too deeply to check")
     floats = instance

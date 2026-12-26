@@ -30,6 +30,7 @@ TASKS: dict[str, str] = {
     "canonical_json": "bettong.worker:_canonical_json",
     "check_pack": "bettong.evidence:_check_pack_task",
     "compile_rules": "bettong.worker:_compile_rules",
+    "decide_pack": "bettong.pipeline:_decide_pack_task",
 }
 _GRACE_SECONDS = 1.0
 _FEW = 4  # fewer packs than this are done sooner in this process than processes are started

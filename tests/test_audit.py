@@ -141,6 +141,7 @@ def base() -> tuple[dict[str, Any], dict[str, Any]]:
 def test_each_verdict_counts_once_in_its_bucket(verdict: str, bucket: str) -> None:
     counts = recounted(packs(contract_at("2/3"), {"u1": verdict}))
     want = dict.fromkeys(COUNT_NAMES, 0) | {"expected": 3, "processed": 1, "missing": 2, bucket: 1}
+    want["check"] = "lab"
     assert counts == want
 
 
@@ -202,7 +203,7 @@ def test_packs_are_listed_and_the_frame_takes_the_expected_count() -> None:
         (CLAIM, "u3", "u3", 1),
     ]
     assert report["frame"] == {**FRAME, "expected": {CLAIM: 3}}
-    assert report["claims"] == {CLAIM: report["counts"]}
+    assert report["claims"] == {CLAIM: report["counts"] | {"check": "lab"}}
     assert report["counts"]["expected"] == 3
     assert report["contract_content_sha256"] == contract_content_sha256(doc)
     assert report["made_by"] == MADE_BY
@@ -480,7 +481,8 @@ def test_empty_frame_with_a_positive_minimum_is_refused() -> None:
 def test_matching_headline_passes(base: tuple[dict[str, Any], dict[str, Any]]) -> None:
     claims = base[1]["claims"]
     audit.check_headline(claims, {CLAIM: {"expected": 3, "compatible": 1, "contradictory": 1}})
-    audit.check_headline(claims, {CLAIM: {**claims[CLAIM], "processed": 3}})
+    counted = {name: claims[CLAIM][name] for name in audit.COUNT_NAMES}
+    audit.check_headline(claims, {CLAIM: {**counted, "processed": 3}})
 
 
 @pytest.mark.parametrize(

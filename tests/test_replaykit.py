@@ -741,7 +741,7 @@ RECORD_EDITS: dict[str, list[tuple[list[str | int], Any]]] = {
         (["derivation", "payload"], PAYLOAD),
         (["derivation", "payload_ref"], sha256_hex(PAYLOAD.encode("utf-8"))),
     ],
-    "refs": [(["refs"], [DIGEST_A])],
+    "rows": [(["rows"], {"published": []})],
     "source ref": [(["source", "ref"], "row 2")],
     "subject grain": [(["subject", "grain", "day"], "2026-01-01")],
 }

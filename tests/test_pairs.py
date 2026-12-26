@@ -362,12 +362,13 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
     assert [grain(record) for record in records] == list(VERDICTS)
     assert [record["verdict"] for record in records] == list(VERDICTS.values())
 
-    assert audit["schema"] == "bettong.audit-report/3"
+    assert audit["schema"] == "bettong.audit-report/4"
     assert audit["made_by"] == index["made_by"]
     assert "rows" not in audit
     zero = dict.fromkeys(("inconclusive", "unavailable", "missing", "blocked"), 0)
     assert audit["counts"] == {"expected": 6, "processed": 6, "compatible": 3, "contradictory": 3, **zero}
-    assert audit["claims"] == {claim: {**counts, "processed": 3, **zero} for claim, counts in RECOUNT.items()}
+    lab = {"processed": 3, "check": "lab", **zero}
+    assert audit["claims"] == {claim: {**counts, **lab} for claim, counts in RECOUNT.items()}
     assert audit["frame"]["expected"] == {AVG: 3, TOP: 3}
     assert "expected_units" not in audit["frame"]
 

@@ -17,7 +17,7 @@ from functools import lru_cache
 from typing import Any
 
 from bettong.canonical import canonical_json_bytes
-from bettong.errors import BlockedError, ValidationError
+from bettong.errors import ValidationError
 from bettong.exact import format_rational, parse_rational
 from bettong.linear import Equation, Extreme, Problem, Value, check_answer, solve_problem
 from bettong.schemas import raise_problems, validate_instance
@@ -116,7 +116,7 @@ class _Claim:
     expect: dict[str, tuple[str, Any]]
     readings: tuple[_Reading, ...]  # empty when the lab checks the claim
     tables: tuple[str, ...]  # in declared order
-    fields: tuple[_Cell, ...]  # what a lab claim lists
+    fields: tuple[_Cell, ...]  # what a lab claim lists, or the cells the readings of a linear one use
     walks: int = 0  # how often, at most, checking a decision goes over the rows
 
 
@@ -148,7 +148,7 @@ class Rules:
 
 @dataclass(frozen=True)
 class UnitData:
-    """One unit's rows as one lab claim sees them, and what they forbid. Made by read_unit."""
+    """One unit's rows as one claim sees them, and what they forbid. Made by read_unit."""
 
     rows: dict[str, list[dict[str, Any]]]  # per table of the claim, in key order: {"ref", "values"}
     reported: dict[str, str | None]  # "table.field": value or None, for each reported field the claim lists
@@ -512,7 +512,10 @@ def _claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: 
     ]
     items = [item for term in walked for item in (term, *term.times) if item.kind not in _ONE_CELL]
     walks = 2 * sum(1 + bool(item.weight) + len(item.where) for item in items)  # twice: wider radii
-    return _Claim(expect, readings, tuple(table for table in tables if table in touched), (), walks)
+    cells = {cell for reading in readings for cell in reading.radius}
+    cells.update(argument for kind, argument in expect.values() if kind == "count_field" and argument)
+    used_tables = tuple(table for table in tables if table in touched)
+    return _Claim(expect, readings, used_tables, tuple(sorted(cells)), walks)
 
 
 def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) -> Rules:
@@ -716,16 +719,17 @@ def _shape(rules: Rules, claim: _Claim, reading: _Reading, data: _Data) -> str:
     return ""
 
 
-# What a lab claim's checker is given.
-
-
-def linear_not_wired() -> BlockedError:
-    """Return the refusal of a "linear" claim where a lab's checker would have to decide it."""
-    return BlockedError(
-        'claims whose check is "linear" cannot be checked yet',
-        code="linear_not_wired",
-        next_action='Run a contract whose claims all have check "lab".',
+def solver_work(decision: Mapping[str, Any]) -> tuple[int, bool]:
+    """Return how many problems of a decision of decide went to the solver, and whether one of them timed out."""
+    parts = [part for entry in decision["readings"] for part in (entry, entry["wider"]) if part]
+    calls = sum(
+        part["certificate"] is not None or part["reason"] in (*_SOLVER_REASONS, "too_many_cases")
+        for part in parts
     )
+    return calls, any(part["reason"] == "timeout" for part in parts)
+
+
+# What a lab claim's checker is given.
 
 
 def _entry(field: _Field, text: str) -> dict[str, str | None]:
@@ -741,12 +745,13 @@ def _entry(field: _Field, text: str) -> dict[str, str | None]:
 
 
 def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, Any]]]) -> UnitData:
-    """Read one unit's text rows for one lab claim.
+    """Read one unit's text rows for one claim.
 
     Params: rows maps table ids to rows {"ref", "values"}, where values holds every declared field of the table
     as text; their order does not matter, and tables of other claims are ignored.
 
-    Returns the rows of the claim's tables, holding the listed fields and the keys, each as {"raw", "value",
+    The fields of a "lab" claim are those it lists; those of a "linear" claim are the cells its readings use, and
+    its count fields. Returns the rows of the claim's tables, holding those fields and the keys, each as {"raw", "value",
     "status", "reason"}: status "missing" (a declared code, value None), "invalid" (a number field whose text is
     no number, value None) or "ok" (a rational in lowest terms, or the text of a text field). Also the published
     values, and what the rows forbid. A reported value is None unless its table has exactly one row with it.
@@ -754,13 +759,11 @@ def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[s
     row, or a record table has no row. reason: a reported table without exactly one row, keys that do not tell
     rows apart, or a listed number that breaks its field's whole, min or max.
 
-    Raises ValidationError (claim_unknown, rows_invalid) and BlockedError (linear_not_wired). No side effects.
+    Raises ValidationError (claim_unknown, rows_invalid). No side effects.
     """
     claim = rules.claims.get(claim_id)
     if claim is None:
         raise _not_declared("claim", claim_id, _NAME_A_CLAIM)
-    if claim.readings:
-        raise linear_not_wired()
     wrapped = isinstance(rows, Mapping) and all(
         isinstance(records, Sequence)
         and all(
