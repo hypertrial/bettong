@@ -14,9 +14,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lab import Checker, Lab, Scripted, asset, patched, publishable, refused, remembered_events, write_json
+from lab import (
+    Checker,
+    Lab,
+    Scripted,
+    asset,
+    evidence_packs,
+    patched,
+    publishable,
+    records,
+    refused,
+    remembered_events,
+    write_json,
+)
 
-from bettong import pipeline
+from bettong import pipeline, replaykit
 from bettong import store as store_module
 from bettong.errors import BettongError
 from bettong.replaykit import build_replay_kit
@@ -161,12 +173,18 @@ def pair_lines(run: Any) -> list[list[Any]]:
     return [line for entry in index(run, "units") for line in pack_lines(run, digest_of_entry(entry))]
 
 
-def records(run: Any) -> list[dict[str, Any]]:
-    return [run.store.get_asset(row["asset"]) for row in asset(run, "evidence")]
-
-
 def verdicts(run: Any) -> dict[tuple[str, str], str]:
     return {(r["subject"]["grain"]["claim_id"], r["subject"]["ref"]): r["verdict"] for r in records(run)}
+
+
+def _kit_records(made: dict[str, Any]) -> list[bytes]:
+    """The record lines of a kit, whatever packs hold them."""
+    return sorted(
+        line
+        for name, data in made["kit"].items()
+        if name.startswith("evidence/")
+        for line in data.split(b"\n")[:-1]
+    )
 
 
 def scratch(lab: Lab) -> list[Path]:
@@ -189,7 +207,7 @@ def finish(lab: Lab, kit_dir: Path) -> dict[str, Any]:
             kit_dir,
             contract=run.contract,
             audit=asset(run, "audit"),
-            evidence=made,
+            evidence=evidence_packs(run),
             manifest=asset(run, "manifest"),
         )
         audit = asset(run, "audit")
@@ -202,7 +220,9 @@ def finish(lab: Lab, kit_dir: Path) -> dict[str, Any]:
             ],
             "pairs": pair_lines(run),
             "records": [record["digest"] for record in made],
-            "audit": {name: value for name, value in audit.items() if name not in ("inputs", "generated_by")},
+            "audit": {
+                name: value for name, value in audit.items() if name not in ("inputs", "made_by", "packs")
+            },
             "kit": {
                 path.relative_to(kit_dir).as_posix(): path.read_bytes()
                 for path in sorted(kit_dir.rglob("*"))
@@ -261,13 +281,11 @@ def test_order_and_bounds_change_nothing(tmp_path: Path, monkeypatch: pytest.Mon
         assert made["pairs"] == base["pairs"]
         assert made["records"] == base["records"]
         assert made["audit"] == base["audit"]
-        assert made["kit"].keys() == base["kit"].keys()
-        differing = {name for name in made["kit"] if made["kit"][name] != base["kit"][name]}
-        assert differing <= {
-            "SHA256SUMS",
-            "audit.json",
-            "manifest.json",
-        }  # the audit names the packs' digests
+        # The audit names the packs' digests, so it, the manifest and the sums differ, and the packs themselves.
+        plain = [name for name in base["kit"] if not name.startswith("evidence/")]
+        assert [name for name in made["kit"] if not name.startswith("evidence/")] == plain
+        assert made["kit"]["contract.json"] == base["kit"]["contract.json"]
+        assert _kit_records(made) == _kit_records(base)
 
 
 def test_index_is_true_and_no_unit_is_split(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -280,16 +298,8 @@ def test_index_is_true_and_no_unit_is_split(tmp_path: Path, monkeypatch: pytest.
         assert observed.keys() == {"packs"}
         everything: list[tuple[str, str, str, str, str]] = []
         for entry in observed["packs"]:
-            assert entry.keys() == {
-                "sha256",
-                "first",
-                "last",
-                "units",
-                "rows",
-                "names",
-            }  # names: a light pack
+            assert entry.keys() == {"sha256", "units", "rows", "names"}  # names: a light pack
             rows = [parsed(line) for line in pack_lines(run, entry["sha256"])]
-            assert (entry["first"], entry["last"]) == (rows[0][0], rows[-1][0])
             assert (entry["units"], entry["rows"]) == (len({row[0] for row in rows}), len(rows))
             tables: dict[str, set[str]] = {}
             for row in rows:
@@ -301,7 +311,10 @@ def test_index_is_true_and_no_unit_is_split(tmp_path: Path, monkeypatch: pytest.
         assert [entry["units"] for entry in observed["packs"]] == [4, 4, 2]
         assert everything == sorted(set(everything))  # unit, table, record key, source, ref
         assert len(everything) == len(first) + len(second)
-        ends = [(entry["first"], entry["last"]) for entry in observed["packs"]]
+        units = [
+            [parsed(line)[0] for line in pack_lines(run, entry["sha256"])] for entry in observed["packs"]
+        ]
+        ends = [(found[0], found[-1]) for found in units]
         assert all(last < start for (_, last), (start, _) in zip(ends, ends[1:], strict=False))
 
 
@@ -481,7 +494,36 @@ def test_many_claims_per_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             for at, unit in enumerate(units)
         }
         assert verdicts(run) == want
-        assert [(row["claim_id"], row["unit_ref"]) for row in asset(run, "evidence")] == sorted(want)
+        found = [(r["subject"]["grain"]["claim_id"], r["subject"]["ref"]) for r in records(run)]
+        assert found == sorted(want)
+
+
+def test_a_pack_of_rows_and_a_pack_of_records_close_at_the_byte_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = make(tmp_path / "lab", rows_of(UNITS))
+    with lab.open() as run:
+        lab.advance(run, "validate_population")
+        assert len(index(run)) == 4
+        monkeypatch.setattr(pipeline, "PACK_BYTES", 1)  # as if every record filled a pack
+        lab.advance(run, "build_audit_report")
+        assert [entry["records"] for entry in index(run, "evidence")] == [1] * len(UNITS)
+        assert [record["subject"]["ref"] for record in records(run)] == sorted(UNITS)
+        lab.phase(run, "decode_population")
+        assert [entry["units"] for entry in index(run)] == [1] * len(UNITS)
+
+
+def test_a_record_that_no_kit_would_take_is_refused_when_it_is_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert pipeline.MAX_RECORD_BYTES == replaykit.MAX_LINE_BYTES == 1 << 24
+    monkeypatch.setattr(pipeline, "MAX_RECORD_BYTES", 100)
+    lab = make(tmp_path / "lab", rows_of(UNITS))
+    with lab.open() as run:
+        lab.advance(run, "validate_population")
+        error = refused("record_too_large", lab.phase, run, "check_population")
+        assert "evidence" not in run.state.digests
+    assert_no_data(lab, error)
 
 
 def test_the_check_reads_one_pack_of_rows_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -582,8 +624,6 @@ def _entry(at: int, **changes: Any) -> Any:
 
 
 LIES = {
-    "first": _entry(1, first=UNITS[0]),
-    "last": _entry(0, last=UNITS[13]),
     "units": _entry(2, units=1),
     "rows": _entry(3, rows=0),
     "reversed": lambda packs: packs[::-1],
@@ -595,7 +635,7 @@ LIES = {
     "names": lambda packs: [{**packs[0], "names": packs[1]["names"]}, *packs[1:]],
 }
 # What check_population must refuse. Every other lie must leave the truth as it is.
-REFUSED = {"exchanged": "frame_mismatch", "names": "frame_mismatch"}
+REFUSED = {"exchanged": "frame_mismatch", "names": "frame_mismatch", "reversed": "frame_mismatch"}
 
 
 @pytest.mark.parametrize("lie", LIES)
@@ -819,7 +859,7 @@ def test_peak_memory_does_not_grow_with_the_population(tmp_path: Path) -> None:
     print(found)
     small, large = found[10_000], found[100_000]
     assert large["peak after validate_population"] <= 1.3 * small["peak after validate_population"], found
-    # The evidence asset is still one list in memory, so checking grows with the units. Holding their rows would
-    # cost over 10 kB a unit.
+    # The check holds a pack at a time, but the resident size of the process still creeps up with the number of
+    # packs, by about 1 kB a unit. Holding their rows would cost over 10 kB a unit.
     grown = large["peak after check_population"] - small["peak after check_population"]
-    assert grown <= 3_000 * 90_000, found
+    assert grown <= 1_500 * 90_000, found

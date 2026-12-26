@@ -16,6 +16,7 @@ from typing import Any, NoReturn
 from bettong.canonical import canonical_json_bytes, file_sha256
 from bettong.cli import CommandResult, run_command
 from bettong.errors import BlockedError, PreconditionError, ValidationError
+from bettong.evidence import Packs
 from bettong.ledger import Actor, Ledger
 from bettong.pipeline import (
     PhaseResult,
@@ -111,7 +112,7 @@ def demo(out: Path) -> CommandResult:
     replay = verify_replay_kit(kit, solver=run_solver)
     files = results["promote_publication"].data["files"]
     verdicts: dict[str, dict[str, str]] = {}
-    for record in evidence:
+    for record in (record for pack in evidence for record in pack):
         claim_id = record["subject"]["grain"]["claim_id"]
         verdicts.setdefault(claim_id, {})[record["subject"]["ref"]] = record["verdict"]
     data = {
@@ -142,11 +143,11 @@ def demo(out: Path) -> CommandResult:
     return CommandResult(data, artifacts=artifacts, errors=errors)
 
 
-def _build_kit(run: Run, results: dict[str, PhaseResult], kit: Path) -> tuple[dict[str, Any], list[Any]]:
-    """Write the replay kit from the stored results. Returns the promoted edition and the evidence records."""
+def _build_kit(run: Run, results: dict[str, PhaseResult], kit: Path) -> tuple[dict[str, Any], Packs]:
+    """Write the replay kit from the stored results. Returns the promoted edition and the packs of evidence."""
     edition = run.store.get_asset(results["promote_publication"].outputs["edition"])
-    rows = run.store.get_asset(results["check_population"].outputs["evidence"])
-    evidence = [run.store.get_asset(row["asset"]) for row in rows]
+    index = run.store.get_asset(results["check_population"].outputs["evidence"])
+    evidence = Packs(index["packs"], run.store.get_pack)  # reads one pack at a time
     build_replay_kit(
         kit,
         contract=run.contract,

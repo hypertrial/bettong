@@ -35,7 +35,7 @@ from bettong.cli import COMMANDS, CommandResult, capability_manifest, main, run_
 from bettong.contracts import contract_content_sha256
 from bettong.errors import BettongError, BlockedError, PolicyDeniedError, PreconditionError, ValidationError
 from bettong.evidence import build_evidence
-from bettong.ledger import Actor, Ledger
+from bettong.ledger import Ledger
 from bettong.publication import build_manifest, derive_publication, evidence_rows
 from bettong.replaykit import build_replay_kit
 from bettong.scaffold import init_investigation
@@ -118,6 +118,7 @@ PUBLIC_NAMES = (
     "attest_publication",
     "promote_publication",
     "replay_evidence_record",
+    "replay_evidence_records",
     "open_correction",
     "init_investigation",
     "capability_manifest",
@@ -185,20 +186,28 @@ def _evidence(unit: str, contract: dict[str, Any] | None = None) -> dict[str, An
         reported={"published.mean": UNITS[unit][0]},
         source={"id": unit, "url": f"https://widgets.example/{unit}", "sha256": "a" * 64, "ref": "row 1"},
         subject={"ref": unit, "grain": {}},
-        actor=Actor("operator", "agent-operator", f"session-{unit}"),
-        git_revision=REVISION,
     )
+
+
+MADE_BY = {
+    "package": "bettong",
+    "version": "2.0.0",
+    "git_revision": REVISION,
+    "actor": {"role": "operator", "agent_id": "agent-operator", "session_id": "session-audit"},
+}
 
 
 def _audit(contract: dict[str, Any], records: list[dict[str, Any]]) -> dict[str, Any]:
-    return build_audit(
+    audit = build_audit(
         contract=contract,
         frame={"kind": "confirmation", "window": "synthetic window"},
-        evidence=records,
+        evidence=[records],
         expected_refs=[("mean", record["subject"]["ref"]) for record in records],
         inputs={},
-        actor=Actor("operator", "agent-operator", "session-audit"),
+        made_by=MADE_BY,
     )
+    index = {"made_by": MADE_BY, "observations": "0" * 64, "packs": audit["packs"]}
+    return {**audit, "inputs": {"observations": "0" * 64, "evidence": digest_of(index)}}
 
 
 def _kit(base: Path, units: tuple[str, ...] = tuple(UNITS)) -> Path:
@@ -206,27 +215,29 @@ def _kit(base: Path, units: tuple[str, ...] = tuple(UNITS)) -> Path:
     contract = frozen_contract()
     records = [_evidence(unit, contract) for unit in units]
     kit = base / "kit"
-    build_replay_kit(kit, contract=contract, audit=_audit(contract, records), evidence=records)
+    build_replay_kit(kit, contract=contract, audit=_audit(contract, records), evidence=[records])
     return kit
 
 
-def _write_kit(folder: Path, documents: dict[str, Any]) -> Path:
+def _write_kit(folder: Path, documents: dict[str, Any], records: list[dict[str, Any]]) -> Path:
     """Lay out a kit by hand, with SHA256SUMS, so that no build check stands in the way."""
     (folder / "evidence").mkdir(parents=True)
     sums = []
-    for name in sorted(documents):
-        path = folder / name
-        path.write_bytes(canonical_json_bytes(documents[name]))
-        sums.append(f"{sha256_hex(path.read_bytes())}  {name}\n")
+    pack = b"".join(canonical_json_bytes(record) + b"\n" for record in records)
+    files = {name: canonical_json_bytes(document) for name, document in documents.items()}
+    files[f"evidence/{sha256_hex(pack)}.jsonl"] = pack
+    for name in sorted(files):
+        (folder / name).write_bytes(files[name])
+        sums.append(f"{sha256_hex(files[name])}  {name}\n")
     (folder / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
     return folder
 
 
 def _attested_kit(base: Path) -> Path:
-    """A promoted kit whose attestation came from the session of the first unit's record: a refused kit."""
+    """A promoted kit whose attestation came from the session that made its evidence: a refused kit."""
     contract = frozen_contract()
     records = [_evidence(unit, contract) for unit in UNITS]
-    _, files = derive_publication(evidence_rows(records), contract["publication"]["csv_columns"])
+    _, files = derive_publication(evidence_rows([records]), contract["publication"]["csv_columns"])
     sources = [{key: record["source"][key] for key in ("id", "url", "sha256")} for record in records]
     candidate = build_manifest(
         contract=contract,
@@ -234,13 +245,12 @@ def _attested_kit(base: Path) -> Path:
         fields={"result": "1 of 3 published means disagree"},
         sources=sources,
         files={"evidence.csv": sha256_hex(files["evidence.csv"])},
-        evidence=records,
         audit=_audit(contract, records),
     )
     attestation = {
         "schema": "bettong.attestation/1",
         "subject_digest": candidate["claim_digest"],
-        "actor": {"role": "verifier", "agent_id": "agent-verifier", "session_id": "session-widget-1"},
+        "actor": {"role": "verifier", "agent_id": "agent-verifier", "session_id": "session-audit"},
         "statements": ["evidence_replayed", "regression_passed", "coverage_met"],
         "ledger_ref": "seq:1",
         "at": TIMESTAMP,
@@ -251,9 +261,8 @@ def _attested_kit(base: Path) -> Path:
         "audit.json": _audit(contract, records),
         "manifest.json": signed,
         "attestation.json": attestation,
-        **{f"evidence/{record['digest']}.json": record for record in records},
     }
-    return _write_kit(base / "kit", documents)
+    return _write_kit(base / "kit", documents, records)
 
 
 def _scaffold(base: Path) -> Path:
@@ -1053,13 +1062,13 @@ def _formatted_kit(base: Path, result: str | None = None) -> Path:
     replaces the text, and the claim digest is made again for it, so only the formatter can refuse the kit."""
     contract = frozen_contract()
     records = [_evidence(unit, contract) for unit in UNITS]
-    rows = evidence_rows(records)
+    rows = list(evidence_rows([records]))
     formatter = Formatter()
     figure = base / "figure.svg"
-    formatter.regenerate_figure(figure, rows)
+    formatter.regenerate_figure(figure, iter(rows))
     _, files = derive_publication(rows, contract["publication"]["csv_columns"])
     sources = [{key: record["source"][key] for key in ("id", "url", "sha256")} for record in records]
-    fields = formatter.derive_fields(rows)
+    fields = formatter.derive_fields(iter(rows))
     if result is not None:
         fields["result"] = result
     document = build_manifest(
@@ -1071,7 +1080,6 @@ def _formatted_kit(base: Path, result: str | None = None) -> Path:
             "evidence.csv": sha256_hex(files["evidence.csv"]),
             "figure.svg": sha256_hex(figure.read_bytes()),
         },
-        evidence=records,
         audit=_audit(contract, records),
     )
     documents = {
@@ -1079,8 +1087,7 @@ def _formatted_kit(base: Path, result: str | None = None) -> Path:
         "audit.json": _audit(contract, records),
         "manifest.json": document,
     }
-    documents |= {f"evidence/{record['digest']}.json": record for record in records}
-    return _write_kit(base / "kit", documents)
+    return _write_kit(base / "kit", documents, records)
 
 
 def test_a_formatter_that_matches_the_kit_is_accepted(
@@ -1552,8 +1559,6 @@ def _record_file(base: Path, record: dict[str, Any]) -> str:
                         "ref": "row 1",
                     },
                     subject={"ref": "widget-1", "grain": {}},
-                    actor=Actor("operator", "agent-operator", "session-lean"),
-                    git_revision=REVISION,
                 ),
             ),
             None,
@@ -1788,7 +1793,6 @@ def _hand_made(lab: Lab, status: str) -> None:
         fields=fields,
         sources=promoted_manifest["sources"],
         files={},
-        evidence=records,
         audit=_audit(contract, records),
         attestation=promoted_manifest["attestation"] if status == "promoted" else None,
     )
@@ -2553,3 +2557,12 @@ def test_the_generated_lab_cli_fails_closed_until_its_checker_is_written(tmp_pat
         f"{PLAIN} demo",
         ["domain_adapter_missing"],
     )
+
+
+def test_a_kit_folder_with_a_record_file_the_audit_does_not_list_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kit = _formatted_kit(tmp_path)
+    (kit / "evidence" / f"{'0' * 64}.jsonl").write_bytes(b"{}\n")
+    run = invoke(capsys, ["validate", "manifest", str(kit / "manifest.json"), "--formatter", "lab:Formatter"])
+    assert (run.code, [error["code"] for error in run.envelope["errors"]]) == (2, ["kit_unlisted_file"])

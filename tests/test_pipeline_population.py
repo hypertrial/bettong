@@ -169,7 +169,8 @@ def test_clean_run_with_the_real_solver(lab: Lab) -> None:
         check_evidence(record)
         assert record["contract"]["content_sha256"] == sha256
         assert record["source"]["sha256"] == sources["archive" if unit == "widget-3" else "feed"]
-        assert record["validator"]["git_revision"] == "synthetic-revision"
+    made_by = asset(run, "evidence")["made_by"]
+    assert (made_by["git_revision"], made_by["actor"]["session_id"]) == ("synthetic-revision", "session-1")
     assert methods(records["widget-1"]) == {"checker": "SAT", "solver": "SAT"}
     assert methods(records["widget-2"]) == {"checker": "UNSAT", "solver": "UNSAT"}
     assert records["widget-3"]["reported"] == {"published.mean": None}  # unavailable, never zero

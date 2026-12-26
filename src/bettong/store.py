@@ -191,6 +191,15 @@ class Store:
         """
         return loads_strict(self._read_asset(digest, ".json"))
 
+    def check_asset(self, digest: str) -> None:
+        """Hash the stored JSON asset with this digest, a piece at a time, without loading it.
+
+        Raises PreconditionError (object_missing, file_unreadable) and ValidationError (object_corrupt).
+        """
+        path = self._object("assets", _checked_digest(digest) + ".json")
+        if file_sha256(path) != digest:
+            raise _corrupt(path)
+
     def put_pack(self, lines: Iterable[bytes]) -> str:
         """Store lines, each ending in a newline, in assets/<digest>.jsonl and return the digest.
 
@@ -198,23 +207,22 @@ class Store:
         Raises ValidationError (pack_invalid: no lines, an empty line or one with a line break),
         PolicyDeniedError (object_too_large past MAX_PACK_BYTES) and the write errors of the class.
         """
-        return self._install(_pack_chunks(lines), "assets", suffix=".jsonl", max_bytes=MAX_PACK_BYTES)[0]
+        return self._install(
+            _pack_chunks(lines),
+            "assets",
+            suffix=".jsonl",
+            max_bytes=MAX_PACK_BYTES,
+            too_large="The cap of a pack is fixed: put fewer or shorter lines in one.",
+        )[0]
 
     def get_pack(self, digest: str) -> list[Any]:
         """Return the values of the pack with this digest, after hashing all of it.
 
-        Raises PreconditionError (object_missing), PolicyDeniedError (object_too_large: a file over
-        MAX_PACK_BYTES, which is not read) and ValidationError (object_corrupt, also for an empty line, a
+        Raises the errors of get_pack_bytes, and ValidationError (object_corrupt, also for an empty line, a
         missing last newline or a line that is not canonical; invalid_json, not_canonical).
         """
-        path = self._object("assets", _checked_digest(digest) + ".jsonl")
-        if _size(path) > MAX_PACK_BYTES:
-            raise PolicyDeniedError(
-                f"file is too large to be a pack: {path}",
-                code="object_too_large",
-                next_action="Store the pack again to repair the object.",
-            )
-        data = self._read_asset(digest, ".jsonl")
+        data = self.get_pack_bytes(digest)
+        path = self._object("assets", digest + ".jsonl")
         lines = data.split(b"\n")
         if lines.pop() or not lines or not all(lines):
             raise _corrupt(path)
@@ -223,6 +231,21 @@ class Store:
         if canonical_json_bytes(values) != b"[" + b",".join(lines) + b"]":
             raise _corrupt(path)
         return values
+
+    def get_pack_bytes(self, digest: str) -> bytes:
+        """Return the bytes of the pack with this digest, after hashing all of them; its lines are not parsed.
+
+        Raises PreconditionError (object_missing), PolicyDeniedError (object_too_large: a file over
+        MAX_PACK_BYTES, which is not read) and ValidationError (object_corrupt).
+        """
+        path = self._object("assets", _checked_digest(digest) + ".jsonl")
+        if _size(path) > MAX_PACK_BYTES:
+            raise PolicyDeniedError(
+                f"file is too large to be a pack: {path}",
+                code="object_too_large",
+                next_action="Store the pack again to repair the object.",
+            )
+        return self._read_asset(digest, ".jsonl")
 
     def sorted_lines(self, items: Iterable[tuple[bytes, bytes]]) -> Iterator[tuple[bytes, bytes]]:
         """Yield the (key, line) items ordered by key, then line, as bytes. Equal items are all kept.
@@ -259,9 +282,14 @@ class Store:
             for run in runs:
                 self._drop_run(run)
 
-    def put_asset_bytes(self, data: bytes) -> str:
-        """Store data in assets/<digest>.zip and return the digest. Raises the write errors of the class."""
-        return self._install([data], "assets", suffix=".zip", known=sha256_hex(data))[0]
+    def put_asset_bytes(self, data: bytes | Iterable[bytes]) -> str:
+        """Store data, bytes or its pieces, in assets/<digest>.zip and return the digest.
+
+        Raises the write errors of the class. Errors raised by the pieces pass through.
+        """
+        if isinstance(data, bytes):
+            return self._install([data], "assets", suffix=".zip", known=sha256_hex(data))[0]
+        return self._install(data, "assets", suffix=".zip")[0]
 
     def get_asset_bytes(self, digest: str) -> bytes:
         """Return the bytes of the zip asset with this digest.
@@ -399,6 +427,8 @@ class Store:
         suffix: str = "",
         known: str | None = None,
         max_bytes: int | None = None,
+        too_large: str = "Use a smaller source, or one that no longer grows, or raise the byte cap in the "
+        "committed config.",
     ) -> tuple[str, int]:
         """Stream chunks to a temporary file in folder, then rename it to its digest. Return (digest, size).
 
@@ -424,8 +454,7 @@ class Store:
                         raise PolicyDeniedError(
                             f"object is larger than {max_bytes} bytes",
                             code="object_too_large",
-                            next_action="Use a smaller source, or one that no longer grows, or raise the byte cap in "
-                            "the committed config.",
+                            next_action=too_large,
                         )
                     self._reserve(size)
                     hasher.update(chunk)

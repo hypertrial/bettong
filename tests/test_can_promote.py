@@ -1,7 +1,7 @@
 """The promotion gate: every fault is refused, collected and explained.
 
 Each test starts from one valid case, a dict of
-can_promote's five arguments. gate() checks on every call what must hold for all results.
+can_promote's six arguments. gate() checks on every call what must hold for all results.
 """
 
 import copy
@@ -10,15 +10,22 @@ from dataclasses import fields, replace
 from typing import Any
 
 import pytest
-from instances import ALL_STATEMENTS, DIGEST_A, DIGEST_B, attestation, with_value, without
+from instances import ALL_STATEMENTS, DIGEST_A, DIGEST_B, attestation, evidence, with_value, without
 
-from bettong.audit import claim_tallies, tally
-from bettong.canonical import digest_of
-from bettong.errors import BettongError
+from bettong.audit import COUNT_NAMES, build_audit
+from bettong.canonical import digest_of, seal_record
+from bettong.errors import BettongError, PolicyDeniedError, PreconditionError, ValidationError
 from bettong.policy import Policy, can_promote
 from bettong.testing import exploratory_contract, frozen_contract
 
-ARGUMENTS = ("contract", "audit", "regression_results", "attestation", "policy")
+ARGUMENTS = ("contract", "audit", "regression_results", "attestation", "policy", "evidence")
+MADE_BY = {
+    "package": "bettong",
+    "version": "2.0.0",
+    "git_revision": "synthetic-revision",
+    "actor": {"role": "operator", "agent_id": "agent-operator", "session_id": "session-operator-1"},
+}
+ZEROS = dict.fromkeys(COUNT_NAMES, 0)
 NOT_REPLICATED = [name for name in ALL_STATEMENTS if name != "independent_replicated"]
 MEAN = {"claim_id": "mean", "unit_ref": "g", "expected": "SAT", "actual": "SAT"}
 COUNT = {"claim_id": "count", "unit_ref": "g", "expected": "UNSAT", "actual": "UNSAT"}
@@ -49,40 +56,44 @@ def valid(
     kind: str = "confirmation",
     statements: Sequence[str] = NOT_REPLICATED,
 ) -> dict[str, Any]:
-    """Return consistent arguments for document: one row of claim "mean" per verdict, one of claim "count" per
-    entry of count, over the same units, and honestly counted missing units of "mean".
+    """Return consistent arguments for document: one record of claim "mean" per verdict, one of claim "count"
+    per entry of count, over the same units, and honestly counted missing units of "mean".
     """
     document = document or contract()
-    rows = [
-        {"claim_id": claim_id, "unit_ref": f"u{n}", "source_sha256": DIGEST_A, "verdict": verdict}
-        for claim_id, found in (("mean", verdicts), ("count", count))
-        for n, verdict in enumerate(found)
+    packs = [
+        [record(document, claim_id, f"u{n}", verdict) for n, verdict in enumerate(found)]
+        for claim_id, found in (("count", count), ("mean", verdicts))
+        if found
     ]
-    rows = [{**row, "evidence_digest": f"{n:064x}"} for n, row in enumerate(rows)]
     pairs = [("mean", f"u{n}") for n in range(len(verdicts) + missing)]
     pairs += [("count", f"u{n}") for n in range(len(count))]
-    claims = claim_tallies(document, rows, pairs)
+    audit = build_audit(
+        contract=document,
+        frame={"kind": kind, "window": "all"},
+        evidence=packs,
+        expected_refs=pairs,
+        inputs={"feed": DIGEST_A},
+        made_by=MADE_BY,
+    )
     return {
         "contract": document,
-        "audit": {
-            "schema": "bettong.audit-report/2",
-            "investigation": document["investigation"],
-            "contract_content_sha256": document["content_sha256"],
-            "frame": {
-                "kind": kind,
-                "expected": {claim_id: found["expected"] for claim_id, found in claims.items()},
-                "window": "all",
-            },
-            "counts": tally(rows, pairs),
-            "claims": claims,
-            "rows": rows,
-            "inputs": {"feed": DIGEST_A},
-            "generated_by": {"actor": "agent-operator", "bettong_version": "1.0.0"},
-        },
+        "audit": audit,
         "regression_results": {"golden": [MEAN, COUNT], "controls": [CAUGHT, CONSISTENT]},
         "attestation": {**attestation(), "statements": list(statements)},
         "policy": Policy.from_contract(document),
+        "evidence": packs,
     }
+
+
+def record(document: dict[str, Any], claim_id: str, unit: str, verdict: str) -> dict[str, Any]:
+    made = without(evidence(), ["digest"])
+    made |= {
+        "investigation": document["investigation"],
+        "contract": {"version": document["version"], "content_sha256": document["content_sha256"]},
+        "subject": {"ref": unit, "grain": {"claim_id": claim_id}},
+        "verdict": verdict,
+    }
+    return seal_record(made)
 
 
 def gate(case: dict[str, Any]) -> set[str]:
@@ -120,12 +131,14 @@ def test_valid_case_passes(case: dict[str, Any]) -> None:
         (("audit", "frame", "expected", "mean"), 2, "count_mismatch"),
         (("audit", "frame", "expected", "mean"), 4, "missing_units"),
         (("audit", "frame", "expected", "extra"), 0, "count_mismatch"),
-        *((("audit", "counts", name), 9, "count_mismatch") for name in tally([], [])),
-        *((("audit", "claims", "mean", name), 9, "count_mismatch") for name in tally([], [])),
-        (("audit", "claims", "extra"), tally([], []), "count_mismatch"),
-        (("audit", "rows", 1, "claim_id"), "extra", "out_of_frame"),
-        (("audit", "rows", 1, "unit_ref"), "u0", "duplicate_unit"),
-        (("audit", "rows", 1, "evidence_digest"), f"{0:064x}", "duplicate_evidence"),
+        *((("audit", "counts", name), 9, "count_mismatch") for name in COUNT_NAMES),
+        *((("audit", "claims", "mean", name), 9, "count_mismatch") for name in COUNT_NAMES),
+        (("audit", "claims", "extra"), ZEROS, "count_mismatch"),
+        (("audit", "packs", 1, "claim_id"), "extra", "evidence_mismatch"),
+        (("audit", "packs", 1, "records"), 2, "evidence_mismatch"),
+        (("audit", "packs", 1, "sha256"), f"{0:064x}", "evidence_mismatch"),
+        (("evidence", 1, 1, "subject", "ref"), "u0", "seal_mismatch"),
+        (("evidence", 1), [], "evidence_mismatch"),
         (GOLDEN, [], "golden_regression"),
         (GOLDEN, [MEAN], "golden_regression"),
         (GOLDEN, [MEAN, COUNT, {**MEAN, "claim_id": "extra"}], "golden_regression"),
@@ -291,7 +304,8 @@ def test_all_faults_are_reported_together() -> None:
 @pytest.mark.parametrize("name", ARGUMENTS)
 def test_one_unusable_argument_does_not_hide_the_faults_of_the_others(name: str) -> None:
     case, codes = broken()
-    unjudged = (name, "audit") if name == "contract" else (name,)  # the audit gates need a valid contract
+    # the audit gates need a valid contract, and the packs to count from
+    unjudged = (name, "audit") if name in ("contract", "evidence") else (name,)
     others = set().union(*(found for argument, found in codes.items() if argument not in unjudged))
     assert others <= gate({**case, name: None})
 
@@ -322,7 +336,8 @@ def test_junk_argument_fails_the_gate(name: str, junk: Any) -> None:
         ("contract", "content_sha256"),
         ("contract", "promotion"),
         ("audit", "counts", "missing"),
-        ("audit", "rows", 0, "evidence_digest"),
+        ("audit", "packs", 0, "sha256"),
+        ("evidence", 0, 0, "digest"),
         (*GOLDEN, 0, "actual"),
         (*CONTROLS, 0, "passed"),
         GOLDEN,
@@ -379,7 +394,7 @@ def paths(node: Any, prefix: tuple[str | int, ...]) -> Iterator[tuple[str | int,
         yield from paths(value, (*prefix, key))
 
 
-@pytest.mark.parametrize("name", ARGUMENTS[:4])
+@pytest.mark.parametrize("name", [*ARGUMENTS[:4], "evidence"])
 def test_junk_at_any_depth_never_raises(name: str) -> None:
     case = valid()
     for path in paths(case[name], (name,)):
@@ -412,3 +427,24 @@ def test_one_claim_cannot_make_up_for_the_coverage_of_another(mean: list[str], c
     result = can_promote(**valid(verdicts=mean, count=count))
     short = "count" if len(mean) == 9 else "mean"
     assert any(f"minimum coverage 2/3: {short})" in failure["next_action"] for failure in result.failures)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValidationError("synthetic", code="object_corrupt"),
+        PreconditionError("synthetic", code="object_missing"),
+        PolicyDeniedError("synthetic", code="budget_exceeded"),
+    ],
+    ids=["corrupt", "missing", "budget"],
+)
+def test_what_stops_the_reading_of_the_packs_is_raised_and_not_judged(error: BettongError) -> None:
+    case = valid()
+
+    class Unreadable:
+        def __iter__(self) -> Iterator[list[Any]]:
+            raise error
+
+    with pytest.raises(BettongError) as caught:
+        can_promote(**{**case, "evidence": Unreadable()})
+    assert caught.value is error

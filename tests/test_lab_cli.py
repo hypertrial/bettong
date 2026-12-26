@@ -261,12 +261,45 @@ def test_replay_verb_replays_every_record_of_the_state(tmp_path: Path) -> None:
     assert verb(lab, "audit", *OPERATOR, "--window", WINDOW).code == 0
     replayed = verb(lab, "replay", *OPERATOR)
     assert replayed.code == 0
-    records = [phase["data"] for phase in replayed.envelope["data"]["phases"]]
-    assert sorted((record["verdict"], record["status"]) for record in records) == [
-        ("SAT", "verified"),
-        ("UNAVAILABLE", "inconclusive"),
-        ("UNSAT", "verified"),
+    assert phases(replayed) == ["replay_evidence_records"]
+    report = replayed.envelope["data"]["phases"][0]["data"]
+    assert (report["verified"], report["inconclusive"], report["failed"]) == (2, 1, 0)
+    assert [(item["recorded"], item["status"]) for item in report["unverified"]] == [
+        ("UNAVAILABLE", "inconclusive")
     ]
+
+
+def test_a_lab_replay_ends_at_the_first_contradiction_and_reports_what_it_counted(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    exact = dataclasses.replace(
+        lab.adapters,
+        checker=claiming(lambda result: {"derivation": {"kind": "exact", "payload": "(exact)"}}),
+        replay=lambda record: Verdict(record["verdict"]),
+    )
+    verb(lab, "freeze", *FREEZE)
+    verb(lab, "fetch", *OPERATOR)
+    assert verb(lab, "audit", *OPERATOR, "--window", WINDOW, adapters=exact).code == 0
+    wrong = dataclasses.replace(exact, replay=lambda record: Verdict.SAT)
+    replayed = verb(lab, "replay", *OPERATOR, adapters=wrong)
+    assert (replayed.code, codes(replayed)) == (2, ["verdict_mismatch"])
+    report = replayed.envelope["data"]["phases"][0]["data"]
+    # widget-2 is the first that is contradicted, and the batch ends there.
+    assert (report["verified"], report["inconclusive"], report["failed"]) == (1, 0, 1)
+
+    # A batch whose event cannot be written reports what it counted itself, not what the last event holds.
+    other = dataclasses.replace(exact, replay=lambda record: Verdict.UNSAT)
+    unwritten = raising(BlockedError("synthetic", code="ledger_moved"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Ledger, "append", unwritten)
+        again = verb(lab, "replay", *OPERATOR, adapters=other)
+    assert codes(again) == ["verdict_mismatch"]
+    failed = [
+        item["unit_ref"]
+        for found in (report, again.envelope["data"]["phases"][0]["data"])
+        for item in found["unverified"]
+        if item["status"] == "failed"
+    ]
+    assert len(failed) == 2 and failed[0] != failed[1]
 
 
 def test_a_failure_in_the_middle_of_audit_reports_the_finished_phases(tmp_path: Path) -> None:

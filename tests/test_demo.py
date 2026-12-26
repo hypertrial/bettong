@@ -186,30 +186,38 @@ def _evidence_paths(kit: Path) -> list[Path]:
     return sorted((kit / "evidence").iterdir())
 
 
+def _lines(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _packs(kit: Path) -> list[list[dict[str, Any]]]:
+    """Return the packs of a kit, in the order its audit lists them."""
+    audit = json.loads((kit / "audit.json").read_text(encoding="utf-8"))
+    return [_lines(kit / "evidence" / f"{pack['sha256']}.jsonl") for pack in audit["packs"]]
+
+
 def _records(kit: Path) -> list[dict[str, Any]]:
-    """Return the evidence records of a kit, each read from its own file."""
-    return [json.loads(path.read_text(encoding="utf-8")) for path in _evidence_paths(kit)]
+    """Return the evidence records of a kit."""
+    return [record for pack in _packs(kit) for record in pack]
 
 
-def _record_of(kit: Path, claim_id: str, unit: str) -> Path:
-    """Return the path of the evidence record of one claim for one unit."""
-    (found,) = [path for path in _evidence_paths(kit) if _pair(path) == (claim_id, unit)]
+def _pack_of(kit: Path, claim_id: str) -> Path:
+    """Return the path of the pack of records of one claim."""
+    (found,) = [
+        path for path in _evidence_paths(kit) if _lines(path)[0]["subject"]["grain"]["claim_id"] == claim_id
+    ]
     return found
 
 
-def _pair(path: Path) -> tuple[str, str]:
-    subject = json.loads(path.read_text(encoding="utf-8"))["subject"]
-    return subject["grain"]["claim_id"], subject["ref"]
-
-
-def _resum(kit: Path, name: str) -> None:
-    """Rewrite the digest of one file in SHA256SUMS, so that only the file's own check can fail."""
-    sums = kit / "SHA256SUMS"
-    digest = hashlib.sha256((kit / name).read_bytes()).hexdigest()
-    lines = [
-        f"{digest}  {name}" if line.endswith(f"  {name}") else line for line in sums.read_text().splitlines()
-    ]
-    sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
+def _resum(kit: Path) -> None:
+    """Write SHA256SUMS again from the folder, so that only the files' own checks can fail."""
+    names = sorted(
+        path.relative_to(kit).as_posix()
+        for path in kit.rglob("*")
+        if path.is_file() and path.name != "SHA256SUMS"
+    )
+    lines = [f"{hashlib.sha256((kit / name).read_bytes()).hexdigest()}  {name}\n" for name in names]
+    (kit / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
 
 
 def _stable_kit(kit: Path) -> dict[str, bytes]:
@@ -289,9 +297,10 @@ def test_only_the_attest_event_is_in_the_verifiers_session(demo: Demo) -> None:
 
 def test_the_evidence_records_of_every_verdict_pass_their_schemas_and_digests(demo: Demo) -> None:
     records = _records(demo.out / "kit")
-    for path, record in zip(_evidence_paths(demo.out / "kit"), records, strict=True):
+    for record in records:
         check_evidence(record)
-        assert path.name == f"{record['digest']}.json"
+    for path in _evidence_paths(demo.out / "kit"):
+        assert path.name == f"{hashlib.sha256(path.read_bytes()).hexdigest()}.jsonl"
     assert len(records) == 6
     found: dict[str, dict[str, str]] = {}
     for record in records:
@@ -325,7 +334,7 @@ def test_the_manifest_and_contract_pass_their_schemas_and_digests(demo: Demo) ->
 
     manifest = json.loads((kit / "manifest.json").read_text(encoding="utf-8"))
     audit = json.loads((kit / "audit.json").read_text(encoding="utf-8"))
-    validate_manifest(manifest, contract=contract, evidence=_records(kit), audit=audit)
+    validate_manifest(manifest, contract=contract, evidence=_packs(kit), audit=audit)
     assert manifest["status"] == "promoted"
     assert manifest["contract_content_sha256"] == frozen
     assert manifest["claim_digest"] == claim_digest_for(manifest) == _data(demo)["claim_digest"]
@@ -367,17 +376,27 @@ def test_one_changed_byte_in_an_evidence_record_makes_replay_fail_with_its_code(
 ) -> None:
     kit = tmp_path / "kit"
     shutil.copytree(demo.out / "kit", kit)
-    record = _record_of(kit, "mean", "widget-a")
-    data = bytearray(record.read_bytes())
+    pack = _pack_of(kit, "mean")
+    before = pack.stem
+    data = bytearray(pack.read_bytes())
     at = data.index(b"widget-a") + len("widget-")
     assert data[at] == ord("a")
     data[at] = ord("A")
-    record.write_bytes(bytes(data))
+    pack.write_bytes(bytes(data))
 
     done = _run(offline, CONSOLE, "replay", str(kit))
     assert (done.returncode, _codes(done)) == (2, ["kit_digest_mismatch"])
 
-    _resum(kit, f"evidence/{record.name}")
+    _resum(kit)
+    done = _run(offline, CONSOLE, "replay", str(kit))
+    assert (done.returncode, _codes(done)) == (2, ["kit_audit_mismatch"])  # not the pack it is named after
+
+    # A careful forger renames the pack and lists it in the audit: the record's own seal still refuses it.
+    after = hashlib.sha256(bytes(data)).hexdigest()
+    pack.rename(pack.with_name(f"{after}.jsonl"))
+    audit = kit / "audit.json"
+    audit.write_bytes(audit.read_bytes().replace(before.encode(), after.encode()))
+    _resum(kit)
     done = _run(offline, CONSOLE, "replay", str(kit))
     assert (done.returncode, _codes(done)) == (2, ["seal_mismatch"])
 

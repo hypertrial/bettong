@@ -236,8 +236,11 @@ class Study:
         return self.run.store.get_asset(self.run.state.digests[name])
 
     def records(self) -> dict[tuple[str, str], Row]:
-        rows = self.asset("evidence")
-        return {(r["claim_id"], r["unit_ref"]): self.run.store.get_asset(r["asset"]) for r in rows}
+        return {
+            (record["subject"]["grain"]["claim_id"], record["subject"]["ref"]): record
+            for pack in self.asset("evidence")["packs"]
+            for record in self.run.store.get_pack(pack["sha256"])
+        }
 
 
 def data_reasons(record: Row) -> list[str]:
@@ -503,7 +506,7 @@ def test_published_text_from_reader_to_sealed_evidence(tmp_path: Path) -> None:
         raw: ({"days.mean": value}, "UNAVAILABLE" if value is None else "SAT")
         for raw, (_, value) in TEXTS.items()
     }
-    assert {record["schema"] for record in records.values()} == {"bettong.evidence/3"}
+    assert {record["schema"] for record in records.values()} == {"bettong.evidence/4"}
     assert_clean(study.ledger.read_text())
 
 

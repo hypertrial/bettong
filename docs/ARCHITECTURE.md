@@ -45,12 +45,13 @@ One line each, in `src/bettong/`:
 - `ledger`: actors, the hash-chained ledger, the run state and attestations.
 - `solver`: verdicts, and the Z3 runner for SMT-LIB payloads.
 - `leanbridge`: runs a lab's external re-decider, and combines verdicts from several methods.
-- `evidence`: sealed evidence records built from a checker's result, and their offline replay.
+- `evidence`: sealed evidence records built from a checker's result, the one function that reads them in packs, and
+  their offline replay.
 - `audit`: verdict tallies, coverage checks and the comparison with an independent recount.
 - `regression`: the golden-file comparison, negative controls and the qualify gate.
 - `publication`: manifests, evidence rows and CSV, derived text and figure, and the claim digest. The claim digest
-  covers the evidence records and the audit's frame and counts, total and per claim, through two digests in the
-  manifest.
+  covers the audit but `made_by` and `inputs`, so its frame, its counts, total and per claim, and the digests of
+  the packs of evidence.
 - `replaykit`: replay kits, folders that anyone can check offline.
 - `pipeline`: the adapter protocols, `Run` and the twelve phase functions.
 - `testing`: synthetic cases, a fake solver and a stub transport for offline tests.
@@ -70,16 +71,17 @@ The pipeline runs twelve phases in this order. Each phase appends one ledger eve
 5. `validate_population` (operator): checks the units of the packs against the expected pairs: no row outside the
    frame.
 6. `check_population` (operator): runs the checker on each pair of claim and unit, and a second method for each
-   decisive verdict.
+   decisive verdict, and stores the records in packs, one for each pack of rows and claim.
 7. `replicate_independent` (operator or falsifier): runs the recount and compares its totals.
-8. `build_audit_report` (operator): tallies the verdicts, checks coverage and writes the audit.
+8. `build_audit_report` (operator): counts the verdicts from the packs, checks coverage and writes the audit.
 9. `qualify_investigation` (operator or falsifier): runs the gates that need no attestation.
 10. `build_publication_candidate` (operator): builds the candidate manifest, its CSV and its figure.
 11. `attest_publication` (verifier): runs every check again in its own session, then signs the claim digest.
 12. `promote_publication` (operator or verifier): records the edition in the ledger, then writes the files.
 
-Side paths outside the order: `replay_evidence_record` runs in any role, and `open_correction` runs as operator
-after a promotion.
+Side paths outside the order: `replay_evidence_record` and `replay_evidence_records` run in any role, and
+`open_correction` runs as operator after a promotion. `replay_evidence_records` replays the whole evidence in one
+pass over its packs and records one event.
 
 A decisive verdict (SAT or UNSAT) needs a second method for its derivation: `smtlib` goes to the solver,
 `lean-input` to the Lean bridge, and `exact` to the lab's replay adapter. `check_agreement` combines the results.
@@ -90,7 +92,8 @@ the pipeline.
 ### Gates
 
 - Contract: the file validates and its hash matches. A frozen version cannot change.
-- Evidence: each record is sealed, its payload matches its digest, and its verdict derives again.
+- Evidence: each record is sealed, its payload matches its digest, and its verdict derives again. Every reader
+  also checks that the records are in strict order of claim and unit, under one contract, and in the listed packs.
 - Audit: coverage meets `promotion.min_coverage` with no unexplained gap. Inconclusive units stay within
   `promotion.max_inconclusive`. Missing and blocked units fail.
 - Claims: each claim has at least one decided unit and meets `promotion.min_coverage` on its own
@@ -161,9 +164,9 @@ There are no human gates. The verifier's attestation is the only sign-off. It is
 signs the claim digest and the statements the contract requires: `evidence_replayed`, `regression_passed`,
 `coverage_met`, and `independent_replicated` when replication is required.
 
-Separation of duties is enforced by the ledger. Attestation is refused (`same_session`) for any session that
-took part in another role at any time, or ran another phase in the investigation. Promotion checks the
-attestation against the ledger again, and refuses after a later doubt (`attestation_outdated`).
+Separation of duties is enforced by the ledger. Attestation is refused (`same_session`) for any session that took part
+in another role at any time, ran another phase in the investigation, or is named in `audit.made_by`. Promotion checks
+the attestation against the ledger again, and refuses after a later doubt (`attestation_outdated`).
 
 Re-running the checks is what stops a false result from being attested. `attest_publication` does not reuse the
 operator's qualification. It recomputes the audit from the evidence, replays the decisive records, runs the golden
@@ -220,15 +223,16 @@ Replay kits, publication and budgets:
 - A kit cannot check the manifest's text or figure without the lab's formatter, nor the ledger event that the
   attestation names.
 - `SHA256SUMS` shows integrity, not authorship.
-- The claim digest leaves out what names a session: each record's `validator` (package version, git revision, role,
-  agent and session), the audit's `inputs` and `generated_by`, and the manifest's `status` and `attestation`. A kit
-  cannot show that these were altered. So its check that the attesting session made no evidence rests on ids that
-  could be edited.
+- The claim digest leaves out what names a session: the audit's `made_by` (package version, git revision, role,
+  agent and session of the evidence) and `inputs`, and the manifest's `status` and `attestation`. A kit holds
+  `made_by` to `inputs.evidence`, the digest of the evidence index, but cannot show that both were altered together.
+  So its check that the attesting session did not make the evidence rests on an id that a forger who redoes that
+  digest could edit.
 - The ledger can show it. `build_replay_kit` writes canonical bytes, so the `SHA256SUMS` entries of `audit.json`,
   `attestation.json` and `manifest.json` equal their digests in the store. Compare them with the ledger's events:
   `audit.json` with the input `audit` of the `attest_publication` event, `attestation.json` with its output
   `attestation`, and the promoted `manifest.json` with the output `edition` of the `promote_publication` event. The
-  audit's rows hold the full seal of each record, `validator` included, so a matching `audit.json` pins those too.
+  audit holds `made_by` and the digest of each pack, so a matching `audit.json` pins those too.
 - `bettong replay` exits 0 for any kit whose records replay. Compare the `claim_digest` and `status` it reports with
   the publication or the ledger to know that the kit is the published claim.
 - A kit without a manifest, or with a draft, binds its evidence and audit to no claim.
@@ -239,5 +243,7 @@ Replay kits, publication and budgets:
 - `terms_url` and `attribution` are free text, and Bettong does not check them as URLs.
 - Two runs over the same inputs give the same claim digest, evidence CSV and figure. The edition file differs,
   because it cites a timed attestation.
+- The claim digest covers the digests of the packs, so it depends on `PACK_UNITS`, `PACK_ROWS` and `PACK_BYTES` in
+  `pipeline`. A change to one of them changes the digest of an identical result.
 - `max_total_bytes` and `max_objects` count the acquired source files only, not assets or publication files.
 - `check` ignores hidden `.tmp` files left by a crash. Do not treat them as results.

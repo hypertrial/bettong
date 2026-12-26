@@ -61,11 +61,11 @@ kit's `manifest.json`, each with its SHA-256), `errors` and `data`:
 - `contract.json`: the sealed contract. `content_sha256` is its hash, and the ledger pins it at freeze.
 - `ledger.jsonl`: one hash-chained event per phase. The `attest_publication` event is the verifier's, and it is
   the only one written by the verifier's session.
-- `data/`: the content store. `assets/` holds the sealed evidence records, the audit and the manifests,
+- `data/`: the content store. `assets/` holds the packs of sealed evidence records, the audit and the manifests,
   addressed by digest. `state/` holds the run state that lets a later session resume.
 - `publication/`: the promoted edition. Its file names are the slug, then the start of the claim digest. `*.json` is the manifest,
   `*-evidence.csv` holds one row per claim and unit, and `*-figure.svg` is the figure.
-- `kit/`: the replay kit. `evidence/` holds one record per claim and unit, next to `audit.json`, `manifest.json`,
+- `kit/`: the replay kit. `evidence/` holds the packs of records, one record per line, next to `audit.json`, `manifest.json`,
   `attestation.json` and `SHA256SUMS`. Anyone can check it offline with
   `uv run --no-sync bettong replay <kit folder>`. Exit 0 means that the records replay. Compare `claim_digest` and
   `status` in its data with the manifest in `publication/` to know that the kit is the published claim.

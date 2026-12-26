@@ -11,17 +11,18 @@ import hashlib
 import json
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
 import pytest
 from lab import VERIFIER, Lab, asset, missing_pairs, refused, remembered_events, write_json
 
-from bettong.audit import audit_failures, check_coverage, tally
+from bettong.audit import audit_failures, check_coverage, recount_frame
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.contracts import validate_contract
 from bettong.errors import BettongError
-from bettong.evidence import check_evidence
+from bettong.evidence import check_evidence, checked_packs
 from bettong.exact import format_rational, parse_rational, smt_real
 from bettong.ledger import STATEMENTS, Actor, build_attestation
 from bettong.policy import Policy, can_promote
@@ -175,7 +176,7 @@ class Recount:
 
 
 class Formatter:
-    def derive_fields(self, rows: list[dict[str, str]]) -> dict[str, str]:
+    def derive_fields(self, rows: Iterator[dict[str, str]]) -> dict[str, str]:
         wrong = [f"{row['claim_id']}/{row['unit_ref']}" for row in rows if row["verdict"] == "UNSAT"]
         return {"result": " ".join(wrong)}
 
@@ -256,7 +257,9 @@ def stored(lab: Lab) -> dict[str, Any]:
     """Every asset the run's state names, and the evidence records in the order of the evidence asset."""
     with lab.open("session-check") as run:
         found = {name: run.store.get_asset(digest) for name, digest in assets(run)}
-        found["records"] = [run.store.get_asset(row["asset"]) for row in found.get("evidence", [])]
+        index = found.get("evidence", {"packs": []})
+        found["packs"] = [run.store.get_pack(entry["sha256"]) for entry in index["packs"]]
+        found["records"] = [record for pack in found["packs"] for record in pack]
         found["contract"] = run.contract
         if "edition" in found:
             found["csv"] = run.store.get_asset_bytes(found["edition"]["files"]["evidence.csv"])
@@ -284,6 +287,27 @@ def pair(row: Mapping[str, Any]) -> tuple[str, str]:
 
 def grain(record: Mapping[str, Any]) -> tuple[str, str]:
     return record["subject"]["grain"]["claim_id"], record["subject"]["ref"]
+
+
+def by_claim(records: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """The records in one pack per claim, in order, as the pipeline would store them."""
+    ordered = sorted(records, key=grain)
+    return [list(found) for _, found in groupby(ordered, key=lambda record: grain(record)[0])]
+
+
+def pack_bytes(pack: list[dict[str, Any]]) -> bytes:
+    return b"".join(canonical_json_bytes(record) + b"\n" for record in pack)
+
+
+def entry(pack: list[dict[str, Any]]) -> dict[str, Any]:
+    """What an index says of a pack, without checking it."""
+    return {
+        "claim_id": grain(pack[0])[0],
+        "first": pack[0]["subject"]["ref"],
+        "last": pack[-1]["subject"]["ref"],
+        "records": len(pack),
+        "sha256": sha256_hex(pack_bytes(pack)),
+    }
 
 
 def relabel(record: Mapping[str, Any], claim_id: str) -> dict[str, Any]:
@@ -329,15 +353,18 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
 
     lab.reach("promote_publication")
     made = stored(lab)
-    records, rows, audit = made["records"], made["evidence"], made["audit"]
-    assert [pair(row) for row in rows] == list(VERDICTS)
-    assert [set(row) for row in rows] == [{"claim_id", "unit_ref", "evidence_digest", "asset"}] * 6
+    records, index, audit = made["records"], made["evidence"], made["audit"]
+    assert index["packs"] == [entry(pack) for pack in made["packs"]] == audit["packs"]
+    assert [(e["claim_id"], e["first"], e["last"], e["records"]) for e in index["packs"]] == [
+        (AVG, "w1", "w3", 3),
+        (TOP, "w2", "w4", 3),
+    ]
     assert [grain(record) for record in records] == list(VERDICTS)
-    assert [row["evidence_digest"] for row in rows] == [record["digest"] for record in records]
     assert [record["verdict"] for record in records] == list(VERDICTS.values())
 
-    assert audit["schema"] == "bettong.audit-report/2"
-    assert [(pair(row), row["verdict"]) for row in audit["rows"]] == list(VERDICTS.items())
+    assert audit["schema"] == "bettong.audit-report/3"
+    assert audit["made_by"] == index["made_by"]
+    assert "rows" not in audit
     zero = dict.fromkeys(("inconclusive", "unavailable", "missing", "blocked"), 0)
     assert audit["counts"] == {"expected": 6, "processed": 6, "compatible": 3, "contradictory": 3, **zero}
     assert audit["claims"] == {claim: {**counts, "processed": 3, **zero} for claim, counts in RECOUNT.items()}
@@ -352,13 +379,13 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
         kit,
         contract=made["contract"],
         audit=audit,
-        evidence=records[::-1],
+        evidence=made["packs"],
         manifest=made["edition"],
         attestation=made["attestation"],
     )
     result = verify_replay_kit(kit, solver=run_solver)
     assert (result.verified, result.inconclusive, result.fully_replayed) == (6, 0, True)
-    assert [item["digest"] for item in result.records] == [record["digest"] for record in records]
+    assert (result.claims, result.unverified) == (audit["claims"], ())
     assert result.claim_digest == made["edition"]["claim_digest"]
 
 
@@ -533,13 +560,20 @@ def test_missing_is_counted_by_pair(tmp_path: Path) -> None:
     assert codes == {"missing_units", "claim_coverage_below_minimum"}
 
 
-def test_tally_counts_pairs() -> None:
-    rows = [{"claim_id": claim, "unit_ref": name, "verdict": v} for (claim, name), v in VERDICTS.items()]
-    counts = tally(rows, PAIRS)
-    assert (counts["expected"], counts["compatible"], counts["contradictory"]) == (6, 3, 3)
-    refused("duplicate_unit", tally, [*rows, rows[0]], PAIRS)
-    refused("duplicate_unit", tally, rows, [*PAIRS, PAIRS[0]])
-    refused("out_of_frame", tally, [{**rows[0], "unit_ref": "w4"}], PAIRS)  # w4 is expected, but not for AVG
+def test_the_recount_counts_pairs(promoted: dict[str, Any]) -> None:
+    contract, packs = promoted["contract"], promoted["packs"]
+
+    def counted(expected: list[tuple[str, str]]) -> dict[str, dict[str, int]]:
+        return recount_frame(contract, checked_packs(packs, contract=contract), expected)
+
+    counts = counted(PAIRS)
+    assert {claim: (found["expected"], found["compatible"]) for claim, found in counts.items()} == {
+        AVG: (3, 2),
+        TOP: (3, 1),
+    }
+    refused("duplicate_unit", counted, [*PAIRS, PAIRS[0]])
+    refused("out_of_frame", counted, [item for item in PAIRS if item != (TOP, "w4")])
+    refused("duplicate_unit", list, checked_packs([[*packs[0], packs[0][-1]]]))
 
 
 # The frame that validation judged holds to the end
@@ -588,7 +622,7 @@ def test_one_claim_cannot_hide_the_low_coverage_of_the_other(tmp_path: Path) -> 
     lab = two(tmp_path, data=weak)
     assert qualification(lab) == {"claim_coverage_below_minimum"}
     made = stored(lab)
-    (failure,) = audit_failures(made["audit"], made["contract"])
+    (failure,) = audit_failures(made["audit"], made["contract"], made["packs"])
     assert failure["code"] == "claim_coverage_below_minimum"
     assert TOP in failure["next_action"] and AVG not in failure["next_action"]
 
@@ -640,16 +674,6 @@ def swap(mapping: dict[str, Any], first: str = AVG, second: str = TOP) -> None:
     mapping[first], mapping[second] = mapping[second], mapping[first]
 
 
-def row(audit: dict[str, Any], claim_id: str, name: str) -> dict[str, Any]:
-    return next(item for item in audit["rows"] if pair(item) == (claim_id, name))
-
-
-def exchange(audit: dict[str, Any], first: tuple[str, str], second: tuple[str, str]) -> None:
-    """Swap the claim ids of two rows."""
-    one, other = row(audit, *first), row(audit, *second)
-    one["claim_id"], other["claim_id"] = other["claim_id"], one["claim_id"]
-
-
 def shift(audit: dict[str, Any], name: str) -> None:
     """Move one count from one claim to the other. The totals stay."""
     audit["claims"][AVG][name] += 1
@@ -657,11 +681,16 @@ def shift(audit: dict[str, Any], name: str) -> None:
 
 
 def drop_claim(audit: dict[str, Any]) -> None:
-    """Take every row of TOP out of the audit, with all its counts."""
-    audit["rows"] = [item for item in audit["rows"] if item["claim_id"] != TOP]
+    """Take every pack of TOP out of the audit, with all its counts."""
+    audit["packs"] = [item for item in audit["packs"] if item["claim_id"] != TOP]
     audit["counts"] = dict(audit["claims"][AVG])
     audit["claims"][TOP] = dict.fromkeys(audit["claims"][TOP], 0)
     audit["frame"]["expected"][TOP] = 0
+
+
+def swap_pack_claims(audit: dict[str, Any]) -> None:
+    first, second = audit["packs"]
+    first["claim_id"], second["claim_id"] = second["claim_id"], first["claim_id"]
 
 
 FORGED_AUDITS: dict[str, tuple[Callable[[dict[str, Any]], Any], str]] = {
@@ -669,43 +698,52 @@ FORGED_AUDITS: dict[str, tuple[Callable[[dict[str, Any]], Any], str]] = {
     "compatible moved": (lambda a: shift(a, "compatible"), "count_mismatch"),
     "expected moved": (lambda a: shift(a, "expected"), "count_mismatch"),
     "frame moved": (lambda a: a["frame"]["expected"].update({AVG: 4, TOP: 2}), "count_mismatch"),
-    "rows exchanged": (lambda a: exchange(a, (AVG, "w2"), (TOP, "w2")), "count_mismatch"),
+    "pack claims exchanged": (swap_pack_claims, "evidence_mismatch"),
     "claim without counts": (lambda a: a["claims"].pop(TOP), "count_mismatch"),
-    "row doubled": (lambda a: a["rows"].append(dict(a["rows"][0])), "duplicate_unit"),
+    "pack listed twice": (lambda a: a["packs"].append(dict(a["packs"][0])), "evidence_mismatch"),
     "claim dropped": (drop_claim, "claim_coverage_below_minimum"),
     "counts of an unknown claim": (
         lambda a: a["claims"].update(ghost=dict.fromkeys(a["counts"], 0)),
         "count_mismatch",
     ),
     "frame of an unknown claim": (lambda a: a["frame"]["expected"].update(ghost=5), "count_mismatch"),
-    "row of an unknown claim": (
-        lambda a: a["rows"].append({**a["rows"][0], "claim_id": "ghost", "evidence_digest": "0" * 64}),
-        "out_of_frame",
-    ),
 }
 
 
 @pytest.mark.parametrize("name", FORGED_AUDITS)
 def test_a_forged_audit_fails_its_gates(promoted: dict[str, Any], name: str) -> None:
     change, code = FORGED_AUDITS[name]
-    assert audit_failures(promoted["audit"], promoted["contract"]) == []
-    failures = audit_failures(edit(promoted["audit"], change), promoted["contract"])
-    assert code in {failure["code"] for failure in failures}
+    contract, packs = promoted["contract"], promoted["packs"]
+    assert audit_failures(promoted["audit"], contract, packs) == []
+    forged = edit(promoted["audit"], change)
+    listed = {item["claim_id"] for item in forged["packs"]}
+    given = [pack for pack in packs if grain(pack[0])[0] in listed]
+    assert code in {failure["code"] for failure in audit_failures(forged, contract, given)}
+
+
+def test_a_record_of_an_unknown_claim_fails_the_gates(promoted: dict[str, Any]) -> None:
+    contract, packs = promoted["contract"], promoted["packs"]
+    ghost = [relabel(packs[0][0], "ghost")]
+    audit = edit(promoted["audit"], lambda a: a["packs"].append(entry(ghost)))
+    (failure,) = audit_failures(audit, contract, [*packs, ghost])
+    assert failure["code"] == "out_of_frame"
 
 
 def test_the_frame_is_held_against_the_expected_pairs(promoted: dict[str, Any]) -> None:
-    contract, audit = promoted["contract"], promoted["audit"]
-    check_coverage(audit, contract, PAIRS)
+    contract, audit, packs = promoted["contract"], promoted["audit"], promoted["packs"]
+    check_coverage(audit, contract, packs, PAIRS)
     moved = edit(audit, lambda a: a["frame"]["expected"].update({AVG: 4, TOP: 2}))  # the total stays
-    refused("count_mismatch", check_coverage, moved, contract, PAIRS)
+    refused("count_mismatch", check_coverage, moved, contract, packs, PAIRS)
 
 
 @pytest.mark.parametrize(
     "change",
     [
-        lambda a: a.update(schema="bettong.audit-report/1"),
+        lambda a: a.update(schema="bettong.audit-report/2"),
         lambda a: a.pop("claims"),
-        lambda a: a["rows"][0].pop("claim_id"),
+        lambda a: a.pop("made_by"),
+        lambda a: a.update(rows=[]),
+        lambda a: a["packs"][0].pop("claim_id"),
         lambda a: a["claims"][AVG].pop("missing"),
         lambda a: a["frame"].update(expected_units=6),
     ],
@@ -737,17 +775,12 @@ def forge(run: Any, phase: str, **payloads: Any) -> None:
 
 
 def forge_evidence(run: Any, change: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]) -> None:
-    records = change([run.store.get_asset(item["asset"]) for item in asset(run, "evidence")])
-    rows = [
-        {
-            "claim_id": grain(record)[0],
-            "unit_ref": grain(record)[1],
-            "evidence_digest": record["digest"],
-            "asset": run.store.put_asset(record),
-        }
-        for record in records
-    ]
-    forge(run, "check_population", evidence=rows)
+    index = asset(run, "evidence")
+    records = change([record for item in index["packs"] for record in run.store.get_pack(item["sha256"])])
+    packs = by_claim(records)
+    for pack in packs:
+        run.store.put_pack(canonical_json_bytes(record) for record in pack)
+    forge(run, "check_population", evidence={**index, "packs": [entry(pack) for pack in packs]})
 
 
 def claims_of(records: list[dict[str, Any]], **claims: str) -> list[dict[str, Any]]:
@@ -942,9 +975,10 @@ def test_promotion_needs_exactly_the_golden_pairs(promoted: dict[str, Any], chan
     contract, audit = promoted["contract"], promoted["audit"]
     results = {name: copy.deepcopy(promoted["qualification"][name]) for name in ("golden", "controls")}
     policy, attestation = Policy.from_contract(contract), promoted["attestation"]
-    assert can_promote(contract, audit, results, attestation, policy).failures == ()
+    packs = promoted["packs"]
+    assert can_promote(contract, audit, results, attestation, policy, evidence=packs).failures == ()
     change(results["golden"])
-    gate = can_promote(contract, audit, results, attestation, policy)
+    gate = can_promote(contract, audit, results, attestation, policy, evidence=packs)
     assert "golden_regression" in {failure["code"] for failure in gate.failures}
 
 
@@ -1025,11 +1059,11 @@ def republished(made: dict[str, Any], table: bytes) -> dict[str, Any]:
     ids=["claims renamed", "pair removed", "pair doubled", "other order"],
 )
 def test_a_forged_table_is_refused(promoted: dict[str, Any], change: Any) -> None:
-    contract, records, audit = promoted["contract"], promoted["records"], promoted["audit"]
-    validate_manifest(promoted["edition"], contract=contract, evidence=records, audit=audit)
+    contract, packs, audit = promoted["contract"], promoted["packs"], promoted["audit"]
+    validate_manifest(promoted["edition"], contract=contract, evidence=packs, audit=audit)
     table = b"".join(change(promoted["csv"].splitlines(keepends=True)))
     forged = republished(promoted, table)
-    refused("csv_mismatch", validate_manifest, forged, contract=contract, evidence=records, audit=audit)
+    refused("csv_mismatch", validate_manifest, forged, contract=contract, evidence=packs, audit=audit)
 
 
 def test_the_claim_digest_covers_the_counts_of_each_claim(promoted: dict[str, Any]) -> None:
@@ -1038,8 +1072,8 @@ def test_the_claim_digest_covers_the_counts_of_each_claim(promoted: dict[str, An
 
 
 def test_records_and_manifests_of_1x_are_refused(promoted: dict[str, Any]) -> None:
-    refused("schema_invalid", validate_manifest, {**promoted["edition"], "schema": "bettong.manifest/2"})
-    record = seal_record({**promoted["records"][0], "schema": "bettong.evidence/1"})
+    refused("schema_invalid", validate_manifest, {**promoted["edition"], "schema": "bettong.manifest/3"})
+    record = seal_record({**promoted["records"][0], "schema": "bettong.evidence/3"})
     refused("schema_invalid", check_evidence, record)
 
 
@@ -1047,12 +1081,11 @@ def test_records_and_manifests_of_1x_are_refused(promoted: dict[str, Any]) -> No
 
 
 def write_kit(folder: Path, parts: Mapping[str, Any]) -> Path:
-    named = {f"{name}.json": parts[name] for name in parts if name != "evidence"}
-    named |= {f"evidence/{record['digest']}.json": record for record in parts["evidence"]}
+    named = {f"{name}.json": canonical_json_bytes(parts[name]) for name in parts if name != "evidence"}
+    named |= {f"evidence/{sha256_hex(data)}.jsonl": data for data in map(pack_bytes, parts["evidence"])}
     (folder / "evidence").mkdir(parents=True)
     sums = ""
-    for name, document in sorted(named.items()):
-        data = canonical_json_bytes(document)
+    for name, data in sorted(named.items()):
         (folder / name).write_bytes(data)
         sums += f"{hashlib.sha256(data).hexdigest()}  {name}\n"
     (folder / "SHA256SUMS").write_bytes(sums.encode())
@@ -1060,28 +1093,33 @@ def write_kit(folder: Path, parts: Mapping[str, Any]) -> Path:
 
 
 def kit_parts(made: Mapping[str, Any], *, bare: bool) -> dict[str, Any]:
-    parts = {"contract": made["contract"], "audit": made["audit"], "evidence": made["records"]}
+    parts = {"contract": made["contract"], "audit": made["audit"], "evidence": made["packs"]}
     if not bare:
         parts |= {"manifest": made["edition"], "attestation": made["attestation"]}
     return copy.deepcopy(parts)
 
 
+def records_of(parts: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [record for pack in parts["evidence"] for record in pack]
+
+
+def relist(parts: dict[str, Any], records: list[dict[str, Any]], *, audit_too: bool = True) -> None:
+    """Pack the records again, and list the packs in the audit as a careful forger would."""
+    parts["evidence"] = by_claim(records)
+    if audit_too:
+        parts["audit"]["packs"] = [entry(pack) for pack in parts["evidence"]]
+
+
 def resealed(parts: dict[str, Any], claims: Mapping[tuple[str, str], str]) -> None:
-    """Give records another claim, and make their audit rows follow. Counts are left as they are."""
-    audit_rows = {item["evidence_digest"]: item for item in parts["audit"]["rows"]}
-    for at, record in enumerate(parts["evidence"]):
-        if grain(record) in claims:
-            forged = relabel(record, claims[grain(record)])
-            audit_rows[record["digest"]].update(
-                claim_id=claims[grain(record)], evidence_digest=forged["digest"]
-            )
-            parts["evidence"][at] = forged
+    """Give records another claim, and list the packs that result. Counts are left as they are."""
+    relist(parts, [relabel(r, claims[grain(r)]) if grain(r) in claims else r for r in records_of(parts)])
 
 
-def recounted(audit: dict[str, Any]) -> None:
-    """Make every count fit the rows, keeping frame.expected."""
+def recounted(parts: dict[str, Any]) -> None:
+    """Make every count fit the records, keeping frame.expected."""
+    audit = parts["audit"]
     for claim, counts in audit["claims"].items():
-        verdicts = [item["verdict"] for item in audit["rows"] if item["claim_id"] == claim]
+        verdicts = [r["verdict"] for r in records_of(parts) if grain(r)[0] == claim]
         counts.update(processed=len(verdicts), compatible=verdicts.count("SAT"))
         counts.update(contradictory=verdicts.count("UNSAT"))
         counts["missing"] = audit["frame"]["expected"][claim] - len(verdicts)
@@ -1089,32 +1127,26 @@ def recounted(audit: dict[str, Any]) -> None:
         audit["counts"][name] = sum(counts[name] for counts in audit["claims"].values())
 
 
-def remove(parts: dict[str, Any], claim_id: str, name: str, *, row_too: bool = True) -> None:
-    parts["evidence"] = [record for record in parts["evidence"] if grain(record) != (claim_id, name)]
-    if row_too:
-        rows = parts["audit"]["rows"]
-        parts["audit"]["rows"] = [item for item in rows if pair(item) != (claim_id, name)]
+def remove(parts: dict[str, Any], claim_id: str, name: str, *, listed_too: bool = True) -> None:
+    left = [record for record in records_of(parts) if grain(record) != (claim_id, name)]
+    relist(parts, left, audit_too=listed_too)
 
 
 def double(parts: dict[str, Any], claim_id: str, name: str) -> None:
-    """Add a second record of a pair, from another session, with its row and counts."""
-    record = next(item for item in parts["evidence"] if grain(item) == (claim_id, name))
-    validator = copy.deepcopy(record["validator"])
-    validator["actor"]["session_id"] = "session-other"
-    second = seal_record({**record, "validator": validator})
-    parts["evidence"].append(second)
-    audit = parts["audit"]
-    audit["rows"].append({**row(audit, claim_id, name), "evidence_digest": second["digest"]})
-    audit["frame"]["expected"][claim_id] += 1
-    recounted(audit)
+    """Add a second record of a pair, with its place in the counts."""
+    record = next(item for item in records_of(parts) if grain(item) == (claim_id, name))
+    second = seal_record({**record, "assumptions": ["a second look"]})
+    relist(parts, [*records_of(parts), second])
+    parts["audit"]["frame"]["expected"][claim_id] += 1
+    recounted(parts)
 
 
 # Each exchange or removal below leaves the kit's own counts consistent unless its name says otherwise.
 ENDS = {(AVG, "w1"): TOP, (TOP, "w4"): AVG}  # two UNSAT pairs: every count stays
 
 
-def row_claims_exchanged(parts: dict[str, Any]) -> None:
-    exchange(parts["audit"], (AVG, "w1"), (TOP, "w4"))
+def pack_claims_exchanged(parts: dict[str, Any]) -> None:
+    swap_pack_claims(parts["audit"])
 
 
 def records_exchanged(parts: dict[str, Any]) -> None:
@@ -1124,36 +1156,33 @@ def records_exchanged(parts: dict[str, Any]) -> None:
 def shown_as_the_other_claims(parts: dict[str, Any]) -> None:
     remove(parts, AVG, "w2")
     resealed(parts, {(TOP, "w2"): AVG})
-    recounted(parts["audit"])
+    recounted(parts)
 
 
 def record_of_an_unknown_claim(parts: dict[str, Any]) -> None:
-    """One more record and row, of a claim the contract lacks, so that no count of a real claim changes."""
-    record = relabel(parts["evidence"][0], "ghost")
-    parts["evidence"].append(record)
-    first = parts["audit"]["rows"][0]
-    parts["audit"]["rows"].append({**first, "claim_id": "ghost", "evidence_digest": record["digest"]})
+    """One more record, of a claim the contract lacks, so that no count of a real claim changes."""
+    relist(parts, [*records_of(parts), relabel(records_of(parts)[0], "ghost")])
 
 
 def pair_removed(parts: dict[str, Any]) -> None:
     remove(parts, TOP, "w4")
-    recounted(parts["audit"])
+    recounted(parts)
 
 
 @pytest.mark.parametrize(
     ("change", "bare", "code"),
     [
         (record_of_an_unknown_claim, True, "kit_audit_mismatch"),
-        (row_claims_exchanged, True, "kit_audit_mismatch"),
-        (row_claims_exchanged, False, "kit_audit_mismatch"),
-        (records_exchanged, False, "evidence_mismatch"),
+        (pack_claims_exchanged, True, "kit_audit_mismatch"),
+        (pack_claims_exchanged, False, "kit_audit_mismatch"),
+        (records_exchanged, False, "audit_mismatch"),
         (shown_as_the_other_claims, False, "audit_mismatch"),
         (pair_removed, False, "audit_mismatch"),
         (lambda p: remove(p, TOP, "w4"), True, "kit_audit_mismatch"),
-        (lambda p: remove(p, TOP, "w4", row_too=False), True, "kit_audit_mismatch"),
+        (lambda p: remove(p, TOP, "w4", listed_too=False), True, "kit_audit_mismatch"),
         (lambda p: double(p, TOP, "w2"), True, "duplicate_unit"),
         (lambda p: double(p, TOP, "w2"), False, "duplicate_unit"),
-        (lambda p: p["audit"]["rows"].append(dict(p["audit"]["rows"][0])), True, "kit_audit_mismatch"),
+        (lambda p: p["audit"]["packs"].append(dict(p["audit"]["packs"][0])), True, "kit_audit_mismatch"),
         (lambda p: swap(p["audit"]["claims"]), True, "kit_audit_mismatch"),
         (lambda p: shift(p["audit"], "compatible"), True, "kit_audit_mismatch"),
         (lambda p: p["audit"]["frame"]["expected"].update({AVG: 4, TOP: 2}), True, "kit_audit_mismatch"),
@@ -1182,18 +1211,17 @@ def test_an_attested_kit_needs_every_claim_covered(tmp_path: Path, data: Any, pa
     with lab.open() as run:
         lab.advance(run, "build_audit_report")
     made = stored(lab)
-    contract, records, audit = made["contract"], made["records"], made["audit"]
-    _, files = derive_publication(evidence_rows(records), COLUMNS)
+    contract, packs, audit = made["contract"], made["packs"], made["audit"]
+    _, files = derive_publication(evidence_rows(packs), COLUMNS)
     manifest = build_manifest(
         contract=contract,
         status="candidate",
         fields={},
         sources=made["sources"],
         files={"evidence.csv": sha256_hex(files["evidence.csv"])},
-        evidence=records,
         audit=audit,
     )
-    parts = {"contract": contract, "audit": audit, "evidence": records, "manifest": manifest}
+    parts = {"contract": contract, "audit": audit, "evidence": packs, "manifest": manifest}
     verify_replay_kit(write_kit(tmp_path / "candidate", parts), solver=run_solver)
 
     attestation = build_attestation(

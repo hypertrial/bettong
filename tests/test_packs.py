@@ -238,6 +238,16 @@ def test_pack_over_the_limit_is_refused_before_it_is_read(
 # --- packs: failures and caps ---
 
 
+def test_a_pack_that_would_pass_the_cap_does_not_advise_raising_it(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(store_module, "MAX_PACK_BYTES", len(PACK) - 1)
+    with pytest.raises(BettongError) as caught:
+        store.put_pack(LINES)
+    assert caught.value.code == "object_too_large"
+    assert "fixed" in caught.value.next_action and "raise" not in caught.value.next_action
+
+
 def test_put_pack_that_fails_half_way_leaves_nothing(store: Store) -> None:
     def lines() -> Iterator[bytes]:
         yield from [b"1"] * 1000

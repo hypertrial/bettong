@@ -10,6 +10,8 @@ from bettong.exact import parse_rational
 from bettong.rules import compile_rules
 from bettong.schemas import raise_problems, validate_instance
 
+MAX_GOLDEN_PAIRS = 10_000  # the golden rows are held in memory
+
 
 def validate_contract(contract: Mapping[str, Any]) -> None:
     """Check a contract against its schema and its cross-field rules, and check its content hash when stamped.
@@ -20,11 +22,12 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     claim_id when there are several claims, and no "reported." column but reported.<table>.<field> of a reported
     field that a claim uses; independent.required with engine "none" is
     invalid; engine lean or both needs a command.
+    regression.expected lists at most MAX_GOLDEN_PAIRS pairs.
     A present content_sha256 must equal contract_content_sha256. Frozen and prospective contracts must carry one.
     The content hash is always computed, so a valid contract always has one.
 
     Raises ValidationError: schema_invalid (from either schema), rules_invalid (from compile_rules, also for a
-    repeated claim id), contract_invalid (other cross-field problems, bounded to 20), not_canonical (the content cannot be hashed), contract_drift (hash mismatch) and contract_unsealed (frozen or prospective without a hash).
+    repeated claim id), contract_invalid (other cross-field problems, bounded to 20), golden_too_large, not_canonical (the content cannot be hashed), contract_drift (hash mismatch) and contract_unsealed (frozen or prospective without a hash).
     No side effects.
     """
     validate_instance("contract", contract)
@@ -65,6 +68,12 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
         code="contract_invalid",
         next_action="Correct the listed fields so that ids and references are consistent.",
     )
+    if sum(map(len, contract["regression"]["expected"].values())) > MAX_GOLDEN_PAIRS:
+        raise ValidationError(
+            f"regression.expected lists more than {MAX_GOLDEN_PAIRS} pairs",
+            code="golden_too_large",
+            next_action="Keep a small golden file.",
+        )
     content_hash, stamped = contract_content_sha256(contract), contract.get("content_sha256")
     if stamped is not None and stamped != content_hash:
         raise ValidationError(

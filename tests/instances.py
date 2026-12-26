@@ -124,15 +124,9 @@ def evidence() -> dict[str, Any]:
     """Sealed evidence record with one SAT subclaim and an smtlib derivation."""
     payload = "(assert true)"
     record = {
-        "schema": "bettong.evidence/3",
+        "schema": "bettong.evidence/4",
         "investigation": INVESTIGATION,
         "contract": {"version": 1, "content_sha256": DIGEST_A},
-        "validator": {
-            "package": "bettong",
-            "version": "1.0.0",
-            "git_revision": "synthetic-revision",
-            "actor": _operator(),
-        },
         "source": {"id": "feed", "url": FEED_URL, "sha256": DIGEST_B, "ref": "row 1"},
         "subject": {"ref": "widgets-day-1", "grain": {"day": "2026-01-01", "claim_id": "count"}},
         "reported": {"count": "2"},
@@ -151,9 +145,9 @@ def evidence() -> dict[str, Any]:
 
 
 def audit_report() -> dict[str, Any]:
-    """Audit with one row, consistent with its counts (one compatible unit of one expected)."""
+    """Audit of one pack, consistent with its counts (one compatible unit of one expected)."""
     return {
-        "schema": "bettong.audit-report/2",
+        "schema": "bettong.audit-report/3",
         "investigation": INVESTIGATION,
         "contract_content_sha256": DIGEST_A,
         "frame": {"kind": "confirmation", "expected": {"count": 1}, "window": "synthetic window"},
@@ -179,28 +173,32 @@ def audit_report() -> dict[str, Any]:
                 "blocked": 0,
             }
         },
-        "rows": [
+        "packs": [
             {
                 "claim_id": "count",
-                "unit_ref": "widgets-day-1",
-                "source_sha256": DIGEST_B,
-                "verdict": "SAT",
-                "evidence_digest": DIGEST_C,
+                "first": "widgets-day-1",
+                "last": "widgets-day-1",
+                "records": 1,
+                "sha256": DIGEST_C,
             }
         ],
+        "made_by": {
+            "package": "bettong",
+            "version": "1.0.0",
+            "git_revision": "synthetic-revision",
+            "actor": _operator(),
+        },
         "inputs": {"feed": DIGEST_B},
-        "generated_by": {"actor": "agent-operator", "bettong_version": "1.0.0"},
     }
 
 
 def manifest() -> dict[str, Any]:
     """Draft manifest: no claim fields, no attestation."""
     return {
-        "schema": "bettong.manifest/3",
+        "schema": "bettong.manifest/4",
         "investigation": INVESTIGATION,
         "status": "draft",
         "contract_content_sha256": DIGEST_A,
-        "evidence_content_sha256": None,
         "audit_content_sha256": None,
         "subject": None,
         "result": None,
@@ -216,11 +214,10 @@ def manifest() -> dict[str, Any]:
 
 
 def claiming_manifest(status: str) -> dict[str, Any]:
-    """The manifest in a status other than draft, which must name the evidence and the audit it is about."""
+    """The manifest in a status other than draft, which must name the audit it is about."""
     return {
         **manifest(),
         "status": status,
-        "evidence_content_sha256": DIGEST_B,
         "audit_content_sha256": DIGEST_C,
     }
 

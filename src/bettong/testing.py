@@ -10,7 +10,6 @@ from typing import Any, NamedTuple
 from bettong.contracts import contract_content_sha256
 from bettong.evidence import ClaimResult, ReplayAdapter, after_rules, build_evidence, replay_evidence
 from bettong.exact import format_rational, parse_rational, smt_real
-from bettong.ledger import Actor
 from bettong.pipeline import CheckerAdapter
 from bettong.rules import compile_rules, read_unit
 from bettong.solver import DECISIVE, FakeSolver, Solver, Verdict, run_solver
@@ -293,7 +292,6 @@ def run_synthetic(
     Returns {case name: verdict value}. A BettongError from the checker, the solver, the adapter or build_evidence
     passes through unchanged. Side effects: whatever the checker, solver and adapter do.
     """
-    actor = Actor("operator", "synthetic-operator", "synthetic-session")
     verdicts: dict[str, str] = {}
     for name, case in cases.items():
         rules = compile_rules(case.contract["tables"], case.contract["claims"])
@@ -311,8 +309,6 @@ def run_synthetic(
                 "ref": "row 1",
             },
             subject={"ref": case.unit_ref, "grain": {"claim_id": case.claim_id}},
-            actor=actor,
-            git_revision="synthetic",
         )
         record = build(claim=claim)  # refuses a malformed claim
         if (final := after_rules(claim, data)) != record["verdict"]:

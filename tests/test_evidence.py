@@ -13,16 +13,13 @@ from typing import Any
 import pytest
 from instances import DIGEST_A, DIGEST_B, DIGEST_C, FEED_URL, contract, evidence, with_value, without
 
-import bettong
 from bettong.canonical import canonical_json_bytes, loads_strict, seal_record, sha256_hex, verify_seal
 from bettong.contracts import contract_content_sha256
 from bettong.errors import BettongError, PreconditionError
-from bettong.evidence import build_evidence, check_evidence, public_url, replay_evidence
-from bettong.ledger import Actor
+from bettong.evidence import build_evidence, check_evidence, checked_packs, public_url, replay_evidence
 from bettong.solver import DECISIVE, FakeSolver, SolverResult, Verdict, run_solver
 
 SECRET = "hunter2"
-ACTOR = Actor("operator", "agent-operator", "session-operator-1")
 # Two records exist. Each payload asserts that the published count equals them.
 COMPATIBLE = "(declare-const n Int)(assert (= n 2))(assert (= n (+ 1 1)))(check-sat)"
 CONTRADICTORY = "(declare-const n Int)(assert (= n 3))(assert (= n (+ 1 1)))(check-sat)"
@@ -57,8 +54,6 @@ def arguments(**changes: Any) -> dict[str, Any]:
         "reported": {"count": "2"},
         "source": {"id": "feed", "url": FEED_URL, "sha256": DIGEST_B, "ref": "row 1"},
         "subject": {"ref": "widgets-day-1", "grain": {"day": "2026-01-01"}},
-        "actor": ACTOR,
-        "git_revision": "synthetic-revision",
         "refs": [DIGEST_C],
         **changes,
     }
@@ -90,16 +85,10 @@ def test_record_carries_the_claim_and_is_stamped_from_the_contract() -> None:
     record = build_evidence(**arguments(contract=document))
     assert verify_seal(record)
     assert record == {
-        "schema": "bettong.evidence/3",
+        "schema": "bettong.evidence/4",
         "digest": record["digest"],
         "investigation": document["investigation"],
         "contract": {"version": 3, "content_sha256": document["content_sha256"]},
-        "validator": {
-            "package": "bettong",
-            "version": bettong.__version__,
-            "git_revision": "synthetic-revision",
-            "actor": ACTOR.to_dict(),
-        },
         "source": arguments()["source"],
         "subject": {"ref": "widgets-day-1", "grain": {"day": "2026-01-01", "claim_id": "count"}},
         **{key: value for key, value in claim().items() if key in evidence()},
@@ -198,7 +187,6 @@ ALTERATIONS: list[tuple[tuple[str | int, ...], Any]] = [
     (("investigation",), "other-demo"),
     (("contract", "version"), 2),
     (("contract", "content_sha256"), DIGEST_A),
-    (("validator", "actor", "session_id"), "session-other"),
     (("source", "sha256"), DIGEST_A),
     (("subject", "grain", "claim_id"), "mean"),
     (("reported", "count"), "3"),
@@ -484,10 +472,18 @@ def test_arguments_are_neither_changed_nor_shared() -> None:
     assert verify_seal(record)
 
 
-def test_sessions_change_the_evidence_digest_but_not_the_payload_ref() -> None:
+def test_a_record_says_nothing_about_who_made_it() -> None:
     first = build_evidence(**arguments())
     again = build_evidence(**arguments())
-    second = build_evidence(**arguments(actor=Actor("verifier", "agent-verifier", "session-verifier-1")))
     assert first == again
-    assert first["digest"] != second["digest"]
-    assert first["derivation"]["payload_ref"] == second["derivation"]["payload_ref"]
+    assert "validator" not in first
+
+
+def test_a_pack_that_passed_does_not_let_a_changed_one_skip_the_schema() -> None:
+    record = build()
+    list(checked_packs([[record]]))
+    list(checked_packs([[record]]))  # the second time without the schema, by the digest of these bytes
+    unknown = seal_record({**{k: v for k, v in record.items() if k != "digest"}, "note": "x"})
+    refusal(lambda: list(checked_packs([[unknown]])), "schema_invalid")
+    altered = {**record, "verdict": "UNSAT"}
+    refusal(lambda: list(checked_packs([[altered]])), "seal_mismatch")

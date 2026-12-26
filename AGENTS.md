@@ -101,7 +101,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | declared rules | `tests/test_rules.py` |
 | text tables, from the reader to the evidence | `tests/test_tables.py` |
 | claims that share units | `tests/test_pairs.py` |
-| evidence | `tests/test_evidence.py` |
+| evidence | `tests/test_evidence.py`, `tests/test_evidence_packs.py` |
 | audit | `tests/test_audit.py` |
 | regression | `tests/test_regression.py` |
 | publication | `tests/test_publication.py` |

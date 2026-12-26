@@ -12,9 +12,9 @@ Two different checks. Do not mix them up.
 
 ## Replay
 
-Replay one evidence record, or a replay kit folder, with no data root:
+Replay a replay kit folder, or one evidence record (a line of a pack, saved as a file), with no data root:
 
-    uv run --no-sync bettong replay <evidence.json | kit-folder> --solver z3
+    uv run --no-sync bettong replay <kit-folder | record.json> --solver z3
 
 Exit 0 means that the records replay, not that they are the published claim. For a kit, compare `claim_digest` and
 `status` in the data with the manifest in `publication/`, or with the ledger. Both are null without a manifest.

@@ -1,15 +1,18 @@
 """Publication manifests: evidence rows and CSV, derived text, figure and claim digest."""
 
+import hashlib
 import re
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from functools import partial
+from itertools import batched
 from pathlib import Path
 from typing import Any, Protocol
 
 from bettong.canonical import digest_of, read_failure, sha256_hex
 from bettong.contracts import contract_content_sha256, validate_contract
-from bettong.errors import PreconditionError, ValidationError, call_adapter
-from bettong.evidence import check_evidence, public_url
+from bettong.errors import BettongError, PreconditionError, ValidationError, call_adapter
+from bettong.evidence import checked_packs, public_url
 from bettong.schemas import validate_instance
 
 FIELDS: tuple[str, ...] = ("subject", "result", "example", "figure_alt", "limitation")
@@ -17,9 +20,9 @@ FIELDS: tuple[str, ...] = ("subject", "result", "example", "figure_alt", "limita
 _CSV = "evidence.csv"
 _UNAVAILABLE = "unavailable"
 _NOT_CLAIMED = ("status", "attestation", "claim_digest")
-_NOT_EVIDENCE = ("digest", "validator")  # they name the session, and two sessions must reach the same claim
-# The rest names session records.
-_AUDITED = ("investigation", "contract_content_sha256", "frame", "counts", "claims")
+# They name the session and what it stored, and two sessions must reach the same claim.
+_NOT_AUDIT_CLAIM = ("made_by", "inputs")
+_PIECE = 1000  # CSV rows written at once
 _FIGURE_NAME = re.compile(r"figure\.[a-z0-9]+")
 # What a spreadsheet may read as a formula. A leading apostrophe is included so that escaping can be undone.
 _FORMULA = re.compile(r"[\t\r\n']|[\s\x00-\x1f\ufeff]*[=+\-@\uff1d\uff0b\uff0d\uff20]")
@@ -31,56 +34,83 @@ class FormatterAdapter(Protocol):
     """A lab's publication formatter. It must be deterministic: its output is derived again and compared.
 
     A lab that publishes a figure also sets the attribute figure_name to "figure.<extension>" in lower case.
-    Both methods receive a fresh copy of evidence_rows().
+    Both methods receive the rows of evidence_rows() as an iterable without length or index. Each walk of it is a
+    new, complete pass over fresh copies, reading the evidence as it goes: keep only what is needed.
     """
 
-    def derive_fields(self, evidence_rows: list[dict[str, str]], /) -> dict[str, str | None]:
+    def derive_fields(self, evidence_rows: Iterable[dict[str, str]], /) -> dict[str, str | None]:
         """Return the manifest text for any of FIELDS. A field left out is published as null."""
         ...
 
-    def regenerate_figure(self, out_path: Path, evidence_rows: list[dict[str, str]], /) -> None:
+    def regenerate_figure(self, out_path: Path, evidence_rows: Iterable[dict[str, str]], /) -> None:
         """Write the figure to out_path. Called only when figure_name is set."""
         ...
 
 
-def evidence_rows(evidence: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
-    """Return one flat row per evidence record, sorted by (claim_id, unit_ref) and independent of the input
-    order.
+def evidence_rows(
+    evidence: Iterable[Sequence[Mapping[str, Any]]],
+    *,
+    contract: Mapping[str, Any] | None = None,
+    listed: Sequence[Mapping[str, Any]] | None = None,
+) -> Iterable[dict[str, str]]:
+    """Return one flat row per evidence record, in the order of the evidence, which is (claim_id, unit_ref).
+
+    evidence gives the packs of records in the order of their index, and must be able to do so again: the result
+    reads it once now, for the names of the columns, and again each time it is iterated, holding one pack at a
+    time. contract and listed are as in checked_packs, which checks every pack each time.
 
     Columns are claim_id, unit_ref, verdict, then reported.<field> and recomputed.<field> for every field
     that any record has. A column that no record of the row's claim has is "not used". Any other value that is
     null, blank or absent from a record becomes "unavailable".
-    Raises the ValidationError codes of check_evidence. No side effects.
+    Raises the ValidationError codes of checked_packs, and the errors of iterating evidence. No side effects
+    beyond those of checked_packs.
     """
-    for record in evidence:
-        check_evidence(record)
-    fields = sorted(
-        {(side, f) for record in evidence for side in ("reported", "recomputed") for f in record[side]}
-    )
-    used = {
-        (record["subject"]["grain"]["claim_id"], side, f)
-        for record in evidence
-        for side, f in fields
-        if f in record[side]
-    }
-    rows = [
-        {
-            "claim_id": record["subject"]["grain"]["claim_id"],
-            "unit_ref": record["subject"]["ref"],
-            "verdict": record["verdict"],
-            **{
-                f"{side}.{field}": _shown(record[side].get(field))
-                if (record["subject"]["grain"]["claim_id"], side, field) in used
-                else "not used"
-                for side, field in fields
-            },
-        }
-        for record in evidence
-    ]
-    return sorted(rows, key=lambda row: tuple(row.values()))
+    return _Rows(evidence, contract, listed)
 
 
-def build_evidence_csv(rows: Sequence[Mapping[str, str | None]], columns: Sequence[str]) -> bytes:
+class _Rows:
+    """The rows of evidence_rows. columns holds every column a row has, and is empty without rows."""
+
+    def __init__(
+        self,
+        evidence: Iterable[Sequence[Mapping[str, Any]]],
+        contract: Mapping[str, Any] | None,
+        listed: Sequence[Mapping[str, Any]] | None,
+    ) -> None:
+        if isinstance(evidence, Iterator):  # it could not be read a second time
+            evidence = list(evidence)
+        self._packs = partial(checked_packs, evidence, contract=contract, listed=listed)
+        self._used: set[tuple[str, str, str]] = set()  # (claim_id, side, field)
+        self.columns: set[str] = set()
+        for entry, records in self._packs():
+            self.columns |= {"claim_id", "unit_ref", "verdict"}
+            self._used |= {
+                (entry["claim_id"], side, name)
+                for record in records
+                for side in ("reported", "recomputed")
+                for name in record[side]
+            }
+        self._fields = sorted({(side, name) for _, side, name in self._used})
+        self.columns |= {f"{side}.{name}" for side, name in self._fields}
+
+    def __iter__(self) -> Iterator[dict[str, str]]:
+        for entry, records in self._packs():
+            claim_id = entry["claim_id"]
+            for record in records:
+                yield {
+                    "claim_id": claim_id,
+                    "unit_ref": record["subject"]["ref"],
+                    "verdict": record["verdict"],
+                    **{
+                        f"{side}.{name}": _shown(record[side].get(name))
+                        if (claim_id, side, name) in self._used
+                        else "not used"
+                        for side, name in self._fields
+                    },
+                }
+
+
+def build_evidence_csv(rows: Iterable[Mapping[str, str | None]], columns: Sequence[str]) -> bytes:
     r"""Return rows as UTF-8 CSV: a header, then the given columns in order, each line ending in "\n".
 
     A null, blank or absent value is written as "unavailable". A cell that a spreadsheet could run as a
@@ -92,42 +122,67 @@ def build_evidence_csv(rows: Sequence[Mapping[str, str | None]], columns: Sequen
     Raises ValidationError csv_column_unknown for any other column that no row has. With no rows the columns
     cannot be checked and only the header is returned. No side effects.
     """
-    have = {name for row in rows for name in row}
+    rows = list(rows)
+    return b"".join(_csv_pieces(rows, columns, {name for row in rows for name in row}))
+
+
+def _csv_pieces(
+    rows: Iterable[Mapping[str, str | None]], columns: Sequence[str], have: set[str]
+) -> Iterator[bytes]:
+    """Return the pieces of the CSV of build_evidence_csv. have holds the columns of rows, none without rows."""
     absent = {name for name in columns if name.startswith("reported.") and name.count(".") == 2} - have
-    unknown = set(columns) - have - absent if rows else set()
-    if unknown:
+    unknown = set(columns) - have - absent if have else set()
+    if unknown:  # raised here, before the first piece
         raise ValidationError(
             f"no evidence row has the columns: {', '.join(sorted(unknown))}",
             code="csv_column_unknown",
             next_action="Use claim_id, unit_ref, verdict, reported.<table>.<field> or recomputed.<field>.",
         )
-    lines = [
-        columns,
-        *(["not used" if name in absent else _shown(row.get(name)) for name in columns] for row in rows),
-    ]
-    return "".join(",".join(map(_cell, line)) + "\n" for line in lines).encode("utf-8")
+
+    def pieces() -> Iterator[bytes]:
+        yield (",".join(map(_cell, columns)) + "\n").encode("utf-8")
+        for batch in batched(rows, _PIECE):
+            lines = (
+                ["not used" if name in absent else _shown(row.get(name)) for name in columns] for row in batch
+            )
+            yield "".join(",".join(map(_cell, line)) + "\n" for line in lines).encode("utf-8")
+
+    return pieces()
 
 
 def derive_publication(
-    rows: Sequence[Mapping[str, str]], columns: Sequence[str], formatter: FormatterAdapter | None = None
-) -> tuple[dict[str, str | None], dict[str, bytes]]:
-    """Return the manifest fields and the published files ({name: bytes}) that rows and formatter give.
+    rows: Iterable[Mapping[str, str]],
+    columns: Sequence[str],
+    formatter: FormatterAdapter | None = None,
+    *,
+    write: Callable[[Iterable[bytes]], Any] = b"".join,
+) -> tuple[dict[str, str | None], dict[str, Any]]:
+    """Return the manifest fields and the published files, {name: what write made of its pieces}, that rows and
+    formatter give. By default that is the file's bytes.
 
-    The files are evidence.csv, and the figure when formatter has a figure_name. Without a formatter every
-    field is None. The formatter gets fresh copies of rows, and draws in a temporary directory.
+    rows are those of evidence_rows, which are read again for each file and formatter call, or a sequence of
+    rows. The files are evidence.csv, written in pieces, and the figure when formatter has a figure_name. Without
+    a formatter every field is None. The formatter gets fresh copies of rows, and draws in a temporary directory.
 
     Raises ValidationError: csv_column_unknown, and formatter_invalid (a bad figure_name, a result that is not
     text for FIELDS, or no figure written). Raises BettongError (adapter_failed) naming only the type of any
-    other exception from the formatter; its Bettong errors keep their kind and code, not their message. Raises PreconditionError
-    (write_failed, file_unreadable) when the temporary directory fails. No lasting side effects.
+    other exception from the formatter; its Bettong errors keep their kind and code, not their message. What fails
+    while the formatter reads the rows, a refusal of the evidence or an interrupt included, is raised, whatever
+    the formatter does with it. Raises
+    PreconditionError (write_failed, file_unreadable) when the temporary directory fails, and the errors of
+    write. No lasting side effects beyond those of write.
     """
-    files = {_CSV: build_evidence_csv(rows, columns)}
+    if isinstance(rows, _Rows):
+        have = rows.columns
+    else:
+        rows = list(rows)
+        have = {name for row in rows for name in row}
+    files = {_CSV: write(_csv_pieces(rows, columns, have))}
     fields: dict[str, str | None] = dict.fromkeys(FIELDS)
     if formatter is None:
         return fields, files
-    derived = call_adapter(
-        "formatter's derive_fields", lambda: formatter.derive_fields([dict(row) for row in rows])
-    )
+    failed: list[BaseException] = []  # one for all calls: a formatter may keep the rows of an earlier one
+    derived = _lent("formatter's derive_fields", formatter.derive_fields, rows, failed)
     if (
         not isinstance(derived, dict)
         or not derived.keys() <= set(FIELDS)
@@ -138,8 +193,35 @@ def derive_publication(
     if name is not None:
         if not isinstance(name, str) or not _FIGURE_NAME.fullmatch(name):
             raise _formatter_invalid('figure_name must be "figure.<extension>" in lower case')
-        files[name] = _draw(formatter, name, rows)
+        files[name] = write([_draw(formatter, name, rows, failed)])
     return {**fields, **derived}, files
+
+
+def _lent(
+    what: str,
+    use: Callable[[Iterable[dict[str, str]]], Any],
+    rows: Iterable[Mapping[str, str]],
+    failed: list[BaseException],
+) -> Any:
+    """Call lab code with copies of rows, which it may walk again. failed takes what stops a walk."""
+
+    class Lent:
+        def __iter__(self) -> Iterator[dict[str, str]]:
+            try:
+                yield from (dict(row) for row in rows)
+            except (Exception, KeyboardInterrupt) as error:  # not GeneratorExit: a walk may be left
+                failed.append(error)
+                raise
+
+    try:
+        result = call_adapter(what, lambda: use(Lent()))
+    except BettongError:
+        if not failed:
+            raise
+    # The lab's code passed it on or caught it: either way it is not the lab's failure, and what it read is a part.
+    if failed:
+        raise failed[0]
+    return result
 
 
 def build_manifest(
@@ -149,7 +231,6 @@ def build_manifest(
     fields: Mapping[str, str | None],
     sources: Sequence[Mapping[str, Any]],
     files: Mapping[str, str],
-    evidence: Sequence[Mapping[str, Any]] | None = None,
     audit: Mapping[str, Any] | None = None,
     attestation: str | None = None,
     supersedes: str | None = None,
@@ -158,15 +239,13 @@ def build_manifest(
 
     Params: fields gives text for any of FIELDS, the rest are null; sources each hold id, url and sha256, and
     are stored sorted, with the query and fragment of url dropped; files maps published names to SHA-256;
-    evidence and audit are the records and the audit report that the manifest is about, needed for every status
-    but draft, which may have neither; evidence_content_sha256 covers each record except its digest and
-    validator, in any order, and audit_content_sha256 the audit's investigation, contract hash, frame, counts and
-    claims;
+    audit is the audit report that the manifest is about, needed for every status but draft, which may have none.
+    audit_content_sha256 covers all of it but made_by and inputs, so the digests of the packs of evidence too;
     attestation is the digest of the attestation; supersedes is the claim digest of the edition replaced.
-    Not checked: that the audit's rows and counts agree with the evidence, as the pipeline and verify_replay_kit do.
+    Not checked: that the audit agrees with the evidence, as the pipeline and verify_replay_kit do.
     Raises ValidationError: field_unknown (fields has a name outside FIELDS), source_invalid, contract_mismatch
-    (also for a record or an audit of another contract), and the other codes of validate_manifest, check_evidence
-    and validate_contract. No side effects.
+    (also for an audit of another contract), and the other codes of validate_manifest and validate_contract. No
+    side effects.
     """
     if not fields.keys() <= set(FIELDS):
         raise ValidationError(
@@ -176,18 +255,13 @@ def build_manifest(
         )
     validate_contract(contract)
     contract_sha256 = contract_content_sha256(contract)
-    for record in evidence or ():
-        check_evidence(record)
     manifest = {
         **dict.fromkeys(FIELDS),
         **fields,
-        "schema": "bettong.manifest/3",
+        "schema": "bettong.manifest/4",
         "investigation": contract.get("investigation"),
         "status": status,
         "contract_content_sha256": contract_sha256,
-        "evidence_content_sha256": None
-        if evidence is None
-        else _evidence_content_sha256(evidence, contract_sha256),
         "audit_content_sha256": None if audit is None else _audit_content_sha256(audit, contract_sha256),
         "sources": sorted(
             ({**source, "url": public_url(source.get("url", ""))} for source in sources), key=digest_of
@@ -209,27 +283,19 @@ def claim_digest_for(manifest: Mapping[str, Any]) -> str:
     return digest_of({key: value for key, value in manifest.items() if key not in _NOT_CLAIMED})
 
 
-def _evidence_content_sha256(evidence: Sequence[Mapping[str, Any]], contract_sha256: str) -> str:
-    """Return the digest of records that pass check_evidence. Raises ValidationError (contract_mismatch)."""
-    if any(record["contract"]["content_sha256"] != contract_sha256 for record in evidence):
-        raise _refused("contract_mismatch", "an evidence record was made under another contract")
-    records = [{k: v for k, v in record.items() if k not in _NOT_EVIDENCE} for record in evidence]
-    return digest_of(sorted(records, key=digest_of))
-
-
 def _audit_content_sha256(audit: Mapping[str, Any], contract_sha256: str) -> str:
     """Return the digest of an audit's claim. Raises ValidationError (schema_invalid, contract_mismatch)."""
     validate_instance("audit-report", audit)
     if audit["contract_content_sha256"] != contract_sha256:
         raise _refused("contract_mismatch", "the audit was made under another contract")
-    return digest_of({name: audit[name] for name in _AUDITED})
+    return digest_of({name: value for name, value in audit.items() if name not in _NOT_AUDIT_CLAIM})
 
 
 def validate_manifest(
     manifest: Mapping[str, Any],
     *,
     contract: Mapping[str, Any] | None = None,
-    evidence: Sequence[Mapping[str, Any]] | None = None,
+    evidence: Iterable[Sequence[Mapping[str, Any]]] | None = None,
     audit: Mapping[str, Any] | None = None,
     formatter: FormatterAdapter | None = None,
     read_file: Callable[[str], bytes] | None = None,
@@ -243,22 +309,25 @@ def validate_manifest(
     read_file (published name -> bytes): the bytes of every listed file match its digest.
     audit (an audit report): its schema, that it was made under the manifest's contract, and that
     audit_content_sha256 is about it.
-    evidence (sealed records; needs contract): each passes check_evidence and names that contract, evidence_content_sha256 is about
-    exactly these records, and evidence.csv equals a rebuild.
+    evidence (packs of sealed records, as in evidence_rows; needs contract and audit): they pass checked_packs
+    under that contract and are exactly the packs that audit.packs lists, and evidence.csv equals a rebuild.
     formatter (needs evidence): every one of FIELDS and the figure equal what the formatter gives now.
     Nothing is derived for a draft, which carries no claims. An attestation is not checked here.
 
     Raises ValidationError: schema_invalid, draft_has_claims, file_name_invalid, source_invalid,
     claim_digest_mismatch, contract_mismatch, status_not_allowed, file_mismatch, audit_mismatch,
-    evidence_mismatch, csv_mismatch, derivation_mismatch, figure_mismatch, and the codes of validate_contract and
-    check_evidence. Raises PreconditionError (validation_input_missing) for formatter without evidence or
-    evidence without contract, and the errors of derive_publication. Exceptions from read_file pass through. No lasting side effects.
+    csv_mismatch, derivation_mismatch, figure_mismatch, and the codes of validate_contract and checked_packs
+    (evidence_mismatch among them). Raises PreconditionError (validation_input_missing) for formatter without evidence or
+    evidence without contract and audit, and the errors of derive_publication. Exceptions from read_file pass through. No lasting side effects.
     """
-    if (formatter is not None and evidence is None) or (evidence is not None and contract is None):
+    if (formatter is not None and evidence is None) or (
+        evidence is not None and (contract is None or audit is None)
+    ):
         raise PreconditionError(
-            "a formatter needs evidence, and evidence needs a contract, before anything can be derived again",
+            "a formatter needs evidence, and evidence needs a contract and an audit, before anything can be "
+            "derived again",
             code="validation_input_missing",
-            next_action="Pass contract and evidence together with the formatter.",
+            next_action="Pass contract, audit and evidence together with the formatter.",
         )
     validate_instance("manifest", manifest)
     files, draft = manifest["files"], manifest["status"] == "draft"
@@ -294,15 +363,12 @@ def validate_manifest(
             raise _refused(
                 "audit_mismatch", "the manifest was made from an audit with another frame or counts"
             )
-    if evidence is None or contract is None:
+    if evidence is None or contract is None or audit is None:
         return
-    rows = evidence_rows(evidence)
-    if manifest["evidence_content_sha256"] != _evidence_content_sha256(
-        evidence, manifest["contract_content_sha256"]
-    ):
-        raise _refused("evidence_mismatch", "the manifest was made from other evidence records")
-    fields, rebuilt = derive_publication(rows, contract["publication"]["csv_columns"], formatter)
-    digests = {name: sha256_hex(data) for name, data in rebuilt.items()}
+    rows = evidence_rows(evidence, contract=contract, listed=audit["packs"])
+    fields, digests = derive_publication(
+        rows, contract["publication"]["csv_columns"], formatter, write=_sha256_of
+    )
     if files.get(_CSV) != digests[_CSV]:
         raise _refused("csv_mismatch", f"{_CSV} differs from a rebuild from the evidence rows")
     if formatter is None:
@@ -329,6 +395,13 @@ def _shown(value: str | None) -> str:
     return value if value and value.strip() else _UNAVAILABLE
 
 
+def _sha256_of(pieces: Iterable[bytes]) -> str:
+    hasher = hashlib.sha256()
+    for piece in pieces:
+        hasher.update(piece)
+    return hasher.hexdigest()
+
+
 def _cell(value: str) -> str:
     # Quoted by hand: which cells csv.QUOTE_MINIMAL quotes has changed between Python releases.
     if _FORMULA.match(value) and not _NEGATIVE_NUMBER.fullmatch(value):
@@ -336,14 +409,13 @@ def _cell(value: str) -> str:
     return '"' + value.replace('"', '""') + '"' if _NEEDS_QUOTES.search(value) else value
 
 
-def _draw(formatter: FormatterAdapter, name: str, rows: Sequence[Mapping[str, str]]) -> bytes:
+def _draw(
+    formatter: FormatterAdapter, name: str, rows: Iterable[Mapping[str, str]], failed: list[BaseException]
+) -> bytes:
     try:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / name
-            call_adapter(
-                "formatter's regenerate_figure",
-                lambda: formatter.regenerate_figure(path, [dict(row) for row in rows]),
-            )
+            _lent("formatter's regenerate_figure", partial(formatter.regenerate_figure, path), rows, failed)
             if path.is_symlink() or not path.is_file():
                 raise _formatter_invalid("regenerate_figure did not write a regular file")
             try:

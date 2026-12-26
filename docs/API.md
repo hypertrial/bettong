@@ -153,7 +153,8 @@ source holds and what is checked, and have the shapes of the `rules` schema. A c
 The tables of a claim follow from its fields, or, for a `linear` claim, which gives no `fields`, from its readings.
 An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. Unless its mode is exploratory, a contract whose
 `regression.expected` misses one of its claims is `contract_invalid`. `regression.expected` is
-`{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names. `publication.csv_columns` without
+`{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names, and more than 10,000 pairs in all
+are `golden_too_large`. `publication.csv_columns` without
 `unit_ref`, or without `claim_id` when there are several claims, or with a `reported.` column that is not
 `reported.<table>.<field>` of a reported field that some claim uses, is `contract_invalid`. In the published CSV, a
 `reported.` or `recomputed.` column that the row's claim does not use holds `not used`, as does a `reported.` column that
@@ -248,17 +249,22 @@ can_promote(
     regression_results: Mapping[str, Any],
     attestation: Mapping[str, Any] | None,
     policy: Policy,
+    *,
+    evidence: Iterable[Sequence[Mapping[str, Any]]],
 ) -> GateResult
 ```
 
-The last gate before publishing. `regression_results` is `{"golden": [...], "controls": [...]}`. It collects every
-failed gate and never raises for one. Codes include `publish_disabled`, `exploratory_not_promotable`,
+The last gate before publishing. `regression_results` is `{"golden": [...], "controls": [...]}`. `evidence` gives the
+packs that `audit.packs` lists (see `bettong.audit`), and every count is taken from them. It collects every
+failed gate and never raises for one. What stops the reading of the packs without judging them is raised, not
+collected: `object_corrupt`, and any error from iterating `evidence` that is no `ValidationError`, such as a missing
+pack or a spent budget. Codes include `publish_disabled`, `exploratory_not_promotable`,
 `claim_coverage_below_minimum`, `missing_units`, `blocked_units`, `inconclusive_overrun`, `golden_regression`,
 `negative_control_failed`, `attestation_missing`, `not_verifier`, `attestation_incomplete` and `contract_mismatch`.
 Contradictory units never fail a gate. It does not check the ledger, the session separation or the budgets;
 `promote_publication` does. No side effects.
 
-Coverage is held by each claim on its own: the audit's counts for a claim must have at least one decided unit and
+Coverage is held by each claim on its own: the counts for a claim must have at least one decided unit and
 meet `promotion.min_coverage`, so one claim never makes up for another. A golden entry holds `claim_id` and
 `unit_ref`, and a control holds `claim_id`. The golden cases must be exactly the pairs of `regression.expected`.
 
@@ -285,9 +291,11 @@ Store.ingest_stream(self, chunks: Iterable[bytes], *, max_bytes: int | None = No
 Store.raw_path(self, sha256: str) -> Path
 Store.put_asset(self, payload: Any) -> str
 Store.get_asset(self, digest: str) -> Any
-Store.put_asset_bytes(self, data: bytes) -> str
+Store.check_asset(self, digest: str) -> None
+Store.put_asset_bytes(self, data: bytes | Iterable[bytes]) -> str
 Store.get_asset_bytes(self, digest: str) -> bytes
 Store.put_pack(self, lines: Iterable[bytes]) -> str
+Store.get_pack_bytes(self, digest: str) -> bytes
 Store.get_pack(self, digest: str) -> list[Any]
 Store.sorted_lines(self, items: Iterable[tuple[bytes, bytes]]) -> Iterator[tuple[bytes, bytes]]
 Store.parser_key(files: Sequence[Path], extra: Mapping[str, str] = {}) -> str
@@ -316,10 +324,15 @@ Store.get_pointer(self, name: Literal['latest', 'candidate']) -> str | None
   `not_canonical`.
 - `get_asset` returns the JSON asset with that digest. Raises `PreconditionError` `object_missing` and
   `ValidationError` `object_corrupt` or `invalid_json`.
-- `put_asset_bytes` and `get_asset_bytes` do the same for zip assets, with bytes in and out.
+- `check_asset` hashes that asset a piece at a time, without loading it. Raises `PreconditionError` `object_missing`
+  or `file_unreadable`, and `ValidationError` `object_corrupt`.
+- `put_asset_bytes` and `get_asset_bytes` do the same for zip assets, with bytes in and out. `put_asset_bytes`
+  also takes the bytes in pieces.
 - `put_pack` stores a pack, `assets/<digest>.jsonl`: the lines, each the canonical JSON of one value, each followed
   by a newline. The caller makes the lines canonical. Raises `ValidationError` `pack_invalid` for no lines, an empty
   line or a line with a line break, and `PolicyDeniedError` `object_too_large` past `MAX_PACK_BYTES` (1 GiB).
+- `get_pack_bytes` returns the bytes of a pack, after hashing them. It parses nothing. Raises as `get_pack` does
+  for a missing, damaged or too large file.
 - `get_pack` hashes the whole pack, then parses it and returns one value per line. Raises `PreconditionError`
   `object_missing`, `PolicyDeniedError` `object_too_large` for a file over `MAX_PACK_BYTES`, which is not read, and
   `ValidationError` `object_corrupt`, `invalid_json` or `not_canonical`. An empty line, a missing last newline and a
@@ -467,13 +480,12 @@ build_evidence(
     reported: Mapping[str, str | None],
     source: Mapping[str, Any],
     subject: Mapping[str, Any],
-    actor: Actor,
-    git_revision: str,
     refs: Sequence[str] = (),
 ) -> dict[str, Any]
 ```
 
-Returns a new sealed, schema-valid evidence record for one checked claim. `claim` is a `ClaimResult` (a TypedDict
+Returns a new sealed, schema-valid evidence record (`bettong.evidence/4`) for one checked claim. A record says
+nothing about who made it: the evidence asset and the audit say that once, in `made_by`. `claim` is a `ClaimResult` (a TypedDict
 with `unit_ref`, `claim_id`, `verdict`, `recomputed`, `subclaims`, `assumptions`, `derivation` and `population`;
 any other field is `claim_invalid`). `reported` holds the published values, `{"table.field": value or null}`; in the
 pipeline Bettong reads them from the source. `source` holds `id`, `url`, `sha256` and `ref`. `subject`
@@ -517,6 +529,12 @@ The outcome of `replay_evidence`.
 
 ## bettong.audit
 
+Evidence is given as **packs**: an iterable of lists of sealed records, in order. Each pack holds records of one
+claim, and the records of all packs together are strictly increasing in `(claim_id, unit_ref)`. Every function that
+reads packs checks this, each record's seal and that all records are under one contract, and reads one pack at a
+time. It refuses them with the codes of `check_evidence`, `contract_mismatch`, `duplicate_unit` (a pair twice in a
+row) or `evidence_mismatch` (no records, two claims in one pack, out of order, or not the packs the audit lists).
+
 ### `build_audit`
 
 ```python
@@ -524,34 +542,38 @@ build_audit(
     *,
     contract: Mapping[str, Any],
     frame: Mapping[str, Any],
-    evidence: Sequence[Mapping[str, Any]],
-    expected_refs: Collection[str],
+    evidence: Iterable[Sequence[Mapping[str, Any]]],
+    expected_refs: Collection[tuple[str, str]],
     inputs: Mapping[str, str],
-    actor: Actor,
+    made_by: Mapping[str, Any],
 ) -> dict[str, Any]
 ```
 
-Returns an audit report (`bettong.audit-report/2`) built from one sealed evidence record per pair of claim and unit.
-`expected_refs` holds the expected `(claim_id, unit_ref)` pairs. `frame` holds `kind` and `window`, and gets
-`expected`, the number of expected pairs of each claim: `{claim_id: number}`. Each row has `claim_id`, `unit_ref`,
-`verdict`, `evidence_digest` and `source_sha256`, sorted by `(claim_id, unit_ref)`. `counts` is the total over the
-pairs, and `claims` maps every claim of the contract to its own eight counts. Each record must pass
-`check_evidence`, and its contract hash must be this contract's. Raises `ValidationError` with the codes of
-`check_evidence`, `contract_mismatch`, `duplicate_unit`, `out_of_frame`, `invalid_verdict` or `schema_invalid`.
-No side effects.
+Returns an audit report (`bettong.audit-report/3`) built from packs of evidence. `expected_refs` holds the expected
+`(claim_id, unit_ref)` pairs. `frame` holds `kind` and `window`, and gets `expected`, the number of expected pairs of
+each claim: `{claim_id: number}`. `made_by` holds `package`, `version`, `git_revision` and `actor`. The report has no
+row per record: `counts` is the total over the pairs, `claims` maps every claim of the contract to its own eight
+counts, and `packs` lists each pack as `{claim_id, first, last, records, sha256}`, where `sha256` is that of its
+records as canonical JSON lines. Raises `ValidationError` with the codes of the packs above, `duplicate_unit` (a pair
+listed twice in `expected_refs`), `out_of_frame` or `schema_invalid`. No side effects.
 
 ### `check_coverage`
 
 ```python
-check_coverage(audit: Mapping[str, Any], contract: Mapping[str, Any], expected_refs: Collection[str]) -> None
+check_coverage(
+    audit: Mapping[str, Any],
+    contract: Mapping[str, Any],
+    evidence: Iterable[Sequence[Mapping[str, Any]]],
+    expected_refs: Collection[tuple[str, str]],
+) -> None
 ```
 
 Hard-fails an audit that does not cover its frame, or in which a claim has no decided unit or less coverage than
-`promotion.min_coverage`. `expected_refs` holds the expected `(claim_id, unit_ref)` pairs. `counts`, `claims` and
-`frame.expected` are recomputed from the rows and the pairs, and every stored count must match. It raises `ValidationError` with the first
-of these codes that fails, in this order: `duplicate_unit`, `out_of_frame`, `invalid_verdict`, `missing_digest`,
-`duplicate_evidence`, `count_mismatch`, `contract_mismatch` and `claim_coverage_below_minimum`. The last one names
-the claims. No side effects.
+`promotion.min_coverage`. `evidence` holds the packs that `audit.packs` lists. `counts`, `claims` and
+`frame.expected` are recounted from the packs and the pairs, and every stored count must match. It raises
+`ValidationError` with the first failure: a code of the packs, `duplicate_unit` or `out_of_frame`, then
+`count_mismatch`, `contract_mismatch` or `claim_coverage_below_minimum`. The last one names the claims. No side
+effects.
 
 ## bettong.publication
 
@@ -560,14 +582,15 @@ the claims. No side effects.
 A lab's publication formatter. It must be deterministic, because its output is derived again and compared.
 
 ```python
-FormatterAdapter.derive_fields(self, evidence_rows: list[dict[str, str]], /) -> dict[str, str | None]
-FormatterAdapter.regenerate_figure(self, out_path: Path, evidence_rows: list[dict[str, str]], /) -> None
+FormatterAdapter.derive_fields(self, evidence_rows: Iterable[dict[str, str]], /) -> dict[str, str | None]
+FormatterAdapter.regenerate_figure(self, out_path: Path, evidence_rows: Iterable[dict[str, str]], /) -> None
 ```
 
 `derive_fields` returns the manifest text for any of `FIELDS` (`subject`, `result`, `example`, `figure_alt`,
 `limitation`). A field left out is published as null. `regenerate_figure` writes the figure to `out_path`. It is
-called only when the formatter sets `figure_name` to `figure.<extension>`. Both methods receive a fresh copy of
-the evidence rows.
+called only when the formatter sets `figure_name` to `figure.<extension>`. Both methods receive the evidence rows as
+an iterable without length or index. Each walk of it is a new, complete pass over fresh copies of the rows. Keep only
+what is needed: the rows of a large population do not fit in memory.
 
 ### `build_manifest`
 
@@ -579,7 +602,6 @@ build_manifest(
     fields: Mapping[str, str | None],
     sources: Sequence[Mapping[str, Any]],
     files: Mapping[str, str],
-    evidence: Sequence[Mapping[str, Any]] | None = None,
     audit: Mapping[str, Any] | None = None,
     attestation: str | None = None,
     supersedes: str | None = None,
@@ -588,20 +610,17 @@ build_manifest(
 
 Returns a manifest that `validate_manifest(manifest, contract=contract)` accepts. `fields` gives text for any of
 `FIELDS`; the rest are null. `sources` holds `id`, `url` and `sha256` for each file, stored sorted with the query
-and fragment of each URL dropped. `files` maps published names to SHA-256 digests. `evidence` and `audit` are the
-records and the audit report that the manifest is about. Every status but `draft` needs both, and a draft may have
-neither (`schema_invalid`). Both must be made under `contract` (`contract_mismatch`). That the audit's rows and
-counts agree with the evidence is not checked here; the pipeline and `verify_replay_kit` do. `attestation` is the digest of the attestation. `supersedes` is the claim digest of the edition it replaces. Raises `ValidationError`
-`field_unknown`, `source_invalid`, and the codes of `validate_manifest`, `check_evidence` and `validate_contract`. No side effects.
+and fragment of each URL dropped. `files` maps published names to SHA-256 digests. `audit` is the audit report that
+the manifest is about. Every status but `draft` needs one, and a draft has none (`schema_invalid`). It must be made
+under `contract` (`contract_mismatch`). That it agrees with the evidence is not checked here; the pipeline and
+`verify_replay_kit` do. `attestation` is the digest of the attestation. `supersedes` is the claim digest of the
+edition it replaces. Raises `ValidationError` `field_unknown`, `source_invalid`, and the codes of
+`validate_manifest` and `validate_contract`. No side effects.
 
-Two fields bind the evidence and the audit to the claim digest. Both are null in a draft.
-
-- `evidence_content_sha256` is the SHA-256 of the canonical JSON list of the evidence records, each without
-  `digest` and `validator`, sorted by the SHA-256 of their canonical JSON. The order of `evidence` does not matter.
-- `audit_content_sha256` is the SHA-256 of the canonical JSON of the audit's `investigation`,
-  `contract_content_sha256`, `frame`, `counts` and `claims`.
-
-What they leave out names the session that made it, so two sessions over the same inputs give the same claim.
+One field binds the evidence and the audit to the claim digest, and is null in a draft. `audit_content_sha256` is the
+SHA-256 of the canonical JSON of the whole audit but `made_by` and `inputs`, so it covers the digests of the packs of
+evidence. What it leaves out names the session that made the evidence or what that session stored, so two sessions
+over the same inputs give the same claim.
 
 ### `validate_manifest`
 
@@ -610,7 +629,7 @@ validate_manifest(
     manifest: Mapping[str, Any],
     *,
     contract: Mapping[str, Any] | None = None,
-    evidence: Sequence[Mapping[str, Any]] | None = None,
+    evidence: Iterable[Sequence[Mapping[str, Any]]] | None = None,
     audit: Mapping[str, Any] | None = None,
     formatter: FormatterAdapter | None = None,
     read_file: Callable[[str], bytes] | None = None,
@@ -620,17 +639,17 @@ validate_manifest(
 Checks the manifest, and derives again whatever the other arguments allow. It always checks the schema, the
 draft rule, the file names, the source URLs and the claim digest. With `contract`, it checks the contract's
 validity, hash and investigation, and the status its mode allows. With `read_file`, it checks the bytes of every
-listed file. With `audit`, it checks the audit's schema, its contract hash and `audit_content_sha256`. With `evidence` (sealed records,
-needing `contract`), it checks each record and its contract hash, checks `evidence_content_sha256`, and rebuilds `evidence.csv`. With
-`formatter` (needing `evidence`), it checks every field and the figure against the formatter's output. Nothing is
-derived for a draft.
+listed file. With `audit`, it checks the audit's schema, its contract hash and `audit_content_sha256`. With
+`evidence` (packs, as under `bettong.audit`, needing `contract` and `audit`), it checks that they are the packs the
+audit lists, under this contract, and rebuilds `evidence.csv`. With `formatter` (needing `evidence`), it checks every
+field and the figure against the formatter's output. Nothing is derived for a draft.
 
 Raises `ValidationError` `schema_invalid`, `draft_has_claims`, `file_name_invalid`, `source_invalid`,
 `claim_digest_mismatch`, `contract_mismatch`, `status_not_allowed`, `file_mismatch`, `audit_mismatch`,
-`evidence_mismatch`, `csv_mismatch`, `derivation_mismatch` or `figure_mismatch`, and the codes of
+`duplicate_unit`, `evidence_mismatch`, `csv_mismatch`, `derivation_mismatch` or `figure_mismatch`, and the codes of
 `validate_contract` and `check_evidence`. Raises `PreconditionError` `validation_input_missing` when `formatter` is
-given without `evidence`, or `evidence` without `contract`. Exceptions
-from `read_file` pass through. No lasting side effects.
+given without `evidence`, or `evidence` without `contract` and `audit`. Exceptions from `read_file` pass through. No
+lasting side effects.
 
 ### `claim_digest_for`
 
@@ -651,16 +670,18 @@ build_replay_kit(
     *,
     contract: Mapping[str, Any],
     audit: Mapping[str, Any],
-    evidence: Sequence[Mapping[str, Any]],
+    evidence: Iterable[Sequence[Mapping[str, Any]]],
     manifest: Mapping[str, Any] | None = None,
     attestation: Mapping[str, Any] | None = None,
 ) -> dict[str, str]
 ```
 
-Writes a replay kit to `out_dir` and returns `{file name: SHA-256}` for every file that `SHA256SUMS` lists. The
-kit holds `contract.json`, `audit.json`, `evidence/<digest>.json`, and `manifest.json` and `attestation.json` when
-given, with `SHA256SUMS`. Everything that `verify_replay_kit` checks, apart from the replay, is checked before the
-first write. Raises `PreconditionError` `kit_not_empty`, `write_failed` or `file_unreadable`, `ValidationError`
+Writes a replay kit to `out_dir` and returns `{file name: SHA-256}` for every file that `SHA256SUMS` lists.
+`evidence` gives the packs that `audit.packs` lists; it is read once, one pack at a time. The kit holds
+`contract.json`, `audit.json`, `evidence/<sha256>.jsonl` for each pack (one record per line), and `manifest.json` and
+`attestation.json` when given, with `SHA256SUMS`. Everything that `verify_replay_kit` checks, apart from the replay,
+is checked before the first write to `out_dir`, on a copy in the system's temporary directory, which needs room for
+the packs. Raises `PreconditionError` `kit_not_empty`, `write_failed` or `file_unreadable`, `ValidationError`
 `not_canonical`, and the codes of `verify_replay_kit`. Side effects: creates `out_dir` and its parents, and writes
 the files. `SHA256SUMS` is written last, so a failed build leaves a folder that does not verify. Delete it before
 building again.
@@ -676,15 +697,20 @@ verify_replay_kit(
 ) -> KitResult
 ```
 
-Checks the kit from its folder alone, then replays every evidence record. A record whose solver or adapter is
-absent is inconclusive. The checks include regular files only, `SHA256SUMS` digests, one contract throughout,
-audit rows that match the evidence one to one by claim and unit, the audit's counts, public source URLs, the manifest's digests of
-the evidence and the audit, its citations, and the attestation. A kit without a manifest binds nothing to a claim. With an attestation, or a manifest that is attested, promoted or retired, a failed audit gate,
-or an exploratory contract is `kit_not_qualified`. Raises `ValidationError`
-`kit_path_unsafe`, `kit_sums_invalid`, `kit_missing_file`,
-`kit_unlisted_file`, `kit_digest_mismatch`, `invalid_json`, `contract_mismatch`, `kit_audit_mismatch`,
-`duplicate_unit`, `kit_not_qualified`, `kit_source_uncited`, `source_invalid` or `attestation_mismatch`, and the
-codes of the validators it calls. Raises `PreconditionError` `file_missing` or `file_unreadable`. No side effects.
+Checks the kit from its folder alone, then replays every evidence record, holding one pack in memory. A record
+whose solver or adapter is absent is inconclusive. A line over 16 MiB (a record, or one of the other files), a pack
+over 1 GiB or over 1,000,000 lines is refused before it is parsed (`kit_too_large`). The checks include regular files
+only, `SHA256SUMS` digests, one contract throughout, exactly the packs that `audit.packs` lists, the audit's counts
+recounted from the packs, public source URLs, the manifest's claim digest and `evidence.csv`, its citations,
+`audit.inputs.evidence` (every kit must hold it: the digest of `{made_by, observations, packs}`, from
+`audit.made_by`, `audit.inputs` and `audit.packs`, or `kit_audit_mismatch`), and the
+attestation, which must come from a session other than that of `audit.made_by`. A kit without a manifest binds
+nothing to a claim. With an attestation, or a manifest that is attested, promoted or retired, a failed audit gate, or
+an exploratory contract is `kit_not_qualified`. Raises `ValidationError` `kit_too_large`, `kit_path_unsafe`,
+`kit_sums_invalid`, `kit_missing_file`, `kit_unlisted_file`, `kit_digest_mismatch`, `invalid_json`,
+`contract_mismatch`, `kit_audit_mismatch`, `duplicate_unit`, `kit_not_qualified`, `kit_source_uncited`,
+`source_invalid` or `attestation_mismatch`, and the codes of the validators it calls. Raises `PreconditionError`
+`file_missing` or `file_unreadable`. No side effects.
 
 ### `KitResult`
 
@@ -692,17 +718,20 @@ codes of the validators it calls. Raises `PreconditionError` `file_missing` or `
 KitResult(
     claim_digest: str | None,
     status: str | None,
+    claims: dict[str, dict[str, int]],
     verified: int,
     inconclusive: int,
-    records: tuple[dict[str, str], ...],
+    unverified: tuple[dict[str, str], ...],
+    blocking: dict[str, str] | None,
 ) -> None
 KitResult.fully_replayed -> bool   # property
 ```
 
-`records` holds one dict per evidence record, sorted by `(claim_id, unit_ref)`, with `claim_id`, `unit_ref`,
-`digest`, `recorded`
-(the verdict the record holds), `status`, `verdict` and `detail`. `fully_replayed` is True only when at least one
-record was verified, and every record that holds SAT or UNSAT was verified.
+`claims` holds the eight counts of each claim, recounted from the packs. `verified` and `inconclusive` count records.
+`unverified` holds the first 20 records that were not verified, in the order of `(claim_id, unit_ref)`, each with
+`claim_id`, `unit_ref`, `digest`, `recorded` (the verdict the record holds), `status`, `verdict` and `detail`.
+`blocking` is the first record that holds SAT or UNSAT and was not verified, in the same form, or None.
+`fully_replayed` is True only when at least one record was verified and there is no blocking one.
 
 `claim_digest` and `status` are those of the kit's manifest, and None without one. A full replay shows that the
 records replay, not that they are the published claim, because anyone can make a kit that replays. Compare both
@@ -931,7 +960,8 @@ The phase functions run the investigation in this order, with the side paths bel
     check_population -> replicate_independent -> build_audit_report -> qualify_investigation ->
     build_publication_candidate -> attest_publication -> promote_publication
 
-Side paths: `replay_evidence_record` at any time, and `open_correction` after a promotion.
+Side paths: `replay_evidence_record` and `replay_evidence_records` at any time, and `open_correction` after a
+promotion.
 
 Roles allowed for each phase:
 
@@ -940,7 +970,7 @@ Roles allowed for each phase:
 - `operator` or `falsifier`: `replicate_independent`, `qualify_investigation`.
 - `verifier`: `attest_publication`.
 - `operator` or `verifier`: `promote_publication`.
-- Any role: `replay_evidence_record`.
+- Any role: `replay_evidence_record`, `replay_evidence_records`.
 
 Every phase that takes a `Run` runs the same steps, which the `Run` entry describes. `freeze_contract` takes a
 ledger and an actor instead. A failed phase is recorded in the ledger as a failed or blocked event, and the error is
@@ -1104,11 +1134,11 @@ decode_population(run: Run) -> PhaseResult
 ```
 
 Reads every source file with the lab's reader, and stores its rows in packs, listed by the asset `observations`:
-`{"packs": [{"sha256", "first", "last", "units", "rows", "names"}]}`. A line of the pack `sha256` is one row,
+`{"packs": [{"sha256", "units", "rows", "names"}]}`. A line of the pack `sha256` is one row,
 `[unit_ref, table, source_sha256, ref, values]`, with `values` the texts in the order of the table's fields. Rows are
 ordered by unit, table, key, source and `ref`, so the order of the reader changes nothing. A pack holds the rows of
-whole units, and closes at 4,000 units or after the unit that brings it to 200,000 rows, whichever comes first;
-`first` and `last` are the unit_refs at its ends. `names` is a
+whole units, and closes at 4,000 units or after the unit that brings it to 200,000 rows, whichever comes first.
+`names` is a
 pack of `[unit_ref, tables that have a row]`, one line for each unit. Rows are sorted on disk, in the store's scratch
 folder, so only a bounded number of them is in memory.
 
@@ -1137,15 +1167,17 @@ every phase.
 check_population(run: Run) -> PhaseResult
 ```
 
-Checks every expected pair that is not missing, a pack of units at a time, and stores the asset `evidence`. Each
-pair gets one sealed evidence record, stored as an asset of its own. Raises `ValidationError` `frame_mismatch` unless
-the records and the missing pairs are the pairs of `frame`, each once, and each pack's `names` are those of its rows.
-`decode_population`, `validate_population`, `check_population` and the golden run raise `contract_drift` when
-`run.contract` was changed after the run was opened. The asset lists `claim_id`, `unit_ref`, `evidence_digest` and `asset`, sorted
-by `(claim_id, unit_ref)`. Bettong reads the unit's text for the claim, gives the checker the values, and writes
-`reported` into the record itself: `{"table.field": value or null}` for every reported field the claim lists, null
-unless the table has exactly one row for the unit and its text is readable. Published columns are named after these,
-such as `reported.days.mean`.
+Checks every expected pair that is not missing, a pack of rows at a time, and stores the asset `evidence`: `{"made_by",
+"observations", "packs"}`. For each pack of rows and each claim with pairs in it, the sealed records are stored as one
+pack of evidence, by `unit_ref`; a pack also closes after the record that brings it to 256 MiB of lines. A record whose
+own line is over 16 MiB, which no replay kit takes, is `record_too_large`. `packs` lists them as `{claim_id, first,
+last, records, sha256}`, sorted by `(claim_id, first)`. `made_by` holds `package`, `version`, `git_revision` and the
+`actor` of this session. Raises `ValidationError` `frame_mismatch` unless the records and the missing pairs are the
+pairs of `frame`, each once, and each pack's `names` are those of its rows. `decode_population`, `validate_population`,
+`check_population` and the golden run raise `contract_drift` when `run.contract` was changed after the run was opened.
+Bettong reads the unit's text for the claim, gives the checker the values, and writes `reported` into the record
+itself: `{"table.field": value or null}` for every reported field the claim lists, null unless the table has exactly
+one row for the unit and its text is readable. Published columns are named after these, such as `reported.days.mean`.
 
 A decisive checker verdict needs a second method to decide the same derivation: the solver for
 `smtlib`, the re-decider for `lean-input`, or the replay adapter for `exact`. When `solver.independent.engine` is
@@ -1207,14 +1239,17 @@ period covered. The frame kind follows the contract's mode. Low coverage is reco
 qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult
 ```
 
-Runs every gate that needs no attestation, and stores the asset `qualification`. The gates are those of
-`can_promote`, applied to an audit rebuilt from the evidence, plus a replay of every decisive record. The golden
-run checks exactly the pairs of `regression.expected`: a unit of the golden file that no claim lists is
-`unexpected_unit`. The same gates apply again in `attest_publication`
-and, except the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError` `not_qualified`, naming every failed code. That is also the code when the budget or an interrupt cuts the replay short after a failure was found. The asset is
-kept, and its digest is in the blocked event. Raises `PreconditionError` `golden_drift` or `no_negative_controls`,
-`ValidationError` `audit_mismatch`, `frame_mismatch` or `verdict_mismatch`, and the errors of `check_population` and
-every phase.
+Runs every gate that needs no attestation, and stores the asset `qualification`. Every phase from here on counts again
+from the packs of evidence, and never trusts a stored count. A record of another source than the run acquired, or an evidence asset that is not an index of packs, is
+`evidence_mismatch`,
+here and in every later phase. The gates are those of `can_promote`, applied to an audit rebuilt from the evidence,
+plus a replay of every decisive record. The golden run checks exactly the pairs of `regression.expected`: a unit of the
+golden file that no claim lists is `unexpected_unit`. The same gates apply again in `attest_publication` and, except
+the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError`
+`not_qualified`, naming every failed code. That is also the code when the budget or an interrupt cuts the replay short
+after a failure was found. The asset is kept, and its digest is in the blocked event. Raises `PreconditionError`
+`golden_drift` or `no_negative_controls`, `ValidationError` `audit_mismatch`, `frame_mismatch` or `verdict_mismatch`,
+and the errors of `check_population` and every phase.
 
 ### `build_publication_candidate`
 
@@ -1237,10 +1272,11 @@ attest_publication(run: Run, *, golden_path: Path) -> PhaseResult
 Verifier only. It runs every check again in the verifier's session, using this session's adapters: the audit, the
 replay of each decisive record, the golden regression, the negative controls, the independent recount, and the
 manifest. Then it signs the candidate's claim digest. It stores the assets `verification`, `attestation` and
-`attested`. The raw files are hashed again. The observations and the checker's results are not recomputed; they
-rest on the operator. Raises `PolicyDeniedError` `same_session` and `exploratory_not_promotable`, `BlockedError`
-`not_qualified`, `independent_adapter_missing` or `formatter_missing`, `ValidationError` `candidate_mismatch` or
-`replication_mismatch`, and the errors of `qualify_investigation`, `validate_manifest` and every phase.
+`attested`. The session that `audit.made_by` names may not attest, whatever the ledger says (`same_session`). The raw
+files are hashed again. The observations and the checker's results are not recomputed; they rest on the operator.
+Raises `PolicyDeniedError` `same_session` and `exploratory_not_promotable`, `BlockedError` `not_qualified`,
+`independent_adapter_missing` or `formatter_missing`, `ValidationError` `candidate_mismatch` or `replication_mismatch`,
+and the errors of `qualify_investigation`, `validate_manifest` and every phase.
 
 ### `promote_publication`
 
@@ -1267,12 +1303,34 @@ replay_evidence_record(run: Run, digest: str) -> PhaseResult
 ```
 
 Replays one evidence record, at any time and in any role, and leaves the state's phase and digests alone. `digest`
-is the record's own digest, or its address in the store, which also finds records of earlier editions. The result's
-data holds `status`, `verdict` and `detail`, as in `ReplayResult`. An inconclusive replay is not an error. The
-event names the record's asset, also when the replay fails. Raises the errors of `Store.get_asset`,
-`replay_evidence`, the solver, the re-decider and the replay adapter, and every phase. When
+is the record's own digest (`invalid_digest` for anything else in form). It is looked for in the packs of every
+evidence asset that the ledger names, the newest first, so records of earlier editions are found too
+(`object_missing`). Each pack is hashed once per call. A pack or evidence asset that cannot be read is passed over;
+when the record is not found elsewhere, its error is raised, since it may hold the record. The result's data holds `status`, `verdict` and `detail`, as in
+`ReplayResult`. An inconclusive replay is not an error. The event names the record's digest, also when the replay
+fails. Raises the errors of the store, `replay_evidence`, the solver, the re-decider and the replay adapter, and every
+phase. When
 the re-decider decided the record, or `solver.independent.engine` is `lean` or `both`, it must derive the verdict again too: a different
 verdict is `verdict_mismatch`, a missing binary `redecider_missing`, and a missing adapter `second_method_missing`.
+
+### `replay_evidence_records`
+
+```python
+replay_evidence_records(run: Run) -> PhaseResult
+```
+
+Replays every record of the state's evidence, once each and in the order of the packs, each as `replay_evidence_record`
+does, holding one pack at a time, and records one event for all of them. It leaves the state's phase and digests alone.
+The result's data holds the counts `verified`, `inconclusive` and `failed`; `unverified`, the first 20 records not
+verified, each as `claim_id`, `unit_ref`, `digest`, `recorded`, `status`, `verdict` and `detail`; `blocking`, the first
+record with a recorded `SAT` or `UNSAT` that was not verified, or None; and `stopped`, None or the code of what cut the
+batch short (`budget_exceeded`, `object_corrupt`, `verdict_mismatch`, `interrupted`, `internal` and the like). A record
+whose replay raises is `failed`, with the error code as its `detail`, and the batch goes on; then, unless something cut
+it short, the first such error is raised. A `verdict_mismatch` ends the batch at once and is the error raised, so that
+the contradiction is in the ledger before anything else is replayed. The event's outputs `replayed` and `replay` are
+the evidence and data as assets, also on a failure; `replay` is absent when the data could not be stored. Raises
+`PreconditionError` `evidence_missing`, the errors of `replay_evidence_record` on a record and of the state's packs,
+and every phase.
 
 ### `open_correction`
 
@@ -1333,11 +1391,13 @@ because its pipe is closed or it was closed at start, the log line has the code 
   Changes nothing.
 - `init SLUG --into PATH [--data-env VAR_NAME]`: scaffolds an investigation into a consumer repository. Refuses to
   overwrite files.
-- `validate {contract,registry,manifest,evidence} PATH [--formatter MODULE:ATTRIBUTE]`: validates one file.
+- `validate {contract,registry,manifest,evidence} PATH [--formatter MODULE:ATTRIBUTE]`: validates one file. With
+  `--formatter`, a file in the kit's `evidence/` that its audit does not list is `kit_unlisted_file`.
 - `check --repo PATH --data-dir PATH`: collects every problem in a consumer repository and one data root. Changes
   nothing.
-- `replay PATH [--solver {z3,none}]`: replays one evidence record, or a replay kit. Exit 0 only when verified,
-  which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
+- `replay PATH [--solver {z3,none}]`: replays one evidence record saved as a JSON file, or a replay kit. For a kit
+  the data hold the counts of each claim (`claims`) and the first 20 records that were not verified (`unverified`),
+  not every record. Exit 0 only when verified, which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
   in the data (null without a manifest) with the publication or the ledger.
 
 A lab's own command line, from `lab_main`, has these verbs: `doctor`, `freeze`, `fetch`, `audit --window W`,
