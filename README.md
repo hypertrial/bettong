@@ -15,7 +15,7 @@ checking whether published statistics agree with the records they summarise. It 
 - one JSON envelope and a fixed set of exit codes from every command.
 
 Bettong holds no investigation. A lab supplies the domain adapters: a reader, a checker for the claims that are
-not declared as rules, and optionally an independent recount and a re-decider. The lab keeps its data, contracts and publications in its own repository,
+not declared as rules, a second reader of the raw files, and optionally a re-decider. The lab keeps its data, contracts and publications in its own repository,
 and pins `bettong==<version>`.
 
 ## What Bettong is not

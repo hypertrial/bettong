@@ -24,6 +24,7 @@ def test_from_contract_maps_every_field() -> None:
     document = with_value(document, ("policy", "allowed_hosts"), ["feed.example", "*.host.example"])
     document = with_value(document, ("policy", "publish"), False)
     document = with_value(document, ("solver", "independent", "command"), ["recheck", "--strict"])
+    document = with_value(document, ("solver", "independent", "command_sha256"), "a" * 64)
     policy = Policy.from_contract(document)
     assert policy == Policy(
         allowed_hosts=("feed.example", "*.host.example"),
@@ -33,7 +34,7 @@ def test_from_contract_maps_every_field() -> None:
         max_solver_calls=4,
         publish_enabled=False,
         requires_verifier_attestation=True,
-        allowed_external_binaries=("recheck",),
+        allowed_external_binaries=("recheck", "python3"),  # the re-decider, then the second reader
     )
     document["policy"]["allowed_hosts"].append("late.example")
     assert not policy.allows_host("late.example")  # later edits to the contract dict cannot widen it
@@ -43,7 +44,10 @@ def test_from_contract_swaps_neither_flag_nor_invents_a_binary() -> None:
     document = with_value(contract(), ("policy", "requires_verifier_attestation"), False)
     policy = Policy.from_contract(document)
     assert (policy.publish_enabled, policy.requires_verifier_attestation) == (True, False)
-    assert policy.allowed_external_binaries == ()
+    assert policy.allowed_external_binaries == ("python3",)  # the second reader's, and no other
+    unread = with_value(document, ("second_reader",), {"none_because": "none"})
+    unread = with_value(unread, ("mode",), "exploratory")
+    assert Policy.from_contract(unread).allowed_external_binaries == ()
 
 
 def test_policy_is_immutable() -> None:

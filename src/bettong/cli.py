@@ -8,6 +8,7 @@ import importlib
 import inspect
 import json
 import os
+import re
 import shutil
 import sys
 import traceback
@@ -33,6 +34,7 @@ from bettong.pipeline import (
     build_audit_report,
     build_publication_candidate,
     check_population,
+    compare_readers,
     decode_population,
     freeze_contract,
     frozen_as,
@@ -41,7 +43,6 @@ from bettong.pipeline import (
     qualify_investigation,
     register_sources,
     replay_evidence_records,
-    replicate_independent,
     validate_population,
 )
 from bettong.policy import Policy
@@ -647,6 +648,9 @@ def _replay(args: argparse.Namespace) -> CommandResult:
             "claims": kit.claims,
             "unverified": list(kit.unverified),
             "unproven": kit.unproven,
+            "second_reader": kit.second_reader,
+            "second_reader_note": "The kit holds no second reader: its files are only named by their hashes in "
+            "contract.json, and this replay did not run it.",
         }
         if kit.fully_replayed:
             return CommandResult(data)
@@ -714,7 +718,11 @@ def _check(args: argparse.Namespace) -> CommandResult:
     notice of each edition it supersedes is there too (edition_unpublished). Hidden files and *.tmp leftovers are
     ignored. A folder that cannot be listed is a failed check, not an empty one.
 
-    Returns data.checks [{name, status: ok|fail, detail}], and one error per failed check, with its code and
+    A listed file of a second reader that imports the lab (a package or module of src, or one named reader) is a
+    warning, second_reader_imports_lab, which fails nothing: it comes from a plain search of the text for import
+    lines, so it is only a hint, and a program can reach the lab's code in other ways.
+
+    Returns data.checks [{name, status: ok|warn|fail, detail}], and one error per failed check, with its code and
     next_action. No file contents appear in an error or a check. Raises nothing itself. Side effects: none.
     """
     repo = Path(args.repo).resolve()
@@ -818,6 +826,21 @@ def _check(args: argparse.Namespace) -> CommandResult:
             step(
                 f"{name}: pin", partial(_pinned, contract, events, ledgers), "pinned as its version requires"
             )
+    lab = {"reader", *(path.stem for path in listed("src", repo / "src", "*", kind="any"))}
+    for name, contract in contracts.items():
+        for entry in contract["second_reader"].get("files", []):
+            path = (repo / name).parent / entry["path"]
+            try:
+                imports = path.is_file() and _imports(_read_bytes(path).decode("utf-8", "replace"), lab)
+            except BettongError as error:
+                record(f"{name}: {entry['path']}", error)
+                continue
+            if imports:
+                detail = (
+                    "second_reader_imports_lab: an import of the lab's code, by a plain text search, so only a "
+                    "hint. A second reader must read the raw files by itself."
+                )
+                checks.append({"name": f"{name}: {entry['path']}", "status": "warn", "detail": detail})
     registry_path = repo / "contracts" / "data-sources.json"
     registry = step(_rel(repo, registry_path), partial(load_registry, registry_path))
     exceptions = repo / "config" / "exceptions.json"
@@ -930,6 +953,21 @@ def _check(args: argparse.Namespace) -> CommandResult:
             ]
         record_many(_rel(repo, path), problems)
     return CommandResult({"checks": checks}, errors=errors)
+
+
+def _imports(text: str, names: set[str]) -> bool:
+    """Tell whether an import line of text names one of names, as a part of the module it imports from."""
+    for line in text.splitlines():
+        match = re.match(r"\s*(?:from\s+([.\w]+)\s+import\b(.*)|import\s+(.*))", line.partition("#")[0])
+        if match:
+            module, found, plain = match.groups()
+            if module is not None and module.strip("."):
+                found = module
+            elif module is None:
+                found = plain
+            if names & set(re.findall(r"\w+", found or "")):
+                return True
+    return False
 
 
 def _rel(repo: Path, path: Path) -> str:
@@ -1314,17 +1352,23 @@ def _lab_fetch(lab: _Lab, args: argparse.Namespace) -> CommandResult:
 
 
 def _lab_audit(lab: _Lab, args: argparse.Namespace) -> CommandResult:
-    """Decode, validate, check, replicate and audit the population, for the window given."""
+    """Decode, validate, compare the readers, check and audit the population, for the window given."""
     with _open(lab, args) as run:
         return _finish(
             [
                 partial(decode_population, run),
                 partial(validate_population, run),
+                partial(compare_readers, run),
                 partial(check_population, run),
-                partial(replicate_independent, run),
                 partial(build_audit_report, run, window=args.window),
             ]
         )
+
+
+def _lab_compare_readers(lab: _Lab, args: argparse.Namespace) -> CommandResult:
+    """Run the second reader again over a validated population, and compare. The audit verb does this too."""
+    with _open(lab, args) as run:
+        return _finish([partial(compare_readers, run)])
 
 
 def _lab_qualify(lab: _Lab, args: argparse.Namespace) -> CommandResult:
@@ -1439,7 +1483,13 @@ def _lab_commands(lab: _Lab) -> dict[str, _Command]:
         ),
         "fetch": _Command("Register the sources and acquire the requests.", partial(_lab_fetch, lab)),
         "audit": _Command(
-            "Decode, validate, check and audit the population.", partial(_lab_audit, lab), (window,)
+            "Decode, validate, compare readers, check and audit the population.",
+            partial(_lab_audit, lab),
+            (window,),
+        ),
+        "compare-readers": _Command(
+            "Run the second reader and compare its rows and pairs with the validated population.",
+            partial(_lab_compare_readers, lab),
         ),
         "qualify": _Command("Run the gates that need no attestation.", partial(_lab_qualify, lab)),
         "candidate": _Command(
@@ -1481,8 +1531,9 @@ def lab_main(
     --session-id (required by verbs that record), --role (default operator, attest: verifier), --git-revision
     (required by verbs that open a run), --json, --debug.
     Verbs: doctor; freeze; fetch (register and acquire the requests); audit --window W (decode, validate,
-    check, replicate, build the audit); qualify; candidate; attest; promote; correct --reason R; replay (every
-    evidence record in the state); demo (the checker on the synthetic cases).
+    compare the readers, check, build the audit); compare-readers (that step alone); qualify; candidate; attest;
+    promote; correct --reason R; replay (every evidence record in the state); demo (the checker on the
+    synthetic cases).
 
     Returns the exit code of run_command. Raises nothing itself, except that --help exits through
     SystemExit(0), as main does. Side effects: as the verb's, and the envelope on stdout and the log line on
@@ -1636,6 +1687,7 @@ COMMANDS: dict[str, _Command] = {
             "claims",
             "unverified",
             "unproven",
+            "second_reader",
         ),
         exit_codes=(0, 1, 2, 3, 4, 5),
         side_effects=("resets Z3's process-wide parameters while it solves",),

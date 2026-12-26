@@ -1,7 +1,8 @@
 """The second reader: a separate program that reads the raw files again, and the comparison with its output.
 
 run_second runs the program on copies of its own files and of the raw files, and sorts what it writes to disk.
-The three compare functions set that beside our rows, pairs and verdicts. Nothing here knows of the ledger.
+The three compare functions set that beside our rows, pairs and verdicts, which they take in sorted order.
+Nothing here knows of the ledger.
 The program is limited in time and output to stop accidents, not a determined author: it runs as the same user,
 with the network and the disk, and a process it starts in a session of its own is not killed.
 """
@@ -30,7 +31,7 @@ from pathlib import Path
 from typing import IO, Any, cast
 
 from bettong.canonical import canonical_json_bytes, digest_of, loads_strict
-from bettong.errors import BlockedError, PreconditionError, ValidationError
+from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
 from bettong.leanbridge import is_command, kill_group
 from bettong.solver import DECISIVE, Verdict, check_timeout
 from bettong.store import Store, _open_no_follow, sort_key
@@ -66,14 +67,16 @@ class Differences:
     """Where two readings differ. It is true when there is any difference.
 
     counts is by table or claim, then "only_ours" and "only_theirs". first holds the first 100 in sorted order,
-    each with its "side" and data. second_decides counts the verdicts only the second reader decided, and
-    first_decides those only we decided; neither is a difference.
+    each with its "side" and data. For verdicts, by claim: agreed counts the pairs both decided alike,
+    second_decides those only the second reader decided, and first_decides those only we decided; none of the
+    three is a difference.
     """
 
     counts: dict[str, dict[str, int]] = field(default_factory=dict)
     first: list[dict[str, Any]] = field(default_factory=list)
-    second_decides: int = 0
-    first_decides: int = 0
+    agreed: Counter[str] = field(default_factory=Counter)
+    second_decides: Counter[str] = field(default_factory=Counter)
+    first_decides: Counter[str] = field(default_factory=Counter)
     _size: int = field(default=0, repr=False, compare=False)
 
     def __bool__(self) -> bool:
@@ -86,14 +89,13 @@ class Differences:
             self.first.append({"side": side, **data})
 
 
-def program_sha256(folder: Path, files: Sequence[Mapping[str, Any]]) -> str:
-    """Check the listed files of a second reader below folder, and return the digest of the list.
+def listed_sha256(files: Sequence[Mapping[str, Any]]) -> str:
+    """Return the digest of the list of a second reader's files, without reading any file.
 
-    Params: folder is that of the contract; files are {"path", "sha256"}, path relative with "/" between its
-    parts. The digest is of the canonical JSON of the list sorted by path.
-    Raises ValidationError: contract_invalid (no files, another shape, a path that is absolute or has an empty,
-    "." or ".." part, or listed twice, letter case ignored) and second_reader_changed (a file that is missing,
-    behind a link, not regular, unreadable or with another hash). No side effects.
+    Params: files are {"path", "sha256"}, path relative with "/" between its parts. The digest is of the canonical
+    JSON of the list sorted by path.
+    Raises ValidationError (contract_invalid): no files, another shape, or a path that is absolute or has an empty,
+    "." or ".." part, or is listed twice, letter case ignored. No side effects.
     """
     if not isinstance(files, list | tuple) or not files:
         raise _shape("files is not a list of at least one file")
@@ -113,6 +115,17 @@ def program_sha256(folder: Path, files: Sequence[Mapping[str, Any]]) -> str:
         if folded in seen:
             raise _shape(f"files[{at}].path is listed twice")
         seen.add(folded)
+    listed = [{"path": entry["path"], "sha256": entry["sha256"]} for entry in files]
+    return digest_of(sorted(listed, key=itemgetter("path")))
+
+
+def program_sha256(folder: Path, files: Sequence[Mapping[str, Any]]) -> str:
+    """Check the listed files of a second reader below folder, the contract's, and return listed_sha256(files).
+
+    Raises ValidationError: the errors of listed_sha256, and second_reader_changed (a file that is missing, behind
+    a link, not regular, unreadable or with another hash). No side effects.
+    """
+    digest = listed_sha256(files)
     for entry in files:
         try:
             with _open_listed(folder, entry["path"]) as handle:
@@ -121,8 +134,7 @@ def program_sha256(folder: Path, files: Sequence[Mapping[str, Any]]) -> str:
             raise _changed(entry["path"]) from error
         if found != entry["sha256"]:
             raise _changed(entry["path"])
-    listed = [{"path": entry["path"], "sha256": entry["sha256"]} for entry in files]
-    return digest_of(sorted(listed, key=itemgetter("path")))
+    return digest
 
 
 def run_second(
@@ -195,14 +207,19 @@ def compare_rows(second: Second, ours: Iterable[tuple[str, str, str, Mapping[str
     """Compare, unit by unit, the two multisets of rows, as text without the spaces at both ends.
 
     Params: ours gives (unit_ref, table, source_sha256, values), the rows of a unit together and the units in
-    the order of store.sort_key(unit_ref); out of that order it shows as differences, never as equality.
-    Raises ValidationError (rows_invalid: not the declared table and fields) and the errors of
-    Store.get_pack_bytes. No side effects.
+    the order of store.sort_key(unit_ref).
+    Raises ValidationError (rows_invalid: not the declared table and fields), BettongError (internal: ours is out
+    of order) and the errors of Store.get_pack_bytes. No side effects.
     """
     names = {table: dict.fromkeys(fields) for table, fields in second.fields.items()}
 
     def lines() -> Iterator[tuple[bytes, bytes]]:
+        previous = b""
         for unit, rows in groupby(ours, key=itemgetter(0)):
+            key = sort_key(unit)
+            if key <= previous:
+                raise _unsorted()
+            previous = key
             found = []
             for _, table, source, values in rows:
                 declared = names.get(table)
@@ -214,7 +231,6 @@ def compare_rows(second: Second, ours: Iterable[tuple[str, str, str, Mapping[str
                     )
                 texts = [values[name].strip(" ") for name in declared]
                 found.append(canonical_json_bytes([unit, table, source, texts]))
-            key = sort_key(unit)
             for line in sorted(found):
                 yield key, line
 
@@ -231,12 +247,21 @@ def compare_rows(second: Second, ours: Iterable[tuple[str, str, str, Mapping[str
 def compare_pairs(second: Second, ours: Iterable[tuple[str, str]]) -> Differences:
     """Compare the two sets of (claim_id, unit_ref) pairs. ours is sorted. A pair that ours repeats differs.
 
-    Raises the errors of Store.get_pack_bytes. No side effects.
+    Raises BettongError (internal: ours is out of order) and the errors of Store.get_pack_bytes. No side effects.
     """
     theirs = ((sort_key(*json.loads(line)), line) for line in _lines(second.store, second.pair_packs))
-    mine = ((sort_key(*pair), canonical_json_bytes(list(pair))) for pair in ours)
+
+    def mine() -> Iterator[tuple[bytes, bytes]]:
+        previous = b""
+        for pair in ours:
+            key = sort_key(*pair)
+            if key < previous:
+                raise _unsorted()
+            previous = key
+            yield key, canonical_json_bytes(list(pair))
+
     differences = Differences()
-    for side, line in _apart(theirs, mine):
+    for side, line in _apart(theirs, mine()):
         claim_id, unit = json.loads(line)
         differences._add(side, claim_id, len(line), {"claim_id": claim_id, "unit_ref": unit})
     return differences
@@ -246,8 +271,9 @@ def compare_verdicts(second: Second, ours: Iterable[tuple[str, str, str]]) -> Di
     """Compare the verdicts of the "lab" claims. ours gives (claim_id, unit_ref, verdict) in pair order.
 
     They differ where one says SAT and the other UNSAT, and the pair then counts on both sides. A decided
-    verdict of ours without one of theirs for the pair is only ours. Where one side alone decided, that is
-    counted in second_decides or first_decides. Raises the errors of Store.get_pack_bytes. No side effects.
+    verdict of ours without one of theirs for the pair is only ours. Alike is counted in agreed, and one side
+    alone deciding in second_decides or first_decides. Raises BettongError (internal: ours is out of order) and
+    the errors of Store.get_pack_bytes. No side effects.
     """
     differences = Differences()
 
@@ -260,10 +286,19 @@ def compare_verdicts(second: Second, ours: Iterable[tuple[str, str, str]]) -> Di
         for claim_id, unit, verdict in map(json.loads, _lines(second.store, second.verdict_packs))
     )
     other = next(theirs, None)
+
+    def alone(found: tuple[bytes, str]) -> None:  # a pair of theirs that ours does not give
+        if found[1] in DECISIVE:
+            differences.second_decides[found[0].split(b"\0\0", 1)[0].decode()] += 1
+
+    previous = b""
     for claim_id, unit, verdict in ours:
         key = sort_key(claim_id, unit)
+        if key < previous:
+            raise _unsorted()
+        previous = key
         while other is not None and other[0] < key:
-            differences.second_decides += other[1] in DECISIVE
+            alone(other)
             other = next(theirs, None)
         if other is None or other[0] != key:
             if verdict in DECISIVE:
@@ -274,13 +309,15 @@ def compare_verdicts(second: Second, ours: Iterable[tuple[str, str, str]]) -> Di
             if verdict != word:
                 add("only_ours", claim_id, unit, str(verdict))
                 add("only_theirs", claim_id, unit, word)
+            else:
+                differences.agreed[claim_id] += 1
         elif word in DECISIVE:
-            differences.second_decides += 1
+            differences.second_decides[claim_id] += 1
         elif verdict in DECISIVE:
-            differences.first_decides += 1
+            differences.first_decides[claim_id] += 1
         other = next(theirs, None)
     while other is not None:  # to the end, where the last pack is read
-        differences.second_decides += other[1] in DECISIVE
+        alone(other)
         other = next(theirs, None)
     return differences
 
@@ -658,6 +695,14 @@ def _sorted_output(
         verdict_packs=verdicts.done(),
         fields=fields,
         store=store,
+    )
+
+
+def _unsorted() -> BettongError:
+    return BettongError(
+        "what is compared with the second reader is not sorted",
+        code="internal",
+        next_action="Report this as a fault in Bettong.",
     )
 
 

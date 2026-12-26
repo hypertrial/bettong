@@ -10,7 +10,16 @@ from dataclasses import fields, replace
 from typing import Any
 
 import pytest
-from instances import ALL_STATEMENTS, DIGEST_A, DIGEST_B, attestation, evidence, with_value, without
+from instances import (
+    ALL_STATEMENTS,
+    DIGEST_A,
+    DIGEST_B,
+    attestation,
+    evidence,
+    second_reader,
+    with_value,
+    without,
+)
 
 from bettong.audit import COUNT_NAMES, build_audit
 from bettong.canonical import digest_of, seal_record
@@ -26,7 +35,6 @@ MADE_BY = {
     "actor": {"role": "operator", "agent_id": "agent-operator", "session_id": "session-operator-1"},
 }
 ZEROS = dict.fromkeys(COUNT_NAMES, 0)
-NOT_REPLICATED = [name for name in ALL_STATEMENTS if name != "independent_replicated"]
 MEAN = {"claim_id": "mean", "unit_ref": "g", "expected": "SAT", "actual": "SAT"}
 COUNT = {"claim_id": "count", "unit_ref": "g", "expected": "UNSAT", "actual": "UNSAT"}
 # Between them and the golden units, each claim has a case that expects SAT and one that expects UNSAT.
@@ -43,6 +51,8 @@ def contract(**changes: Any) -> dict[str, Any]:
         claims=[{**mean, "id": name, "description": name} for name in ("mean", "count")]
     )
     base["regression"]["expected"] = {"mean": {"g": "SAT"}, "count": {"g": "UNSAT"}}
+    if changes.get("mode") != "exploratory":
+        del base["second_reader"]  # a contract that can be promoted takes frozen_contract's
     merged = {key: {**base[key], **new} if isinstance(new, dict) else new for key, new in changes.items()}
     return frozen_contract(**{**base, "mode": "frozen", **merged})
 
@@ -54,7 +64,7 @@ def valid(
     count: Sequence[str] = ("SAT",),
     missing: int = 0,
     kind: str = "confirmation",
-    statements: Sequence[str] = NOT_REPLICATED,
+    statements: Sequence[str] = ALL_STATEMENTS,
 ) -> dict[str, Any]:
     """Return consistent arguments for document: one record of claim "mean" per verdict, one of claim "count"
     per entry of count, over the same units, and honestly counted missing units of "mean".
@@ -74,6 +84,7 @@ def valid(
         expected_refs=pairs,
         inputs={"feed": DIGEST_A},
         made_by=MADE_BY,
+        second_reader=second_reader(document, pairs),
     )
     return {
         "contract": document,
@@ -246,34 +257,26 @@ def test_attestation_is_needed_even_when_the_contract_does_not_ask() -> None:
 
 @pytest.mark.parametrize("missing", ALL_STATEMENTS)
 def test_each_needed_statement_is_required(missing: str) -> None:
-    case = valid(contract(promotion={"require_independent_replication": True}), statements=ALL_STATEMENTS)
+    case = valid()
     assert gate(case) == set()
     stated = [name for name in ALL_STATEMENTS if name != missing]
     assert gate(with_value(case, ("attestation", "statements"), stated)) == {"attestation_incomplete"}
 
 
 @pytest.mark.parametrize(
-    ("promotion", "required", "engine", "needed"),
+    "change",
     [
-        (False, False, "none", False),
-        (True, False, "none", True),
-        (False, True, "lean", False),
-        (True, True, "lean", True),
-        (False, True, "second-implementation", True),
-        (False, False, "second-implementation", False),
-        (False, True, "both", True),
-        (False, False, "both", False),
+        lambda block: {"none_because": "nobody wrote one"},
+        lambda block: {**block, "program_sha256": DIGEST_A},
+        lambda block: {**block, "pairs": {**block["pairs"], "mean": 2}},
+        lambda block: {**block, "verdicts": {}},
     ],
+    ids=["none", "other program", "other pairs", "no verdicts"],
 )
-def test_replication_statement_is_needed_exactly_when_replication_is(
-    promotion: bool, required: bool, engine: str, needed: bool
-) -> None:
-    independent = {"required": required, "engine": engine, "command": ["recheck"], "timeout_seconds": 10}
-    document = contract(
-        promotion={"require_independent_replication": promotion}, solver={"independent": independent}
-    )
-    assert gate(valid(document, statements=ALL_STATEMENTS)) == set()
-    assert gate(valid(document)) == ({"attestation_incomplete"} if needed else set())
+def test_the_audit_must_be_about_the_contracts_second_reader(change: Any) -> None:
+    case = valid()
+    case["audit"] = {**case["audit"], "second_reader": change(case["audit"]["second_reader"])}
+    assert gate(case) == {"contract_mismatch"}
 
 
 # Several faults

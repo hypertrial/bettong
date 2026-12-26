@@ -16,6 +16,7 @@ import pytest
 from lab import (
     CASES,
     FEED_URL,
+    NO_SECOND,
     SOURCES,
     UNITS,
     VERDICTS,
@@ -31,6 +32,7 @@ from lab import (
     claiming,
     evidence,
     fake_solver,
+    independent,
     kill_at,
     missing_pairs,
     pairs,
@@ -41,6 +43,7 @@ from lab import (
     registry,
     remembered_events,
     saved,
+    second_reader,
     source_bytes,
     stored_rows,
     write_json,
@@ -69,10 +72,11 @@ HERE = [
     "acquire_sources",
     "decode_population",
     "validate_population",
+    "compare_readers",
     "check_population",
 ]
 # The digest that each phase adds to the state.
-OUTPUT = dict(zip(HERE, ["registry", "sources", "observations", "units", "evidence"], strict=True))
+OUTPUT = dict(zip(HERE, ["registry", "sources", "observations", "units", "second", "evidence"], strict=True))
 SECRET = "hunter2 is the token"
 
 
@@ -115,7 +119,6 @@ def test_phases_and_roles_are_those_of_the_spec() -> None:
     assert list(PHASES.items()) == [
         ("freeze_contract", operator),
         *((name, operator) for name in HERE),
-        ("replicate_independent", ("operator", "falsifier")),
         ("build_audit_report", operator),
         ("qualify_investigation", ("operator", "falsifier")),
         ("build_publication_candidate", operator),
@@ -253,7 +256,7 @@ def test_freeze_refuses_a_draft_that_leaves_a_claim_out_of_regression_and_touche
 
 def test_freeze_of_a_file_sealed_by_hand_adds_only_the_event(tmp_path: Path) -> None:
     lab = Lab(tmp_path, freeze=False)
-    write_json(lab.contract_path, frozen_contract())
+    write_json(lab.contract_path, frozen_contract(second_reader=second_reader(tmp_path)))
     before = lab.contract_path.read_bytes()
     with lab.open() as run:
         refused("phase_out_of_order", lab.phase, run, "register_sources")
@@ -268,14 +271,16 @@ EDITED = {"question": "An edited question?"}
 @pytest.mark.parametrize(
     ("edited", "code"),
     [
-        ({**frozen_contract(), **EDITED}, "contract_drift"),
-        (frozen_contract(**EDITED), "contract_version_frozen"),
-        (exploratory_contract(**EDITED), "contract_version_frozen"),
+        (lambda program: {**frozen_contract(second_reader=program), **EDITED}, "contract_drift"),
+        (lambda program: frozen_contract(second_reader=program, **EDITED), "contract_version_frozen"),
+        (lambda program: exploratory_contract(second_reader=program, **EDITED), "contract_version_frozen"),
     ],
     ids=["old stamp", "new stamp", "exploratory again"],
 )
-def test_edited_frozen_contract_is_refused(lab: Lab, edited: dict[str, Any], code: str) -> None:
-    write_json(lab.contract_path, edited)
+def test_edited_frozen_contract_is_refused(
+    lab: Lab, edited: Callable[[dict[str, Any]], dict[str, Any]], code: str
+) -> None:
+    write_json(lab.contract_path, edited(second_reader(lab.root)))
     before = lab.contract_path.read_bytes()
     error = refused(code, lab.freeze)
     assert lab.contract_path.read_bytes() == before
@@ -286,7 +291,7 @@ def test_edited_frozen_contract_is_refused(lab: Lab, edited: dict[str, Any], cod
 
 @pytest.mark.parametrize("version", [1, 2, 3])
 def test_prospective_needs_the_version_before_it(lab: Lab, version: int) -> None:
-    changes = {"mode": "prospective", "version": version}
+    changes = {"mode": "prospective", "version": version, "second_reader": second_reader(lab.root)}
     write_json(lab.contract_path, exploratory_contract(**changes))
     if version == 2:
         lab.freeze()
@@ -299,7 +304,8 @@ def test_prospective_needs_the_version_before_it(lab: Lab, version: int) -> None
 def test_a_failed_freeze_of_the_version_before_does_not_count(tmp_path: Path) -> None:
     lab = Lab(tmp_path, freeze=False)
     refused("role_not_allowed", lab.freeze, "verifier")
-    write_json(lab.contract_path, exploratory_contract(mode="prospective", version=2))
+    program = second_reader(tmp_path)
+    write_json(lab.contract_path, exploratory_contract(mode="prospective", version=2, second_reader=program))
     refused("previous_version_not_frozen", lab.freeze)
 
 
@@ -335,10 +341,15 @@ def test_every_wrong_role(tmp_path: Path) -> None:
             lab.phase(run, name)
 
 
+def version(lab: Lab, number: int, **changes: Any) -> dict[str, Any]:
+    """An exploratory contract of this version, to be frozen in lab."""
+    return exploratory_contract(version=number, second_reader=second_reader(lab.root), **changes)
+
+
 def test_a_new_contract_version_starts_clean(lab: Lab) -> None:
     frozen = lab.contract_path.read_bytes()
     checked(lab)
-    write_json(lab.contract_path, exploratory_contract(version=2, **EDITED))
+    write_json(lab.contract_path, version(lab, 2, **EDITED))
     lab.freeze()
     with lab.open() as run:
         assert (run.state.phase, run.state.digests) == ("", {})
@@ -366,7 +377,7 @@ def test_a_contract_edited_under_its_stamp_does_not_open(lab: Lab) -> None:
 @pytest.mark.parametrize("name", [*(OUTPUT[phase] for phase in HERE[:-1]), "frame"])
 def test_a_hand_edited_state_is_refused(lab: Lab, name: str, change: str) -> None:
     with lab.open() as run:
-        lab.advance(run, "validate_population")
+        lab.advance(run, "compare_readers")
         state = saved(run)
         other = run.store.put_asset([])  # a digest that the store does hold
     if change == "swap":
@@ -381,7 +392,7 @@ def test_a_hand_edited_state_is_refused(lab: Lab, name: str, change: str) -> Non
 def test_a_state_from_another_contract_is_refused(lab: Lab) -> None:
     with lab.open() as run:
         lab.advance(run, "check_population")
-    write_json(lab.contract_path, exploratory_contract(version=2))
+    write_json(lab.contract_path, version(lab, 2))
     sha256 = lab.freeze().outputs["contract"]
     run.state_path.rename(run.state_path.with_name(f"{sha256}.json"))
     refused("state_mismatch", lab.open)
@@ -399,7 +410,7 @@ def test_a_contract_edit_does_not_hide_a_rolled_back_ledger(lab: Lab) -> None:
     with lab.open() as run:
         lab.advance(run, "decode_population")
     drop_last_event(lab.ledger.path)
-    write_json(lab.contract_path, exploratory_contract(version=2, **EDITED))
+    write_json(lab.contract_path, version(lab, 2, **EDITED))
     lab.freeze()
     refused("ledger_tampered", lab.open)
 
@@ -521,7 +532,7 @@ def test_crash_during_freeze(
     assert lab.contract_path.read_bytes() == before
     assert len(lab.ledger.events()) == events
     lab.freeze()
-    assert load_contract(lab.contract_path) == frozen_contract()
+    assert load_contract(lab.contract_path) == frozen_contract(second_reader=second_reader(tmp_path))
     assert len(lab.ledger.events()) == 1
 
 
@@ -857,7 +868,9 @@ def test_runtime_is_charged_in_whole_seconds(lab: Lab, clock: Clock) -> None:
 
 
 @pytest.mark.parametrize("phase", HERE[1:])
-def test_an_overrun_fails_the_phase_and_is_never_refunded(lab: Lab, clock: Clock, phase: str) -> None:
+def test_an_overrun_fails_the_phase_and_is_never_refunded(
+    lab: Lab, clock: Clock, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
     cap = exploratory_contract()["budgets"]["max_runtime_seconds"]
     late = cap + 100
     transport = StubTransport(StubResponse(source_bytes("feed")))
@@ -867,9 +880,12 @@ def test_an_overrun_fails_the_phase_and_is_never_refunded(lab: Lab, clock: Clock
         "validate_population": {
             "reader": patched(Reader, expected_units=clock.slow(late, Reader.expected_units))
         },
+        "compare_readers": {},
         "check_population": {"checker": patched(Checker, check=clock.slow(late, Checker.check))},
     }[phase]
     options = {"transport": clock.slow(late, transport)} if phase == "acquire_sources" else {}
+    if phase == "compare_readers":
+        monkeypatch.setattr(pipeline, "run_second", clock.slow(late, pipeline.run_second))
     with lab.open(**changes) as run:
         lab.advance(run, HERE[HERE.index(phase) - 1])
         refused("budget_exceeded", lab.phase, run, phase, **options)
@@ -899,7 +915,8 @@ def texts(table: str, **values: str) -> Any:
     )
 
 
-def test_statuses_stay_distinct_and_keep_the_raw_text(lab: Lab) -> None:
+def test_statuses_stay_distinct_and_keep_the_raw_text(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, freeze=False, second_reader=NO_SECOND)
     odd = {"1": "", "2": "n/a", "3": "2.50"}
     got: list[Any] = []
 
@@ -1108,7 +1125,8 @@ def test_refusals_never_quote_data(lab: Lab, changes: dict[str, Any]) -> None:
     assert CELL.encode() not in lab.ledger.path.read_bytes() + run.state_path.read_bytes()
 
 
-def test_a_unit_with_records_only_is_missing_and_gets_no_evidence(lab: Lab) -> None:
+def test_a_unit_with_records_only_is_missing_and_gets_no_evidence(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, freeze=False, second_reader=NO_SECOND)
     reader = reading(
         lambda rows: [row for row in rows if (row["unit_ref"], row["table"]) != ("widget-1", "published")]
     )
@@ -1123,7 +1141,7 @@ def test_a_unit_with_records_only_is_missing_and_gets_no_evidence(lab: Lab) -> N
 
 def test_an_index_that_lost_a_pack_is_refused(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
     with lab.open() as run:
-        lab.advance(run, "validate_population")
+        lab.advance(run, "compare_readers")
         target, get_asset = run.state.digests["observations"], Store.get_asset
 
         def lost(self: Store, digest: str) -> Any:
@@ -1194,8 +1212,7 @@ ECHO = ["/bin/echo", "UNSAT"]  # a re-decider that finds a contradiction in ever
 
 
 def lean_lab(root: Path, command: list[str]) -> Lab:
-    independent = {"required": True, "engine": "lean", "command": command, "timeout_seconds": 10}
-    return Lab(root, solver={**exploratory_contract()["solver"], "independent": independent})
+    return Lab(root, solver=independent(command))
 
 
 def test_a_required_re_decider_joins_the_solver(tmp_path: Path) -> None:
@@ -1236,7 +1253,7 @@ def test_no_second_method_blocks_until_one_is_supplied(tmp_path: Path, kind: str
         assert isinstance(error, BlockedError)
         event = lab.ledger.events()[-1]
         assert (event["status"], event["error"]) == ("blocked", error.to_dict())
-        assert run.state.phase == "validate_population"
+        assert run.state.phase == "compare_readers"
     if kind == "exact":
 
         def replay(record: Any) -> Verdict:
@@ -1262,8 +1279,9 @@ def test_solver_calls_have_a_budget_across_sessions(tmp_path: Path, cap: int) ->
     ids=["reported", "record"],
 )
 def test_a_unit_without_values_is_unavailable_whatever_the_methods_say(
-    lab: Lab, table: str, blank: dict[str, str]
+    tmp_path: Path, table: str, blank: dict[str, str]
 ) -> None:
+    lab = Lab(tmp_path, freeze=False, second_reader=NO_SECOND)
     sure = {**claim_result("2", ("1", "3")), "recomputed": {"mean": "2"}}
     checker = claiming(lambda result: {**sure, "unit_ref": result["unit_ref"]})
     result = checked(lab, reader=texts(table, **blank), checker=checker, solver=answering(Verdict.SAT))
@@ -1281,15 +1299,19 @@ def test_a_unit_without_values_is_unavailable_whatever_the_methods_say(
     ],
     ids=["missing", "invalid", "full name", "blank", "white space"],
 )
-def test_a_null_field_cannot_become_a_number(lab: Lab, reading_text: str, recomputed: dict[str, str]) -> None:
+def test_a_null_field_cannot_become_a_number(
+    tmp_path: Path, reading_text: str, recomputed: dict[str, str]
+) -> None:
+    lab = Lab(tmp_path, freeze=False, second_reader=NO_SECOND)
     checker = claiming(lambda _: {"recomputed": recomputed})
     with lab.open(reader=texts("readings", reading=reading_text), checker=checker) as run:
-        lab.advance(run, "validate_population")
+        lab.advance(run, "compare_readers")
         refused("claim_invalid", lab.phase, run, "check_population")
 
 
 @pytest.mark.parametrize("stated", ["2", "0", None])
-def test_a_checker_cannot_state_a_published_value(lab: Lab, stated: str | None) -> None:
+def test_a_checker_cannot_state_a_published_value(tmp_path: Path, stated: str | None) -> None:
+    lab = Lab(tmp_path, freeze=False, second_reader=NO_SECOND)
     with lab.open(
         reader=texts("published", mean=""), checker=claiming(lambda _: {"reported": {"mean": stated}})
     ) as run:
@@ -1301,7 +1323,7 @@ def test_a_checker_cannot_state_a_published_value(lab: Lab, stated: str | None) 
 def test_a_blank_text_is_not_a_value(lab: Lab, blank: str) -> None:
     checker = claiming(lambda _: {"recomputed": {"mean": blank}})
     with lab.open(checker=checker, solver=answering(Verdict.SAT)) as run:
-        lab.advance(run, "validate_population")
+        lab.advance(run, "compare_readers")
         refused("claim_invalid", lab.phase, run, "check_population")
 
 

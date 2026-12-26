@@ -9,6 +9,7 @@ from bettong.errors import ValidationError
 from bettong.exact import parse_rational
 from bettong.rules import compile_rules
 from bettong.schemas import raise_problems, validate_instance
+from bettong.second import listed_sha256
 
 MAX_GOLDEN_PAIRS = 10_000  # the golden rows are held in memory
 
@@ -21,7 +22,9 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     claim ids, and every claim id unless the mode is exploratory; publication.csv_columns has unit_ref,
     claim_id when there are several claims, and no "reported." column but reported.<table>.<field> of a reported
     field that a claim uses; independent.required with engine "none" is
-    invalid; engine lean or both needs a command.
+    invalid; engine lean needs a command, and a command needs command_sha256. second_reader names a program, its
+    files as second.listed_sha256 takes them; only an exploratory contract may say why there is none instead
+    (none_because).
     regression.expected lists at most MAX_GOLDEN_PAIRS pairs.
     A present content_sha256 must equal contract_content_sha256. Frozen and prospective contracts must carry one.
     The content hash is always computed, so a valid contract always has one.
@@ -60,8 +63,15 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     independent = contract["solver"]["independent"]
     if independent["required"] and independent["engine"] == "none":
         problems.append("$.solver.independent: required but engine is none")
-    if independent["engine"] in ("lean", "both") and not independent["command"]:
-        problems.append(f"$.solver.independent.command: engine {independent['engine']} needs a command")
+    if independent["engine"] == "lean" and not independent["command"]:
+        problems.append("$.solver.independent.command: engine lean needs a command")
+    if independent["command"] and "command_sha256" not in independent:
+        problems.append("$.solver.independent.command_sha256: a command needs the SHA-256 of its program")
+    if "none_because" in contract["second_reader"]:
+        if contract["mode"] != "exploratory":
+            problems.append("$.second_reader: a contract that can be promoted needs a second reader")
+    else:
+        listed_sha256(contract["second_reader"]["files"])
     raise_problems(
         "contract",
         problems,
@@ -106,18 +116,6 @@ def contract_content_sha256(contract: Mapping[str, Any]) -> str:
     Raises ValidationError (not_canonical) when the contract cannot be encoded canonically.
     """
     return digest_of({key: value for key, value in contract.items() if key != "content_sha256"})
-
-
-def replication_required(contract: Mapping[str, Any]) -> bool:
-    """Return whether a valid contract demands an independent recount of its results.
-
-    True when promotion.require_independent_replication is set, or when solver.independent is required with
-    engine second-implementation or both. No side effects.
-    """
-    independent = contract["solver"]["independent"]
-    return contract["promotion"]["require_independent_replication"] or (
-        independent["required"] and independent["engine"] in ("second-implementation", "both")
-    )
 
 
 def validate_registry(registry: Mapping[str, Any]) -> None:

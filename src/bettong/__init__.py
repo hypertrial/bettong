@@ -24,6 +24,7 @@ from bettong.pipeline import (
     build_audit_report,
     build_publication_candidate,
     check_population,
+    compare_readers,
     decode_population,
     freeze_contract,
     open_correction,
@@ -32,7 +33,6 @@ from bettong.pipeline import (
     register_sources,
     replay_evidence_record,
     replay_evidence_records,
-    replicate_independent,
     validate_population,
 )
 from bettong.policy import GateResult, Policy, can_promote
@@ -78,6 +78,7 @@ __all__ = [
     "check_golden",
     "check_population",
     "claim_digest_for",
+    "compare_readers",
     "contract_content_sha256",
     "decode_population",
     "fetch_url",
@@ -95,7 +96,6 @@ __all__ = [
     "replay_evidence",
     "replay_evidence_record",
     "replay_evidence_records",
-    "replicate_independent",
     "run_negative_controls",
     "run_solver",
     "scale_to_integers",

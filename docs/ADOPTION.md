@@ -50,13 +50,17 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    - Give no `recomputed` value under the name of a record field that is null in every row (`claim_invalid`).
    - The subclaim ids `population`, `data:<reason>` and `method:<name>` are reserved.
 
-4. Add the adapters that the contract needs. Put them in `ADAPTERS` in `cli.py`.
-   - `independent`: the scaffold's contract requires a second implementation. Read the raw files without the reader
-     or the checker. Return `{claim_id: counts}` for every claim, with `expected`, `compatible` and `contradictory`,
-     and any other count the audit has, each equal to that claim's count in the audit. Only totals are compared.
-   - `lean`: a `LeanBridge`, needed for `lean-input` derivations under any engine, and when the engine is `lean` or
-     `both`. Its command and timeout must equal `solver.independent.command` and `timeout_seconds` in the contract.
-     `linear` claims need no adapter: the command itself checks their certificates.
+4. Write the second reader, `contracts/<slug>/second_reader.py`, and add the adapters that the contract needs, in
+   `ADAPTERS` in `cli.py`.
+   - The second reader is a program, not an adapter. Write it from the description of the raw format, with no code of
+     the lab and without looking at the reader. Its docstring says what to print: every row as text, the units each
+     claim covers, and its own verdict for each pair of a `lab` claim. Put its SHA-256 in the contract's
+     `second_reader.files` after every change. It may be in any language: name it in `second_reader.command`. Only an
+     exploratory contract may give `{"none_because": "..."}` instead, and it cannot be promoted.
+   - `lean`: a `LeanBridge`, needed for `lean-input` derivations under any engine, and when the engine is `lean`. Its
+     command and timeout must equal `solver.independent.command` and `timeout_seconds` in the contract, and
+     `command_sha256` must be the SHA-256 of the program the command starts. `linear` claims need no adapter: the
+     command itself checks their certificates.
    - `replay`: decides `exact` and `lean-input` records. Without it, qualify blocks.
    - `formatter`: only when the publication has text or a figure. Its methods must be deterministic. Set
      `figure_name` to `figure.<extension>` if it writes a figure.
@@ -177,16 +181,16 @@ from bettong.pipeline import (
     build_audit_report,
     build_publication_candidate,
     check_population,
+    compare_readers,
     decode_population,
     freeze_contract,
     promote_publication,
     qualify_investigation,
     register_sources,
-    replicate_independent,
     validate_population,
 )
 
-from widgets_check.adapters import CONTROLS, Checker, Formatter, Reader, Recount
+from widgets_check.adapters import CONTROLS, Checker, Formatter, Reader
 
 REPO = Path(__file__).resolve().parents[2]
 CONTRACT = REPO / "contracts" / "widgets-check-contract-v1.json"
@@ -196,9 +200,7 @@ GOLDEN = REPO / "investigations" / "widgets-check" / "golden.csv"
 PUBLICATION = REPO / "publication"
 DATA_ROOT = Path(os.environ["WIDGETS_CHECK_DATA_DIR"])  # absolute, and not shared with another investigation
 SOURCE = Path(os.environ["WIDGETS_CHECK_SOURCE"])  # the raw file, absolute, kept outside the repo
-ADAPTERS = Adapters(
-    reader=Reader(), checker=Checker(), independent=Recount(), formatter=Formatter(), controls=CONTROLS
-)
+ADAPTERS = Adapters(reader=Reader(), checker=Checker(), formatter=Formatter(), controls=CONTROLS)
 
 
 def open_run(actor: Actor, revision: str) -> Run:
@@ -223,8 +225,8 @@ def main(step: str, session: str, revision: str) -> None:
             acquire_sources(run, [{"source_id": "widgets", "path": str(SOURCE)}])
             decode_population(run)
             validate_population(run)
+            compare_readers(run)
             check_population(run)
-            replicate_independent(run)
             build_audit_report(run, window="invented window")
             qualify_investigation(run, golden_path=GOLDEN)
             build_publication_candidate(run)

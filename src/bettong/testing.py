@@ -89,6 +89,7 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
 
     changes replace whole top-level fields; the result is not validated. regression.expected lists widget-1 for
     claim "mean", and regression.golden_sha256 is a placeholder of zeros, so a test that qualifies must replace regression.
+    second_reader gives none_because, so no program runs.
     """
     contract: dict[str, Any] = {
         "schema": "bettong.contract/2",
@@ -112,6 +113,7 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
             "timeout_seconds": 10,
             "independent": {"required": False, "engine": "none", "command": [], "timeout_seconds": 10},
         },
+        "second_reader": {"none_because": "A synthetic contract has no second reader."},
         "regression": {
             "golden_ref": "golden.json",
             "golden_sha256": "0" * 64,
@@ -131,7 +133,6 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
         "promotion": {
             "min_coverage": "2/3",
             "max_inconclusive": 0,
-            "require_independent_replication": False,
         },
         "publication": {"csv_columns": ["claim_id", "unit_ref", "verdict"], "allow_preliminary": False},
         "extensions": {},
@@ -140,8 +141,17 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
 
 
 def frozen_contract(**changes: Any) -> dict[str, Any]:
-    """Return exploratory_contract(**changes) in frozen mode (unless changes set mode), sealed."""
-    contract = exploratory_contract(**{"mode": "frozen", **changes})
+    """Return exploratory_contract(**changes) in frozen mode (unless changes set mode), sealed.
+
+    A contract that can be promoted needs a second reader: unless changes give second_reader, it names
+    second_reader.py with a placeholder hash of zeros, so a test that runs it must replace second_reader.
+    """
+    program = {
+        "command": ["python3", "second_reader.py"],
+        "files": [{"path": "second_reader.py", "sha256": "0" * 64}],
+        "timeout_seconds": 60,
+    }
+    contract = exploratory_contract(**{"mode": "frozen", "second_reader": program, **changes})
     return {**contract, "content_sha256": contract_content_sha256(contract)}
 
 

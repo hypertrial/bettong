@@ -24,7 +24,7 @@ from types import TracebackType
 from typing import Any, Concatenate, Protocol, Self, cast
 
 import bettong
-from bettong.audit import FRAME_KIND, build_audit, check_headline, gate_failures, recount_frame
+from bettong.audit import FRAME_KIND, build_audit, gate_failures
 from bettong.canonical import (
     canonical_json_bytes,
     digest_of,
@@ -40,7 +40,6 @@ from bettong.contracts import (
     contract_content_sha256,
     load_contract,
     load_registry,
-    replication_required,
     validate_contract,
 )
 from bettong.errors import (
@@ -77,7 +76,7 @@ from bettong.evidence import (
     replayer,
 )
 from bettong.fetch import Transport, fetch_url
-from bettong.leanbridge import LeanBridge, check_agreement
+from bettong.leanbridge import LeanBridge, check_agreement, check_program
 from bettong.ledger import (
     ROLES,
     STATEMENTS,
@@ -85,7 +84,6 @@ from bettong.ledger import (
     Ledger,
     RunState,
     build_attestation,
-    required_statements,
     verify_attestation,
 )
 from bettong.policy import Policy, Usage, can_promote
@@ -95,11 +93,21 @@ from bettong.publication import (
     build_manifest,
     derive_publication,
     evidence_rows,
+    lab_result,
     validate_manifest,
 )
 from bettong.regression import NegativeControl, check_golden, qualify, run_negative_controls
 from bettong.rules import MAX_CLAIM_CELLS, Rules, claim_cells, compile_rules, solver_work
 from bettong.schemas import raise_problems, validate_instance
+from bettong.second import (
+    Differences,
+    Second,
+    compare_pairs,
+    compare_rows,
+    compare_verdicts,
+    program_sha256,
+    run_second,
+)
 from bettong.solver import DECISIVE, Solver, SolverResult, Verdict, run_solver
 from bettong.store import Store, pack_values, sort_key
 from bettong.worker import Workers, worker_count
@@ -111,8 +119,8 @@ PHASES: dict[str, tuple[str, ...]] = {
     "acquire_sources": ("operator",),
     "decode_population": ("operator",),
     "validate_population": ("operator",),
+    "compare_readers": ("operator",),
     "check_population": ("operator",),
-    "replicate_independent": ("operator", "falsifier"),
     "build_audit_report": ("operator",),
     "qualify_investigation": ("operator", "falsifier"),
     "build_publication_candidate": ("operator",),
@@ -183,26 +191,12 @@ class CheckerAdapter(Protocol):
         ...
 
 
-class IndependentAdapter(Protocol):
-    """A second implementation that reads the source files without the production reader."""
-
-    def recompute(self, source_refs: list[dict[str, Any]], contract: dict[str, Any]) -> dict[str, Any]:
-        """Return {claim_id: counts} for every claim of the contract, comparable to the audit's claims. Each
-        source ref has id, url, sha256 and path. counts holds at least expected, compatible and contradictory.
-
-        Only the totals of each claim are compared, not units, so two opposite errors cancel out.
-        """
-        ...
-
-
 @dataclass(frozen=True)
 class Adapters:
     """The lab code, and the second methods, that a run uses.
 
     reader decodes source files. checker checks each "lab" claim of each unit; a contract whose claims are all
-    "linear" needs none. independent recounts the totals of each claim; it is needed when
-    the contract requires replication. lean is the LeanBridge for lean-input payloads, and for engine lean or
-    both. formatter derives publication text and the figure. solver decides smtlib payloads, by run_solver
+    "linear" needs none. lean is the LeanBridge for lean-input payloads, and for engine lean. formatter derives publication text and the figure. solver decides smtlib payloads, by run_solver
     unless replaced. replay re-derives lean-input and exact payloads. controls are the negative controls of
     qualification.
 
@@ -212,7 +206,6 @@ class Adapters:
 
     reader: ReaderAdapter
     checker: CheckerAdapter | None = None
-    independent: IndependentAdapter | None = None
     lean: LeanBridge | None = None
     formatter: FormatterAdapter | None = None
     solver: Solver = run_solver
@@ -251,6 +244,7 @@ class Run:
     adapters: Adapters
     git_revision: str
     usage: Usage
+    folder: Path  # of the contract's file: the paths of the second reader's files are relative to it
     workers: Workers = field(default_factory=Workers)  # for the full check of evidence; closed after a phase
     # Reset by the wrapper for each phase: when it began, its ledger action, the outputs to keep if it fails,
     # the ledger head its result depends on (None: any), what to do once its event is in the ledger, and whether
@@ -261,6 +255,7 @@ class Run:
     _judged_on: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _then: Callable[[], None] | None = field(default=None, init=False, repr=False)
     _aside: bool = field(default=False, init=False, repr=False)
+    _hashed: bool = field(default=False, init=False, repr=False)  # the re-decider's program, in this phase
 
     @classmethod
     def open(
@@ -278,7 +273,8 @@ class Run:
 
         The state lives in data_root/state/<contract content sha256>.json, so an edited contract starts
         clean, budgets included. git_revision is the lab's revision, recorded in evidence. data_root must be
-        absolute. An investigation has one data root, which it shares with no other.
+        absolute. An investigation has one data root, which it shares with no other. The folder of contract_path
+        holds the files of the second reader.
 
         workers is the number of processes that check packs of evidence (None: the usable CPUs less two, at
         least 1; with few packs, none are started). They import Bettong only: the lab's adapters run in this
@@ -349,6 +345,7 @@ class Run:
             adapters,
             git_revision,
             usage,
+            contract_path.absolute().parent,
             processes,
         )
 
@@ -493,7 +490,7 @@ def _phase[**P](
         run.store.require_writer()  # a closed run has no lock, so it must not touch the state file
         run.ledger.verify(run.state.ledger_head)
         run._action = f"run {run.contract['mode']}"  # exploratory findings are tagged in the ledger
-        run._kept, run._judged_on, run._then, run._aside = {}, None, None, False
+        run._kept, run._judged_on, run._then, run._aside, run._hashed = {}, None, None, False, False
         inputs = {"contract": run.state.contract_content_sha256}
         run._started = time.monotonic()
 
@@ -619,6 +616,8 @@ def _load(run: Run, name: str) -> Any:
 def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> PhaseResult:
     """Freeze a contract file in place, and pin its version and content hash in the ledger.
 
+    The files of the second reader, beside the contract, must have the hashes it lists.
+
     An exploratory contract becomes frozen. A prospective one stays prospective, and needs a freeze event for
     the version before it. The result has the output "contract", the content hash. The event is written
     before the file, so after a crash in between the same call writes the file. A contract that is already
@@ -628,7 +627,7 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     Raises PolicyDeniedError: role_not_allowed, and contract_version_frozen when the ledger pins other content
     for this version. Raises PreconditionError: previous_version_not_frozen, and ledger_moved
     (retryable) when another event was added since the ledger was read. Raises ValidationError
-    (investigation_mismatch), and the errors of load_json, validate_contract, Ledger and write_atomic.
+    (investigation_mismatch, second_reader_changed), and the errors of load_json, validate_contract, Ledger and write_atomic.
     Side effects: appends one event, also for a failure, and replaces the file. A draft that would not be a
     valid contract once frozen, or a ledger of another investigation, is refused before either is touched.
     """
@@ -647,6 +646,7 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
         _require_role("freeze_contract", actor)
         if "content_sha256" in draft:
             validate_contract(draft)
+        program_sha256(contract_path.parent, sealed["second_reader"]["files"])
         if sealed["mode"] == "prospective":
             before = frozen_as(events, version - 1)
             if before is None:
@@ -1183,6 +1183,112 @@ def _row_problems(rules: Rules, row: Any) -> Iterator[str]:
 
 
 @_phase
+def compare_readers(run: Run) -> PhaseResult:
+    """Run the contract's second reader over the raw files, compare what it read with the packs of rows and the
+    frame, and store the asset "second". No claim is decided before this has passed.
+
+    The program (second.run_second) gets copies of its files and of the raw files, each with its registry entry,
+    and the contract's tables and claims. The rows of each unit must be the same multisets, as text without the
+    spaces at both ends (1.5 and 1.50 differ: rounding is read from the text), and the pairs it expects those of
+    the frame. Its verdicts of "lab" claims are kept, and compared only by build_audit_report.
+
+    The asset holds program_sha256, rows by table and pairs by claim (both of the second reader), rows_sha256 (of
+    the rows it wrote), verdict_packs, and differences: for rows and for pairs the counts and the first 100 with
+    their data. With none_because, the asset holds that reason, and no program runs.
+
+    Raises ValidationError: readers_disagree (after the asset is stored, and its digest is in the outputs of the
+    failed event; the message counts by table and claim, without data), contract_drift, frame_mismatch and the
+    errors of second.run_second; BlockedError (second_reader_missing, second_reader_failed,
+    second_reader_timeout); PolicyDeniedError (budget_exceeded, also when the time left cut the program's timeout
+    short); and the errors of every phase.
+    """
+    _rules(run)
+    settings = run.contract["second_reader"]
+    if "none_because" in settings:
+        outputs = {"second": run.store.put_asset(settings)}
+        return PhaseResult("compare_readers", outputs, dict(settings))
+    second, digest = _read_again(run, "second")
+    return PhaseResult("compare_readers", {"second": digest}, {"rows": second.rows, "pairs": second.pairs})
+
+
+def _read_again(run: Run, name: str) -> tuple[Second, str]:
+    """Run the second reader, compare its rows and pairs with ours, and store the result as an asset, whose digest
+    is returned. Raises readers_disagree, with the asset as the output name, when they differ.
+    """
+    settings = run.contract["second_reader"]
+    registry = {source["id"]: source for source in _load(run, "registry")["sources"]}
+    sources = [{**registry[item["id"]], **item} for item in _load(run, "sources")]
+    left, limit = _time_left(run), settings["timeout_seconds"]
+    try:
+        second = run_second(
+            run.folder,
+            settings["files"],
+            settings["command"],
+            min(limit, left),
+            sources,
+            run.contract["tables"],
+            run.contract["claims"],
+            run.store,
+        )
+    except BlockedError as error:
+        if error.code == "second_reader_timeout" and left < limit:
+            raise out_of_time() from None
+        raise
+    units = _load(run, "units")["packs"]
+    _check_frame(run, units)
+    found = {
+        "rows": compare_rows(second, _our_rows(run)),
+        "pairs": compare_pairs(second, _our_pairs(run, units)),
+    }
+    asset = {
+        "program_sha256": second.program_sha256,
+        "rows": second.rows,
+        "pairs": second.pairs,
+        "rows_sha256": digest_of(list(second.row_packs)),
+        "verdict_packs": list(second.verdict_packs),
+        "differences": {what: {"counts": item.counts, "first": item.first} for what, item in found.items()},
+    }
+    digest = run.store.put_asset(asset)
+    if any(found.values()):
+        run._kept = {**run._kept, name: digest}
+        raise ValidationError(
+            f"the second reader disagrees: {_counted(found)}",
+            code="readers_disagree",
+            next_action=f"The asset {digest} holds the first differences. Find out which reader is wrong, and do "
+            "not edit either to match. A corrected second reader needs a new contract version.",
+        )
+    return second, digest
+
+
+def _our_rows(run: Run) -> Iterator[tuple[str, str, str, dict[str, str]]]:
+    """Yield the rows of the packs of rows, as compare_rows takes them, holding one pack's bytes."""
+    fields = {table["id"]: [item["id"] for item in table["fields"]] for table in run.contract["tables"]}
+    for pack in _load(run, "observations")["packs"]:
+        _time_left(run)
+        # A line at a time: parsing whole packs of rows (store.get_pack) grows the resident size with every pack.
+        for line in run.store.get_pack_bytes(pack["sha256"]).split(b"\n")[:-1]:
+            unit, table, sha256, _, values = loads_strict(line)
+            yield unit, table, sha256, dict(zip(fields[table], values, strict=True))
+
+
+def _our_pairs(run: Run, packs: Sequence[str]) -> Iterator[tuple[str, str]]:
+    """Yield the pairs of the packs of units, which the caller has held against the frame."""
+    for digest in packs:
+        _time_left(run)
+        for claim_id, unit, _ in run.store.get_pack(digest):
+            yield claim_id, unit
+
+
+def _counted(found: Mapping[str, Differences]) -> str:
+    """Say how many differences there are, by table or claim: ids and counts, never data."""
+    return "; ".join(
+        f"{what} of {name}: {sides['only_ours']} only ours, {sides['only_theirs']} only theirs"
+        for what, differences in found.items()
+        for name, sides in sorted(differences.counts.items())
+    )
+
+
+@_phase
 def check_population(run: Run) -> PhaseResult:
     """Check every claim of every unit that is not missing, a pack of units at a time, and store the asset
     "evidence".
@@ -1200,7 +1306,7 @@ def check_population(run: Run) -> PhaseResult:
     A "linear" claim runs no lab code. Bettong decides it with rules.decide, in the run's workers, a pack of rows
     and a claim to a job, and checks its own decision. The record's derivation has kind "declared" and the
     decision as canonical JSON; recomputed, subclaims and assumptions are empty. No second method runs here: with
-    engine lean or both, qualification and attestation give the certificates to the checker (qualify_investigation).
+    engine lean, qualification and attestation give the certificates to the checker (qualify_investigation).
     The verdict is UNAVAILABLE when a
     number that the claim needs is not there (as below, with the cells that its readings use), else that of the
     decision. A unit whose decision says "timeout" is decided once more after all jobs, alone, and that counts.
@@ -1211,7 +1317,7 @@ def check_population(run: Run) -> PhaseResult:
 
     The checker's verdict never stands alone. When it is SAT or UNSAT, a second method decides the same
     derivation: the solver for smtlib, the re-decider for lean-input, the replay adapter for exact. When
-    solver.independent.engine is lean or both, the re-decider decides every such pair too. check_agreement
+    solver.independent.engine is lean, the re-decider decides every such pair too. check_agreement
     combines them, so a disagreement is ERROR. Each method's own verdict is a subclaim "method:<name>", with
     the names checker, solver, lean and replay.
 
@@ -1229,7 +1335,8 @@ def check_population(run: Run) -> PhaseResult:
     pairs are its pairs, each once, the packs of rows follow each other, and each pack's names are those of its
     rows. contract_drift when run.contract was changed.
 
-    Raises BlockedError (checker_missing, when a claim's check is "lab" and Adapters has no checker;
+    Raises ValidationError (command_changed) and PreconditionError (redecider_missing) when the re-decider's
+    program is not the contract's; BlockedError (checker_missing, when a claim's check is "lab" and Adapters has no checker;
     second_method_missing),
     PolicyDeniedError (command_not_allowed when the re-decider's
     command or timeout is not the contract's, budget_exceeded), PreconditionError (solver_missing),
@@ -1725,7 +1832,7 @@ def _second_methods(run: Run, claim: ClaimResult, draft: Mapping[str, Any]) -> d
     """Decide a claim again with every method it needs. draft is its evidence so far."""
     adapters, settings = run.adapters, run.contract["solver"]
     needed = [_METHOD_FOR[claim["derivation"]["kind"]]]
-    if settings["independent"]["engine"] in ("lean", "both") and "lean" not in needed:
+    if settings["independent"]["engine"] == "lean" and "lean" not in needed:
         needed.append("lean")
     lacking = [name for name in needed if getattr(adapters, name) is None]
     if lacking:
@@ -1823,23 +1930,15 @@ def _require_contract_command(run: Run, lean: LeanBridge) -> None:
             code="command_not_allowed",
             next_action="Build the LeanBridge from solver.independent.command and timeout_seconds.",
         )
+    _require_program(run)
 
 
-@_phase
-def replicate_independent(run: Run) -> PhaseResult:
-    """Recount the results with the independent adapter, and store the asset "replication".
-
-    The asset holds required (whether the contract demands a recount) and counts, by claim id, which are null
-    when no recount ran. A recount runs whenever the adapter is supplied, and must then agree. It compares the
-    totals of each claim, not units, so two opposite errors cancel out.
-
-    Raises BlockedError (independent_adapter_missing) when one is required but not supplied, ValidationError
-    (frame_mismatch when the reader now expects other pairs than validate_population judged,
-    replication_mismatch), and the errors of the adapter and every phase.
-    """
-    counts = _recount(run, _frame_pairs(run))
-    asset = {"required": replication_required(run.contract), "counts": counts}
-    return PhaseResult("replicate_independent", {"replication": run.store.put_asset(asset)}, asset)
+def _require_program(run: Run) -> None:
+    """Hash the program of solver.independent.command before a phase first uses it (check_program)."""
+    if not run._hashed:
+        independent = run.contract["solver"]["independent"]
+        check_program(independent["command"], independent["command_sha256"])
+        run._hashed = True
 
 
 def _frame_pairs(run: Run) -> list[tuple[str, str]]:
@@ -1905,10 +2004,12 @@ def _replayer(run: Run) -> Replayer:
 
 
 def _second_checker(run: Run) -> tuple[tuple[str, ...], float, float] | None:
-    """Return the command and timeout that also check declared decisions, when the engine is lean or both."""
+    """Return the command, the timeout and the end of the runtime for the program that also checks declared
+    decisions, when the engine is lean."""
     independent = run.contract["solver"]["independent"]
-    if independent["engine"] not in ("lean", "both"):
+    if independent["engine"] != "lean":
         return None
+    _require_program(run)
     ends = time.monotonic() + _time_left(run)
     return tuple(independent["command"]), independent["timeout_seconds"], ends
 
@@ -1966,40 +2067,6 @@ def _given(found: ReplayResult | BettongError) -> ReplayResult:
     return found
 
 
-def _recount(run: Run, expected: Sequence[tuple[str, str]]) -> dict[str, Any] | None:
-    """Return the independent adapter's counts once they equal the evidence's, or None without an adapter."""
-    independent = run.adapters.independent
-    if independent is None:
-        if replication_required(run.contract):
-            raise BlockedError(
-                "the contract requires an independent recount, but no adapter for one is supplied",
-                code="independent_adapter_missing",
-                next_action="Supply Adapters.independent, then run the phase again.",
-            )
-        return None
-    sources = [{**item, "path": str(run.store.raw_path(item["sha256"]))} for item in _load(run, "sources")]
-    found = call_adapter(
-        "independent adapter", lambda: independent.recompute(sources, deepcopy(run.contract))
-    )
-    _hash_sources(run)  # in case the adapter changed a file
-    counts = loads_strict(canonical_json_bytes(found))
-    index = _index(run)
-    packs = checked_packs(_evidence(run, index), contract=run.contract, listed=index["packs"], need="counts")
-    try:
-        check_headline(
-            recount_frame(run.contract, packs, expected), counts if isinstance(counts, dict) else {}
-        )
-    except ValidationError as error:
-        if error.code == "replication_mismatch":
-            error.next_action = (
-                "Find out which side is wrong, and do not edit either to match. If a verdict was wrong, correct "
-                "the checker and run every phase from check_population. If the reader was wrong, start from "
-                "decode_population. If the recount was wrong, correct it and run this phase again."
-            )
-        raise
-    return counts
-
-
 def _hash_sources(run: Run) -> None:
     for source in _load(run, "sources"):
         run.store.raw_path(source["sha256"])
@@ -2010,8 +2077,16 @@ def build_audit_report(run: Run, *, window: str) -> PhaseResult:
     """Audit the evidence against the pairs of the frame, and store the asset "audit".
 
     Params: window describes the period covered. The frame kind follows the contract mode. Low coverage is
-    recorded here, and stops qualify_investigation. Raises ValidationError (frame_mismatch when the reader now
-    expects other pairs than the frame), and the errors of build_audit, the reader and every phase.
+    recorded here, and stops qualify_investigation.
+
+    Every claim is checked by now, so here the second reader's verdicts of "lab" claims are compared with the
+    records: SAT against UNSAT, or a decided record without a verdict of theirs, is a disagreement. The audit's
+    second_reader gives the program's digest, its rows and pairs, and for each lab claim the pairs both decided
+    alike and those only one side decided; or none_because.
+
+    Raises ValidationError: verdicts_disagree (the counts and the first 100 are in an asset, the output
+    "disagreement" of the failed event), frame_mismatch when the reader now expects other pairs than the frame,
+    and the errors of build_audit, the reader and every phase.
     """
     audit = _audit(run, window)
     data = {"counts": audit["counts"], "claims": audit["claims"]}
@@ -2019,7 +2094,7 @@ def build_audit_report(run: Run, *, window: str) -> PhaseResult:
 
 
 def _audit(run: Run, window: str) -> dict[str, Any]:
-    used = ("sources", "observations", "units", "frame", "evidence", "replication")
+    used = ("sources", "observations", "units", "frame", "evidence", "second")
     index = _index(run)
     if index["observations"] != run.state.digests["observations"]:
         raise _packs_disagree("the evidence was made from other observations")
@@ -2030,6 +2105,7 @@ def _audit(run: Run, window: str) -> dict[str, Any]:
         expected_refs=_frame_pairs(run),
         inputs={name: run.state.digests[name] for name in used},
         made_by=index["made_by"],
+        second_reader=partial(_second_reader, run, index),  # compared once the evidence is counted
     )
     if audit["packs"] != index["packs"]:
         raise ValidationError(
@@ -2038,6 +2114,54 @@ def _audit(run: Run, window: str) -> dict[str, Any]:
             next_action="Run check_population and every phase after it again.",
         )
     return audit
+
+
+def _second_reader(run: Run, index: Mapping[str, Any], second: Second | None = None) -> dict[str, Any]:
+    """Return the audit's second_reader, after comparing the verdicts of the "lab" claims with the records that
+    index lists. second is what the second reader has just written; None: what compare_readers kept of it.
+    """
+    settings = run.contract["second_reader"]
+    if "none_because" in settings:
+        return dict(settings)
+    if second is None:  # of what compare_readers kept, only the verdicts are read again
+        kept = _load(run, "second")
+        packs = tuple(kept["verdict_packs"])
+        second = Second(kept["program_sha256"], kept["rows"], kept["pairs"], (), (), packs, {}, run.store)
+    lab = [claim["id"] for claim in run.contract["claims"] if claim["check"] == "lab"]
+    entries = [entry for entry in index["packs"] if entry["claim_id"] in lab]
+    found = compare_verdicts(second, _verdicts(run, entries))
+    if found:
+        asset = run.store.put_asset({"counts": found.counts, "first": found.first})
+        run._kept = {**run._kept, "disagreement": asset}
+        raise ValidationError(
+            f"the second reader decides otherwise: {_counted({'verdicts': found})}",
+            code="verdicts_disagree",
+            next_action=f"The asset {asset} holds the first of them. Find out which side is wrong, and do not "
+            "edit either to match.",
+        )
+    return {
+        "program_sha256": second.program_sha256,
+        "rows": second.rows,
+        "pairs": second.pairs,
+        "verdicts": {
+            claim_id: {
+                "agreed": found.agreed[claim_id],
+                "second_decides": found.second_decides[claim_id],
+                "first_decides": found.first_decides[claim_id],
+            }
+            for claim_id in lab
+        },
+    }
+
+
+def _verdicts(run: Run, entries: Sequence[Mapping[str, Any]]) -> Iterator[tuple[str, str, str]]:
+    """Yield (claim_id, unit_ref, verdict) of the records of these entries of an evidence index, checked."""
+    if not entries:
+        return
+    packs = _evidence(run, {"packs": entries})
+    for entry, records in checked_packs(packs, contract=run.contract, listed=entries, need="counts"):
+        for record in records:
+            yield entry["claim_id"], record["subject"]["ref"], record["verdict"]
 
 
 def _checked_audit(run: Run) -> dict[str, Any]:
@@ -2061,9 +2185,9 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     The gates are those of can_promote, on an audit rebuilt from the evidence, and a replay of every decisive
     record and every declared one. The rows of every record must be those of the packs of rows. The asset holds
     golden, controls, replay (the number of records replayed), unproven (by "linear" claim, the verified records in
-    which deciding again did not come to every word) and failures.
+    which deciding again did not come to every word), failures and, when the re-decider ran, command_sha256.
 
-    When solver.independent.engine is lean or both, every certificate of every declared record, and of every golden
+    When solver.independent.engine is lean, every certificate of every declared record, and of every golden
     unit of a "linear" claim, also goes to the program that solver.independent.command names, which speaks as lean/
     (bettong-check) does: one process for a pack of records, within timeout_seconds, and no adapter. solver_calls is
     charged one for each such record before the first call. A certificate it does not accept is verdict_mismatch, a
@@ -2076,7 +2200,8 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     Raises BlockedError (not_qualified) naming every failed code, also when the replay is cut short after a
     failure was found: then the code that stopped it is named too. The asset is kept, and its digest is in the
     outputs of the blocked event. Raises PreconditionError (golden_drift, no_negative_controls),
-    ValidationError (audit_mismatch, frame_mismatch, verdict_mismatch, evidence_mismatch), PreconditionError
+    ValidationError (audit_mismatch, frame_mismatch, verdict_mismatch, evidence_mismatch, verdicts_disagree,
+    command_changed), PreconditionError
     (redecider_missing), BlockedError (redecider_failed), and the errors of check_population and every phase.
     """
     results = _evaluate(run, "qualification", golden_path)
@@ -2155,6 +2280,8 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
             }
         )
     results |= {"replay": replayed, "unproven": unproven, "failures": failures}
+    if run._hashed:
+        results["command_sha256"] = run.contract["solver"]["independent"]["command_sha256"]
     run._kept = {name: run.store.put_asset(results)}
     _stop_on(failures, "not_qualified", f"The asset {run._kept[name]} lists what to do for each.")
     return results
@@ -2207,7 +2334,7 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
 
 def _replay(run: Run, record: Mapping[str, Any], under: Replayer) -> ReplayResult:
     """Replay a record that has passed check_evidence, and run the re-decider too when it decided the record or
-    the contract's engine is lean or both. A declared record is replayed against its rows alone, and decided once
+    the contract's engine is lean. A declared record is replayed against its rows alone, and decided once
     more, charged to solver_calls, when something in it rests on a solver's word. The checker that qualification and
     attestation ask about declared records runs in the replay of their packs (_evaluate), not here.
 
@@ -2237,7 +2364,7 @@ def _replay(run: Run, record: Mapping[str, Any], under: Replayer) -> ReplayResul
             return judge(again=True, spent=spent)
         finally:
             run.usage.solver_calls += sum(spent) - most if spent else 0
-    needs_lean = run.contract["solver"]["independent"]["engine"] in ("lean", "both") or any(
+    needs_lean = run.contract["solver"]["independent"]["engine"] == "lean" or any(
         item["id"] == "method:lean" for item in record["subclaims"]
     )
     if result.status != "verified" or not needs_lean:
@@ -2392,18 +2519,20 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
     """Run every check again in the verifier's session, then sign the candidate's claim digest.
 
     Computed again, with this session's adapters: the audit from the evidence and the pairs the reader expects
-    now, the replay of every decisive record, the golden regression, the negative controls, the independent
-    recount from the raw files, and the manifest with its text, files, sources and predecessor. The operator's
-    qualification is not used. Every raw file is hashed again. Stores the assets "verification" (as
-    qualify_investigation's), "attestation", whose ledger_ref is the hash of the candidate's event, and
-    "attested", the manifest with that status and attestation. independent_replicated is signed only when a
-    recount ran. Not computed again: the observations and the checker's results, which rest on the operator.
+    now, the replay of every decisive record, the golden regression, the negative controls, and the manifest with
+    its text, files, sources and predecessor. The second reader runs again over the raw files, and its rows, pairs
+    and lab verdicts are compared with the packs in the store; what the audit says of it must still hold. The
+    operator's qualification is not used. Every raw file is hashed again. Stores the assets
+    "verification" (as qualify_investigation's), "attestation", whose ledger_ref is the hash of the candidate's
+    event, and "attested", the manifest with that status and attestation. Not computed again: the observations and
+    the checker's results, which rest on the operator.
 
     Raises PolicyDeniedError: same_session (this session acted in another role, ran another phase, or is the
     one that the audit says made the evidence) and exploratory_not_promotable. Raises BlockedError (not_qualified, with the asset kept,
-    independent_adapter_missing, and formatter_missing when the manifest has text or a figure),
-    ValidationError (candidate_mismatch, replication_mismatch), and the errors of qualify_investigation,
-    validate_manifest and every phase.
+    second_reader_missing when this machine lacks the program, and formatter_missing when the manifest has text
+    or a figure), ValidationError (candidate_mismatch, readers_disagree with the asset "reread" kept,
+    verdicts_disagree, audit_mismatch when the program now leaves other pairs undecided), and the errors of
+    compare_readers, qualify_investigation, validate_manifest and every phase.
     """
     if run.actor.session_id in _operating_sessions(run) | {_maker_session(run)}:
         raise PolicyDeniedError(
@@ -2420,13 +2549,14 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
             next_action="Freeze the contract and run the investigation under it.",
         )
     _hash_sources(run)
+    _require_second_reader(run)  # before the long part
     _evaluate(run, "verification", golden_path)
-    recounted = _recount(run, _frame_pairs(run))
+    _compare_again(run)
     _check_manifest(run, manifest)
     attestation = build_attestation(
         subject_digest=manifest["claim_digest"],
         actor=run.actor,
-        statements=required_statements(run.contract) if recounted is None else STATEMENTS,
+        statements=STATEMENTS,
         ledger_ref=next(_proofs(run, "build_publication_candidate"))["hash"],
     )
     attested = {**manifest, "status": "attested", "attestation": digest_of(attestation)}
@@ -2437,6 +2567,31 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
         "attested": run.store.put_asset(attested),
     }
     return PhaseResult("attest_publication", outputs, {"attestation": attestation})
+
+
+def _require_second_reader(run: Run) -> None:
+    """Refuse (second_reader_missing) to attest where the second reader's files are not beside the contract."""
+    paths = [entry["path"] for entry in run.contract["second_reader"]["files"]]
+    if absent := [path for path in paths if not os.path.lexists(run.folder / path)]:
+        raise BlockedError(
+            f"the second reader is not here: {', '.join(absent)}",
+            code="second_reader_missing",
+            next_action="Put these files beside the contract file, at these paths, and install the program that "
+            "second_reader.command starts, then attest again.",
+        )
+
+
+def _compare_again(run: Run) -> None:
+    """Run the second reader in this session, and compare its rows, pairs and verdicts with the packs."""
+    second, _ = _read_again(run, "reread")
+    audit = _load(run, "audit")
+    if _second_reader(run, audit, second) != audit["second_reader"]:
+        raise ValidationError(
+            "the second reader no longer writes what the audit says of it",
+            code="audit_mismatch",
+            next_action="Make the second reader write the same on every run, then run every phase from "
+            "compare_readers.",
+        )
 
 
 def _maker_session(run: Run) -> str:
@@ -2459,7 +2614,10 @@ def _operating_sessions(run: Run, attested_at: float = math.inf) -> set[str]:
 
 def _check_manifest(run: Run, manifest: Mapping[str, Any]) -> None:
     """Derive a candidate again from the evidence, the sources, the stored files and its predecessor."""
-    text = any(manifest[name] is not None for name in FIELDS)
+    audit = _load(run, "audit")
+    fields = {name: manifest[name] for name in FIELDS}
+    fields["result"] = lab_result(fields["result"], audit)
+    text = any(value is not None for value in fields.values())
     if run.adapters.formatter is None and (text or len(manifest["files"]) > 1):  # evidence.csv needs none
         raise BlockedError(
             "the manifest has text or a figure, but no formatter is supplied to derive them again",
@@ -2470,11 +2628,11 @@ def _check_manifest(run: Run, manifest: Mapping[str, Any]) -> None:
         manifest,
         contract=run.contract,
         evidence=_evidence(run, _index(run)),
-        audit=_load(run, "audit"),
+        audit=audit,
         formatter=run.adapters.formatter,
         read_file=lambda name: run.store.get_asset_bytes(manifest["files"][name]),
     )
-    again = _manifest(run, "candidate", {name: manifest[name] for name in FIELDS}, manifest["files"])
+    again = _manifest(run, "candidate", fields, manifest["files"])
     if manifest != again or manifest["claim_digest"] != run.state.digests["claim"]:
         raise ValidationError(
             "the candidate differs from a rebuild in its status, sources, predecessor or claim digest",
@@ -2561,7 +2719,6 @@ def _judged_edition(run: Run) -> dict[str, Any]:
         attestation,
         subject_digest=manifest["claim_digest"],
         operator_session_ids=_operating_sessions(run, event["seq"]) | {_maker_session(run)},
-        statements=required_statements(run.contract),
     )
     if run.actor.role != "verifier" and run.actor.session_id == attestation["actor"]["session_id"]:
         raise PolicyDeniedError(
@@ -2674,7 +2831,7 @@ def replay_evidence_record(run: Run, digest: str) -> PhaseResult:
     check_population event of this investigation names, newest first, so records of earlier editions are found too.
     data holds status, verdict and detail as in ReplayResult; an inconclusive replay is not an error, and the
     action of the event names the status. The event's output "replayed" is the digest, also when the replay
-    fails. When the re-decider decided the record, or the contract's engine is lean or both, it must derive the
+    fails. When the re-decider decided the record, or the contract's engine is lean, it must derive the
     verdict again too; a declared record is checked against its rows alone.
     Raises ValidationError (invalid_digest), PreconditionError (object_missing: no pack holds the record), BlockedError
     (second_method_missing), and the errors of Store.get_pack_bytes, replay_evidence, the solver, the re-decider,

@@ -17,7 +17,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lab import Killed, Lab, adapters, asset, kill_at, refused, remembered_events, write_json
+from lab import (
+    Killed,
+    Lab,
+    adapters,
+    asset,
+    independent,
+    kill_at,
+    refused,
+    remembered_events,
+    write_json,
+)
 
 import bettong.evidence
 import bettong.rules
@@ -185,13 +195,13 @@ def make(
         promotion={
             "min_coverage": least,
             "max_inconclusive": inconclusive,
-            "require_independent_replication": False,
         },
         publication={
             "csv_columns": ["claim_id", "unit_ref", "verdict", "reported.tank.total"],
             "allow_preliminary": False,
         },
         budgets={**exploratory_contract()["budgets"], "max_solver_calls": budget},
+        second={"units": "read"},
         **changes,
     )
     write_json(lab.golden_path, gold)
@@ -353,6 +363,7 @@ def forge_candidate(run: Run, target: tuple[str, str], change: Change) -> None:
         expected_refs=[tuple(pair) for pair in asset(run, "frame")],
         inputs={**old["inputs"], "evidence": evidence_digest},
         made_by=old["made_by"],
+        second_reader=old["second_reader"],
     )
     rows = evidence_rows(packs, contract=run.contract, listed=entries)
     columns = run.contract["publication"]["csv_columns"]
@@ -783,14 +794,14 @@ def test_one_record_replayed_under_another_contract_is_refused(audited: Any) -> 
 def test_names_that_are_not_those_of_the_rows_stop_the_deciding(tmp_path: Path) -> None:
     """validate_population judged from the names of a pack of rows."""
     lab = make(tmp_path / "lab", claims=(ONE,))
-    lab.reach("validate_population")
+    lab.reach("compare_readers")
     with opened(lab) as run:
         (first, *rest) = asset(run, "observations")["packs"]
         lines = run.store.get_pack(first["names"])
         lines[0][1] = ["tank"]
         names = run.store.put_pack(map(canonical_json_bytes, lines))
         fake = {"packs": [{**first, "names": names}, *rest]}
-        forge(run, "validate_population", observations=run.store.put_asset(fake))
+        forge(run, "compare_readers", observations=run.store.put_asset(fake))
         refused("frame_mismatch", lab.phase, run, CHECK)
 
 
@@ -1182,15 +1193,8 @@ def stand_in(root: Path, mode: str = "good", marker: str = U5) -> tuple[list[str
 
 
 def with_second(root: Path, command: list[str], timeout: int = 30) -> Lab:
-    solver = exploratory_contract()["solver"]
-    solver["independent"] = {
-        "required": True,
-        "engine": "lean",
-        "command": command,
-        "timeout_seconds": timeout,
-    }
     root.mkdir(exist_ok=True)
-    return make(root, solver=solver)
+    return make(root, solver=independent(command, timeout))
 
 
 def certificates(records: list[Record]) -> int:

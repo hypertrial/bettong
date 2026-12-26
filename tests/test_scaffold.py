@@ -26,7 +26,7 @@ from instances import data_sources
 
 import bettong
 from bettong import scaffold
-from bettong.canonical import load_json
+from bettong.canonical import load_json, sha256_hex
 from bettong.cli import COMMANDS, lab_main, main
 from bettong.contracts import load_contract, validate_registry
 from bettong.errors import (
@@ -89,6 +89,7 @@ def expected_files(slug: str) -> set[str]:
         "contracts/data-sources.json",
         "publication/README.md",
         f"contracts/{slug}-contract-v1.json",
+        f"contracts/{slug}/second_reader.py",
         f"investigations/{slug}/REPORT.md",
         f"investigations/{slug}/replay.md",
         f"investigations/{slug}/ledger.jsonl",
@@ -236,8 +237,10 @@ def test_contract_is_exploratory_with_zero_budgets_and_no_hosts(scaffolded: Scaf
     }
     assert contract["policy"]["allowed_hosts"] == []
     assert contract["policy"]["publish"] is True
-    assert contract["solver"]["independent"]["required"] is True
-    assert contract["promotion"]["require_independent_replication"] is True
+    assert contract["solver"]["independent"]["required"] is False
+    (program,) = contract["second_reader"]["files"]
+    path = scaffolded.repo / "contracts" / program["path"]
+    assert program["sha256"] == sha256_hex(path.read_bytes())
     # The all-zero placeholder digest blocks regression until a real digest is set.
     assert contract["regression"]["golden_sha256"] == "0" * 64
 
@@ -761,7 +764,7 @@ def test_make_other_targets_are_unaffected(tmp_path: Path) -> None:
 @pytest.mark.parametrize("command", [["check"], ["format", "--check"]], ids=["lint", "format"])
 def test_generated_python_passes_repo_ruff(scaffolded: Scaffolded, command: list[str]) -> None:
     python_files = sorted(name for name in expected_files(scaffolded.slug) if name.endswith(".py"))
-    assert len(python_files) == 4
+    assert len(python_files) == 5
     result = subprocess.run(
         [
             sys.executable,
@@ -912,7 +915,7 @@ def test_agent_doc_names_only_what_the_source_has(tmp_path: Path) -> None:
     doc = (repo / "BETTONG_AGENT.md").read_text(encoding="utf-8")
     spans = re.findall(r"`([^`\n]+)`", doc)
 
-    verbs = set(re.findall(r"^    ([a-z]+)\s{2,}", _lab_help("--help"), re.MULTILINE))
+    verbs = set(re.findall(r"^    ([a-z-]+)\s{2,}", _lab_help("--help"), re.MULTILINE))
     named = [
         span.split()[0]
         for span in re.findall(r"`([^`]+)`", doc[doc.index("- Verbs:") : doc.index("- `fetch` registers")])
@@ -988,6 +991,7 @@ def _lean_scaffold(root: Path, *, engine: str, command: list[str]) -> tuple[Path
         "required": engine != "none",
         "engine": engine,
         "command": command,
+        "command_sha256": "0" * 64,  # doctor only looks for the program
         "timeout_seconds": 10,
     }
     contract.write_text(json.dumps(document), encoding="utf-8")

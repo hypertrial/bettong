@@ -6,7 +6,7 @@ step in a hash-chained ledger, and blocks publication until the gates pass. Bett
 does. The Bettong version is the one pinned in the repo's dependencies.
 
 This file came from `bettong init <slug> --into . --data-env <VAR>`, which also wrote the contract, the reader stub,
-`bettong.mk` and the synthetic test. A second investigation in this repo gets its own `init` run and data root.
+the second reader stub, `bettong.mk` and the synthetic test. A second investigation in this repo gets its own `init` run and data root.
 
 `<slug>` is an investigation's name. `<module>` is the slug with `-` replaced by `_`, and its lab package is
 `src/<module>/`: the slug `my-audit` has the module `my_audit`. `<MODULE>` is the module in upper case.
@@ -14,6 +14,7 @@ This file came from `bettong init <slug> --into . --data-env <VAR>`, which also 
 ## Where things are
 - A repo may hold several investigations. Each has its own contract, ledger, lab package and data root.
 - `contracts/<slug>-contract-vN.json`: the contract. The highest N is the current version.
+- `contracts/<slug>/second_reader.py`: the second reader. See "The second reader" below.
 - `investigations/<slug>/ledger.jsonl`: the ledger. Only commands write it.
 - `investigations/<slug>/golden.json`: the golden witness. You write it.
 - `investigations/<slug>/REPORT.md` and `replay.md`: the question, results and replay steps. You write REPORT.md.
@@ -53,15 +54,15 @@ This file came from `bettong init <slug> --into . --data-env <VAR>`, which also 
 
 ## Phases
 Order: `freeze_contract` → `register_sources` → `acquire_sources` → `decode_population` → `validate_population` →
-`check_population` → `replicate_independent` → `build_audit_report` → `qualify_investigation` →
+`compare_readers` → `check_population` → `build_audit_report` → `qualify_investigation` →
 `build_publication_candidate` → `attest_publication` → `promote_publication`.
 
 Run `freeze` first. `fetch` runs `register_sources` and `acquire_sources`; it does not freeze, and it does not
 refuse an exploratory contract, so without `freeze` you would see outcomes under a contract that can still change.
 `audit --window W` runs `decode_population` through `build_audit_report`.
 
-- Roles: freeze, register, acquire, decode, validate, check, audit and candidate are `operator`. Replicate and qualify
-  are `operator` or `falsifier`. Attest is `verifier`. Promote is `operator` or `verifier`.
+- Roles: freeze, register, acquire, decode, validate, compare, check, audit and candidate are `operator`. Qualify is
+  `operator` or `falsifier`. Attest is `verifier`. Promote is `operator` or `verifier`.
 - Side paths: `replay` runs in any role. `correct` needs a promoted edition and the `operator` role.
 - A phase needs the one before it recorded under this contract. Otherwise it is refused (`phase_out_of_order`).
 - Each phase writes its assets, appends one ledger event, then saves the run state. Running a completed phase again
@@ -147,11 +148,11 @@ contract must be written without.
   - `lab` claims, a reproduction (`fetch`, `audit`, `qualify`, `candidate`): 2·D + G. It also outdates the
     attestation (see below).
   - `lab` claims, each `replay`: D
-  - `lab` claims when `solver.independent.engine` is `lean` or `both`: twice each of these, because the re-decider
+  - `lab` claims when `solver.independent.engine` is `lean`: twice each of these, because the re-decider
     decides every unit again too, replays included
   - `linear` claims of R readings, one full pass: at most 2·R·(D + 2·G + 2·C); a reproduction: 2·R·(D + G + C). A
     replay spends none, except to decide again a unit in which the solver gave up.
-  - `linear` claims when the engine is `lean` or `both`: D + G more at each `qualify` and each `attest`
+  - `linear` claims when the engine is `lean`: D + G more at each `qualify` and each `attest`
 
 Add up the passes, reproductions and replays you plan, and allow for one failed attempt of each. What was spent is in
 `counters` in `<data root>/state/<content_sha256>.json`. Spend belongs to a contract hash, so a new version starts at
@@ -160,15 +161,11 @@ zero.
 ## Adapters
 `ADAPTERS` in `src/<module>/cli.py` holds the lab code.
 - `reader`: the stub in `src/<module>/`. `checker`: only for `lab` claims. See "The reader and the checker" below.
-- `independent`: an `IndependentAdapter`, `recompute(source_refs, contract)`. It is a second implementation that reads
-  the raw files without the reader. The contract requires it, so until it is supplied `replicate_independent` is
-  blocked (`independent_adapter_missing`). It returns `{claim_id: counts}` for every claim of the contract. In each,
-  `expected`, `compatible` and `contradictory` are required. Any other count the audit has (`processed`,
-  `inconclusive`, `unavailable`, `missing`, `blocked`) may be added. Each must be an int equal to the audit's count for
-  that claim, or the phase fails (`replication_mismatch`). Only the totals of each claim are compared, not units.
 - `lean`: a `LeanBridge`, the external re-decider. Its command and timeout must equal the contract's
-  `solver.independent.command` and `timeout_seconds` (`command_not_allowed` otherwise). It decides `lean-input`
-  derivations, and every decisive result of a `lab` claim when the engine is `lean` or `both`. `linear` claims need no
+  `solver.independent.command` and `timeout_seconds` (`command_not_allowed` otherwise), and the file that the
+  command's first word leads to must have `command_sha256` (`command_changed`), so name the checker itself, not an
+  interpreter. It decides `lean-input`
+  derivations, and every decisive result of a `lab` claim when the engine is `lean`. `linear` claims need no
   adapter: with that engine, `qualify` and `attest` give their certificates to the command itself, which must speak as
   Bettong's Lean checker (`bettong-check`) does. So a contract with both kinds of claim has one program for both.
 - `replay`: a callable that takes an evidence record and returns a `Verdict`. It decides `exact` derivations and
@@ -188,6 +185,16 @@ zero.
   the envelope or stderr. Put debug output on stderr.
 - Use `bettong.exact` for all arithmetic, never floats. The solver refuses division by a non-constant, so multiply out
   variable denominators first.
+
+### The second reader
+A program of your own that reads the raw files again, in any language, without the lab's code. The contract names its
+command, its files with their SHA-256 and its timeout under `second_reader`, with paths relative to the contract's
+folder; the comment in the stub says what it must write. Write it from the description of the raw format, not from the
+reader. `compare_readers` compares its rows, as text, and its (claim, unit) pairs with ours, and stops the run on any
+difference (`readers_disagree`). For a `lab` claim it also gives its own verdicts, which `build_audit_report`
+compares after every claim is checked (`verdicts_disagree`). `attest` runs it again. On a difference, find out which
+side is wrong: do not edit either to match, and never tune the checker on the second reader's verdicts. Only an
+exploratory contract may say `{"none_because": "..."}` instead.
 
 ### The reader and the checker
 - `Reader.expected_units(contract)` lists a `(claim_id, unit_ref)` tuple for every unit each claim covers, once,
@@ -225,9 +232,9 @@ zero.
   record, the coverage of each claim, the inconclusive count, and missing or blocked units. On failure it stops with
   `not_qualified`, naming each failed code.
 - `attest` runs in a fresh verifier session. It runs the checks again with its own adapters: the audit from the
-  evidence and the pairs the reader expects now, the replays, the golden file, the controls, the recount, and the
-  manifest. It signs only what it computed. It does not decode raw files, and it does not recheck the rows or
-  the checker's results, which rest on the operator.
+  evidence and the pairs the reader expects now, the replays, the golden file, the controls, the second reader over
+  the raw files again, and the manifest. It signs only what it computed. It does not run the lab's reader on the raw
+  files, and it does not recheck the checker's results, which rest on the operator.
 - An attestation is outdated when a later event shows trouble. Any later phase event under this contract stops
   promotion, except promotion itself, even one that succeeded. So does a failed phase, or a replay whose verdict
   contradicts its record. A refusal that judged nothing does not: `role_not_allowed`, `same_session`,
@@ -251,7 +258,8 @@ zero.
 Run the lab CLI from the repo root: `uv run --no-sync python -m <module>.cli <verb> [flags]`.
 
 - Verbs: `doctor`, `freeze`, `fetch`, `audit --window W`, `qualify`, `candidate`, `attest`, `promote`,
-  `correct --reason R`, `replay`, `demo`.
+  `correct --reason R`, `replay`, `demo`,
+  `compare-readers` (`audit` runs it too).
 - `fetch` registers the sources and acquires the requests in `REQUESTS`. A download host must be allowed by both the
   contract's `policy.allowed_hosts` and the source's `endpoint_hosts`. A local request is `{"source_id", "path"}`.
 - Flags: `--data-dir` (default: the `DATA_ENV` variable; absolute), `--contract` (default: the highest
@@ -268,7 +276,7 @@ Run them from the repo root with `make`. With one investigation, `SLUG` is found
   `bettong check` on the repo, which covers contracts, ledgers, publication, hosts and relative
   data paths. Needs the data root: set the investigation's `DATA_ENV` variable, or pass `DATA_DIR=<absolute path>`.
 - `make verify-release LAB_ARGS="--agent-id ... --session-id ... --git-revision ..."`: also the lab's replay of every
-  evidence record, with the re-decider too for a `lab` record that it decided or when the engine is `lean` or `both`.
+  evidence record, with the re-decider too for a `lab` record that it decided or when the engine is `lean`.
   Each decided record costs the solver calls of a `replay`, so repeated runs spend the frozen budget.
 
 ## Setup
@@ -280,9 +288,9 @@ Run them from the repo root with `make`. With one investigation, `SLUG` is found
   `.gitignore`.
 
 ## Limits, to repeat in every report
-- The independent recount compares the totals of each claim, not units. Two opposite errors can cancel out.
-- Attest does not decode the raw files. Without an independent adapter, the link from a raw file to its evidence
-  rests on the operator.
+- The second reader finds what the two programs read differently. A misunderstanding that both share, of the format
+  or of the rules, passes. It guards against accidents, not against an author who means to cheat it.
+- A replay kit holds the second reader's file hashes, not the program, and a replay does not run it.
 - The golden file is judged at `qualify` and `attest`, not again at `promote`.
 - Nothing checks that a `lab` checker's recomputed values and population counts match its rows.
 - A data root belongs to one investigation. If it is lost, no other root can correct the edition.

@@ -167,6 +167,17 @@ are `golden_too_large`. `publication.csv_columns` without
 no record has. `unavailable` means that there is no value: the source's text is missing or unreadable, or the published
 row is missing or repeated. No side effects.
 
+`second_reader` names another program that reads the raw files again (see `compare_readers`):
+`{"command": [...], "files": [{"path", "sha256"}], "timeout_seconds": N}`. A path is relative, to the folder of the
+contract's file; an argument of `command` that is a listed path stands for that file; the first word is a listed or
+absolute path or a name on `PATH`. An exploratory contract may say `{"none_because": "why"}` instead; in another mode
+that is `contract_invalid`, and `freeze_contract` turns an exploratory contract into a frozen one.
+
+`solver.independent` has `engine` `none` or `lean`, `command`, `timeout_seconds` and, with a command, the required
+`command_sha256`: the SHA-256 of the file that the command's first word leads to, resolved as it will be started. It
+is hashed before a phase first uses it (`command_changed`). Name the checker itself: with an interpreter as the first
+word, the hash is the interpreter's and says nothing of the script.
+
 ### `contract_content_sha256`
 
 ```python
@@ -219,8 +230,8 @@ Policy.from_contract(contract: Mapping[str, Any]) -> Self
 Policy.allows_host(self, host: str) -> bool
 ```
 
-`from_contract` returns the policy the contract declares, with the independent command's binary as its only
-external binary. It raises whatever `validate_contract` raises. `allows_host` is True for an exact host, or a
+`from_contract` returns the policy the contract declares; its external binaries are the first words of the
+independent command and of the second reader's command. It raises whatever `validate_contract` raises. `allows_host` is True for an exact host, or a
 strict subdomain of a `*.suffix` entry. Case is ignored. IP literals, empty labels, trailing dots and non-ASCII
 names never match. No side effects.
 
@@ -583,6 +594,7 @@ build_audit(
     expected_refs: Collection[tuple[str, str]],
     inputs: Mapping[str, str],
     made_by: Mapping[str, Any],
+    second_reader: Mapping[str, Any] | Callable[[], Mapping[str, Any]],
 ) -> dict[str, Any]
 ```
 
@@ -591,7 +603,11 @@ Returns an audit report (`bettong.audit-report/4`) built from packs of evidence.
 each claim: `{claim_id: number}`. `made_by` holds `package`, `version`, `git_revision` and `actor`. The report has no
 row per record: `counts` is the total over the pairs, `claims` maps every claim of the contract to its own eight
 counts and its `check` (`linear` or `lab`), and `packs` lists each pack as `{claim_id, first, last, records, sha256}`, where `sha256` is that of its
-records as canonical JSON lines. Raises `ValidationError` with the codes of the packs above, `duplicate_unit` (a pair
+records as canonical JSON lines. `second_reader` is `{"program_sha256", "rows": {table: number}, "pairs": {claim_id:
+number}, "verdicts": {claim_id: {"agreed", "second_decides", "first_decides"}}}`, with `verdicts` for `lab` claims, or
+`{"none_because"}`; it may be a function, which is called once the evidence has been counted. `can_promote` and the
+other gates hold it against the contract (`contract_mismatch`). Raises `ValidationError` with the codes of the packs
+above, `duplicate_unit` (a pair
 listed twice in `expected_refs`), `out_of_frame` or `schema_invalid`. No side effects.
 
 ### `check_coverage`
@@ -772,6 +788,7 @@ KitResult(
     unverified: tuple[dict[str, str], ...],
     blocking: dict[str, str] | None,
     unproven: dict[str, int],
+    second_reader: dict[str, Any],
 ) -> None
 KitResult.fully_replayed -> bool   # property
 ```
@@ -783,6 +800,10 @@ kit needs no solver, so it cannot check them. Qualification and attestation deci
 `claim_id`, `unit_ref`, `digest`, `recorded` (the verdict the record holds), `status`, `verdict` and `detail`.
 `blocking` is the first record that holds SAT or UNSAT and was not verified, in the same form, or None.
 `fully_replayed` is True only when at least one record was verified and there is no blocking one.
+
+`second_reader` is the audit's: what the second reader agreed on, checked against the contract and the manifest's
+claim digest, or why there was none. A kit holds the hashes of the program's files (in `contract.json`), not the
+program, and no replay runs it.
 
 `claim_digest` and `status` are those of the kit's manifest, and None without one. A full replay shows that the
 records replay, not that they are the published claim, because anyone can make a kit that replays. Compare both
@@ -998,13 +1019,13 @@ verify_attestation(
     *,
     subject_digest: str,
     operator_session_ids: Collection[str],
-    statements: Collection[str] = ('evidence_replayed', 'independent_replicated', 'regression_passed', 'coverage_met'),
+    statements: Collection[str] = ('evidence_replayed', 'second_reader_agrees', 'regression_passed', 'coverage_met'),
 ) -> None
 ```
 
 Checks that a verifier, in a session that no operator used, attested the statements about `subject_digest`.
 `operator_session_ids` are the sessions that operated on the subject, taken from the ledger. `statements` are the
-ones needed, from `required_statements(contract)`. Extra statements are allowed. Raises `ValidationError`
+ones needed: all four, for every contract that can be promoted. Extra statements are allowed. Raises `ValidationError`
 `schema_invalid`, `attestation_subject_mismatch` or `attestation_incomplete`. Raises `PolicyDeniedError`
 `not_verifier`, `same_session`, or `operator_unknown` when `operator_session_ids` is empty, is a bare string, or has
 an entry that is not a non-empty string, because separation then cannot be shown. No side effects.
@@ -1014,7 +1035,7 @@ an entry that is not a non-empty string, because separation then cannot be shown
 The phase functions run the investigation in this order, with the side paths below:
 
     freeze_contract -> register_sources -> acquire_sources -> decode_population -> validate_population ->
-    check_population -> replicate_independent -> build_audit_report -> qualify_investigation ->
+    compare_readers -> check_population -> build_audit_report -> qualify_investigation ->
     build_publication_candidate -> attest_publication -> promote_publication
 
 Side paths: `replay_evidence_record` and `replay_evidence_records` at any time, and `open_correction` after a
@@ -1023,8 +1044,9 @@ promotion.
 Roles allowed for each phase:
 
 - `operator`: `freeze_contract`, `register_sources`, `acquire_sources`, `decode_population`,
-  `validate_population`, `check_population`, `build_audit_report`, `build_publication_candidate`, `open_correction`.
-- `operator` or `falsifier`: `replicate_independent`, `qualify_investigation`.
+  `validate_population`, `compare_readers`, `check_population`, `build_audit_report`, `build_publication_candidate`,
+  `open_correction`.
+- `operator` or `falsifier`: `qualify_investigation`.
 - `verifier`: `attest_publication`.
 - `operator` or `verifier`: `promote_publication`.
 - Any role: `replay_evidence_record`, `replay_evidence_records`.
@@ -1071,28 +1093,12 @@ the text of a text field), `missing` or `invalid` (`value` is null). It is calle
 reported row, with fresh copies each time, and returns a `ClaimResult` that names the same claim and unit. The checker
 has no access to other units, and cannot state a published value.
 
-### `IndependentAdapter`
-
-```python
-IndependentAdapter.recompute(
-    self,
-    source_refs: list[dict[str, Any]],
-    contract: dict[str, Any],
-) -> dict[str, Any]
-```
-
-A second implementation that reads the source files without the production reader. It returns
-`{claim_id: counts}` for every claim of the contract, and `replicate_independent` compares each claim's counts with
-the audit's. `counts` holds at least `expected`, `compatible` and `contradictory`. Each source ref has `id`, `url`,
-`sha256` and `path`. Only each claim's totals are compared, not units, so two opposite errors can cancel out.
-
 ### `Adapters`
 
 ```python
 Adapters(
     reader: ReaderAdapter,
     checker: CheckerAdapter | None = None,
-    independent: IndependentAdapter | None = None,
     lean: LeanBridge | None = None,
     formatter: FormatterAdapter | None = None,
     solver: Callable[[str, float], SolverResult] = run_solver,
@@ -1102,8 +1108,8 @@ Adapters(
 ```
 
 The lab code, and the second methods, that a run uses. Each field is described in its docstring. A phase that
-needs a missing `checker` (a contract with a `lab` claim: `checker_missing`), `lean`, `replay` or `independent`
-adapter is blocked, not skipped.
+needs a missing `checker` (a contract with a `lab` claim: `checker_missing`), `lean` or `replay` adapter is blocked,
+not skipped.
 
 ### `PhaseResult`
 
@@ -1130,7 +1136,8 @@ Run.open(
 
 One session's work under one contract. `Run.open` returns a context manager that holds the store's writer lock
 until it is closed. The state file is `data_root/state/<contract content sha256>.json`, so an edited contract
-starts clean. `data_root` must be absolute, and an investigation has one data root. `git_revision` is recorded in
+starts clean. The folder of `contract_path` holds the second reader's files. `data_root` must be absolute, and an
+investigation has one data root. `git_revision` is recorded in
 evidence. `workers` is the number of processes that check packs of evidence, as in `verify_replay_kit`; a phase
 stops them when it ends, and the number is stored nowhere. A run resumes at the phase after the one saved in the state, or starts with `register_sources`. Raises
 `ValidationError` `investigation_mismatch`, `state_mismatch`, `store_path_unsafe`, `ledger_tampered` or
@@ -1152,7 +1159,8 @@ freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> PhaseRe
 ```
 
 Freezes a contract file in place, and pins its version and content hash in the ledger. An exploratory contract
-becomes frozen. A prospective one needs the previous version frozen first. The result's output is `contract`, the
+becomes frozen. A prospective one needs the previous version frozen first. The second reader's files, beside the
+contract, must have the listed hashes (`second_reader_changed`, also for a missing one). The result's output is `contract`, the
 content hash. Raises `PolicyDeniedError` `role_not_allowed` or `contract_version_frozen`, `PreconditionError`
 `previous_version_not_frozen` or `ledger_moved` (retryable: another event was added in the meantime),
 `ValidationError` `investigation_mismatch`, and the errors of `load_json`,
@@ -1224,6 +1232,35 @@ frame. Raises `ValidationError` `expected_units_invalid`, `duplicate_unit` (a pa
 or `out_of_frame` (a row whose table no expected claim of its unit uses), and the errors of the reader, the store and
 every phase.
 
+### `compare_readers`
+
+```python
+compare_readers(run: Run) -> PhaseResult
+```
+
+Runs the contract's second reader over the raw files, compares what it read with the packs of rows and the frame, and
+stores the asset `second`, before any claim is decided. The program runs in a private folder with copies of its
+listed files and of the raw files, with the path of `job.json` as its last argument, only `PATH`, `HOME`, `TMPDIR` and
+`LANG`, and no standard input or output. `job.json` holds `sources` (the registry entry of each raw file, with `id`,
+`sha256` and the `path` of a copy), `tables`, `claims` and `output`, the file it writes, one JSON object per line:
+
+- `{"rows": [unit_ref, table, source_sha256, [{field: text}, ...]]}`: every declared field, as text;
+- `{"pairs": [claim_id, [unit_ref, ...]]}`: every unit each claim covers, with or without data;
+- `{"verdicts": [claim_id, {unit_ref: word}]}`: for `lab` claims, `SAT`, `UNSAT`, `UNKNOWN` or `UNAVAILABLE`.
+
+The rows of each unit must be the same multisets as ours, as text without the spaces at both ends (`1.5` and `1.50`
+differ: rounding is read from the text), and the pairs those of the frame. Verdicts are only kept here;
+`build_audit_report` compares them. The asset holds `program_sha256`, `rows` by table, `pairs` by claim, `rows_sha256`,
+`verdict_packs` and `differences`: for rows and pairs the counts by table or claim and the first 100, with their data.
+Ledger and error messages carry counts only. With `none_because` no program runs, and the asset holds the reason.
+
+Raises `ValidationError` `readers_disagree` (the asset is stored first and named in the failed event),
+`contract_drift`, `frame_mismatch`, `second_reader_changed` or `second_reader_invalid`; `BlockedError`
+`second_reader_missing`, `second_reader_failed` or `second_reader_timeout`; `PolicyDeniedError` `budget_exceeded`,
+also when the time left in the runtime budget cut the program's timeout short; and the errors of every phase. The
+program's time and output are limited to stop accidents, not a determined author: it runs as the same user, with the
+network and the disk. At a million units of 24 rows each comparison takes minutes, the program's own time apart.
+
 ### `check_population`
 
 ```python
@@ -1237,20 +1274,20 @@ own line is over 16 MiB, which no replay kit takes, is `record_too_large`. `pack
 last, records, sha256}`, sorted by `(claim_id, first)`. `made_by` holds `package`, `version`, `git_revision` and the
 `actor` of this session. Raises `ValidationError` `frame_mismatch` unless the records and the missing pairs are the
 pairs of `frame`, each once, and each pack's `names` are those of its rows. `decode_population`, `validate_population`,
-`check_population` and the golden run raise `contract_drift` when `run.contract` was changed after the run was opened.
+`compare_readers`, `check_population` and the golden run raise `contract_drift` when `run.contract` was changed after the run was opened.
 Bettong reads the unit's text for the claim, gives the checker the values, and writes `reported` into the record
 itself: `{"table.field": value or null}` for every reported field the claim lists, null unless the table has exactly
 one row for the unit and its text is readable. Published columns are named after these, such as `reported.days.mean`.
 
 A decisive checker verdict needs a second method to decide the same derivation: the solver for
 `smtlib`, the re-decider for `lean-input`, or the replay adapter for `exact`. When `solver.independent.engine` is
-`lean` or `both`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named
+`lean`, the re-decider decides every such unit too. Each method's verdict is recorded as a subclaim named
 `method:<name>`. `check_agreement` combines them, so a disagreement is `ERROR`.
 
 A `linear` claim runs no lab code: Bettong decides it from the contract's readings and the unit's rows, in the run's
 worker processes, a pack of rows and claim at a time, and checks each decision before it stores it. Its record has
 derivation kind `declared`, holds the decision as payload and the rows, and no second method runs here. When
-`solver.independent.engine` is `lean` or `both`, `qualify_investigation` and `attest_publication` give every
+`solver.independent.engine` is `lean`, `qualify_investigation` and `attest_publication` give every
 certificate to the program of `solver.independent.command`, which speaks as `lean/` (`bettong-check`) does. A unit is `UNAVAILABLE` by the same rule 2 as below, for
 every number that a reading uses. A unit whose solver timed out is decided once more, alone, after the others. Records
 of `lab` claims hold the rows too. The results and stored bytes are the same for any number of workers.
@@ -1279,21 +1316,9 @@ Solver and re-decider calls are charged to `solver_calls` before they run; for `
 is reserved before it is decided, and settled with the true number afterwards. The run state is saved with every
 charge before the call it pays for, so a process that is killed or interrupted leaves it spent. Raises `BlockedError` `checker_missing`
 or `second_method_missing` (a `lab` claim), `PolicyDeniedError`
-`command_not_allowed` or `budget_exceeded`, `ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of
+`command_not_allowed` or `budget_exceeded`, `ValidationError` `engine_mismatch`, `claim_invalid`, `command_changed`,
+and the errors of
 `build_evidence`, the adapters and every phase.
-
-### `replicate_independent`
-
-```python
-replicate_independent(run: Run) -> PhaseResult
-```
-
-Recounts the results with the independent adapter, and stores the asset `replication`. The asset holds `required`
-(whether the contract demands a recount) and `counts`, which are null when no recount ran. A recount runs whenever
-the adapter is supplied, and then it must agree. Raises `BlockedError` `independent_adapter_missing` when a recount
-is required and no adapter is given, `ValidationError` `frame_mismatch` when the reader now expects other pairs than
-the stored `frame`, `replication_mismatch`, and the errors of the adapter and
-every phase.
 
 ### `build_audit_report`
 
@@ -1304,7 +1329,17 @@ build_audit_report(run: Run, *, window: str) -> PhaseResult
 Audits the evidence against the pairs of the stored `frame`, and refuses (`frame_mismatch`) when the reader now
 expects others, and stores the asset `audit`. `window` describes the
 period covered. The frame kind follows the contract's mode. Low coverage is recorded here and stops
-`qualify_investigation`. Raises the errors of `build_audit`, the reader and every phase.
+`qualify_investigation`.
+
+Every claim is checked by now, so here the second reader's verdicts of `lab` claims are compared with the records,
+pair by pair: `SAT` against `UNSAT`, or a decided record without a verdict of the second reader, is a disagreement.
+The audit's `second_reader` counts for each `lab` claim the pairs that both decided alike (`agreed`), and those that
+only one side decided (`second_decides`, `first_decides`). Raises `ValidationError` `verdicts_disagree` (the counts and
+the first 100 are an asset, the output `disagreement` of the failed event), and the errors of `build_audit`, the reader
+and every phase.
+
+The manifest's `result` ends with one sentence on the second reader, with the number of rows and pairs it agreed on,
+or with `No second reader: <reason>`.
 
 ### `qualify_investigation`
 
@@ -1322,7 +1357,7 @@ rests on the solver's word is decided again, and a different result is `verdict_
 (`evidence_mismatch`). The asset's `unproven` counts, per `linear` claim, what a replay kit counts: the records in
 which some result rests on the solver's word, whatever deciding them again found. A solver that times out after less
 than the contract's time, because the runtime budget is nearly spent, is `budget_exceeded`, never `UNKNOWN`: in every
-phase that solves. When `solver.independent.engine` is `lean` or `both`, every certificate of every `declared` record,
+phase that solves. When `solver.independent.engine` is `lean`, every certificate of every `declared` record,
 and of every golden unit of a `linear` claim, also goes to the program that `solver.independent.command` names. It
 reads one JSON line for each and answers `true` or `false`, as `lean/` (`bettong-check`) does: no adapter, one process
 for a pack of records, within the command's `timeout_seconds`. `solver_calls` is charged one for each such record
@@ -1335,7 +1370,7 @@ the replay, in `promote_publication`. The golden file must be decodable by the r
 `not_qualified`, naming every failed code. That is also the code when the budget or an interrupt cuts the replay short
 after a failure was found. The asset is kept, and its digest is in the blocked event. Raises `PreconditionError`
 `golden_drift`, `no_negative_controls` or `redecider_missing`, `BlockedError` `redecider_failed`, `ValidationError`
-`audit_mismatch`, `frame_mismatch` or `verdict_mismatch`, and the errors of `check_population` and every phase.
+`audit_mismatch`, `frame_mismatch`, `verdict_mismatch`, `verdicts_disagree` or `command_changed`, and the errors of `check_population` and every phase.
 
 ### `build_publication_candidate`
 
@@ -1357,12 +1392,15 @@ attest_publication(run: Run, *, golden_path: Path) -> PhaseResult
 
 Verifier only. It runs every check again in the verifier's session, using this session's adapters: the audit, the
 replay of each decisive record and each `declared` record, the comparison of every record's rows with the packs of
-rows, the golden regression, the negative controls, the independent recount, and the
-manifest. Then it signs the candidate's claim digest. It stores the assets `verification`, `attestation` and
+rows, the golden regression, the negative controls, and the manifest. The second reader runs again over the raw files,
+and its rows, pairs and verdicts are compared with the packs in the store; what the audit says of it must still hold
+(`audit_mismatch`). Then it signs the candidate's claim digest. It stores the assets `verification`, `attestation` and
 `attested`. The session that `audit.made_by` names may not attest, whatever the ledger says (`same_session`). The raw
 files are hashed again. The observations and the checker's results are not recomputed; they rest on the operator.
+A machine without the listed files is `second_reader_missing`, as is one without the program that runs them.
 Raises `PolicyDeniedError` `same_session` and `exploratory_not_promotable`, `BlockedError` `not_qualified`,
-`independent_adapter_missing` or `formatter_missing`, `ValidationError` `candidate_mismatch` or `replication_mismatch`,
+`second_reader_missing` or `formatter_missing`, `ValidationError` `candidate_mismatch`, `readers_disagree` (the asset
+is the output `reread` of the failed event) or `verdicts_disagree`,
 and the errors of `qualify_investigation`, `validate_manifest` and every phase.
 
 ### `promote_publication`
@@ -1399,8 +1437,10 @@ when the record is not found elsewhere, its error is raised, since it may hold t
 is decided again. An inconclusive replay is not an error. The event names the record's digest, also when the replay
 fails. Raises the errors of the store, `replay_evidence`, the solver, the re-decider and the replay adapter, and every
 phase. When
-the re-decider decided the record, or `solver.independent.engine` is `lean` or `both`, it must derive the verdict again too: a different
-verdict is `verdict_mismatch`, a missing binary `redecider_missing`, and a missing adapter `second_method_missing`.
+the re-decider decided the record, or `solver.independent.engine` is `lean`, it must derive the verdict again too: a different
+verdict is `verdict_mismatch`, a missing binary `redecider_missing`, another program `command_changed`, and a missing
+adapter `second_method_missing`. Neither this nor the batch gives the certificates of a `declared` record to the program
+of `solver.independent.command`: only qualification and attestation do.
 
 ### `replay_evidence_records`
 
@@ -1483,15 +1523,17 @@ because its pipe is closed or it was closed at start, the log line has the code 
 - `validate {contract,registry,manifest,evidence} PATH [--formatter MODULE:ATTRIBUTE]`: validates one file. With
   `--formatter`, a file in the kit's `evidence/` that its audit does not list is `kit_unlisted_file`.
 - `check --repo PATH --data-dir PATH`: collects every problem in a consumer repository and one data root. Changes
-  nothing.
+  nothing. A check's `status` may be `warn`, which fails nothing: `second_reader_imports_lab`, when a listed file of a
+  second reader imports the lab's package or a module named `reader`. It is a plain text search, so only a hint.
 - `replay PATH [--solver {z3,none}] [--contract PATH] [--workers N]`: replays one evidence record saved as a JSON
   file, or a replay kit. A `declared` record file needs `--contract`; a kit holds its own. `--workers` is the number of processes that check a kit's packs (default: the usable CPUs less two). For a kit
   the data hold the counts of each claim (`claims`) and the first 20 records that were not verified (`unverified`),
-  not every record, and `unproven`. Exit 0 only when verified, which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
+  not every record, `unproven`, and `second_reader`, with a note that the kit does not hold the program and it was not
+  run. Exit 0 only when verified, which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
   in the data (null without a manifest) with the publication or the ledger.
 
-A lab's own command line, from `lab_main`, has these verbs: `doctor`, `freeze`, `fetch`, `audit --window W`,
-`qualify`, `candidate`, `attest`, `promote`, `correct --reason R`, `replay` and `demo`.
+A lab's own command line, from `lab_main`, has these verbs: `doctor`, `freeze`, `fetch`, `audit --window W`
+(which compares the readers), `compare-readers`, `qualify`, `candidate`, `attest`, `promote`, `correct --reason R`, `replay` and `demo`.
 
 ### `capability_manifest`
 

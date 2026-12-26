@@ -29,7 +29,7 @@ from bettong.evidence import (
     replay_checked,
     replayer,
 )
-from bettong.ledger import required_statements, verify_attestation
+from bettong.ledger import verify_attestation
 from bettong.publication import require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
 from bettong.solver import DECISIVE, Solver, check_timeout
@@ -60,6 +60,10 @@ class KitResult:
     A kit is fully replayed only when at least one record is "verified" and every record with a recorded SAT or
     UNSAT is. The other recorded verdicts decide nothing and are always inconclusive.
 
+    second_reader is the audit's: what the second reader agreed on, checked against the contract and the manifest,
+    or why there was none. The kit holds the hashes of the program's files (in contract.json), not the program,
+    and nothing here runs it.
+
     claim_digest and status are those of the kit's manifest, or None without one. They say what the evidence is
     bound to, and the replay does not vouch for it: anyone can make a kit that replays. To know that it is the
     published claim, compare both with the publication or the ledger.
@@ -73,6 +77,7 @@ class KitResult:
     unverified: tuple[dict[str, str], ...]
     blocking: dict[str, str] | None
     unproven: dict[str, int]
+    second_reader: dict[str, Any]
 
     @property
     def fully_replayed(self) -> bool:
@@ -272,6 +277,7 @@ def _verify(
         unverified=tuple(unverified),
         blocking=blocking,
         unproven=unproven,
+        second_reader=audit["second_reader"],
     )
 
 
@@ -413,10 +419,12 @@ def _check_content(
     failed = sorted({failure["code"] for failure in gate_failures(audit, contract, claims)})
     if contract["mode"] == "exploratory":
         failed.append("exploratory_not_promotable")
-    if "contract_mismatch" in failed:
-        raise _refused("contract_mismatch", "the audit's frame kind is not that of the contract's mode")
     if "count_mismatch" in failed:
         raise _refused("kit_audit_mismatch", "the audit's counts do not match its packs")
+    if "contract_mismatch" in failed:
+        raise _refused(
+            "contract_mismatch", "the audit's frame kind or second reader is not that of the contract"
+        )
 
     if manifest is not None:
         validate_manifest(manifest, contract=contract, evidence=packs, audit=audit)
@@ -444,7 +452,6 @@ def _check_content(
         attestation,
         subject_digest=manifest["claim_digest"],
         operator_session_ids={audit["made_by"]["actor"]["session_id"]},
-        statements=required_statements(contract),
     )
     if manifest["attestation"] not in (None, digest_of(attestation)):
         raise _refused("attestation_mismatch", "the manifest names another attestation")

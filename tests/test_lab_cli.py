@@ -29,10 +29,12 @@ from lab import (
     claiming,
     fake_solver,
     golden_regression,
+    independent,
     pairs,
     patched,
     raising,
     registry,
+    second_reader,
     source_bytes,
     write_json,
     write_redecider,
@@ -56,8 +58,8 @@ OPERATOR = (*FREEZE, "--git-revision", REVISION)
 AUDIT_PHASES = [
     "decode_population",
     "validate_population",
+    "compare_readers",
     "check_population",
-    "replicate_independent",
     "build_audit_report",
 ]
 # The phases of each verb that publishes an edition, in the order publish() runs them.
@@ -97,7 +99,8 @@ def make_lab(base: Path) -> Lab:
     for folder in ("contracts", "config", "publication", f"investigations/{SLUG}"):
         (repo / folder).mkdir(parents=True)
     data.mkdir()
-    contract = exploratory_contract(investigation=SLUG, regression=golden_regression())
+    program = second_reader(repo / "contracts", units=list(CASES))
+    contract = exploratory_contract(investigation=SLUG, regression=golden_regression(), second_reader=program)
     write_json(repo / f"contracts/{SLUG}-contract-v1.json", contract)
     write_json(repo / "contracts/data-sources.json", registry())
     write_json(repo / "config/exceptions.json", {"schema": "bettong.exceptions/1", "exceptions": []})
@@ -318,8 +321,23 @@ def test_a_failure_in_the_middle_of_audit_reports_the_finished_phases(tmp_path: 
         adapters=dataclasses.replace(lab.adapters, checker=checker),
     )
     assert (failed.code, codes(failed)) == (3, ["domain_adapter_missing"])
-    assert phases(failed) == AUDIT_PHASES[:2]
+    assert phases(failed) == AUDIT_PHASES[:3]
 
+    resumed = verb(lab, "audit", *OPERATOR, "--window", WINDOW)
+    assert (resumed.code, phases(resumed)) == (0, AUDIT_PHASES)
+
+
+def test_compare_readers_runs_that_step_alone_once_the_population_is_validated(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    verb(lab, "freeze", *FREEZE)
+    verb(lab, "fetch", *OPERATOR)
+    early = verb(lab, "compare-readers", *OPERATOR)
+    assert (early.code != 0, phases(early)) == (True, [])
+    checker = patched(Checker, check=raising(AssertionError("no claim is decided yet")))
+    adapters = dataclasses.replace(lab.adapters, checker=checker)
+    verb(lab, "audit", *OPERATOR, "--window", WINDOW, adapters=adapters)
+    compared = verb(lab, "compare-readers", *OPERATOR, adapters=adapters)
+    assert (compared.code, phases(compared)) == (0, ["compare_readers"])
     resumed = verb(lab, "audit", *OPERATOR, "--window", WINDOW)
     assert (resumed.code, phases(resumed)) == (0, AUDIT_PHASES)
 
@@ -371,10 +389,11 @@ def test_missing_or_invalid_flags_are_usage_errors_that_name_the_flag(
 
 def test_the_default_contract_is_the_highest_numbered_version(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
+    program = second_reader(lab.repo / "contracts")
     for version in (9, 10):
         write_json(
             lab.repo / f"contracts/{SLUG}-contract-v{version}.json",
-            exploratory_contract(investigation=SLUG, version=version),
+            exploratory_contract(investigation=SLUG, version=version, second_reader=program),
         )
     # A name whose suffix is not a number is not a version, whatever its value.
     write_json(
@@ -560,12 +579,7 @@ def lean_make_lab(base: Path) -> tuple[Lab, Adapters]:
     command = write_redecider(base)
     contract = lab.repo / f"contracts/{SLUG}-contract-v1.json"
     document = json.loads(contract.read_text(encoding="utf-8"))
-    document["solver"]["independent"] = {
-        "required": True,
-        "engine": "lean",
-        "command": command,
-        "timeout_seconds": 10,
-    }
+    document["solver"] = independent(command)
     write_json(contract, document)
     return lab, dataclasses.replace(lab.adapters, lean=LeanBridge(command, 10, UnitLean()))
 

@@ -4,7 +4,8 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schema", "investigation", "contract_content_sha256", "frame", "counts", "claims", "packs", "made_by", "inputs"
+    "schema", "investigation", "contract_content_sha256", "frame", "counts", "claims", "packs", "made_by", "inputs",
+    "second_reader"
   ],
   "properties": {
     "schema": {"const": "bettong.audit-report/4"},
@@ -57,7 +58,34 @@
         }
       }
     },
-    "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}}
+    "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}},
+    "second_reader": {
+      "type": "object",
+      "if": {"required": ["none_because"]},
+      "then": {"additionalProperties": false, "properties": {"none_because": {"type": "string", "minLength": 1}}},
+      "else": {
+        "additionalProperties": false,
+        "required": ["program_sha256", "rows", "pairs", "verdicts"],
+        "properties": {
+          "program_sha256": {"$ref": "#/$defs/sha256"},
+          "rows": {"type": "object", "additionalProperties": {"$ref": "#/$defs/count"}},
+          "pairs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/count"}},
+          "verdicts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["agreed", "second_decides", "first_decides"],
+              "properties": {
+                "agreed": {"$ref": "#/$defs/count"},
+                "second_decides": {"$ref": "#/$defs/count"},
+                "first_decides": {"$ref": "#/$defs/count"}
+              }
+            }
+          }
+        }
+      }
+    }
   },
   "$defs": {
     "claim_counts": {

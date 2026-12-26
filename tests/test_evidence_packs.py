@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import tracemalloc
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -80,7 +80,14 @@ class Figure:
         out_path.write_text("".join(f"<g>{row['unit_ref']}</g>" for row in rows), encoding="utf-8")
 
 
-def make(root: Path, *, units: int = 7, columns: list[str] = COLUMNS, **adapters: Any) -> Lab:
+def make(
+    root: Path,
+    *,
+    units: int = 7,
+    columns: list[str] = COLUMNS,
+    second: Mapping[str, Any] | None = None,
+    **adapters: Any,
+) -> Lab:
     """A frozen lab: claim "mean" covers every unit, claim "other" every unit but the first."""
     (mean,) = exploratory_contract()["claims"]
     regression = golden_regression()
@@ -90,8 +97,9 @@ def make(root: Path, *, units: int = 7, columns: list[str] = COLUMNS, **adapters
         root,
         claims=[mean, {**mean, "id": "other"}],
         regression=regression,
-        promotion={"min_coverage": "1/2", "max_inconclusive": 0, "require_independent_replication": False},
+        promotion={"min_coverage": "1/2", "max_inconclusive": 0},
         publication={"csv_columns": columns, "allow_preliminary": False},
+        second={"units": "read", "without": {"other": [unit(0)]}, **(second or {})},
     )
     write_json(lab.golden_path, GOLDEN)
     write_json(lab.archive_path, {unit(n): case(n) for n in range(units)})
@@ -979,8 +987,8 @@ KIT_FORGERIES: dict[str, tuple[Callable[[Kit], None], str]] = {
         for name in FORGED_AUDITS
         if name not in ("made by another session", "missing made up")
     },
-    # Consistent in itself: only the manifest's claim digest still says otherwise.
-    "audit: missing made up": (_audit_edit(FORGED_AUDITS["missing made up"]), "audit_mismatch"),
+    # Consistent in its counts: the second reader expected fewer pairs.
+    "audit: missing made up": (_audit_edit(FORGED_AUDITS["missing made up"]), "contract_mismatch"),
 }
 
 
@@ -1271,7 +1279,7 @@ def measure(root: Path, units: int, step: str) -> dict[str, float]:
             "regression": golden_regression(),
             "publication": {"csv_columns": ["unit_ref", "verdict"], "allow_preliminary": False},
         }
-        lab = Lab(root, **changes)
+        lab = Lab(root, second={"units": "read", "many": [units, FEASIBLE]}, **changes)
         write_json(lab.golden_path, GOLDEN)
         write_json(lab.archive_path, {})
         lab = large(root, units)
@@ -1291,9 +1299,8 @@ def measure(root: Path, units: int, step: str) -> dict[str, float]:
                     manifest=asset(run, "manifest"),
                 )
             else:
-                if step == "audit":
-                    lab.phase(run, "replicate_independent")
                 names = {
+                    "readers": "compare_readers",
                     "check": CHECK,
                     "audit": AUDIT,
                     "qualification": QUALIFY,
@@ -1308,7 +1315,16 @@ def measure(root: Path, units: int, step: str) -> dict[str, float]:
 
 @pytest.mark.skipif(os.environ.get("BETTONG_SLOW") != "1", reason="slow; set BETTONG_SLOW=1")
 def test_peak_memory_from_the_check_on_does_not_grow_with_the_population(tmp_path: Path) -> None:
-    steps = ("population", "check", "audit", "qualification", "candidate", "attestation", "kit build")
+    steps = (
+        "population",
+        "readers",
+        "check",
+        "audit",
+        "qualification",
+        "candidate",
+        "attestation",
+        "kit build",
+    )
     steps += ("kit verification",)
     found: dict[str, dict[int, dict[str, float]]] = {step: {} for step in steps}
     for units in (10_000, 100_000):
@@ -1323,4 +1339,8 @@ def test_peak_memory_from_the_check_on_does_not_grow_with_the_population(tmp_pat
     print(grown)
     # Up to validate_population the names of all units are held once; test_streaming.py bounds that, with real rows.
     del grown["population"]
+    # These sort or hold packs of the second reader's lines: buffers with a cap that the small size does not fill.
+    for step in ("readers", "audit", "attestation"):
+        del grown[step]
+        assert found[step][100_000]["peak"] - found[step][10_000]["peak"] <= 100 * 2**20, (step, found)
     assert {step: ratio for step, ratio in grown.items() if ratio > 1.3} == {}, found

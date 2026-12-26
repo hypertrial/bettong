@@ -17,7 +17,7 @@ from importlib.resources import files
 from pathlib import Path
 
 import bettong
-from bettong.canonical import load_json
+from bettong.canonical import load_json, sha256_hex
 from bettong.errors import BettongError, PreconditionError, ValidationError
 from bettong.ledger import Actor, Ledger
 from bettong.schemas import validate_instance
@@ -26,6 +26,7 @@ from bettong.schemas import validate_instance
 _TEMPLATES: tuple[tuple[str, str], ...] = (
     ("BETTONG_AGENT.md.tmpl", "BETTONG_AGENT.md"),
     ("contract.json.tmpl", "contracts/__SLUG__-contract-v1.json"),
+    ("second_reader.py.tmpl", "contracts/__SLUG__/second_reader.py"),
     ("data-sources.json.tmpl", "contracts/data-sources.json"),
     ("exceptions.json.tmpl", "config/exceptions.json"),
     ("REPORT.md.tmpl", "investigations/__SLUG__/REPORT.md"),
@@ -97,6 +98,8 @@ def init_investigation(slug: str, into: Path, *, data_env: str | None = None) ->
         "__MODULE_UPPER__": module.upper(),
         "__DATA_ENV__": env,
     }
+    second = _fill(_template("second_reader.py.tmpl"), tokens)
+    tokens["__SECOND_SHA256__"] = sha256_hex(second.encode())  # the contract pins the file written beside it
     rendered = {_fill(dest, tokens): _fill(_template(name), tokens) for name, dest in _TEMPLATES}
     shared = {*_SHARED_TEXT, *_SHARED_JSON}
     ledger_rel = f"investigations/{slug}/ledger.jsonl"
@@ -140,8 +143,8 @@ def init_investigation(slug: str, into: Path, *, data_env: str | None = None) ->
         next_action=(
             f"Add bettong[solver]=={bettong.__version__} to the repo's dependencies, include bettong.mk from the "
             f"Makefile and merge .gitignore.bettong-snippet into .gitignore. Then implement Reader in "
-            f"src/{module}/reader.py and state the rules of the claim in the contract, as BETTONG_AGENT.md "
-            "describes."
+            f"src/{module}/reader.py, contracts/{slug}/second_reader.py (its hash then goes into the contract) and "
+            "the rules of the claim in the contract, as BETTONG_AGENT.md describes."
         ),
     )
 

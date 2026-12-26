@@ -17,7 +17,9 @@ about the world: no real source, population, measurement or result is involved.
 - A reader that hands over the text of each cell, and contract tables that say what the texts are. Bettong reads
   them, so a blank is never zero and the published values in the evidence are the source's own.
 - A checker that compares the min and max exactly and writes an SMT-LIB payload that Z3 re-decides.
-- An independent recount, which reads the raw file without the reader or the checker.
+- A second reader, `second_reader.py`: another program that reads the raw file without the reader or the checker,
+  with the standard library only. Bettong compares its rows, its (claim, unit) pairs and its verdicts of the `lab`
+  claim with the lab's, and runs it again when the verifier attests.
 - Negative controls and a golden file that pin the checker's behaviour. Each claim has, between them, a case that
   expects SAT and one that expects UNSAT.
 - Three units: `widget-a` has several records and is SAT for both claims, `widget-b` has one record and is UNSAT for
@@ -32,7 +34,8 @@ about the world: no real source, population, measurement or result is involved.
 | --- | --- |
 | `widgets.csv` | The invented population: a published row per unit, then a numbered row per reading. |
 | `golden.csv` | Invented golden units for the regression check. |
-| `lab.py` | The two claims, Reader, Checker, Recount, Formatter, negative controls, registry and contract. |
+| `lab.py` | The two claims, Reader, Checker, Formatter, negative controls, registry and contract. |
+| `second_reader.py` | The second reader: what a lab writes so that a second program reads the raw files. |
 | `run_demo.py` | Runs all twelve phases into a folder you choose and prints one JSON envelope. |
 
 ## How to run
@@ -62,6 +65,7 @@ kit's `manifest.json`, each with its SHA-256), `errors` and `data`:
 ## What to look at in the folder
 
 - `contract.json`: the sealed contract. `content_sha256` is its hash, and the ledger pins it at freeze.
+- `second_reader.py`: the copy that the contract names, with its SHA-256.
 - `ledger.jsonl`: one hash-chained event per phase. The `attest_publication` event is the verifier's, and it is
   the only one written by the verifier's session.
 - `data/`: the content store. `assets/` holds the packs of sealed evidence records, the audit and the manifests,

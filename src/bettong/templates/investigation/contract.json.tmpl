@@ -57,7 +57,12 @@
   "solver": {
     "engine": "z3",
     "timeout_seconds": 30,
-    "independent": {"required": true, "engine": "second-implementation", "command": [], "timeout_seconds": 60}
+    "independent": {"required": false, "engine": "none", "command": [], "timeout_seconds": 60}
+  },
+  "second_reader": {
+    "command": ["python3", "__SLUG__/second_reader.py"],
+    "files": [{"path": "__SLUG__/second_reader.py", "sha256": "__SECOND_SHA256__"}],
+    "timeout_seconds": 600
   },
   "regression": {
     "golden_ref": "investigations/__SLUG__/golden.json",
@@ -66,7 +71,7 @@
   },
   "budgets": {"max_total_bytes": 0, "max_objects": 0, "max_runtime_seconds": 0, "max_solver_calls": 0},
   "policy": {"allowed_hosts": [], "publish": true, "requires_verifier_attestation": true},
-  "promotion": {"min_coverage": "4/5", "max_inconclusive": 0, "require_independent_replication": true},
+  "promotion": {"min_coverage": "4/5", "max_inconclusive": 0},
   "publication": {"csv_columns": ["claim_id", "unit_ref", "verdict"], "allow_preliminary": false},
   "extensions": {}
 }

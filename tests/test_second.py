@@ -755,6 +755,13 @@ def test_a_difference_in_rows(bench: Bench, ours: list, only_ours: int, only_the
     assert sides(found) == Counter(only_ours=only_ours, only_theirs=only_theirs)
 
 
+def test_ours_out_of_order_is_a_fault_of_bettong(bench: Bench) -> None:
+    program = read_days(bench, *ONE)
+    refused(BettongError, "internal", lambda: second.compare_rows(program, iter([OURS[2], OURS[0]])))
+    pairs_back = iter([("mean", "b"), ("mean", "a")])
+    refused(BettongError, "internal", lambda: second.compare_pairs(program, pairs_back))
+
+
 def test_precision_is_text_and_the_data_is_kept(bench: Bench) -> None:
     found = second.compare_rows(
         read_days(bench, rows("a", "days", day("1.5"))), iter([ours_day("a", "1.50")])
@@ -874,15 +881,17 @@ def test_verdicts(bench: Bench) -> None:
 
     same = compare()
     assert not same
-    assert (same.first, same.second_decides, same.first_decides) == ([], 0, 0)
+    assert (same.first, same.second_decides, same.first_decides) == ([], Counter(), Counter())
+    assert same.agreed == {"mean": 4}  # a, b, c and d are decided alike
 
     # c and d: theirs decided, ours not; e and f: ours decided, theirs not; g: neither.
     apart = compare(c="UNKNOWN", d="UNAVAILABLE", e="SAT", f="UNSAT", g="UNAVAILABLE")
     assert not apart
-    assert (apart.counts, apart.first, apart.second_decides, apart.first_decides) == ({}, [], 2, 2)
+    assert (apart.counts, apart.first, apart.agreed) == ({}, [], {"mean": 2})
+    assert (apart.second_decides, apart.first_decides) == ({"mean": 2}, {"mean": 2})
     assert compare(a=Verdict.UNSAT).counts == {"mean": {"only_ours": 1, "only_theirs": 1}}
     for word in ("TIMEOUT", "ERROR"):
-        assert compare(a=word).second_decides == 1
+        assert compare(a=word).second_decides == {"mean": 1}
 
     opposite = compare(a="UNSAT", b="SAT")  # two errors that cancel in a tally
     assert opposite.counts == {"mean": {"only_ours": 2, "only_theirs": 2}}

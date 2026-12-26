@@ -1,7 +1,9 @@
 """Bridge to an external re-decider, a lab's or that of lean/, and the rule for combining verdicts."""
 
 import contextlib
+import hashlib
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -43,6 +45,37 @@ def is_command(command: object) -> bool:
         and bool(command)
         and all(isinstance(part, str) and "\0" not in part for part in command)
         and bool(command[0])
+    )
+
+
+def check_program(command: Sequence[str], sha256: str) -> None:
+    """Refuse unless the file that command's first word leads to, found as it will be started, has this SHA-256.
+
+    For an interpreter that is the interpreter's hash, not the script's: command must name the checker itself.
+    Raises PreconditionError (redecider_missing: not found or not readable) and ValidationError (command_changed).
+    No side effects.
+    """
+    found = shutil.which(command[0])
+    try:
+        if found is None:
+            raise FileNotFoundError(command[0])
+        with open(found, "rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    except OSError as error:
+        raise _not_started(error) from error
+    if digest != sha256:
+        raise ValidationError(
+            "the program of solver.independent.command is not the one in the contract",
+            code="command_changed",
+            next_action="Restore the program, or list its new command_sha256 in a new contract version.",
+        )
+
+
+def _not_started(error: OSError) -> PreconditionError:
+    return PreconditionError(
+        f"the re-decider could not be started ({type(error).__name__})",
+        code="redecider_missing",
+        next_action="Build or install the binary named by the contract's independent command.",
     )
 
 
@@ -141,11 +174,7 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
                 )
                 _running.add(process)
     except OSError as error:
-        raise PreconditionError(
-            f"the re-decider could not be started ({type(error).__name__})",
-            code="redecider_missing",
-            next_action="Build or install the binary named by the contract's independent command.",
-        ) from error
+        raise _not_started(error) from error
 
     kill = partial(_kill_group, process)
     expired = threading.Event()

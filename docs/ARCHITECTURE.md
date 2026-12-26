@@ -18,8 +18,8 @@ A lab supplies the domain:
 - A reader that turns one source file into rows of text. A claim is `linear`, a rule in the contract that Bettong
   decides itself ([RULES.md](RULES.md)), or `lab`: then also a checker that decides it for one unit from the values
   Bettong read.
-- Where needed: an independent recount, a Lean re-decider, a formatter for publication text and figure, and
-  negative controls.
+- A second reader: its own program that reads the raw files again, in any language, named in the contract.
+- Where needed: a Lean re-decider, a formatter for publication text and figure, and negative controls.
 - The contract, the golden file, the source registry and the synthetic cases.
 - A thin command line that calls `lab_main`, or the pipeline functions directly.
 
@@ -46,11 +46,13 @@ One line each, in `src/bettong/`:
 - `ledger`: actors, the hash-chained ledger, the run state and attestations.
 - `solver`: verdicts, and the Z3 runner for SMT-LIB payloads.
 - `leanbridge`: runs a lab's external re-decider, and combines verdicts from several methods.
+- `second`: runs the second reader on copies of its files and the raw files, sorts its output on disk, and compares
+  it with our rows, pairs and verdicts.
 - `worker`: a pool of child processes that run Bettong's own tasks and give the results back in job order. It does
   the full check of packs of evidence read from disk.
 - `evidence`: sealed evidence records built from a checker's result, the one function that reads them in packs, and
   their offline replay.
-- `audit`: verdict tallies, coverage checks and the comparison with an independent recount.
+- `audit`: verdict tallies and coverage checks.
 - `regression`: the golden-file comparison, negative controls and the qualify gate.
 - `publication`: manifests, evidence rows and CSV, derived text and figure, and the claim digest. The claim digest
   covers the audit but `made_by` and `inputs`, so its frame, its counts, total and per claim, and the digests of
@@ -73,11 +75,13 @@ The pipeline runs twelve phases in this order. Each phase appends one ledger eve
    packs of whole units, so that they are never all in memory. It refuses a row that is there twice.
 5. `validate_population` (operator): checks the units of the packs against the expected pairs: no row outside the
    frame.
-6. `check_population` (operator): decides each pair of a `linear` claim from its rows, or runs the checker on a pair
+6. `compare_readers` (operator): runs the second reader and compares its rows and pairs with ours, before any claim
+   is decided.
+7. `check_population` (operator): decides each pair of a `linear` claim from its rows, or runs the checker on a pair
    of a `lab` claim and a second method for each decisive verdict, and stores the records in packs, one for each pack
    of rows and claim.
-7. `replicate_independent` (operator or falsifier): runs the recount and compares its totals.
-8. `build_audit_report` (operator): counts the verdicts from the packs, checks coverage and writes the audit.
+8. `build_audit_report` (operator): counts the verdicts from the packs, compares those of `lab` claims with the
+   second reader's, checks coverage and writes the audit.
 9. `qualify_investigation` (operator or falsifier): runs the gates that need no attestation.
 10. `build_publication_candidate` (operator): builds the candidate manifest, its CSV and its figure.
 11. `attest_publication` (verifier): runs every check again in its own session, then signs the claim digest.
@@ -90,13 +94,13 @@ pass over its packs and records one event.
 A `declared` record, of a `linear` claim, holds the unit's rows and the decision. Its second method is the check
 that every replay makes: the decision follows from the rows under the contract's rules, and the verdict and reported
 values from both. No solver runs for that check. An `UNKNOWN` that the solver gave a reason for is decided again
-inside the pipeline. When `solver.independent.engine` is `lean` or `both`, qualification and attestation also give
+inside the pipeline. When `solver.independent.engine` is `lean`, qualification and attestation also give
 every certificate to the contract's checker, such as the proven one in `lean/`, one process for a pack of records.
 
 A decisive verdict (SAT or UNSAT) of a `lab` claim needs a second method for its derivation: `smtlib` goes to the solver,
 `lean-input` to the Lean bridge, and `exact` to the lab's replay adapter. `check_agreement` combines the results.
-An ERROR, or a SAT and an UNSAT together, gives ERROR. When `solver.independent.engine` is `lean` or `both`, the
-Lean bridge decides every decisive unit too. A record that it decided is decided by it again at each replay inside
+An ERROR, or a SAT and an UNSAT together, gives ERROR. When `solver.independent.engine` is `lean`, the
+Lean bridge decides every decisive unit too. The contract pins the SHA-256 of the program it starts. A record that it decided is decided by it again at each replay inside
 the pipeline.
 
 ### Gates
@@ -108,7 +112,8 @@ the pipeline.
   `promotion.max_inconclusive`. Missing and blocked units fail.
 - Claims: each claim has at least one decided unit and meets `promotion.min_coverage` on its own
   (`claim_coverage_below_minimum`).
-- Replication: the recount's totals for each claim equal that claim's counts in the audit.
+- Second reader: it reads the same rows and expects the same pairs, unit by unit, and no pair of a `lab` claim is SAT
+  on one side and UNSAT on the other. Only an exploratory contract may give a reason instead of a program.
 - Qualification: the golden file gives its expected verdicts, each control gives its expected verdict, and every
   decisive record replays.
 - Attestation: the verifier's session holds no other role in the investigation, and the attestation makes every
@@ -116,6 +121,19 @@ the pipeline.
 - Budgets: the charge that would pass a cap is refused with `budget_exceeded`. Runtime, received bytes and earlier
   charges stay spent.
 - Publication: `can_promote` collects every failed gate. A contradiction never fails a gate.
+
+### The second reader
+
+Every other check starts from the rows that the lab's reader handed over, so a reader that misreads a file passes all
+of them. The second reader is a program of its own, written from the raw format, that Bettong runs on copies of the raw
+files. Rows are compared as text, unit by unit, so two errors that would cancel in a total are both found, and the
+error names tables and claims. The run stops; neither side is taken as right. A `lab` claim has no rule in the
+contract, so the program also decides it itself, and the verdicts are compared only once every claim is checked, so
+that the first checker is not tuned on them. The verifier runs the program again.
+
+It does not find a misunderstanding that both programs share: of the format, of what a field means, or of a rule. It is
+not a sandbox: the program runs as the same user, with the network and the disk, and is limited in time and output to
+stop accidents, not an author who means to cheat. Its files are pinned by hash; what they call is not.
 
 ## Processes
 
@@ -186,8 +204,8 @@ There are four roles: `operator`, `falsifier`, `verifier` and `scaffolder`. Each
 run it (`role_not_allowed` otherwise). The scaffolder role records only the `init` event.
 
 There are no human gates. The verifier's attestation is the only sign-off. It is an agent's ledger event that
-signs the claim digest and the statements the contract requires: `evidence_replayed`, `regression_passed`,
-`coverage_met`, and `independent_replicated` when replication is required.
+signs the claim digest and four statements: `evidence_replayed`, `second_reader_agrees`, `regression_passed` and
+`coverage_met`.
 
 Separation of duties is enforced by the ledger. Attestation is refused (`same_session`) for any session that took part
 in another role at any time, ran another phase in the investigation, or is named in `audit.made_by`. Promotion checks
@@ -195,7 +213,7 @@ the attestation against the ledger again, and refuses after a later doubt (`atte
 
 Re-running the checks is what stops a false result from being attested. `attest_publication` does not reuse the
 operator's qualification. It recomputes the audit from the evidence, replays the decisive records, runs the golden
-file, the controls and the recount on the raw files, and rebuilds the manifest.
+file, the controls and the second reader on the raw files, and rebuilds the manifest.
 
 Session ids are self-declared. Re-running the checks stops a false result from being attested, but it does not stop
 one agent from playing two roles under two session ids. That depends on the agents following their guide, and on
@@ -220,9 +238,8 @@ Ledger and state:
 
 Verification:
 
-- Attestation does not decode the raw files, nor recheck the rows or the checker's results. Without an
-  independent adapter, the link from raw file to evidence rests on the operator.
-- The independent recount compares each claim's totals, not units. Two opposite errors can cancel out.
+- Attestation does not run the lab's reader on the raw files, nor recheck the checker's results. It runs the second
+  reader on them, which shows that another program reads the same rows, not that both read them right.
 - The golden file is judged at qualification and attestation, not again at promotion.
 - Published values are read by Bettong from the reader's text, so they are only as true as the reader. Nothing
   checks that the checker's recomputed values and population counts match its rows. Only null fields are checked.
@@ -243,6 +260,7 @@ Solver and concurrency:
 Replay kits, publication and budgets:
 
 - A kit shows how many units are missing, not which ones.
+- A kit holds what the second reader agreed on and the hashes of its files, not the program, and replay runs neither.
 - A record holds the rows its verdict rests on. Qualification and attestation compare them with the packs of rows that
   the run read; a kit holds no such packs, so offline nothing shows that a row was left out or changed before the
   record was sealed. Compare the kit's `claim_digest` with the published one.

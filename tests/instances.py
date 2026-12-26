@@ -6,10 +6,12 @@ these builders, so keep them valid against the schemas and free of domain names.
 """
 
 import copy
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from bettong.canonical import seal_record, sha256_hex
+from bettong.second import listed_sha256
 
 INVESTIGATION = "widgets-demo"
 TIMESTAMP = "2026-01-01T00:00:00Z"
@@ -18,7 +20,7 @@ DIGEST_B = "b" * 64
 DIGEST_C = "c" * 64
 ZERO_DIGEST = "0" * 64
 ALL_VERDICTS = ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR", "UNAVAILABLE"]
-ALL_STATEMENTS = ["evidence_replayed", "independent_replicated", "regression_passed", "coverage_met"]
+ALL_STATEMENTS = ["evidence_replayed", "second_reader_agrees", "regression_passed", "coverage_met"]
 FEED_URL = "https://feed.widgets.example/records"
 
 
@@ -84,6 +86,11 @@ def contract() -> dict[str, Any]:
             "timeout_seconds": 30,
             "independent": {"required": False, "engine": "none", "command": [], "timeout_seconds": 60},
         },
+        "second_reader": {
+            "command": ["python3", "second.py"],
+            "files": [{"path": "second.py", "sha256": DIGEST_B}],
+            "timeout_seconds": 60,
+        },
         "regression": {
             "golden_ref": "golden/widgets.json",
             "golden_sha256": DIGEST_A,
@@ -95,9 +102,24 @@ def contract() -> dict[str, Any]:
             "publish": True,
             "requires_verifier_attestation": True,
         },
-        "promotion": {"min_coverage": "2/3", "max_inconclusive": 0, "require_independent_replication": False},
+        "promotion": {"min_coverage": "2/3", "max_inconclusive": 0},
         "publication": {"csv_columns": ["claim_id", "unit_ref", "count"], "allow_preliminary": False},
         "extensions": {},
+    }
+
+
+def second_reader(contract: dict[str, Any], refs: Iterable[tuple[str, str]]) -> dict[str, Any]:
+    """The audit's second_reader for contract, when its second reader agrees on the expected pairs refs."""
+    declared = contract["second_reader"]
+    if "none_because" in declared:
+        return dict(declared)
+    pairs = Counter(claim_id for claim_id, _ in refs)
+    lab = [claim["id"] for claim in contract["claims"] if claim["check"] == "lab"]
+    return {
+        "program_sha256": listed_sha256(declared["files"]),
+        "rows": {table["id"]: 0 for table in contract["tables"]},
+        "pairs": {claim["id"]: pairs[claim["id"]] for claim in contract["claims"]},
+        "verdicts": {claim_id: {"agreed": 0, "second_decides": 0, "first_decides": 0} for claim_id in lab},
     }
 
 
@@ -190,6 +212,7 @@ def audit_report() -> dict[str, Any]:
             "actor": _operator(),
         },
         "inputs": {"feed": DIGEST_B},
+        "second_reader": {"none_because": "A synthetic audit has no second reader."},
     }
 
 
@@ -246,7 +269,7 @@ def ledger_event() -> dict[str, Any]:
 def attestation() -> dict[str, Any]:
     """Verifier attestation covering all four statements."""
     return {
-        "schema": "bettong.attestation/1",
+        "schema": "bettong.attestation/2",
         "subject_digest": DIGEST_A,
         "actor": _verifier(),
         "statements": list(ALL_STATEMENTS),

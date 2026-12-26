@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Breaking, with no conversion: a second reader of the raw files replaces the independent recount. A contract needs
+  `second_reader`: a program with the SHA-256 of its files, or, for an exploratory contract only, `none_because`. The
+  new phase `compare_readers` (verb `compare-readers`), between `validate_population` and `check_population`, compares
+  its rows as text and its pairs unit by unit (`readers_disagree`); `build_audit_report` compares its verdicts of
+  `lab` claims (`verdicts_disagree`); attestation runs it again. The audit and the kit's result say what it agreed on,
+  the manifest's `result` ends with a sentence about it, and every promotable contract needs the statement
+  `second_reader_agrees` (`bettong.attestation/2`). `bettong check` warns with `second_reader_imports_lab`. Gone:
+  `replicate_independent`, `Adapters.independent`, `IndependentAdapter`, `required_statements`,
+  `promotion.require_independent_replication`, `independent_adapter_missing`, `replication_mismatch`. `build_audit`
+  takes `second_reader`; `KitResult` has `second_reader`.
+- Breaking: `solver.independent.engine` is `none` or `lean` (`both` is gone), and a command needs `command_sha256`,
+  the SHA-256 of the program it starts (`command_changed`).
 - Breaking, with no conversion: claims with `check: "linear"` run. `check_population` decides them without lab code, in
   the worker processes, and every replay (qualification, attestation, promotion, batch and single replay, replay kits)
   checks that the verdict follows from the rows in the record. `bettong.evidence/5` replaces `refs` with `rows`, the
@@ -12,7 +24,7 @@
   larger than 16 MiB is `record_too_large`. Qualification and attestation refuse (`evidence_mismatch`) a record whose
   rows are not those of the packs of rows, and their asset gets `unproven`. Every solver and re-decider charge is saved
   in the run state before the call.
-- `solver.independent.engine` `lean` or `both` works with `linear` claims: qualification and attestation give every
+- `solver.independent.engine` `lean` works with `linear` claims: qualification and attestation give every
   certificate, those of golden units included, to the program of `solver.independent.command`, which speaks as
   `lean/` (`bettong-check`) does, one process for a pack of records. New: `redecider_failed`. Such a contract was
   refused with `second_method_missing` before.

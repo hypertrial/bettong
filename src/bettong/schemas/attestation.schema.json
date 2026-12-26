@@ -5,7 +5,7 @@
   "additionalProperties": false,
   "required": ["schema", "subject_digest", "actor", "statements", "ledger_ref", "at"],
   "properties": {
-    "schema": {"const": "bettong.attestation/1"},
+    "schema": {"const": "bettong.attestation/2"},
     "subject_digest": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
     "actor": {
       "type": "object",
@@ -20,7 +20,7 @@
     "statements": {
       "type": "array",
       "uniqueItems": true,
-      "items": {"enum": ["evidence_replayed", "independent_replicated", "regression_passed", "coverage_met"]}
+      "items": {"enum": ["evidence_replayed", "second_reader_agrees", "regression_passed", "coverage_met"]}
     },
     "ledger_ref": {"type": "string", "minLength": 1},
     "at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z(?!\\n)$"}

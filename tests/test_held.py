@@ -292,7 +292,7 @@ def test_a_failed_run_is_charged_the_same_for_any_number_of_workers(
     monkeypatch.setattr(worker, "_FEW", 1)
     monkeypatch.setattr(pipeline, "PACK_UNITS", 1)
     lab = make(tmp_path / "lab", claims=(ONE,))
-    lab.reach("validate_population")
+    lab.reach("compare_readers")
     charged = []
     for workers in (1, 4):
         twin = copied(lab, tmp_path / str(workers))
@@ -318,7 +318,7 @@ def test_after_an_interrupt_all_that_was_reserved_stays_charged(
     monkeypatch.setattr(worker, "_FEW", 1)
     monkeypatch.setattr(pipeline, "PACK_UNITS", 1)
     lab = make(tmp_path / "lab", claims=(ONE,))
-    lab.reach("validate_population")
+    lab.reach("compare_readers")
     with opened(lab, 4) as run:
         then = []
 

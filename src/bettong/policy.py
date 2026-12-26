@@ -8,7 +8,7 @@ from typing import Any, Self
 from bettong.audit import audit_failures, failure_from
 from bettong.contracts import validate_contract
 from bettong.errors import BettongError, PolicyDeniedError, ValidationError
-from bettong.ledger import STATEMENTS, required_statements
+from bettong.ledger import STATEMENTS
 from bettong.schemas import validate_instance
 
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -32,7 +32,8 @@ class Policy:
 
     @classmethod
     def from_contract(cls, contract: Mapping[str, Any]) -> Self:
-        """Return the policy a contract declares; its only external binary is the independent command's.
+        """Return the policy a contract declares; its external binaries are those of the independent command and of
+        the second reader's.
 
         Raises whatever validate_contract raises, so an altered frozen contract yields no policy.
         No side effects.
@@ -43,7 +44,10 @@ class Policy:
             **contract["budgets"],
             publish_enabled=contract["policy"]["publish"],
             requires_verifier_attestation=contract["policy"]["requires_verifier_attestation"],
-            allowed_external_binaries=tuple(contract["solver"]["independent"]["command"][:1]),
+            allowed_external_binaries=(
+                *contract["solver"]["independent"]["command"][:1],
+                *contract["second_reader"].get("command", [])[:1],
+            ),
         )
 
     def allows_host(self, host: str) -> bool:
@@ -134,8 +138,8 @@ def can_promote(
     - schema_invalid (audit or attestation) and those of audit_failures
     - golden_regression, negative_control_failed: from qualify, malformed results, or golden cases that are
       not exactly regression.expected
-    - attestation_missing, not_verifier, attestation_incomplete (lacks one of required_statements, or of all
-      STATEMENTS when the contract is invalid). An attestation is needed even when
+    - attestation_missing, not_verifier, attestation_incomplete (lacks one of STATEMENTS, second_reader_agrees
+      among them). An attestation is needed even when
       requires_verifier_attestation is false, because nothing may be promoted without one.
     Contradictory units never fail a gate. No side effects.
 
@@ -172,7 +176,7 @@ def can_promote(
     else:  # it returns what it judged; what it raises says nothing about the evidence
         failures += [] if declared is None else audit_failures(audit, contract, evidence)
     failures += _regression_failures(regression_results, valid_contract)
-    failures += _attestation_failures(attestation, required_statements(contract) if declared else STATEMENTS)
+    failures += _attestation_failures(attestation)
     return GateResult(passed=not failures, failures=tuple(failures))
 
 
@@ -227,7 +231,7 @@ def _entries(results: object, name: str, required: tuple[str, ...]) -> tuple[lis
     return kept, len(kept) == len(found)
 
 
-def _attestation_failures(attestation: object, needed: tuple[str, ...]) -> list[dict[str, str]]:
+def _attestation_failures(attestation: object) -> list[dict[str, str]]:
     if attestation is None:
         return [_failure("attestation_missing", "Have a verifier run attest_publication in its own session.")]
     failures = []
@@ -237,7 +241,7 @@ def _attestation_failures(attestation: object, needed: tuple[str, ...]) -> list[
         failures.append(
             _failure("not_verifier", "Have an agent in the verifier role, in its own session, attest.")
         )
-    lacking = [name for name in needed if not isinstance(stated, list) or name not in stated]
+    lacking = [name for name in STATEMENTS if not isinstance(stated, list) or name not in stated]
     if lacking:
         failures.append(
             _failure("attestation_incomplete", f"Have a verifier check and attest: {', '.join(lacking)}.")

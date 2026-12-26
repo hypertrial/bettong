@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from instances import DIGEST_A, DIGEST_B, DIGEST_C, FEED_URL, with_value
+from instances import DIGEST_A, DIGEST_B, DIGEST_C, FEED_URL, second_reader, with_value
 
 from bettong import publication
 from bettong.audit import FRAME_KIND, build_audit
@@ -92,10 +92,12 @@ def audit_of(contract: dict[str, Any], evidence: list[dict[str, Any]]) -> dict[s
         expected_refs=[(item["subject"]["grain"]["claim_id"], item["subject"]["ref"]) for item in evidence],
         inputs={},
         made_by=MADE_BY,
+        second_reader=second_reader(contract, [("mean", item["subject"]["ref"]) for item in evidence]),
     )
 
 
 AUDIT = audit_of(CONTRACT, EVIDENCE)
+SENTENCE = "A second reader read the raw files again and agreed on 0 rows and 3 pairs."
 
 
 class Formatter:
@@ -195,7 +197,7 @@ def test_a_built_manifest_has_the_specified_form_and_validates() -> None:
         "contract_content_sha256": contract_content_sha256(CONTRACT),
         "audit_content_sha256": digest_of({k: v for k, v in AUDIT.items() if k not in ("made_by", "inputs")}),
         "subject": "3 widgets",
-        "result": "1 of 3 published means disagree",
+        "result": f"1 of 3 published means disagree {SENTENCE}",
         "example": "widget-2 publishes 5/2",
         "figure_alt": "3 bars",
         "limitation": "1 widget has no mean",
@@ -370,8 +372,11 @@ def test_other_published_file_names_are_refused(name: str) -> None:
 def test_text_changed_by_hand_is_caught_when_the_formatter_is_given(field: str) -> None:
     document = manifest()
     number = next(char for char in document[field] if char.isdigit())
-    for text in (document[field].replace(number, "9", 1), document[field] + " ", None):
+    for text in (document[field].replace(number, "9", 1), " " + document[field], None):
         altered = resealed(document, **{field: text})
+        if field == "result" and text is None:  # the sentence about the second reader is gone too
+            refusal(lambda altered=altered: check(altered), "audit_mismatch")
+            continue
         validate_manifest(
             altered, contract=CONTRACT, evidence=PACKS, audit=AUDIT
         )  # only the formatter can tell
@@ -381,10 +386,11 @@ def test_text_changed_by_hand_is_caught_when_the_formatter_is_given(field: str) 
 def test_a_field_the_formatter_leaves_out_is_null_and_must_stay_null() -> None:
     lab = formatter(derive_fields=lambda self, rows: {"result": None, "subject": "3 widgets"})
     document = manifest(lab)
-    assert {name: document[name] for name in FIELDS} == {**dict.fromkeys(FIELDS), "subject": "3 widgets"}
+    expected = {**dict.fromkeys(FIELDS), "subject": "3 widgets", "result": SENTENCE}
+    assert {name: document[name] for name in FIELDS} == expected
     check(document, lab)
-    for field in ("result", "limitation"):
-        altered = resealed(document, **{field: "1"})
+    for field, text in (("result", f"1 {SENTENCE}"), ("limitation", "1")):
+        altered = resealed(document, **{field: text})
         refusal(lambda altered=altered: check(altered, lab), "derivation_mismatch")
 
 

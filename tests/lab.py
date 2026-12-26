@@ -3,6 +3,8 @@
 Two sources hold three widgets: "feed" is downloaded through a stub, "archive" is a local file. Together they
 give one SAT, one UNSAT and one UNAVAILABLE unit. widget-4 is expected but has no data, except in a publishable
 lab, which also pins a golden file and has a formatter.
+
+Every Lab's contract names second_program.py, copied beside it, as its second reader.
 """
 
 import contextlib
@@ -13,7 +15,6 @@ import shutil
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
-from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,9 @@ VERDICTS = {"widget-1": "SAT", "widget-2": "UNSAT", "widget-3": "UNAVAILABLE"}
 SOURCES = {"feed": ("widget-1", "widget-2"), "archive": ("widget-3",)}
 FEED_URL = "https://widgets.example/feed.json"
 GOLDEN = {"golden-1": ("1", ("1",)), "golden-2": ("2", ("1",))}
+SECOND = Path(__file__).with_name("second_program.py")
+# For an exploratory lab whose reader changes or invents rows, which no other program could read the same way.
+NO_SECOND = {"none_because": "This lab's reader makes its rows up, so no other program can read them."}
 Rows = list[dict[str, Any]]
 
 
@@ -73,20 +77,6 @@ class Checker:
         published = rows["published"][0]["values"]["mean"]["value"]
         values = [value for value in readings if value is not None]
         return dict(claim_result(published, values, unit_ref=unit_ref, claim_id=claim_id))
-
-
-class Recount:
-    """An independent adapter: counts straight from the source files, without Reader or Checker."""
-
-    def recompute(self, source_refs: Rows, contract: dict[str, Any]) -> dict[str, dict[str, int]]:
-        cases = [case for ref in source_refs for case in json.loads(Path(ref["path"]).read_text()).values()]
-        same = [
-            Fraction(published) * len(readings) == sum(map(Fraction, readings))
-            for published, readings in cases
-            if published is not None and readings
-        ]
-        counts = {"expected": len(cases), "compatible": sum(same), "contradictory": len(same) - sum(same)}
-        return {"mean": counts}
 
 
 class Formatter:
@@ -188,16 +178,32 @@ def write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def second_reader(folder: Path, *, timeout: int = 60, **options: Any) -> dict[str, Any]:
+    """The contract's second_reader: a copy of second_program.py in folder, started with this interpreter.
+    options are those the program takes (units, pairs, verdicts).
+    """
+    data = SECOND.read_bytes()
+    (folder / "second.py").write_bytes(data)
+    command = [sys.executable, "-S", "second.py"]
+    command += [json.dumps(options)] if options else []
+    files = [{"path": "second.py", "sha256": sha256_hex(data)}]
+    return {"command": command, "files": files, "timeout_seconds": timeout}
+
+
 class Lab:
     """One investigation in a folder: contract, registry, a local source file, ledger and data root.
 
     The contract is exploratory_contract(**changes), frozen in place and in the ledger unless freeze is False.
+    Unless changes give second_reader, it is second_reader(root, **second).
     """
 
-    def __init__(self, root: Path, *, freeze: bool = True, **changes: Any) -> None:
+    def __init__(
+        self, root: Path, *, freeze: bool = True, second: Mapping[str, Any] | None = None, **changes: Any
+    ) -> None:
         self._place(root)
         self.publication_dir.mkdir()
         self.adapters: dict[str, Any] = {}  # what replaces the default adapters in every run
+        changes.setdefault("second_reader", second_reader(root, **(second or {})))
         write_json(self.contract_path, exploratory_contract(**changes))
         write_json(self.registry_path, registry())
         self.archive_path.write_bytes(source_bytes("archive"))
@@ -290,7 +296,8 @@ def golden_regression(second: str = "UNSAT") -> dict[str, Any]:
 
 def publishable(root: Path, **changes: Any) -> Lab:
     """A frozen Lab that can be promoted: every unit has data, a golden file is pinned, a formatter is set."""
-    lab = Lab(root, **{"regression": golden_regression(), **changes})
+    changes = {"regression": golden_regression(), "second": {"units": list(CASES)}, **changes}
+    lab = Lab(root, **changes)
     write_json(lab.golden_path, GOLDEN)
     reader = patched(Reader, expected_units=lambda self, contract: pairs(list(CASES)))
     lab.adapters = {"reader": reader, "formatter": Formatter()}
@@ -349,19 +356,21 @@ def write_redecider(root: Path, answers: Mapping[str, str] = DECIDED) -> list[st
     return [str(binary), str(root / "answers.json")]
 
 
-def lean_lab(root: Path, *, engine: str = "lean", timeout: float = 10, **changes: Any) -> Lab:
-    """publishable, whose contract needs the fake re-decider of write_redecider (engine lean, or both, which also
-    needs the independent recount). The lab's lean adapter is a LeanBridge for that command, with a UnitLean that
-    records what it is given.
+def independent(command: Sequence[str], timeout: float = 10, **fields: Any) -> dict[str, Any]:
+    """The contract's solver with engine lean: command, pinned by the hash of its program."""
+    program = Path(shutil.which(command[0]) or command[0])
+    pinned = {"required": True, "engine": "lean", "command": list(command), "timeout_seconds": timeout}
+    pinned["command_sha256"] = sha256_hex(program.read_bytes()) if program.is_file() else "0" * 64
+    return {**exploratory_contract()["solver"], "independent": {**pinned, **fields}}
+
+
+def lean_lab(root: Path, *, timeout: float = 10, **changes: Any) -> Lab:
+    """publishable, whose contract needs the fake re-decider of write_redecider. The lab's lean adapter is a
+    LeanBridge for that command, with a UnitLean that records what it is given.
     """
     command = write_redecider(root)
-    independent = {"required": True, "engine": engine, "command": command, "timeout_seconds": timeout}
-    lab = publishable(
-        root, solver={**exploratory_contract()["solver"], "independent": independent}, **changes
-    )
+    lab = publishable(root, solver=independent(command, timeout), **changes)
     lab.adapters["lean"] = LeanBridge(command, timeout, UnitLean())
-    if engine == "both":
-        lab.adapters["independent"] = Recount()
     return lab
 
 
@@ -378,8 +387,10 @@ def two_claims(root: Path, *, other_unit: str = "widget-2", examined: bool = Tru
     claims = [mean, {**mean, "id": OTHER_CLAIM, "description": "The same check, of one unit."}]
     regression = golden_regression()
     regression["expected"] = {name: regression["expected"]["mean"] for name in ("mean", OTHER_CLAIM)}
-    promotion = {"min_coverage": "1/2", "max_inconclusive": 1, "require_independent_replication": False}
-    lab = Lab(root, claims=claims, regression=regression, promotion=promotion)
+    promotion = {"min_coverage": "1/2", "max_inconclusive": 1}
+    expected = [*pairs([unit for unit in CASES if unit != other_unit]), (OTHER_CLAIM, other_unit)]
+    second = {"pairs": expected, "skip": [] if examined else [other_unit]}
+    lab = Lab(root, claims=claims, regression=regression, promotion=promotion, second=second)
     write_json(lab.golden_path, GOLDEN)
 
     def decode(self: Any, path: Path, contract: dict[str, Any]) -> Any:
@@ -387,7 +398,6 @@ def two_claims(root: Path, *, other_unit: str = "widget-2", examined: bool = Tru
             if examined or item["unit_ref"] != other_unit:
                 yield item
 
-    expected = [*pairs([unit for unit in CASES if unit != other_unit]), (OTHER_CLAIM, other_unit)]
     reader = patched(Reader, decode=decode, expected_units=lambda self, contract: expected)
     lab.adapters = {"reader": reader, "formatter": Formatter()}
     return lab
@@ -424,6 +434,18 @@ def remembered_events() -> Iterator[None]:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ledger, "validate_instance", once)
         yield
+
+
+@contextlib.contextmanager
+def amiss(lab: "Lab", **options: Any) -> Iterator[None]:
+    """While in the block, the second reader of lab (made with second={"more": ...}) takes these options too."""
+    (option,) = json.loads(lab.contract_path.read_text(encoding="utf-8"))["second_reader"]["command"][3:]
+    path = Path(json.loads(option)["more"])
+    write_json(path, options)
+    try:
+        yield
+    finally:
+        path.unlink()
 
 
 def budgets(**changes: int) -> dict[str, int]:

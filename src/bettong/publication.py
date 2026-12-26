@@ -241,8 +241,9 @@ def build_manifest(
     Params: fields gives text for any of FIELDS, the rest are null; sources each hold id, url and sha256, and
     are stored sorted, with the query and fragment of url dropped; files maps published names to SHA-256;
     audit is the audit report that the manifest is about, needed for every status but draft, which may have none.
-    audit_content_sha256 covers all of it but made_by and inputs, so the digests of the packs of evidence too;
-    attestation is the digest of the attestation; supersedes is the claim digest of the edition replaced.
+    audit_content_sha256 covers all of it but made_by and inputs, so the digests of the packs of evidence too.
+    Unless the status is draft, result ends with the audit's sentence about the second reader (fields gives the
+    text before it); attestation is the digest of the attestation; supersedes is the claim digest of the edition replaced.
     Not checked: that the audit agrees with the evidence, as the pipeline and verify_replay_kit do.
     Raises ValidationError: field_unknown (fields has a name outside FIELDS), source_invalid, contract_mismatch
     (also for an audit of another contract), and the other codes of validate_manifest and validate_contract. No
@@ -271,9 +272,28 @@ def build_manifest(
         "attestation": attestation,
         "supersedes": supersedes,
     }
+    if audit is not None and status != "draft":
+        manifest["result"] = _with_second(fields.get("result"), audit)
     manifest["claim_digest"] = claim_digest_for(manifest)
     validate_manifest(manifest, contract=contract)
     return manifest
+
+
+def lab_result(result: str | None, audit: Mapping[str, Any]) -> str | None:
+    """Return result without the sentence about the second reader that build_manifest adds: the lab's own text."""
+    return (result or "").removesuffix(_second_sentence(audit)).removesuffix(" ") or None
+
+
+def _with_second(text: str | None, audit: Mapping[str, Any]) -> str:
+    return f"{text} {_second_sentence(audit)}" if text else _second_sentence(audit)
+
+
+def _second_sentence(audit: Mapping[str, Any]) -> str:
+    found = audit["second_reader"]
+    if "none_because" in found:
+        return f"No second reader: {found['none_because']}"
+    rows, pairs = sum(found["rows"].values()), sum(found["pairs"].values())
+    return f"A second reader read the raw files again and agreed on {rows} rows and {pairs} pairs."
 
 
 def claim_digest_for(manifest: Mapping[str, Any]) -> str:
@@ -308,8 +328,8 @@ def validate_manifest(
     contract: its own validity, the content hash and investigation, and the status its mode allows
     (exploratory: draft or preliminary; other modes: anything but preliminary).
     read_file (published name -> bytes): the bytes of every listed file match its digest.
-    audit (an audit report): its schema, that it was made under the manifest's contract, and that
-    audit_content_sha256 is about it.
+    audit (an audit report): its schema, that it was made under the manifest's contract, that
+    audit_content_sha256 is about it, and that result ends with its sentence about the second reader.
     evidence (packs of sealed records, as in evidence_rows; needs contract and audit): they pass checked_packs
     under that contract and are exactly the packs that audit.packs lists, and evidence.csv equals a rebuild.
     formatter (needs evidence): every one of FIELDS and the figure equal what the formatter gives now.
@@ -364,6 +384,8 @@ def validate_manifest(
             raise _refused(
                 "audit_mismatch", "the manifest was made from an audit with another frame or counts"
             )
+        if not (manifest["result"] or "").endswith(_second_sentence(audit)):
+            raise _refused("audit_mismatch", "result does not say what the audit says of the second reader")
     if evidence is None or contract is None or audit is None:
         return
     rows = evidence_rows(evidence, contract=contract, listed=audit["packs"])
@@ -374,6 +396,7 @@ def validate_manifest(
         raise _refused("csv_mismatch", f"{_CSV} differs from a rebuild from the evidence rows")
     if formatter is None:
         return
+    fields["result"] = _with_second(fields["result"], audit)
     differing = [name for name in FIELDS if manifest[name] != fields[name]]
     if differing:
         raise _refused("derivation_mismatch", f"text differs from the evidence in: {', '.join(differing)}")
