@@ -10,6 +10,7 @@ import copy
 import hashlib
 import json
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from itertools import groupby
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 import pytest
 from lab import VERIFIER, Lab, asset, missing_pairs, refused, remembered_events, write_json
 
+from bettong import pipeline
 from bettong.audit import audit_failures, check_coverage, recount_frame
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.contracts import validate_contract
@@ -34,7 +36,8 @@ from bettong.publication import (
     validate_manifest,
 )
 from bettong.regression import NegativeControl
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import _build_replay_kit, verify_replay_kit
+from bettong.review import select_entries
 from bettong.schemas import validate_instance
 from bettong.solver import Verdict, run_solver
 from bettong.testing import exploratory_contract, unit_rows
@@ -344,13 +347,13 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
     assert [grain(record) for record in records] == list(VERDICTS)
     assert [record["verdict"] for record in records] == list(VERDICTS.values())
 
-    assert audit["schema"] == "bettong.audit-report/6"
+    assert audit["schema"] == "bettong.audit-report/7"
     assert audit["made_by"] == index["made_by"]
     assert "rows" not in audit
     zero = dict.fromkeys(("inconclusive", "unavailable", "missing", "blocked"), 0)
     assert audit["counts"] == {"expected": 6, "processed": 6, "compatible": 3, "contradictory": 3, **zero}
-    lab = {"processed": 3, "check": "lab", **zero}
-    assert audit["claims"] == {claim: {**counts, **lab} for claim, counts in RECOUNT.items()}
+    lab_counts = {"processed": 3, "check": "lab", **zero}
+    assert audit["claims"] == {claim: {**counts, **lab_counts} for claim, counts in RECOUNT.items()}
     assert audit["frame"]["expected"] == {AVG: 3, TOP: 3}
     assert "expected_units" not in audit["frame"]
 
@@ -362,14 +365,8 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
     )
 
     kit = tmp_path / "kit"
-    build_replay_kit(
-        kit,
-        contract=made["contract"],
-        audit=audit,
-        evidence=made["packs"],
-        manifest=made["edition"],
-        attestation=made["attestation"],
-    )
+    with lab.open("session-kit") as run:
+        pipeline.export_kit(run, kit)
     result = verify_replay_kit(kit, solver=run_solver)
     assert (result.verified, result.inconclusive, result.fully_replayed) == (6, 0, True)
     assert (result.claims, result.unverified) == (audit["claims"], ())
@@ -831,8 +828,13 @@ def test_attestation_and_promotion_each_apply_the_coverage_of_each_claim(
     lab = two(tmp_path, data=one_weak_claim(w2=None, w3=None), minimum=minimum)
     with lab.open() as run:
         lab.advance(run, "build_audit_report")
-        forge(run, "qualify_investigation", qualification={})
-        lab.phase(run, "build_publication_candidate")
+        records = (
+            record
+            for entry in asset(run, "evidence")["packs"]
+            for record in run.store.get_pack(entry["sha256"])
+        )
+        forge(run, "qualify_investigation", qualification={}, review=select_entries(run.contract, records))
+        lab.advance(run, "build_publication_candidate")
     with lab.open(**VERIFIER) as run:
         if minimum == "1/3":
             lab.phase(run, "attest_publication")
@@ -845,6 +847,7 @@ def test_attestation_and_promotion_each_apply_the_coverage_of_each_claim(
                 subject_digest=manifest["claim_digest"],
                 actor=run.actor,
                 statements=STATEMENTS,
+                finding_counts=manifest["reviews"]["counts"],
                 ledger_ref=next(
                     event["hash"]
                     for event in lab.ledger.events()
@@ -1087,6 +1090,8 @@ def recounted(parts: dict[str, Any]) -> None:
         )
     for name in audit["counts"]:
         audit["counts"][name] = sum(counts[name] for counts in audit["claims"].values())
+    for verdict in audit["verdict_totals"]:
+        audit["verdict_totals"][verdict] = sum(r["verdict"] == verdict for r in records_of(parts))
 
 
 def remove(parts: dict[str, Any], claim_id: str, name: str, *, listed_too: bool = True) -> None:
@@ -1194,5 +1199,5 @@ def test_an_attested_kit_needs_every_claim_covered(tmp_path: Path, data: Any, pa
     )
     parts["manifest"] = {**manifest, "status": "promoted", "attestation": digest_of(attestation)}
     parts["attestation"] = attestation
-    refused("kit_not_qualified", build_replay_kit, tmp_path / "built", **parts)
+    refused("kit_not_qualified", _build_replay_kit, tmp_path / "built", **parts, guard=nullcontext)
     refused("kit_not_qualified", verify_replay_kit, write_kit(tmp_path / "attested", parts))

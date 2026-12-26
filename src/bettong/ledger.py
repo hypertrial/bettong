@@ -31,6 +31,7 @@ STATEMENTS: tuple[str, ...] = (
     "second_reader_agrees",
     "regression_passed",
     "coverage_met",
+    "contradictions_reviewed",
 )
 
 _FIRST_PREV_HASH = "0" * 64
@@ -156,6 +157,19 @@ class Ledger:
             if error.code == "file_missing" and self.path.parent.is_dir():
                 return []
             raise
+
+    @contextmanager
+    def unchanged(self, expected: Mapping[str, Any]) -> Iterator[None]:
+        """Hold the verified ledger still during the final output write, or raise ledger_moved."""
+        with self._locked(write=False) as descriptor:
+            if (_head_of(self._read(descriptor)) or {}) != expected:
+                raise PreconditionError(
+                    "the ledger changed before export",
+                    code="ledger_moved",
+                    next_action="Evaluate the current edition again.",
+                    retryable=True,
+                )
+            yield
 
     def head(self) -> dict[str, Any] | None:
         """Return {seq, hash} of the last event, as RunState.ledger_head stores it, or None when empty.
@@ -308,21 +322,27 @@ class RunState:
 
 
 def build_attestation(
-    *, subject_digest: str, actor: Actor, statements: Sequence[str], ledger_ref: str
+    *,
+    subject_digest: str,
+    actor: Actor,
+    statements: Sequence[str],
+    ledger_ref: str,
+    finding_counts: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Return an attestation record by actor about subject_digest, stamped with the current time.
 
-    Params: statements are the checks the verifier has just passed, from STATEMENTS; ledger_ref names the
+    Params: statements are the checks the verifier has just passed, from STATEMENTS; finding_counts supplies the numbers of recorded rulings. ledger_ref names the
     ledger event that recorded them. A subset of STATEMENTS can be built, but
     verify_attestation refuses one that lacks a statement it is asked for.
     Raises PolicyDeniedError (not_verifier) and ValidationError (schema_invalid). No side effects.
     """
     _require_verifier(actor.role)
     attestation = {
-        "schema": "bettong.attestation/2",
+        "schema": "bettong.attestation/3",
         "subject_digest": subject_digest,
         "actor": actor.to_dict(),
         "statements": list(statements),
+        "finding_counts": dict(finding_counts or {}),
         "ledger_ref": ledger_ref,
         "at": utc_now(),
     }

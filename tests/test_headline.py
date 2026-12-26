@@ -52,7 +52,7 @@ def test_publication_carries_headline_before_the_formatter_text_and_binds_it(can
 
 
 def test_kit_recounts_the_headline_and_rejects_tampered_totals(candidate: Any, tmp_path: Path) -> None:
-    kit = build_kit(candidate, tmp_path / "kit", manifest=True)
+    kit = build_kit(candidate, tmp_path / "kit")
     with opened(candidate, session="headline-kit") as run:
         expected = asset(run, "audit")["headline"]["claims"]["total"]
     result = verify_replay_kit(kit, workers=1)

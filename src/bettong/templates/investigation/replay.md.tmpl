@@ -12,6 +12,9 @@ Two different checks. Do not mix them up.
 
 ## Replay
 
+Use `bettong.pipeline.export_kit(run, out_dir)` to make the kit from the ledger and evidence. Keep a kit
+marked `PRIVATE` outside Git in private storage. Even a unit identifier and verdict can disclose a value.
+
 Replay a replay kit folder, or one evidence record (a line of a pack, saved as a file), with no data root:
 
     uv run --no-sync bettong replay <kit-folder | record.json> --solver z3

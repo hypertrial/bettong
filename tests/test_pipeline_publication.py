@@ -45,7 +45,6 @@ from lab import (
     claiming,
     control,
     evidence,
-    evidence_packs,
     fake_solver,
     golden_regression,
     independent,
@@ -66,7 +65,7 @@ from lab import (
     write_redecider,
 )
 
-from bettong import pipeline, second
+from bettong import pipeline, review, second
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.contracts import load_contract
 from bettong.errors import (
@@ -82,7 +81,7 @@ from bettong.leanbridge import LeanBridge
 from bettong.ledger import ROLES, STATEMENTS, Actor, Ledger, build_attestation
 from bettong.pipeline import PHASES, SIDE_PATHS, Run
 from bettong.publication import build_manifest, lab_result, validate_manifest
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import verify_replay_kit
 from bettong.solver import SolverResult, Verdict, run_solver
 from bettong.testing import FEASIBLE, claim_result, exploratory_contract, observations
 
@@ -204,10 +203,11 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     assert {event["actor"]["session_id"] for event in events if event["phase"] != ATTEST} == {
         "session-freeze",
         "session-1",
+        "session-review",
     }
     with lab.open("session-2") as run:
         manifest, audit = asset(run, "edition"), asset(run, "audit")
-        attestation, packs = asset(run, "attestation"), evidence_packs(run)
+        attestation = asset(run, "attestation")
         attested = {**asset(run, "manifest"), "status": "attested", "attestation": digest_of(attestation)}
         assert asset(run, "attested") == attested
         assert manifest == {**attested, "status": "promoted"}
@@ -256,11 +256,9 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     )
     assert {source["url"] for source in manifest["sources"]} == {FEED_URL, "local:archive"}
 
-    contract = load_contract(lab.contract_path)
     kit = lab.root / "kit"
-    build_replay_kit(
-        kit, contract=contract, audit=audit, evidence=packs, manifest=manifest, attestation=attestation
-    )
+    with lab.open("session-kit") as run:
+        pipeline.export_kit(run, kit)
     result = verify_replay_kit(kit, solver=run_solver)
     assert (result.verified, result.inconclusive, result.fully_replayed) == (2, 1, True)
 
@@ -360,6 +358,9 @@ def test_order_and_roles(lab: Lab) -> None:
     assert SIDE_PATHS == {
         "replay_evidence_record": ROLES,
         "replay_evidence_records": ROLES,
+        "review_sheets": ("falsifier",),
+        "record_finding": ("falsifier",),
+        "export_summary": ("operator", "verifier"),
         "open_correction": ("operator",),
     }
     with lab.open() as run:
@@ -368,7 +369,12 @@ def test_order_and_roles(lab: Lab) -> None:
         for done, name in enumerate(HERE):
             for later in HERE[done + 1 :]:
                 run.actor = Actor(PHASES[later][0], "agent-other", "session-other")
-                refused("phase_out_of_order", lab.phase, run, later)
+                expected = (
+                    "contradictions_unreviewed"
+                    if name == "review_contradictions" and later == CANDIDATE
+                    else "phase_out_of_order"
+                )
+                refused(expected, lab.phase, run, later)
             for role in set(ROLES) - set(PHASES[name]):
                 run.actor = Actor(role, "agent-other", "session-other")
                 assert isinstance(refused("role_not_allowed", lab.phase, run, name), PolicyDeniedError)
@@ -460,8 +466,9 @@ def test_each_gate_stops_qualify_attest_and_promote(tmp_path: Path, gate: str) -
         results = kept_results(lab, run, error, "qualification", codes)
         refused("phase_out_of_order", lab.phase, run, CANDIDATE)
         clean = {**run.store.get_asset(results), "failures": []}
-        forge(run, QUALIFY, qualification=run.store.put_asset(clean))
-        lab.phase(run, CANDIDATE)
+        requested = review.select_entries(run.contract, records(run))
+        forge(run, QUALIFY, qualification=run.store.put_asset(clean), review=run.store.put_asset(requested))
+        lab.advance(run, CANDIDATE)
     with lab.open(**VERIFIER) as run:
         error = refused("not_qualified", lab.phase, run, ATTEST)
         kept_results(lab, run, error, "verification", codes)
@@ -487,6 +494,7 @@ def sign(
         actor=run.actor,
         statements=STATEMENTS,
         ledger_ref=candidate["hash"],
+        finding_counts=asset(run, "manifest")["reviews"]["counts"],
     )
     attestation |= changes
     attested = {**asset(run, "manifest"), "status": "attested", "attestation": digest_of(attestation)}
@@ -677,7 +685,7 @@ def test_a_forged_candidate_is_not_attested(at: At, change: str) -> None:
     lab = at(CANDIDATE)
     with lab.open() as run:
         manifest = asset(run, "manifest")
-        parts = {name: manifest[name] for name in ("sources", "files", "supersedes")}
+        parts = {name: manifest[name] for name in ("sources", "files", "supersedes", "reviews")}
         written = lab_result(manifest["result"], asset(run, "audit"))
         text = {"result": written, "figure_alt": manifest["figure_alt"]}
         if change == "text":
@@ -748,13 +756,7 @@ def test_an_exploratory_run_is_preliminary_at_most(tmp_path: Path, allowed: bool
             assert run.store.get_pointer("latest") is None
             run.actor = Actor("verifier", "agent-verifier", "session-verifier")
             refused("exploratory_not_promotable", lab.phase, run, ATTEST)
-            build_replay_kit(
-                lab.root / "kit",
-                contract=run.contract,
-                audit=asset(run, "audit"),
-                evidence=evidence_packs(run),
-                manifest=manifest,
-            )
+            pipeline.export_kit(run, lab.root / "kit")
             assert verify_replay_kit(lab.root / "kit", solver=run.adapters.solver).fully_replayed
             run.actor = OPERATOR
         refused("phase_out_of_order", lab.phase, run, PROMOTE)
@@ -991,7 +993,19 @@ def run_again(lab: Lab) -> None:
     order = list(PHASES)
     with lab.open("session-2") as run:
         for name in order[1 : order.index(ATTEST)]:
-            lab.phase(run, name)
+            if name == "review_contradictions":
+                # Reuse earlier approvals for unchanged entries, just as a real retry would.
+                approved = {
+                    item["entry"]
+                    for event in run.ledger.events()
+                    if event["phase"] == name and event["status"] == "ok"
+                    for item in run.store.get_asset(event["outputs"]["findings"])
+                    if item["finding"] == "rule-holds"
+                }
+                if any(item["entry"] not in approved for item in asset(run, "review")):
+                    lab.advance(run, name)
+            else:
+                lab.phase(run, name)
     attest_again(lab)
     with lab.open("session-2") as run:
         lab.phase(run, PROMOTE)
@@ -1132,7 +1146,7 @@ def test_a_promotion_event_alone_publishes_nothing(at: At, case: str, code: str)
     with lab.open() as run:
         untouched, manifest = run.state_path.read_bytes(), asset(run, "manifest")
         if case == "another text":  # with digests that fit it
-            parts = {name: manifest[name] for name in ("sources", "files", "supersedes")}
+            parts = {name: manifest[name] for name in ("sources", "files", "supersedes", "reviews")}
             text = {"result": "0 of 3 published means disagree", "figure_alt": manifest["figure_alt"]}
             parts["audit"] = asset(run, "audit")
             manifest = build_manifest(contract=run.contract, status="candidate", fields=text, **parts)

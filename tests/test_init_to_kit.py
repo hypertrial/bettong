@@ -7,9 +7,10 @@ from pathlib import Path
 import pytest
 from test_before_freezing import AUTHOR, DOCUMENTS, SLUG, Lab, asset
 
+from bettong import pipeline
 from bettong.cli import main
 from bettong.contracts import contract_content_sha256
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import verify_replay_kit
 from bettong.solver import run_solver
 
 
@@ -73,9 +74,7 @@ def test_fresh_scaffold_real_example_freezes_and_replays_a_verified_kit(
     lab.attest()
     with lab.open() as run:
         lab.phase(run, "promote_publication")
-        audit, manifest = asset(run, "audit"), asset(run, "attested")
-        attestation = asset(run, "attestation")
-        packs = [run.store.get_pack(pack["sha256"]) for pack in asset(run, "evidence")["packs"]]
+        audit = asset(run, "audit")
     assert audit["example"]["cases"] == 11
     assert audit["example"]["other_session"] is True
     assert [event["phase"] for event in lab.ledger.events()][:3] == [
@@ -85,15 +84,8 @@ def test_fresh_scaffold_real_example_freezes_and_replays_a_verified_kit(
     ]
     assert lab.ledger.events()[1]["actor"]["session_id"] == AUTHOR.session_id
     kit = tmp_path / "kit"
-    build_replay_kit(
-        kit,
-        contract=run.contract,
-        audit=audit,
-        evidence=packs,
-        manifest=manifest,
-        attestation=attestation,
-        workers=1,
-    )
+    with lab.open("session-kit") as run:
+        pipeline.export_kit(run, kit, workers=1)
     result = verify_replay_kit(kit, solver=run_solver, workers=1)
     assert result.verified == 8 and result.blocking is None and not result.unverified
     withheld = {f"{name}.{suffix}" for name in DOCUMENTS for suffix in ("md", "txt")}

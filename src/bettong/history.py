@@ -17,6 +17,7 @@ from typing import Any
 
 from bettong.canonical import digest_of
 from bettong.contracts import contract_content_sha256, reading_bases, reading_fields
+from bettong.corrections import validate_replacements
 from bettong.errors import BettongError, BlockedError, ValidationError
 from bettong.store import Store
 
@@ -173,6 +174,8 @@ class History:
         self, store: Store, events: Sequence[Document], current: Document, inputs: Mapping[str, str]
     ):
         self.store = store
+        self.events = events
+        self.corrections = validate_replacements(store, events, current)
         self.before: list[_Snapshot] = []
         frames: dict[str, _Frame] = {}
 
@@ -278,16 +281,26 @@ class History:
         return self.match(claim, tuple(candidates[i] for i in self._slots[:-1]), candidates[self._slots[-1]])
 
     def _match(self, claim: str, candidates: tuple[tuple[str, ...], ...], current: tuple[str, ...]) -> Match:
-        now = self.now.bases[claim]
         prior = next((i for i, names in enumerate(candidates) if names), -1)
         if prior < 0:
             return Match([], [])
         first = self.before[prior]
+        # A unit added with the correction was first exposed to the corrected rule itself.
+        # Substitute an original basis only for units that had not yet seen the replacement.
+        seen = {base for key in candidates[prior] for base in first.bases[key].values()}
+        adapted = {
+            key: {
+                name: base if base in seen else self.corrections.get(key, {}).get(name, base)
+                for name, base in values.items()
+            }
+            for key, values in self.now.bases.items()
+        }
+        now = adapted[claim]
         previous = _best(claim, now, candidates[prior], first.bases)
         earlier = first.bases[previous]
         shared = set(earlier.values()) & set(now.values())
         # A renamed claim keeps its place. A second copy must not count as another prediction.
-        owner = _best(previous, earlier, current, self.now.bases)
+        owner = _best(previous, earlier, current, adapted)
         added = owner != claim or (not shared and claim not in candidates[prior])
         highest = max(s.timeout for s, names in zip(self.before, candidates, strict=True) if names)
         remaining = Counter(earlier.values())
@@ -477,14 +490,14 @@ class History:
 
     def report(self) -> dict[str, Any]:
         """Initialize the audit's historical counts before streaming this edition's evidence."""
-        if self.uniform:
+        if self.uniform and not self.corrections:
             return {}
         try:
             removed = self._removed()
         except BettongError as error:
             raise _missing() from error
         changes = self._changes()
-        return {
+        result: dict[str, Any] = {
             "claims": {
                 claim: {
                     "added_after_results": 0,
@@ -498,6 +511,34 @@ class History:
             "changes": changes,
             "change_counts": dict(Counter(change["field"] for change in changes)),
         }
+        if self.corrections:
+            versions: dict[str, dict[str, Any]] = {}
+            for snapshot in self.before:
+                version = snapshot.contract["version"]
+                if version >= self.now.contract["version"]:
+                    continue
+                digest = contract_content_sha256(snapshot.contract)
+                audits = [
+                    event
+                    for event in self.events
+                    if event["phase"] == "build_audit_report"
+                    and event["status"] == "ok"
+                    and event["inputs"].get("contract") == digest
+                ]
+                headline: Any = "unfinished"
+                if audits:
+                    headline = dict(self.store.get_asset(audits[-1]["outputs"]["audit"])["headline"])
+                    if "history" in headline:
+                        history = dict(headline["history"])
+                        history.pop("corrections", None)
+                        headline["history"] = history
+                versions[digest] = {"version": version, "headline": headline}
+            result["corrections"] = {
+                "label": "rule corrected after results",
+                "versions": sorted(versions.values(), key=lambda value: value["version"]),
+                "replaces": list(self.now.contract["replaces"]),
+            }
+        return result
 
     def inspect_pack(self, report: dict[str, Any], verify: bool, records: Sequence[Document]) -> None:
         """Group previous-row lookups by exposure within one evidence pack, even for interleaved histories."""

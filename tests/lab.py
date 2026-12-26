@@ -325,6 +325,26 @@ class Lab:
             "promote_publication": {"publication_dir": self.publication_dir},
             "open_correction": {"reason": "synthetic reason"},
         }
+        if name == "review_contradictions" and not options:
+            requested = asset(run, "review") if "review" in run.state.digests else []
+            # This helper models a separate test session. The production phase always needs explicit rulings.
+            findings = self.root / "test-findings.json"
+            findings.write_text(
+                json.dumps(
+                    [
+                        {
+                            "entry": item["entry"],
+                            "finding": "rule-holds",
+                            "because": "The synthetic test manual supports this reading.",
+                            "cites": [
+                                {"document": "manual", "place": "1", "quote": " ".join(MANUAL.split()[:8])}
+                            ],
+                        }
+                        for item in requested
+                    ]
+                )
+            )
+            return pipeline.review_contradictions(run, findings)
         phase = getattr(pipeline, name)
         return phase(run, *arguments.get(name, ()), **{**defaults.get(name, {}), **options})
 
@@ -333,7 +353,24 @@ class Lab:
         order = list(pipeline.PHASES)
         done = order.index(run.state.phase) if run.state.phase in order else 0
         for name in order[done + 1 : order.index(last) + 1]:
-            result = self.phase(run, name)
+            if (
+                run.contract["mode"] == "exploratory"
+                and last == "build_publication_candidate"
+                and name == "qualify_investigation"
+            ):
+                continue
+            if name == "review_contradictions":
+                if run.contract["mode"] == "exploratory" or not asset(run, "review"):
+                    result = PhaseResult(name, {}, {})
+                    continue
+                original = run.actor
+                try:
+                    run.actor = Actor("falsifier", "test-reviewer", "session-review")
+                    result = self.phase(run, name)
+                finally:
+                    run.actor = original
+            else:
+                result = self.phase(run, name)
         return result
 
     def reach(self, last: str, **changes: Any) -> None:

@@ -140,8 +140,8 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
     `bettong doctor --data-dir <absolute path> --contract <file>` to check the data root and the store lock.
 
 13. Run the operator phases. Each verb needs `--agent-id`, `--session-id` and `--git-revision`:
-    `fetch` (registers the sources and acquires `REQUESTS`), then `audit --window <W>` (phases 4 to 8), `qualify`
-    and `candidate`. A blocked result (exit 3) names its next action. Fix the cause, then run the verb again.
+    `fetch` (registers the sources and acquires `REQUESTS`), then `audit --window <W>` (phases 4 to 8) and `qualify`.
+    An independent falsifier reviews the selected contradictions as described in [REVIEW.md](REVIEW.md). Then run `candidate`. A blocked result (exit 3) names its next action. Fix the cause, then run the verb again.
     The wiring below runs the same phases in Python.
 
 14. Run the verify tiers from the repo root. `make verify-fast` runs the synthetic test. `make verify` also runs
@@ -156,45 +156,21 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
     refused (`same_session`).
 
 16. Promote in a new operator session: `python -m <module>.cli promote --agent-id <id> --session-id <new id>
-    --git-revision <rev>`. It writes `publication/<slug>-<claim16>.json`, the evidence CSV and the figure. Running it
+    --git-revision <rev>`. For unrestricted editions it writes `publication/<slug>-<claim16>.json` and permitted
+    files. Restricted editions require the private options in [REVIEW.md](REVIEW.md). Running it
     again finishes a promotion that was cut short. If it stops with `attestation_outdated`, a later event doubts the
     attestation. Fix the cause, run steps 13 and 14 again, then attest again in step 15.
 
-17. Build the replay kit, after `promote` and before any `correct`. No verb writes one or prints stored assets. The
-    saved run state names each asset by digest, and a read-only `Store` loads them. This needs no adapters and no
-    session, and records nothing. Run it from the repo root with `<VAR>` set:
-
-    ```python
-    import os
-    from pathlib import Path
-
-    from bettong import RunState, Store, build_replay_kit, load_contract
-
-    contract = load_contract(Path("contracts/<slug>-contract-v1.json"))  # the version that was promoted
-    store = Store(Path(os.environ["<VAR>"]), readonly=True)
-    digests = RunState.load(store.root / "state" / f"{contract['content_sha256']}.json").digests
-    build_replay_kit(
-        Path("<kit folder>"),  # absent or empty
-        contract=contract,
-        audit=store.get_asset(digests["audit"]),
-        evidence=(store.get_pack(pack["sha256"]) for pack in store.get_asset(digests["evidence"])["packs"]),
-        manifest=store.get_asset(digests["edition"]),
-        attestation=store.get_asset(digests["attestation"]),
-    )
-    ```
-
-    Then run `bettong replay <kit folder> --solver z3`. It exits 0 only when every decisive record is verified.
-    That says the records replay, not that they are the published claim: also compare `claim_digest` and `status` in
-    its data with the manifest in `publication/`. Both are null in a kit without a manifest.
-    An edition that was corrected since also has a `<slug>-<claim16>-retired.json` there.
-    It never runs the re-decider: an `smtlib` record is verified by the solver alone.
-    `bettong replay` has no lab adapter, so records that need one are inconclusive (exit 3). Replay those with the
-    lab's own `replay` verb.
+17. Build the replay kit with `pipeline.export_kit` from the current run so current findings and restrictions are
+    checked. See [REVIEW.md](REVIEW.md) for private kit requirements. Run `bettong replay <kit folder> --solver z3`
+    and compare its claim digest and status with the edition. A kit cannot check ledger history. Records needing a lab
+    adapter must be replayed with the lab's own `replay` verb.
 
 18. Correct a doubt. Never edit a promoted edition. Copy the contract to version N+1 with mode `exploratory` and no
     `content_sha256`, make the change, set the golden hash again if the golden file changed, and freeze it. Then run
     `correct --reason <text> --contract <new file>` before `fetch`. Run every phase from `fetch` again, then attest
-    and promote, each in a new session. The reason goes into the ledger, so it holds no data.
+    and promote, each in a new session. Follow [REVIEW.md](REVIEW.md) for `replaces` declarations and state original
+    and corrected counts equally prominently. The reason goes into the ledger, so it holds no data.
 
 ## Wiring the pipeline in Python
 
@@ -272,6 +248,9 @@ def main(step: str, session: str, revision: str) -> None:
             check_population(run)
             build_audit_report(run, window="invented window")
             qualify_investigation(run, golden_path=GOLDEN)
+    elif step == "candidate":
+        # Independent falsifiers must complete review before this step.
+        with open_run(Actor("operator", "widgets-operator", session), revision) as run:
             build_publication_candidate(run)
     elif step == "attest":
         with open_run(Actor("verifier", "widgets-verifier", session), revision) as run:

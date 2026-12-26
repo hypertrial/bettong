@@ -636,10 +636,13 @@ build_audit(
     made_by: Mapping[str, Any],
     second_reader: Mapping[str, Any] | Callable[[], Mapping[str, Any]],
     example: Mapping[str, Any] | None = None,
+    history: Mapping[str, Any] | None = None,
+    restrictions: Sequence[Mapping[str, Any]] = (),
+    inspect_pack: Callable[[Sequence[Mapping[str, Any]]], None] | None = None,
 ) -> dict[str, Any]
 ```
 
-Returns an audit report (`bettong.audit-report/6`) built from packs of evidence. `expected_refs` holds the expected
+Returns an audit report (`bettong.audit-report/7`) built from packs of evidence. `expected_refs` holds the expected
 `(claim_id, unit_ref)` pairs. `frame` holds `kind` and `window`, and gets `expected`, the number of expected pairs of
 each claim: `{claim_id: number}`. `made_by` holds `package`, `version`, `git_revision` and `actor`. The report has no
 row per record: `counts` is the total over the pairs, `claims` maps every claim of the contract to its own eight
@@ -704,6 +707,7 @@ build_manifest(
     audit: Mapping[str, Any] | None = None,
     attestation: str | None = None,
     supersedes: str | None = None,
+    reviews: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]
 ```
 
@@ -773,6 +777,7 @@ build_replay_kit(
     manifest: Mapping[str, Any] | None = None,
     attestation: Mapping[str, Any] | None = None,
     workers: int | None = None,
+    allow_private: bool = False,
 ) -> dict[str, str]
 ```
 
@@ -784,7 +789,7 @@ is checked before the first write to `out_dir`, on a copy in the system's tempor
 the packs. `workers` is as in `verify_replay_kit` and changes no byte of the kit.
 Raises `PreconditionError` `kit_not_empty`, `write_failed` or `file_unreadable`, `ValidationError`
 `not_canonical`, and the codes of `verify_replay_kit`. Side effects: creates `out_dir` and its parents, and writes
-the files. `SHA256SUMS` is written last, so a failed build leaves a folder that does not verify. Delete it before
+the files. Audits with pipeline history require `pipeline.export_kit` (`ledger_required`). Restricted kits require `allow_private=True` and a private parent (`restricted_source`). `SHA256SUMS` is written last, so a failed build leaves a folder that does not verify. Delete it before
 building again.
 
 ### `verify_replay_kit`
@@ -838,6 +843,7 @@ KitResult(
     second_reader: dict[str, Any],
     headline: dict[str, Any],
     history_checked: bool,
+    private: bool = False,
 ) -> None
 KitResult.fully_replayed -> bool   # property
 ```
@@ -1098,8 +1104,9 @@ Roles allowed for each phase:
 - `operator`: `freeze_contract`, `register_sources`, `acquire_sources`, `decode_population`,
   `validate_population`, `check_population`, `build_audit_report`, `build_publication_candidate`, `open_correction`.
 - `operator` or `falsifier`: `compare_readers`, `qualify_investigation`.
+- `falsifier`: `review_sheets`, `review_contradictions`, `record_finding`.
 - `verifier`: `attest_publication`.
-- `operator` or `verifier`: `promote_publication`.
+- `operator` or `verifier`: `promote_publication`, `export_summary`.
 - Any role: `replay_evidence_record`, `replay_evidence_records`.
 
 Every phase that takes a `Run` runs the same steps, which the `Run` entry describes. `freeze_contract` takes a
@@ -1508,7 +1515,7 @@ contains the facts used to build the audit.
 qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult
 ```
 
-Runs every gate that needs no attestation, and stores the asset `qualification`. Every phase from here on counts again
+Runs every gate that needs no attestation, and stores the assets `qualification` and `review`. Retrieve the latter with `run.store.get_asset(run.state.digests["review"])`. See [REVIEW.md](REVIEW.md) for selection and the review gate. Every phase from here on counts again
 from the packs of evidence, and never trusts a stored count. A record of another source than the run acquired, or an evidence asset that is not an index of packs, is
 `evidence_mismatch`,
 here and in every later phase. The gates are those of `can_promote`, applied to an audit rebuilt from the evidence,
@@ -1541,7 +1548,7 @@ after a failure was found. The asset is kept, and its digest is in the blocked e
 build_publication_candidate(run: Run) -> PhaseResult
 ```
 
-Builds the manifest and its files from the evidence, and stores the asset `manifest`, with the outputs `claim` (the
+Builds the manifest and its files from the evidence after checking review coverage and findings, and stores the asset `manifest`, with the outputs `claim` (the
 claim digest) and `audit`. A frozen or prospective contract needs qualification, and gives a candidate. An
 exploratory one needs only the audit, and gives a preliminary manifest that can never be attested. Nothing is
 written outside the store. Raises `PolicyDeniedError` `preliminary_not_allowed`, `PreconditionError`
@@ -1575,7 +1582,7 @@ and the errors of `qualify_investigation`, `validate_manifest` and every phase.
 ### `promote_publication`
 
 ```python
-promote_publication(run: Run, *, publication_dir: Path) -> PhaseResult
+promote_publication(run: Run, *, publication_dir: Path, allow_private: bool = False) -> PhaseResult
 ```
 
 Records the attested candidate as the current edition in the ledger, then writes it to `publication_dir`, which
@@ -1639,7 +1646,7 @@ open_correction(run: Run, *, reason: str) -> PhaseResult
 Starts a new edition that supersedes the promoted one, under this contract or a newer version of it. The new
 state keeps only `supersedes`, the asset of the edition to replace, and what was spent. Every phase must then run
 again from `register_sources`. The old edition stays as it is until `promote_publication` retires it. `reason`
-goes to the ledger as the event's action, so it must hold no data. Raises `ValidationError` `reason_missing` or
+goes to the ledger for a public correction, so it must hold no data. Private corrections omit the reason. Raises `ValidationError` `reason_missing` or
 `attestation_not_recorded`; `PreconditionError` `no_promoted_edition`, `edition_elsewhere` or
 `contract_version_older`; and the errors of `Store.get_asset`, `validate_manifest` and every phase.
 
@@ -1651,6 +1658,31 @@ frozen_as(events: Iterable[Mapping[str, Any]], version: int) -> str | None
 
 Not in `__all__`; the CLI uses it. Returns the content hash that the first freeze of `version` pinned, from the
 ok `freeze_contract` events, or None. Pure.
+
+### Review and private exports
+
+```python
+review_contradictions(run: Run, findings_path: Path) -> PhaseResult
+record_finding(run: Run, finding_path: Path) -> PhaseResult
+review_sheets(run: Run, directory: Path) -> PhaseResult
+export_summary(run: Run, path: Path) -> PhaseResult
+export_kit(run: Run, out_dir: Path, *, allow_private: bool = False, workers: int | None = None) -> dict[str, str]
+```
+
+`review_contradictions` records a falsifier's strict JSON list, including a partial list. `record_finding` records one
+rule finding after results. Both store validated findings privately and return the `findings` asset digest. They raise
+`finding_invalid`, `citation_not_found`, `same_session` or `findings_missing` as applicable. `review_sheets` writes
+private sheets to a new or empty mode-0700 directory outside Git and raises `same_session`, `restricted_source`,
+`phase_out_of_order`, `findings_missing` or `write_failed`. All three also raise phase errors.
+
+`export_kit` checks current ledger findings and restrictions before writing. A restricted kit requires
+`allow_private=True` and a private parent directory. Verification checks the checksummed `PRIVATE` marker and returns
+`KitResult.private`. A public review history that disagrees with its counts or digest gives `review_mismatch`.
+Attestation counts must match the manifest (`attestation_mismatch`). `export_summary` writes a fixed aggregate for a current completed restricted edition to a new
+path, after checking the ledger. It raises `disclosure_denied` when the disclosure rules fail and `restricted_source`
+when restrictions have changed. The review gate also raises `contradictions_unreviewed`, `contradiction_in_doubt`,
+`findings_missing` or `same_session`. Corrections can raise `correction_not_supported`. See [REVIEW.md](REVIEW.md)
+for the input grammar, independence rules and disclosure limits. These calls also raise the errors of their phases.
 
 ## bettong.scaffold
 

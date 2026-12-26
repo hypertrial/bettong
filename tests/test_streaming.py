@@ -19,7 +19,6 @@ from lab import (
     Lab,
     Scripted,
     asset,
-    evidence_packs,
     patched,
     publishable,
     records,
@@ -32,7 +31,6 @@ from lab import (
 from bettong import pipeline, replaykit
 from bettong import store as store_module
 from bettong.errors import BettongError
-from bettong.replaykit import build_replay_kit
 from bettong.solver import Verdict
 from bettong.store import Store
 from bettong.testing import EMPTY, FEASIBLE, INFEASIBLE, claim_result, exploratory_contract, observations
@@ -208,13 +206,7 @@ def finish(lab: Lab, kit_dir: Path) -> dict[str, Any]:
         lab.advance(run, "build_audit_report")
         lab.phase(run, "build_publication_candidate")
         made = records(run)
-        build_replay_kit(
-            kit_dir,
-            contract=run.contract,
-            audit=asset(run, "audit"),
-            evidence=evidence_packs(run),
-            manifest=asset(run, "manifest"),
-        )
+        pipeline.export_kit(run, kit_dir)
         audit = asset(run, "audit")
         digests = dict(run.state.digests)
         # Each session links to its own synced ledger event. Its decisions must have identical inputs.
@@ -781,7 +773,12 @@ def test_golden_and_controls_are_unaffected(
         before = dict(run.state.digests)
         result = lab.phase(run, "qualify_investigation")
         assert result.data["failures"] == []
-        assert {name: value for name, value in run.state.digests.items() if name != "qualification"} == before
+        assert {
+            name: value
+            for name, value in run.state.digests.items()
+            if name not in ("qualification", "review")
+        } == before
+        assert isinstance(asset(run, "review"), list)
     assert scratch(lab) == []
 
 

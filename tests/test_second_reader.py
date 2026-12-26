@@ -47,7 +47,7 @@ from bettong.contracts import load_contract
 from bettong.leanbridge import LeanBridge
 from bettong.ledger import STATEMENTS, Actor
 from bettong.publication import claim_digest_for
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import _build_replay_kit, verify_replay_kit
 from bettong.scaffold import init_investigation
 from bettong.store import Store
 from bettong.testing import exploratory_contract
@@ -569,23 +569,19 @@ def test_without_a_second_reader_nothing_is_ever_promoted(tmp_path: Path) -> Non
         refused("exploratory_not_promotable", lab.phase, run, ATTEST)
     with lab.open() as run:
         refused("phase_out_of_order", lab.phase, run, PROMOTE)
-    build_replay_kit(
-        tmp_path / "kit",
-        contract=load_contract(lab.contract_path),
-        audit=audit,
-        evidence=packs,
-        manifest=manifest,
-    )
+    with lab.open("session-kit") as run:
+        pipeline.export_kit(run, tmp_path / "kit")
     assert verify_replay_kit(tmp_path / "kit").second_reader == {"none_because": reason}
     claimed = {"program_sha256": "0" * 64, "rows": {}, "pairs": {"mean": 3}, "verdicts": {}}
     for other in ({"none_because": "Another reason."}, claimed):
         refused(
             "contract_mismatch",
-            build_replay_kit,
+            _build_replay_kit,
             tmp_path / "other",
             contract=load_contract(lab.contract_path),
             audit={**audit, "second_reader": other},
             evidence=packs,
+            guard=contextlib.nullcontext,
         )
 
 
@@ -857,6 +853,7 @@ def promoted(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         lab.reach(PROMOTE)
     with lab.open() as run:
         return {
+            "lab": lab,
             "contract": load_contract(lab.contract_path),
             "audit": asset(run, "audit"),
             "evidence": evidence_packs(run),
@@ -868,7 +865,8 @@ def promoted(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 def test_the_kit_says_what_was_agreed_and_does_not_hold_the_program(
     tmp_path: Path, promoted: dict[str, Any]
 ) -> None:
-    build_replay_kit(tmp_path / "kit", **promoted)
+    with promoted["lab"].open("session-kit") as run:
+        pipeline.export_kit(run, tmp_path / "kit")
     result = verify_replay_kit(tmp_path / "kit")
     assert result.second_reader == promoted["audit"]["second_reader"]
     assert result.second_reader["rows"] == {"published": 3, "readings": 3}
@@ -892,7 +890,8 @@ def test_the_kit_says_what_was_agreed_and_does_not_hold_the_program(
 def test_a_kit_whose_block_is_not_that_of_the_manifest_is_refused(
     tmp_path: Path, promoted: dict[str, Any], path: tuple[str, ...], value: Any, code: str
 ) -> None:
-    build_replay_kit(tmp_path / "kit", **promoted)
+    with promoted["lab"].open("session-kit") as run:
+        pipeline.export_kit(run, tmp_path / "kit")
     name, *keys = path
     file = tmp_path / "kit" / f"{name}.json"
     document = json.loads(file.read_bytes())
@@ -923,7 +922,10 @@ def test_a_kit_whose_attestation_lacks_the_statement_is_refused(
     attestation = {**promoted["attestation"], "statements": kept}
     manifest = {**promoted["manifest"], "attestation": digest_of(attestation)}
     parts = {**promoted, "manifest": manifest, "attestation": attestation}
-    refused("attestation_incomplete", build_replay_kit, tmp_path / "kit", **parts)
+    parts.pop("lab")
+    refused(
+        "attestation_incomplete", _build_replay_kit, tmp_path / "kit", **parts, guard=contextlib.nullcontext
+    )
 
 
 # The re-decider's program

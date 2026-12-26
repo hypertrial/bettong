@@ -21,6 +21,7 @@ from lab import (
     CONTROLS,
     DECIDED,
     GOLDEN,
+    MANUAL,
     Checker,
     Formatter,
     Reader,
@@ -68,6 +69,7 @@ EDITION_PHASES = {
     "fetch": ["register_sources", "acquire_sources"],
     "audit": AUDIT_PHASES,
     "qualify": ["qualify_investigation"],
+    "review": ["review_contradictions"],
     "candidate": ["build_publication_candidate"],
     "attest": ["attest_publication"],
     "promote": ["promote_publication"],
@@ -156,6 +158,32 @@ def codes(result: Result) -> list[str]:
     return [error["code"] for error in result.envelope["errors"]]
 
 
+def review_flags(lab: Lab) -> tuple[str, ...]:
+    flags = ("--agent-id", "agent-review", "--session-id", "session-review", "--git-revision", REVISION)
+    sheets = lab.data.parent / ("sheets-" + str(len(lab_events(lab))))
+    listed = verb(lab, "review", *flags, "--list", str(sheets))
+    assert listed.code == 0, listed.envelope["errors"]
+    file = sheets / "answers.json"
+    file.write_text(
+        json.dumps(
+            [
+                {
+                    "entry": json.loads(item.read_text())["entry"]["entry"],
+                    "finding": "rule-holds",
+                    "because": "The synthetic manual supports these calculations.",
+                    "cites": [{"document": "manual", "place": "1", "quote": " ".join(MANUAL.split()[:8])}],
+                }
+                for item in sheets.glob("*.json")
+            ]
+        )
+    )
+    return (*flags, "--findings", str(file))
+
+
+def lab_events(lab: Lab) -> list[dict[str, Any]]:
+    return Ledger(lab.repo / f"investigations/{SLUG}/ledger.jsonl").events()
+
+
 def publish(lab: Lab, session: str = "session-verifier", stop_after: str = "promote") -> dict[str, Result]:
     """Run fetch, audit, qualify, candidate, attest and promote in that order, up to stop_after.
 
@@ -171,7 +199,7 @@ def publish(lab: Lab, session: str = "session-verifier", stop_after: str = "prom
     }
     done: dict[str, Result] = {}
     for name in EDITION_PHASES:
-        done[name] = verb(lab, name, *flags[name])
+        done[name] = verb(lab, name, *(review_flags(lab) if name == "review" else flags[name]))
         assert done[name].code == 0, done[name].envelope["errors"]
         if name == stop_after:
             break
@@ -559,6 +587,7 @@ def test_the_solver_call_rule_in_the_agent_doc_is_what_a_real_run_spends(tmp_pat
     full_pass = (
         spend("audit", *OPERATOR, "--window", WINDOW)
         + spend("qualify", *OPERATOR)
+        + spend("review", *review_flags(lab))
         + spend("candidate", *OPERATOR)
         + spend("attest", *verifier())
     )
@@ -617,3 +646,16 @@ def test_a_lab_replay_whose_re_decider_is_unavailable_is_not_told_it_has_no_repl
     next_action = replayed.envelope["errors"][0]["next_action"]
     assert "no replay adapter" not in next_action
     assert "second method failed" in next_action
+
+
+def test_restricted_lab_error_and_debug_do_not_expose_private_values(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    path = lab.repo / "contracts" / "data-sources.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["sources"][0].update(restricted=True, licence="synthetic licence")
+    path.write_text(json.dumps(data), encoding="utf-8")
+    secret = "private-marker-value"
+    result = verb(lab, "fetch", "--agent-id", secret, "--session-id", "s", "--debug")
+    assert result.code != 0
+    assert secret not in result.stdout + result.stderr
+    assert result.envelope["errors"][0]["message"] == "The command failed."

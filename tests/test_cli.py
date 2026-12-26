@@ -264,7 +264,8 @@ def _attested_kit(base: Path) -> Path:
         audit=_audit(contract, records),
     )
     attestation = {
-        "schema": "bettong.attestation/2",
+        "schema": "bettong.attestation/3",
+        "finding_counts": {},
         "subject_digest": candidate["claim_digest"],
         "actor": {"role": "verifier", "agent_id": "agent-verifier", "session_id": "session-audit"},
         "statements": ["evidence_replayed", "second_reader_agrees", "regression_passed", "coverage_met"],
@@ -725,7 +726,7 @@ def test_the_capability_manifest_validates_against_its_schema(capsys: pytest.Cap
 
 def test_the_manifest_lists_the_parser_commands_in_order(capsys: pytest.CaptureFixture[str]) -> None:
     names = [command["name"] for command in capability_manifest()["commands"]]
-    assert names == ["capabilities", "doctor", "init", "validate", "check", "example", "replay"]
+    assert names == ["review", "capabilities", "doctor", "init", "validate", "check", "example", "replay"]
     assert re.findall(r"^    ([a-z]+)  ", _help(capsys), re.MULTILINE) == names
 
 
@@ -2599,3 +2600,64 @@ def test_a_kit_folder_with_a_record_file_the_audit_does_not_list_is_refused(
     (kit / "evidence" / f"{'0' * 64}.jsonl").write_bytes(b"{}\n")
     run = invoke(capsys, ["validate", "manifest", str(kit / "manifest.json"), "--formatter", "lab:Formatter"])
     assert (run.code, [error["code"] for error in run.envelope["errors"]]) == (2, ["kit_unlisted_file"])
+
+
+def test_usage_choice_keeps_flag_but_hides_supplied_value(capsys: pytest.CaptureFixture[str]) -> None:
+    secret = "private-marker-value"
+    result = invoke(capsys, ["replay", "record.json", "--solver", secret])
+    assert result.code == 2
+    assert "--solver" in result.envelope["errors"][0]["message"]
+    assert secret not in result.out + result.err
+
+
+def test_restricted_validation_redacts_diagnostics_but_retains_safe_result(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "registry.json"
+    secret = "private-marker-value"
+    path.write_text(json.dumps({"restricted": True, "detail": secret}), encoding="utf-8")
+    result = invoke(capsys, ["validate", "registry", str(path), "--debug"])
+    assert result.code != 0
+    assert secret not in result.out + result.err
+    assert result.envelope["errors"][0]["message"] == "The command failed."
+
+
+def test_private_marker_suppresses_replay_failure_and_debug(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "private-marker-value"
+    (tmp_path / "PRIVATE").write_text(secret, encoding="utf-8")
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise ValidationError(secret, code="schema_invalid", next_action=secret)
+
+    monkeypatch.setattr(cli, "verify_replay_kit", fail)
+    result = invoke(capsys, ["replay", str(tmp_path), "--debug"])
+    assert result.code == 2
+    assert secret not in result.out + result.err
+    assert result.envelope["errors"][0]["message"] == "The command failed."
+
+
+def test_real_registry_and_audit_schema_names_are_classified_as_private(tmp_path: Path) -> None:
+    registry = tmp_path / "data-sources.json"
+    registry.write_text(json.dumps({"schema": "bettong.data-sources/1", "sources": [{"restricted": True}]}))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema": "bettong.manifest/1"}))
+    (tmp_path / "audit.json").write_text(json.dumps({"schema": "bettong.audit-report/3", "restricted": True}))
+    parser = cli._parser(COMMANDS, prog="bettong", shared=cli._SHARED)
+    assert cli._generic_sensitive(parser.parse_args(["validate", "registry", str(registry)]))
+    assert cli._generic_sensitive(parser.parse_args(["validate", "manifest", str(manifest)]))
+
+
+def test_private_check_envelope_only_exposes_safe_check_fields(capsys: pytest.CaptureFixture[str]) -> None:
+    secret = "private-marker-value"
+    result = CommandResult(
+        {"checks": [{"name": secret, "status": "fail", "detail": secret}], "words": secret}
+    )
+    code = run_command("check", lambda: result, debug=True, pretty=False, sensitive=True)
+    output = capsys.readouterr()
+    assert code == 0
+    assert secret not in output.out + output.err
+    assert json.loads(output.out)["data"]["checks"] == [
+        {"name": "check-0", "status": "fail", "detail": "redacted"}
+    ]

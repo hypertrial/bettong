@@ -13,6 +13,7 @@ import sys
 import time
 import tracemalloc
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,7 @@ from bettong.publication import (
     evidence_rows,
     lab_result,
 )
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import verify_replay_kit
 from bettong.solver import Verdict
 from bettong.testing import EMPTY, FEASIBLE, INFEASIBLE, exploratory_contract, observations
 
@@ -235,7 +236,7 @@ def test_the_index_the_records_and_the_audit_say_what_the_text_says(at: At) -> N
         assert "validator" not in record
         assert seal_record(record) == record
         assert "session" not in json.dumps(record)
-    assert audit["schema"] == "bettong.audit-report/6"
+    assert audit["schema"] == "bettong.audit-report/7"
     assert "rows" not in audit
     assert (audit["packs"], audit["made_by"]) == (index["packs"], index["made_by"])
     assert audit["frame"]["expected"] == {"mean": 7, "other": 6}
@@ -601,6 +602,7 @@ def resealed_manifest(run: Run, audit: Record) -> Record:
         sources=manifest["sources"],
         files=manifest["files"],
         audit=audit,
+        reviews=manifest["reviews"],
     )
 
 
@@ -644,6 +646,7 @@ def test_a_forged_audit_is_not_promoted(at: At, forged: str) -> None:
             subject_digest=manifest["claim_digest"],
             actor=run.actor,
             statements=STATEMENTS,
+            finding_counts=manifest["reviews"]["counts"],
             ledger_ref=candidate["hash"],
         )
         attested = {**manifest, "status": "attested", "attestation": digest_of(attestation)}
@@ -796,7 +799,7 @@ def test_a_column_that_only_a_later_pack_has_is_unavailable_before_it(tmp_path: 
 def test_a_column_no_record_has_is_refused_before_anything_is_installed(tmp_path: Path) -> None:
     lab = make(tmp_path / "lab", columns=["claim_id", "unit_ref", "recomputed.ghost"])
     with lab.open() as run:
-        lab.advance(run, QUALIFY)
+        lab.advance(run, "review_contradictions")
         assets = sorted((run.store.root / "assets").iterdir())
         refused("csv_column_unknown", lab.phase, run, CANDIDATE)
         assert sorted((run.store.root / "assets").iterdir()) == assets
@@ -882,9 +885,10 @@ def parts(stages: At) -> dict[str, Any]:
 
 
 @pytest.fixture(scope="module")
-def honest_kit(parts: dict[str, Any], tmp_path_factory: pytest.TempPathFactory) -> Kit:
+def honest_kit(stages: At, tmp_path_factory: pytest.TempPathFactory) -> Kit:
     out = tmp_path_factory.mktemp("kit") / "kit"
-    build_replay_kit(out, **{**parts, "evidence": (pack for pack in parts["evidence"])})  # read once
+    with stages(PROMOTE).open("session-kit") as run:
+        pipeline.export_kit(run, out)
     return out
 
 
@@ -1095,7 +1099,13 @@ def test_a_forged_kit_is_not_even_built(tmp_path: Path, parts: dict[str, Any]) -
         ("twice", [*evidence, evidence[-1]], "kit_audit_mismatch"),
         ("short", evidence[:-1], "kit_audit_mismatch"),
     ):
-        refused(code, build_replay_kit, tmp_path / name, **{**parts, "evidence": forged})
+        refused(
+            code,
+            replaykit._build_replay_kit,
+            tmp_path / name,
+            **{**parts, "evidence": forged},
+            guard=nullcontext,
+        )
         assert not (tmp_path / name).exists()
 
 
@@ -1190,13 +1200,7 @@ def test_the_command_lists_the_first_twenty_unverified(
     with lab.open() as run:
         lab.advance(run, CANDIDATE)
         audit = asset(run, "audit")
-        build_replay_kit(
-            tmp_path / "kit",
-            contract=run.contract,
-            audit=audit,
-            evidence=packs(run),
-            manifest=asset(run, "manifest"),
-        )
+        pipeline.export_kit(run, tmp_path / "kit")
         pairs = [named(record) for record in every(run)]
     result = verify_replay_kit(tmp_path / "kit")  # no solver: nothing is verified
     assert (result.verified, result.inconclusive, result.fully_replayed) == (0, 29, False)
@@ -1222,9 +1226,7 @@ def test_a_decisive_record_after_twenty_unverified_still_blocks(tmp_path: Path) 
     write_json(lab.archive_path, {unit(n): INFEASIBLE if n == 23 else FEASIBLE for n in range(24)})
     with lab.open() as run:
         lab.advance(run, AUDIT)
-        build_replay_kit(
-            tmp_path / "kit", contract=run.contract, audit=asset(run, "audit"), evidence=packs(run)
-        )
+        pipeline.export_kit(run, tmp_path / "kit")
         unsat = next(record for record in every(run) if record["verdict"] == "UNSAT")
     honest = fake_solver()
 
@@ -1319,13 +1321,7 @@ def measure(root: Path, units: int, step: str) -> dict[str, float]:
         lab = large(root, units)
         with lab.open(**(VERIFIER if step == "attestation" else {})) as run:
             if step == "kit build":
-                build_replay_kit(
-                    root / "kit",
-                    contract=run.contract,
-                    audit=asset(run, "audit"),
-                    evidence=(run.store.get_pack(e["sha256"]) for e in entries(run)),
-                    manifest=asset(run, "manifest"),
-                )
+                pipeline.export_kit(run, root / "kit")
             else:
                 names = {
                     "readers": "compare_readers",

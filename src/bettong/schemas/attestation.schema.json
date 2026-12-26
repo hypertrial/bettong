@@ -3,9 +3,32 @@
   "title": "Verifier attestation",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "subject_digest", "actor", "statements", "ledger_ref", "at"],
+  "required": ["finding_counts", "schema", "subject_digest", "actor", "statements", "ledger_ref", "at"],
   "properties": {
-    "schema": {"const": "bettong.attestation/2"},
+    "finding_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "rule-holds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "undecided": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source-changed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "our-reading": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "schema": {"const": "bettong.attestation/3"},
     "subject_digest": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
     "actor": {
       "type": "object",
@@ -20,7 +43,7 @@
     "statements": {
       "type": "array",
       "uniqueItems": true,
-      "items": {"enum": ["evidence_replayed", "second_reader_agrees", "regression_passed", "coverage_met"]}
+      "items": {"enum": ["evidence_replayed", "second_reader_agrees", "regression_passed", "coverage_met", "contradictions_reviewed"]}
     },
     "ledger_ref": {"type": "string", "minLength": 1},
     "at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z(?!\\n)$"}

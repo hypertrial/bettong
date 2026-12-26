@@ -235,7 +235,10 @@ class Study:
                 "qualify_investigation": options,
             }
             for name in PHASES[: PHASES.index(last) + 1]:
-                if run.contract["mode"] == "exploratory" and name == "qualify_investigation":
+                if run.contract["mode"] == "exploratory" and name in (
+                    "qualify_investigation",
+                    "review_contradictions",
+                ):
                     continue
                 getattr(pipeline, name)(run, **arguments.get(name, {}))
         return self

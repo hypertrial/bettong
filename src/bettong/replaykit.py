@@ -3,7 +3,8 @@
 import re
 import stat
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -19,7 +20,7 @@ from bettong.canonical import (
     write_atomic,
 )
 from bettong.contracts import contract_content_sha256, validate_contract
-from bettong.errors import BettongError, PreconditionError, ValidationError
+from bettong.errors import BettongError, PolicyDeniedError, PreconditionError, ValidationError
 from bettong.evidence import (
     MAX_RECORD_BYTES,
     Packs,
@@ -32,6 +33,7 @@ from bettong.evidence import (
 )
 from bettong.headline import Headline
 from bettong.ledger import verify_attestation
+from bettong.privacy import document_restrictions, private_directory
 from bettong.publication import require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
 from bettong.solver import DECISIVE, Solver, Verdict, check_timeout
@@ -40,7 +42,10 @@ from bettong.worker import Workers, worker_count
 _SUMS = "SHA256SUMS"
 _REQUIRED = ("audit.json", "contract.json")
 _QUALIFIED = ("attested", "promoted", "retired")  # the manifest statuses that only a passing audit can reach
-_NAME = r"(?:contract|audit|manifest|attestation)\.json|evidence/[0-9a-f]{64}\.jsonl"
+_PRIVATE = "PRIVATE"
+_PRIVATE_BYTES = b"Bettong private replay kit\n"
+_VERDICTS = ("SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR", "UNAVAILABLE")
+_NAME = r"(?:contract|audit|manifest|attestation)\.json|PRIVATE|evidence/[0-9a-f]{64}\.jsonl"
 _SUMS_LINE = re.compile(rf"([0-9a-f]{{64}})  ({_NAME})\n")
 # A kit comes from anyone: what is over these is refused before it is parsed.
 MAX_LINE_BYTES = MAX_RECORD_BYTES  # one record, or one of the kit's other files
@@ -63,6 +68,7 @@ class KitResult:
     UNSAT is. The other recorded verdicts decide nothing and are always inconclusive.
 
     headline is recounted from the records; its history is as stated, not checked (history_checked is False).
+    private is True when the audit is restricted and the checksummed private marker is valid.
     second_reader is the audit's: what the second reader agreed on, checked against the contract and the manifest,
     or why there was none. The kit holds the hashes of the program's files (in contract.json), not the program,
     and nothing here runs it.
@@ -83,6 +89,7 @@ class KitResult:
     second_reader: dict[str, Any]
     headline: dict[str, Any]
     history_checked: bool
+    private: bool = False
 
     @property
     def fully_replayed(self) -> bool:
@@ -99,6 +106,7 @@ def build_replay_kit(
     manifest: Mapping[str, Any] | None = None,
     attestation: Mapping[str, Any] | None = None,
     workers: int | None = None,
+    allow_private: bool = False,
 ) -> dict[str, str]:
     """Write a replay kit to out_dir and return {file name: SHA-256} for every file SHA256SUMS lists.
 
@@ -106,18 +114,53 @@ def build_replay_kit(
     evidence/<sha256>.jsonl for each pack, manifest.json and attestation.json when given, and SHA256SUMS. Its
     bytes depend only on the arguments. Everything verify_replay_kit checks, except the replay itself, is checked
     before the first write to out_dir, on a copy in the system's temporary directory. workers is as in
-    verify_replay_kit, and checks that copy; it changes no byte of the kit.
+    verify_replay_kit, and checks that copy; it changes no byte of the kit. Restricted kits require
+    allow_private=True and a mode-0700 parent outside Git. Audits with pipeline history require a pipeline export.
 
     Raises PreconditionError: kit_not_empty (out_dir is not absent or an empty real directory), write_failed
-    and file_unreadable. Raises ValidationError (not_canonical, kit_audit_mismatch for a pack given twice) and
+    and file_unreadable. Raises PolicyDeniedError (restricted_source, ledger_required). Raises ValidationError (not_canonical, kit_audit_mismatch for a pack given twice) and
     the codes of verify_replay_kit.
     Side effects: creates out_dir and its parents, and writes the files. SHA256SUMS is written last, so a
     build that fails leaves a folder that does not verify; delete it before trying again.
     """
+    if audit.get("restricted") and not allow_private:
+        raise _private_denied("restricted_source")
+    if audit.get("ledger_bound") or audit.get("headline", {}).get("history"):
+        raise _private_denied("ledger_required")
+    return _build_replay_kit(
+        out_dir,
+        contract=contract,
+        audit=audit,
+        evidence=evidence,
+        manifest=manifest,
+        attestation=attestation,
+        workers=workers,
+        allow_private=allow_private,
+        guard=nullcontext,
+    )
+
+
+def _build_replay_kit(
+    out_dir: Path,
+    *,
+    contract: Mapping[str, Any],
+    audit: Mapping[str, Any],
+    evidence: Iterable[Sequence[Mapping[str, Any]]],
+    manifest: Mapping[str, Any] | None = None,
+    attestation: Mapping[str, Any] | None = None,
+    workers: int | None = None,
+    allow_private: bool = False,
+    guard: Callable[[], AbstractContextManager[Any]],
+) -> dict[str, str]:
+    private = audit.get("restricted") is True
+    if private and not allow_private:
+        raise _private_denied("restricted_source")
     payloads: dict[str, Any] = {"contract.json": contract, "audit.json": audit}
     payloads |= {} if manifest is None else {"manifest.json": manifest}
     payloads |= {} if attestation is None else {"attestation.json": attestation}
     documents = {name: canonical_json_bytes(payload) for name, payload in payloads.items()}
+    if private:
+        documents[_PRIVATE] = _PRIVATE_BYTES
     digests = {name: sha256_hex(data) for name, data in documents.items()}
     processes = Workers(worker_count(workers))
     try:
@@ -134,10 +177,17 @@ def build_replay_kit(
                 digests[name] = digest
             _check_content(staged, documents, digests, processes)
             processes.close()
-            _write_kit(out_dir, staged, documents, digests)
+            with guard():
+                if private:
+                    private_directory(out_dir.parent)
+                    if out_dir.exists() or out_dir.is_symlink():
+                        raise _private_denied("restricted_source")
+                    out_dir.mkdir(mode=0o700)
+                    out_dir.chmod(0o700)
+                _write_kit(out_dir, staged, documents, digests)
     except OSError as error:
         raise PreconditionError(
-            f"cannot write {out_dir}: {error.strerror}",
+            "cannot write the replay kit" if private else f"cannot write {out_dir}: {error.strerror}",
             code="write_failed",
             next_action="Check that the parent directory and the system temporary directory are writable and "
             "have free space.",
@@ -293,6 +343,7 @@ def _verify(
         second_reader=audit["second_reader"],
         headline=audit["headline"],
         history_checked=False,
+        private=audit["restricted"],
     )
 
 
@@ -342,7 +393,7 @@ def _read_file(path: Path, limit: int) -> bytes:
             raise _refused("kit_too_large", f"{path.name!r} is larger than {limit} bytes")
         return path.read_bytes()
     except OSError as error:
-        raise read_failure(path, error) from error
+        raise read_failure(Path(path.name), error) from None
 
 
 def _read_kit(kit_dir: Path) -> tuple[dict[str, bytes], dict[str, str]]:
@@ -352,7 +403,7 @@ def _read_kit(kit_dir: Path) -> tuple[dict[str, bytes], dict[str, str]]:
     try:
         found = _find_files(kit_dir)
     except OSError as error:
-        raise read_failure(kit_dir, error) from error
+        raise read_failure(Path("kit"), error) from None
     if _SUMS not in found:
         raise _refused("kit_missing_file", f"the kit has no {_SUMS}")
     sums = _read_file(kit_dir / _SUMS, MAX_LINE_BYTES)
@@ -400,13 +451,27 @@ def _check_content(
     for name, data in files.items():
         if len(data) > MAX_LINE_BYTES:
             raise _refused("kit_too_large", f"{name} is larger than {MAX_LINE_BYTES} bytes")
-    documents = {name: loads_strict(data) for name, data in files.items()}
+    documents = {name: loads_strict(data) for name, data in files.items() if name != _PRIVATE}
     if None in documents.values():  # it would pass for an absent file below
         raise _refused("schema_invalid", "a file in the kit holds only null")
     contract, audit = documents["contract.json"], documents["audit.json"]
     manifest, attestation = documents.get("manifest.json"), documents.get("attestation.json")
     validate_contract(contract)
     validate_instance("audit-report", audit)
+    private = audit["restricted"]
+    if (files.get(_PRIVATE) == _PRIVATE_BYTES) != private or (_PRIVATE in files and not private):
+        raise _refused("kit_audit_mismatch", "the private marker does not match the audit")
+    restrictions = audit["restrictions"]
+    if private != bool(restrictions):
+        raise _refused("kit_audit_mismatch", "the audit restrictions are inconsistent")
+    if any(item not in restrictions for item in document_restrictions(contract.get("documents", []))):
+        raise _refused("kit_audit_mismatch", "the audit omits a document restriction")
+    if manifest is not None:
+        validate_instance("manifest", manifest)
+    if manifest is not None and (
+        manifest.get("restricted") != private or manifest.get("restrictions") != restrictions
+    ):
+        raise _refused("kit_audit_mismatch", "the manifest and audit restrictions differ")
     if (audit["investigation"], audit["contract_content_sha256"]) != (
         contract["investigation"],
         contract_content_sha256(contract),
@@ -418,12 +483,14 @@ def _check_content(
 
     packs = kit_packs(folder, audit, workers, replayer(contract))
     headline = Headline(contract)
+    totals = dict.fromkeys(_VERDICTS, 0)
     cited: set[tuple[str, str, str]] = set()  # the sources the records use
 
     def checked() -> Checked:
         for entry, records in checked_packs(packs, contract=contract, listed=audit["packs"], need="records"):
             for record in records:
                 headline.add(entry["claim_id"], record)
+                totals[record["verdict"]] += 1
             require_public_urls([record["source"] for record in records])
             cited.update(_source_key(record["source"]) for record in records)
             yield entry, records
@@ -435,6 +502,8 @@ def _check_content(
         if error.code not in ("evidence_mismatch", "out_of_frame"):
             raise
         raise _refused("kit_audit_mismatch", f"the audit and the packs differ: {error.message}") from None
+    if totals != audit["verdict_totals"]:
+        raise _refused("kit_audit_mismatch", "the audit verdict totals do not match its packs")
     if headline.claims != audit["headline"]["claims"]:
         raise _refused("kit_audit_mismatch", "the audit headline does not match its packs")
     failed = sorted(
@@ -479,6 +548,8 @@ def _check_content(
         subject_digest=manifest["claim_digest"],
         operator_session_ids={audit["made_by"]["actor"]["session_id"]},
     )
+    if attestation["finding_counts"] != manifest["reviews"]["counts"]:
+        raise _refused("attestation_mismatch", "the attestation and manifest have different review totals")
     if manifest["attestation"] not in (None, digest_of(attestation)):
         raise _refused("attestation_mismatch", "the manifest names another attestation")
     return contract, audit, manifest, claims
@@ -499,4 +570,12 @@ def _raise(error: OSError) -> None:
 def _refused(code: str, message: str) -> ValidationError:
     return ValidationError(
         message, code=code, next_action="Do not rely on this kit. Get a fresh copy, or have it built again."
+    )
+
+
+def _private_denied(code: str) -> PolicyDeniedError:
+    return PolicyDeniedError(
+        "the requested replay kit is not permitted",
+        code=code,
+        next_action="Use an authorized private export when required.",
     )

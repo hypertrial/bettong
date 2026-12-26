@@ -64,7 +64,7 @@ from bettong.ledger import Actor, RunState
 from bettong.pipeline import Run
 from bettong.policy import can_promote
 from bettong.publication import build_evidence_csv, evidence_rows
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import _build_replay_kit, verify_replay_kit
 from bettong.store import Store
 
 CHECK, AUDIT, QUALIFY = "check_population", "build_audit_report", "qualify_investigation"
@@ -297,7 +297,7 @@ def kit_parts(run: Run) -> dict[str, Any]:
 def kit_of(stages: Stage, tmp_path_factory: pytest.TempPathFactory) -> Path:
     out = tmp_path_factory.mktemp("kit") / "kit"
     with opened(stages(PROMOTE), session="session-look") as run:
-        build_replay_kit(out, **kit_parts(run))
+        pipeline.export_kit(run, out)
     return out
 
 
@@ -739,7 +739,9 @@ def test_public_functions_check_objects_in_full(
     refused("seal_mismatch", lambda: list(evidence_rows(forged, contract=contract, listed=listed)))
     refused("seal_mismatch", lambda: list(evidence_rows(lying(), contract=contract, listed=listed)))
     kit = tmp_path / "forged-kit"
-    built = error_of(build_replay_kit, kit, contract=contract, audit=parts["audit"], evidence=forged)
+    built = error_of(
+        _build_replay_kit, kit, contract=contract, audit=parts["audit"], evidence=forged, guard=nullcontext
+    )
     assert built["code"] in ("seal_mismatch", "kit_audit_mismatch") and not kit.exists()
 
 
@@ -826,14 +828,7 @@ def believed(lab: Lab, kit: Path) -> None:
         fake = [entry_of(run, [first, {**second, "assumptions": ["forged"]}]), *index["packs"][1:]]
         forge(run, CHECK, evidence=run.store.put_asset({**index, "packs": fake}))
         lab.advance(run, CANDIDATE)
-        build_replay_kit(
-            kit,
-            contract=run.contract,
-            audit=asset(run, "audit"),
-            evidence=packs(run),
-            manifest=asset(run, "manifest"),
-            workers=1,  # children would not see the patch
-        )
+        pipeline.export_kit(run, kit, workers=1)
 
 
 def test_what_the_maker_believes_is_not_taken_over_by_a_new_process(at: Stage, tmp_path: Path) -> None:
@@ -901,7 +896,7 @@ def whole_run(lab: Lab, kit: Path, workers: int, warm: bool, started: list[Any])
         step("replay_evidence_records", run)
         made["stored"] = stored(lab, run)
         before = len(started)
-        build_replay_kit(kit, **kit_parts(run), workers=workers)
+        pipeline.export_kit(run, kit, workers=workers)
         children["kit build"] = len(started) - before
     before = len(started)
     result = verify_replay_kit(kit, solver=fake_solver(), workers=workers)
@@ -1205,15 +1200,14 @@ def test_a_kit_build_cut_short_writes_nothing(
 ) -> None:
     out = tmp_path / "kit"
     with opened(at(PROMOTE)) as run:
-        parts = kit_parts(run)
-    with monkeypatch.context() as patch:
-        meanwhile(patch, lambda: (kill if how == "killed" else interrupt)(started))
-        expected = BettongError if how == "killed" else KeyboardInterrupt
-        with pytest.raises(expected) as caught:
-            build_replay_kit(out, **parts, workers=2)
-    assert how != "killed" or caught.value.code == "worker_failed"
-    assert started and not has_children() and not out.exists()
-    build_replay_kit(out, **parts, workers=2)
+        with monkeypatch.context() as patch:
+            meanwhile(patch, lambda: (kill if how == "killed" else interrupt)(started))
+            expected = BettongError if how == "killed" else KeyboardInterrupt
+            with pytest.raises(expected) as caught:
+                pipeline.export_kit(run, out, workers=2)
+        assert how != "killed" or caught.value.code == "worker_failed"
+        assert started and not has_children() and not out.exists()
+        pipeline.export_kit(run, out, workers=2)
     assert verify_replay_kit(out, solver=fake_solver()).verified
 
 
@@ -1295,10 +1289,15 @@ def test_a_small_population_starts_no_child(
     lab = make(tmp_path / "lab", units=3)
     order = list(pipeline.PHASES)
     for name in order[1 : order.index(PROMOTE) + 1]:
+        if name == "review_contradictions":
+            with opened(lab, workers, session="session-review", role="falsifier") as run:
+                if asset(run, "review"):
+                    lab.phase(run, name)
+            continue
         with opened(lab, workers, **(VERIFIER if name == ATTEST else {})) as run:
             lab.phase(run, name)
     with opened(lab, workers) as run:
-        build_replay_kit(tmp_path / "kit", **kit_parts(run), workers=workers)
+        pipeline.export_kit(run, tmp_path / "kit", workers=workers)
     verify_replay_kit(tmp_path / "kit", solver=fake_solver(), workers=workers)
     assert started == []
 
