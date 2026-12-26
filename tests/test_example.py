@@ -2232,3 +2232,866 @@ def test_the_files_of_an_example() -> None:
     assert example_files(example(fits_case(), near_case())) == {"fits.csv": "c" * 64, "near.csv": "c" * 64}
     twice = near_case() | {"files": [raw_file("fits.csv") | {"sha256": "d" * 64}]}
     refused("schema_invalid", example_files, example(fits_case(), twice))
+
+
+# --- honest examples of different contracts, worked out by hand --------------------------------------------
+
+
+def worked(id: str, claim: str, rows: dict, verdict: str, **readings: str) -> dict:
+    """A case; a reading is "outcome v lo hi | v lo hi ; ..." with value, lowest and highest of each side."""
+    found: dict = {"id": id, "claim": claim, "unit_ref": id, "files": [raw_file(f"{id}.csv")], "rows": rows}
+    for name, text in readings.items():
+        outcome, _, rest = text.partition(" ")
+        equations = []
+        for equation in filter(None, rest.split(";")):
+            left, right = equation.split("|")
+            equations.append({"left": numbers(*left.split()), "right": numbers(*right.split())})
+        found.setdefault("readings", {})[name] = judged(outcome, equations)
+    return found | {"verdict": verdict}
+
+
+def logs_of(*rows: str, columns: str = "x") -> list:
+    """Rows of the table "logs": one text for each row, its values apart by blanks, "-" for an empty one."""
+    names = columns.split()
+    return [
+        {"n": str(i)}
+        | {name: "" if value == "-" else value for name, value in zip(names, row.split(), strict=True)}
+        for i, row in enumerate(rows)
+    ]
+
+
+def one_reading(tank: list, logs: list, uses: dict, *equations: dict, **more: Any) -> dict:
+    """A contract of one claim "total" with one reading "r" over the tables "tank" and "logs"."""
+    expect, unknowns = more.pop("expect", None), more.pop("unknowns", None)
+    tables = [table("tank", *tank), table("logs", *logs, rows="rows")]
+    return part(tables, [linear(reading("r", uses, *equations, unknowns=unknowns), expect=expect)], **more)
+
+
+EXACT = constant("0")
+SUM = {"sum": "logs.x"}
+TOTAL = {"field": "tank.total"}
+TENTH = {"radius": {"printed": 1}}
+
+
+def with_unknown() -> tuple[dict, list]:
+    loss = {"loss": {"meaning": "loss", "unit": "kg", "whole": False, "min": "0"}}
+    contract = one_reading(
+        [num("total")],
+        [num("x")],
+        {"tank.total": TENTH, "logs.x": EXACT},
+        eq(TOTAL, [SUM, {"unknown": "loss"}]),
+        unknowns=loss,
+    )
+    two = logs_of("1", "2")
+    cases = [
+        worked("a", "total", {"tank": [{"total": "5.0"}], "logs": two}, "SAT", r="fits 5 99/20 101/20|3 3 3"),
+        worked(
+            "b",
+            "total",
+            {"tank": [{"total": "2.9"}], "logs": two},
+            "UNSAT",
+            r="contradicts 29/10 57/20 59/20 | 3 3 3",
+        ),
+        worked("c", "total", {"tank": [{"total": ""}], "logs": two}, "UNAVAILABLE", r="unknown"),
+        worked("d", "total", {"tank": [{"total": "1.0"}], "logs": logs_of("1", "-")}, "UNKNOWN", r="unknown"),
+    ]
+    for found in cases[:2]:
+        found["readings"]["r"]["equations"][0]["unknowns"] = ["loss"]
+    return contract, cases
+
+
+def with_weights() -> tuple[dict, list]:
+    contract = one_reading(
+        [num("total")],
+        [num("x"), num("w", "1")],
+        {"tank.total": TENTH, "logs.x": EXACT, "logs.w": EXACT},
+        eq(TOTAL, SUM | {"weight": "logs.w"}),
+    )
+    rows = logs_of("2 3", "5 1", columns="x w")
+    cases = [
+        worked(
+            "a",
+            "total",
+            {"tank": [{"total": "11.0"}], "logs": rows},
+            "SAT",
+            r="fits 11 219/20 221/20|11 11 11",
+        ),
+        worked(
+            "b",
+            "total",
+            {"tank": [{"total": "11.1"}], "logs": rows},
+            "UNSAT",
+            r="contradicts 111/10 221/20 223/20 | 11 11 11",
+        ),
+        worked("c", "total", {"tank": [{"total": ""}], "logs": rows}, "UNAVAILABLE", r="unknown"),
+        worked(
+            "d",
+            "total",
+            {"tank": [{"total": "1.0"}], "logs": logs_of("- 1", "5 -", columns="x w")},
+            "UNKNOWN",
+            r="unknown",
+        ),
+    ]
+    return contract, cases
+
+
+def with_whole_numbers(radius: str = "0") -> tuple[dict, list]:
+    contract = one_reading(
+        [num("total", whole=True)],
+        [num("x", whole=True)],
+        {"tank.total": constant(radius), "logs.x": EXACT},
+        eq(TOTAL, SUM),
+    )
+    rows = logs_of("2", "3")
+    off = "7" if radius == "0" else "6"  # with half a unit, doubled, one too many is just outside
+    cases = [
+        worked("a", "total", {"tank": [{"total": "5"}], "logs": rows}, "SAT", r="fits 5 5 5 | 5 5 5"),
+        worked(
+            "b",
+            "total",
+            {"tank": [{"total": off}], "logs": rows},
+            "UNSAT",
+            r=f"contradicts {off} {off} {off} | 5 5 5",
+        ),
+        worked("c", "total", {"tank": [{"total": ""}], "logs": rows}, "UNAVAILABLE", r="unknown"),
+        worked("d", "total", {"tank": [{"total": "5"}], "logs": logs_of("2", "-")}, "UNKNOWN", r="unknown"),
+    ]
+    return contract, cases
+
+
+def with_extremes() -> tuple[dict, list]:
+    contract = one_reading(
+        [num("total"), num("low")],
+        [num("x")],
+        {"tank.total": EXACT, "tank.low": EXACT, "logs.x": constant("1/2")},
+        eq(TOTAL, {"max": "logs.x"}),
+        eq({"field": "tank.low"}, {"min": "logs.x"}),
+    )
+
+    def rows(total: str, low: str, *x: str) -> dict:
+        return {"tank": [{"total": total, "low": low}], "logs": logs_of(*x)}
+
+    cases = [
+        worked("a", "total", rows("5", "2", "2", "5"), "SAT", r="fits 5 5 5|5 9/2 11/2 ; 2 2 2|2 3/2 5/2"),
+        worked(
+            "b",
+            "total",
+            rows("6", "2", "2", "5"),
+            "UNSAT",
+            r="contradicts 6 6 6|5 9/2 11/2 ; 2 2 2|2 3/2 5/2",
+        ),
+        worked("c", "total", rows("", "2", "2", "5"), "UNAVAILABLE", r="unknown"),
+        worked("d", "total", rows("5", "", "2", "5"), "UNAVAILABLE", r="unknown"),
+        worked("e", "total", rows("5", "2", "2", "-"), "UNKNOWN", r="unknown"),
+    ]
+    return contract, cases
+
+
+def with_a_factor_from_the_sheet() -> tuple[dict, list]:
+    contract = one_reading(
+        [num("total"), num("share", "1")],
+        [num("x")],
+        {"tank.total": TENTH, "tank.share": EXACT, "logs.x": EXACT},
+        eq(TOTAL, {"mean": "logs.x", "times": [{"field": "tank.share"}]}),
+    )
+
+    def rows(total: str, share: str, *x: str) -> dict:
+        return {"tank": [{"total": total, "share": share}], "logs": logs_of(*x)}
+
+    cases = [
+        worked("a", "total", rows("2.0", "0.5", "2", "6"), "SAT", r="fits 2 39/20 41/20 | 2 2 2"),
+        worked(
+            "b",
+            "total",
+            rows("2.1", "0.5", "2", "6"),
+            "UNSAT",
+            r="contradicts 21/10 41/20 43/20 | 2 2 2",
+        ),
+        worked("c", "total", rows("", "0.5", "2", "6"), "UNAVAILABLE", r="unknown"),
+        worked("d", "total", rows("2.0", "", "2", "6"), "UNAVAILABLE", r="unknown"),
+        worked("e", "total", rows("2.0", "1", "2", "-"), "UNKNOWN", r="unknown"),
+    ]
+    return contract, cases
+
+
+def with_a_limit_in_each_row() -> tuple[dict, list]:
+    contract = one_reading(
+        [num("total")],
+        [num("x"), num("err")],
+        {"tank.total": EXACT, "logs.x": {"radius": {"field": "logs.err"}}, "logs.err": EXACT},
+        eq(TOTAL, SUM),
+    )
+
+    def rows(total: str, *logs: str) -> dict:
+        return {"tank": [{"total": total}], "logs": logs_of(*logs, columns="x err")}
+
+    cases = [
+        worked("a", "total", rows("7", "2 1", "4 0.5"), "SAT", r="fits 7 7 7 | 6 9/2 15/2"),
+        worked("b", "total", rows("8", "2 1", "4 0.5"), "UNSAT", r="contradicts 8 8 8 | 6 9/2 15/2"),
+        worked("c", "total", rows("", "2 1", "4 0.5"), "UNAVAILABLE", r="unknown"),
+        worked("d", "total", rows("7", "- 1", "4 -"), "UNKNOWN", r="unknown"),
+    ]
+    return contract, cases
+
+
+def with_a_count() -> tuple[dict, list]:
+    on = [{"field": "logs.flag", "keep": ["on"], "drop": ["off"]}]
+    contract = one_reading(
+        [num("total", "rows", True), num("all", "rows", True)],
+        [word("flag")],
+        {"tank.total": EXACT},
+        eq(TOTAL, {"count": "logs", "where": on}),
+        expect={"logs": {"count_field": "tank.all"}},
+    )
+
+    def rows(total: str, all_: str) -> dict:
+        return {
+            "tank": [{"total": total, "all": all_}],
+            "logs": logs_of("on", "on", "off", columns="flag"),
+        }
+
+    cases = [
+        worked("a", "total", rows("2", "3"), "SAT", r="fits 2 2 2 | 2 2 2"),
+        worked("b", "total", rows("3", "3"), "UNSAT", r="contradicts 3 3 3 | 2 2 2"),
+        worked("c", "total", rows("", "3"), "UNAVAILABLE", r="unknown"),
+        worked("d", "total", rows("2", ""), "UNAVAILABLE", r="unknown"),
+    ]
+    return contract, cases
+
+
+def with_an_upper_bound(relation: str = "<=", radius: Any = 1) -> tuple[dict, list]:
+    contract = one_reading(
+        [num("total")],
+        [num("x")],
+        {"tank.total": {"radius": {"printed": radius}}, "logs.x": EXACT},
+        eq(TOTAL, SUM, relation),
+    )
+    inside, outside = ("2.0", "3.1") if relation == "<=" else ("4.0", "2.9")
+    left = {"2.0": "2 39/20 41/20", "3.1": "31/10 61/20 63/20"}
+    left |= {"4.0": "4 79/20 81/20", "2.9": "29/10 57/20 59/20"}
+
+    def rows(total: str, *x: str) -> dict:
+        return {"tank": [{"total": total}], "logs": logs_of(*x)}
+
+    cases = [
+        worked("a", "total", rows(inside, "1", "2"), "SAT", r=f"fits {left[inside]} | 3 3 3"),
+        worked("b", "total", rows(outside, "1", "2"), "UNSAT", r=f"contradicts {left[outside]} | 3 3 3"),
+        worked("c", "total", rows("", "1", "2"), "UNAVAILABLE", r="unknown"),
+        worked("d", "total", rows(inside, "1", "-"), "UNKNOWN", r="unknown"),
+    ]
+    return contract, cases
+
+
+def with_two_periods() -> tuple[dict, list]:
+    days_2024, days_2025 = ("2024-05-01", "20240502"), ("2025-05-01", "2025-05-02")
+
+    def rows(total: str, days: tuple, x: tuple = ("1", "2")) -> dict:
+        return {"tank": [{"total": total}], "logs": log_rows(*x, day=list(days))}
+
+    aside = "not_effective"
+    cases = [
+        worked("a", "total", rows("3", days_2024), "SAT", old="fits 3 3 3|3 3 3", new=aside),
+        worked("b", "total", rows("9", days_2024), "UNSAT", old="contradicts 9 9 9|3 3 3", new=aside),
+        worked("c", "total", rows("2", days_2025), "SAT", old=aside, new="fits 2 2 2|2 2 2"),
+        worked("d", "total", rows("9", days_2025), "UNSAT", old=aside, new="contradicts 9 9 9|2 2 2"),
+        worked("e", "total", rows("", days_2025), "UNAVAILABLE", old=aside, new="unknown"),
+        worked("f", "total", rows("3", days_2024, ("1", "")), "UNKNOWN", old="unknown", new=aside),
+    ]
+    return dated_gauge(), cases
+
+
+def with_a_lab_claim() -> tuple[dict, list]:
+    tables = [table("pit", num("depth", "m", missing=())), table("logs", word("kind"), rows="rows")]
+    claim = {"id": "seal", "description": "sealed", "population_id": "units", "check": "lab"}
+    contract = part(tables, [claim | {"fields": ["pit.depth", "logs.kind"]}])
+    records = [{"n": "0", "kind": "wall"}, {"n": "1", "kind": "floor"}]
+    cases = [
+        worked("a", "seal", {"pit": [{"depth": "9.9"}], "logs": records}, "SAT"),
+        worked("b", "seal", {"pit": [{"depth": "10.0"}], "logs": records[::-1]}, "UNSAT"),
+    ]
+    return contract, cases
+
+
+HONEST = {
+    "unknown": with_unknown,
+    "weights": with_weights,
+    "whole": with_whole_numbers,
+    "whole_half_unit": lambda: with_whole_numbers("1/2"),
+    "extremes": with_extremes,
+    "factor_field": with_a_factor_from_the_sheet,
+    "limit_per_row": with_a_limit_in_each_row,
+    "count": with_a_count,
+    "at_most": with_an_upper_bound,
+    "at_least_printed_text": lambda: with_an_upper_bound(">=", "text"),
+    "two_periods": with_two_periods,
+    "lab": with_a_lab_claim,
+}
+
+
+@pytest.mark.parametrize("name", HONEST)
+def test_an_honest_example_passes(name: str) -> None:
+    contract, cases = HONEST[name]()
+    assert checked(contract, *cases) == []
+    assert uncovered(contract, *cases) == []
+
+
+# Contracts that are honest, with examples that cannot be completed although nothing is wrong.
+
+
+def refused_balance() -> tuple[dict, list]:
+    """in - out - change = 0, all whole: the left side is zero in every case that fits."""
+    minus = [{"constant": "-1", "unit": "1"}]
+    contract = one_reading(
+        [num("total", whole=True), num("out", whole=True)],
+        [num("x", whole=True)],
+        {"tank.total": EXACT, "tank.out": EXACT, "logs.x": EXACT},
+        eq(
+            [TOTAL, {"field": "tank.out", "times": minus}, SUM | {"times": minus}],
+            {"constant": "0", "unit": "kg"},
+        ),
+    )
+    rows = {"tank": [{"total": "8", "out": "3"}], "logs": logs_of("2", "3")}
+    return contract, [worked("a", "total", rows, "SAT", r="fits 0 0 0 | 0 0 0")]
+
+
+def refused_indicator() -> tuple[dict, list]:
+    """Hours of running: the sum of a column that holds 0 or 1."""
+    contract = one_reading(
+        [num("total", whole=True)],
+        [num("x", whole=True, min="0", max="1")],
+        {"tank.total": EXACT, "logs.x": EXACT},
+        eq(TOTAL, SUM),
+    )
+    rows = {"tank": [{"total": "2"}], "logs": logs_of("1", "1", "0")}
+    return contract, [worked("a", "total", rows, "SAT", r="fits 2 2 2 | 2 2 2")]
+
+
+def refused_one_row() -> tuple[dict, list]:
+    """The reading at the end of the day: the one row of that kind."""
+    end = [{"field": "logs.kind", "keep": ["end"], "drop": ["start"]}]
+    contract = one_reading(
+        [num("total")],
+        [num("x"), word("kind")],
+        {"tank.total": EXACT, "logs.x": EXACT},
+        eq(TOTAL, {"max": "logs.x", "where": end}),
+        expect={"logs": {"count": 2}},
+    )
+    rows = {"tank": [{"total": "9"}], "logs": logs_of("4 start", "9 end", columns="x kind")}
+    return contract, [worked("a", "total", rows, "SAT", r="fits 9 9 9 | 9 9 9")]
+
+
+def refused_unit_column() -> tuple[dict, list]:
+    """A column that must say "kg" in every row, as a filter that keeps that and drops nothing."""
+    contract = one_reading(
+        [num("total")],
+        [num("x"), word("unit")],
+        {"tank.total": EXACT, "logs.x": EXACT},
+        eq(TOTAL, SUM | {"where": [{"field": "logs.unit", "keep": ["kg"]}]}),
+    )
+    rows = {"tank": [{"total": "3"}], "logs": logs_of("1 kg", "2 kg", columns="x unit")}
+    return contract, [worked("a", "total", rows, "SAT", r="fits 3 3 3 | 3 3 3")]
+
+
+REFUSED = {
+    "balance": (refused_balance, "other than zero"),
+    "indicator": (refused_indicator, "other than zero"),
+    "one_row": (refused_one_row, "other than zero"),
+    "unit_column": (refused_unit_column, "two values"),
+}
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_the_fitting_case_of_a_contract_that_cannot_be_completed_is_right(name: str) -> None:
+    contract, cases = REFUSED[name][0]()
+    assert checked(contract, *cases) == []
+
+
+@pytest.mark.parametrize("name", REFUSED)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="D2 asks for what no honest case can give")
+def test_an_honest_contract_is_not_asked_for_the_impossible(name: str) -> None:
+    make, words = REFUSED[name]
+    contract, cases = make()
+    assert not [gap for gap in uncovered(contract, *cases) if words in gap]
+
+
+# --- contracts with one mistake each, against examples that follow the manual ------------------------------
+
+
+def depot() -> dict:
+    """Energy is half the sum of the half-hour powers of the rows marked "A", the peak the largest of them."""
+    used = [{"field": "logs.flag", "keep": ["A"], "drop": ["B"]}]
+    return one_reading(
+        [num("total"), num("peak")],
+        [num("x", missing=("", "-999")), word("flag")],
+        {"tank.total": TENTH, "tank.peak": EXACT, "logs.x": constant("1/2")},
+        eq(TOTAL, SUM | {"where": used, "times": [{"constant": "1/2", "unit": "1"}]}),
+        eq({"field": "tank.peak"}, {"max": "logs.x", "where": used}),
+    )
+
+
+def depot_cases() -> list:
+    def rows(total: str, peak: str, *logs: str) -> dict:
+        logs = logs or ("2 A", "4 A", "9 B")
+        return {"tank": [{"total": total, "peak": peak}], "logs": logs_of(*logs, columns="x flag")}
+
+    first = "3 59/20 61/20 | 3 5/2 7/2"
+    return [
+        worked("a", "total", rows("3.0", "4"), "SAT", r=f"fits {first} ; 4 4 4 | 4 7/2 9/2"),
+        worked("b", "total", rows("3.0", "5"), "UNSAT", r=f"contradicts {first} ; 5 5 5 | 4 7/2 9/2"),
+        worked("c", "total", rows("", "4"), "UNAVAILABLE", r="unknown"),
+        worked("d", "total", rows("3.0", ""), "UNAVAILABLE", r="unknown"),
+        worked("e", "total", rows("3.0", "4", "2 A", "- A"), "UNKNOWN", r="unknown"),
+        worked("f", "total", rows("3.0", "4", "2 A", "-999 A"), "UNKNOWN", r="unknown"),
+    ]
+
+
+def authored(manual: dict, contract: dict, *cases: dict) -> list[Mismatch]:
+    """What an author who follows "manual", and confirms every reading the contract shows, is told."""
+    given = example(*cases, of=manual)
+    given["readings_confirmed"] = example(of=contract)["readings_confirmed"]
+    return check_example(rules_of(contract), given, contract)
+
+
+def of_term(contract: dict) -> dict:
+    return contract["claims"][0]["readings"][0]["equations"][0]["right"][0]
+
+
+def of_uses(contract: dict) -> dict:
+    return contract["claims"][0]["readings"][0]["uses"]
+
+
+def renamed(contract: dict, old: str, new: str) -> None:
+    term = of_term(contract)
+    term[new] = term.pop(old)
+
+
+def swapped(contract: dict) -> None:
+    first, second = contract["claims"][0]["readings"][0]["equations"]
+    first["left"], second["left"] = second["left"], first["left"]
+
+
+def redated(contract: dict, at: int, ends: dict) -> None:
+    documents = list(contract["documents"])  # the list itself is shared between the contracts
+    documents[at] = documents[at] | ends
+    contract["documents"] = documents
+
+
+def looser_second(contract: dict) -> None:
+    second = copy.deepcopy(contract["claims"][0]["readings"][0]) | {"id": "s"}
+    second["uses"]["logs.x"] = constant("1")
+    contract["claims"][0]["readings"].append(second)
+
+
+MISTAKES = {
+    "factor_missing": lambda c: of_term(c).pop("times"),
+    "factor_inverted": lambda c: of_term(c)["times"][0].update(constant="2"),
+    "limit_twice_too_wide": lambda c: of_uses(c).update({"logs.x": constant("1")}),
+    "limit_twice_too_tight": lambda c: of_uses(c).update({"logs.x": constant("1/4")}),
+    "kept_and_dropped_swapped": lambda c: of_term(c)["where"][0].update(keep=["B"], drop=["A"]),
+    "missing_code_not_declared": lambda c: c["tables"][1]["fields"][1].update(missing=[""]),
+    "missing_code_too_many": lambda c: c["tables"][1]["fields"][1].update(missing=["", "-999", "-1"]),
+    "mean_for_sum": lambda c: renamed(c, "sum", "mean"),
+    "max_for_sum": lambda c: renamed(c, "sum", "max"),
+    "wrong_decimals": lambda c: of_uses(c).update({"tank.total": {"radius": {"printed": 2}}}),
+    "published_quantities_swapped": swapped,
+    "looser_second_reading": looser_second,
+    "wrong_first_day": lambda c: redated(c, 0, {"from": "2024-02-01"}),
+    "end_left_open": lambda c: redated(c, 0, {"to": None}),
+    "end_where_it_is_open": lambda c: redated(c, 1, {"to": "2030-01-01"}),
+}
+
+
+def test_the_depot_example_is_complete() -> None:
+    assert checked(depot(), *depot_cases()) == []
+    assert uncovered(depot(), *depot_cases()) == []
+
+
+@pytest.mark.parametrize("name", MISTAKES)
+def test_a_contract_with_one_mistake_is_a_mismatch(name: str) -> None:
+    wrong = depot()
+    MISTAKES[name](wrong)
+    cases = depot_cases()
+    if name == "looser_second_reading":  # the author computes it by the manual too
+        for found in cases:
+            found["readings"]["s"] = found["readings"]["r"]
+    assert authored(depot(), wrong, *cases)
+
+
+def test_the_largest_for_the_mean_is_a_mismatch() -> None:
+    manual = one_reading(
+        [num("total")], [num("x")], {"tank.total": TENTH, "logs.x": EXACT}, eq(TOTAL, {"mean": "logs.x"})
+    )
+    wrong = copy.deepcopy(manual)
+    renamed(wrong, "mean", "max")
+    rows = {"tank": [{"total": "1.5"}], "logs": logs_of("1", "2")}
+    fits = worked("a", "total", rows, "SAT", r="fits 3/2 29/20 31/20 | 3/2 3/2 3/2")
+    assert checked(manual, fits) == []
+    assert checked(wrong, fits)
+
+
+# Mistakes for which a complete example without a single mismatch exists.
+
+PLAIN_ROWS = ("1 1 A", "2 1 A", "5 1 B")  # x, w, flag
+USED = [{"field": "logs.flag", "keep": ["A"], "drop": ["B"]}]
+TEN = {"field": "tank.other", "times": [{"constant": "10", "unit": "1"}]}
+
+
+def plain(manual: Any = None) -> dict:
+    contract = one_reading(
+        [num("total"), num("share", "1"), num("other")],
+        [num("x"), num("w", "1"), word("flag")],
+        {"tank.total": TENTH, "logs.x": EXACT},
+        eq(TOTAL, SUM | {"where": copy.deepcopy(USED)}),
+    )
+    if manual:
+        manual(contract)
+    return contract
+
+
+def plain_cases(
+    right: int = 3,
+    rows: tuple = PLAIN_ROWS,
+    *,
+    near: int = 1,
+    share: str = "1",
+    other: str = "0",
+    ids: str = "r",
+) -> list:
+    """Four cases: fits, a tenth off (near = 1 above, -1 below), no published number, and a row without x."""
+
+    def unit(total: str, logs: tuple, **tank: str) -> dict:
+        published = {"total": total, "share": share, "other": other} | tank
+        return {"tank": [published], "logs": logs_of(*logs, columns="x w flag")}
+
+    def left(tenths: int) -> str:
+        value = Fraction(tenths, 10)
+        return f"{value} {value - Fraction(1, 20)} {value + Fraction(1, 20)}"
+
+    side = f"{right} {right} {right}"
+    off = 10 * right + near
+    blank = (*rows[:-1], f"{rows[-1].split()[0]} - B")  # the dropped row has no weight
+    gap = (f"- {rows[0].split()[1]} A", *rows[1:])
+    found = [
+        ("a", unit(f"{right}.0", rows), "SAT", f"fits {left(10 * right)} | {side}"),
+        ("b", unit(f"{off // 10}.{off % 10}", rows), "UNSAT", f"contradicts {left(off)} | {side}"),
+        ("c", unit("", blank, share="", other=""), "UNAVAILABLE", "unknown"),
+        ("d", unit(f"{right}.0", gap), "UNKNOWN", "unknown"),
+    ]
+    return [worked(id, "total", u, verdict, **{name: r for name in ids}) for id, u, verdict, r in found]
+
+
+def keep(codes: list, drop: list) -> Any:
+    return lambda c: of_term(c)["where"][0].update(keep=codes, drop=drop)
+
+
+def relation(sign: str) -> Any:
+    return lambda c: c["claims"][0]["readings"][0]["equations"][0].update({"is": sign})
+
+
+def weighted(c: dict) -> None:
+    of_term(c)["weight"] = "logs.w"
+    of_uses(c)["logs.w"] = EXACT
+
+
+def shared(c: dict) -> None:
+    of_term(c)["times"] = [{"field": "tank.share"}]
+    of_uses(c)["tank.share"] = EXACT
+
+
+def also(term: dict) -> Any:
+    def change(c: dict) -> None:
+        c["claims"][0]["readings"][0]["equations"][0]["right"].append(copy.deepcopy(term))
+        of_uses(c)["tank.other"] = EXACT
+
+    return change
+
+
+def halved_and_more(c: dict) -> None:
+    also({"field": "tank.other"})(c)
+    of_term(c)["times"] = [{"constant": "1/2", "unit": "1"}]
+
+
+def and_at_most(c: dict) -> None:
+    second = copy.deepcopy(c["claims"][0]["readings"][0]) | {"id": "s"}
+    second["equations"][0]["is"] = "<="
+    c["claims"][0]["readings"].append(second)
+
+
+# name: (the manual's rule, the contract's mistake, the cases as the manual has them)
+HIDDEN = {
+    "at_most_for_equal": (None, relation("<="), {}),
+    "at_least_for_equal": (None, relation(">="), {"near": -1}),
+    "looser_second_reading": (None, and_at_most, {"ids": "rs"}),
+    "a_code_too_many": (None, keep(["A", "E"], ["B"]), {}),
+    "a_kept_code_dropped": (keep(["A", "C"], ["B"]), keep(["A"], ["B", "C"]), {}),
+    "a_dropped_code_kept": (keep(["A"], ["B", "C"]), keep(["A", "C"], ["B"]), {}),
+    "filter_missing": (None, lambda c: of_term(c).pop("where"), {"rows": ("1 1 A", "2 1 A", "0 1 B")}),
+    "printed_text_for_one_decimal": (
+        None,
+        lambda c: of_uses(c).update({"tank.total": {"radius": {"printed": "text"}}}),
+        {},
+    ),
+    "a_weight_too_many": (None, weighted, {}),
+    "a_weight_missing": (weighted, None, {}),
+    "a_factor_of_the_sheet_too_many": (None, shared, {}),
+    "a_factor_of_the_sheet_missing": (shared, None, {}),
+    "a_factor_of_a_published_number_missing": (also(TEN), also({"field": "tank.other"}), {}),
+    "factor_missing_on_a_sum_of_zero": (
+        halved_and_more,
+        also({"field": "tank.other"}),
+        {"rows": ("1 1 A", "-1 1 A", "5 1 B"), "other": "3"},
+    ),
+    "largest_for_sum": (
+        None,
+        lambda c: renamed(c, "sum", "max"),
+        {"right": 5, "rows": ("5 1 A", "2 1 A", "-2 1 A", "7 1 B")},
+    ),
+    "number_of_rows_not_declared": (
+        lambda c: c["claims"][0].update(expect={"logs": {"count": 3}}),
+        None,
+        {},
+    ),
+}
+
+
+def hidden(name: str) -> tuple[dict, dict, list]:
+    manual, mistake, shape = HIDDEN[name]
+    contract = plain(manual if mistake is None else None)
+    if mistake is None:  # the manual says more than the contract: "contract" is the plain one
+        return plain(manual), plain(), plain_cases(**shape)
+    contract = plain(mistake)
+    return plain(manual), contract, plain_cases(**shape)
+
+
+@pytest.mark.parametrize("name", HIDDEN)
+def test_the_cases_of_a_hidden_mistake_follow_the_manual(name: str) -> None:
+    manual, _, cases = hidden(name)
+    for found in cases:  # a reading that the manual does not have is not asked of the manual
+        found["readings"] = {"r": found["readings"]["r"]}
+    assert authored(manual, manual, *cases) == []
+
+
+@pytest.mark.parametrize("name", HIDDEN)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="a complete example does not show the mistake")
+def test_a_mistake_is_a_mismatch_or_a_gap(name: str) -> None:
+    manual, contract, cases = hidden(name)
+    given = example(*cases, of=manual)
+    given["readings_confirmed"] = example(of=contract)["readings_confirmed"]
+    rules = rules_of(contract)
+    assert check_example(rules, given, contract) or missing_cases(rules, given, contract)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="a filter is not missed by a maximum")
+def test_a_missing_filter_under_a_maximum_is_found() -> None:
+    manual = plain(lambda c: renamed(c, "sum", "max"))
+    wrong = copy.deepcopy(manual)
+    del of_term(wrong)["where"]
+    cases = plain_cases(3, ("1 1 A", "3 1 A", "2 1 B"))
+    assert checked(manual, *cases) == []
+    assert checked(wrong, *cases) or uncovered(wrong, *cases)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="the document the author names is not compared")
+def test_a_reading_cited_to_another_document_than_the_author_found_it_in() -> None:
+    given = example(fits_case())
+    given["readings_confirmed"]["day"]["peak"]["document"] = "pump"  # the reading cites "tank" only
+    assert check_example(meter_rules(), given, meter_part())
+
+
+# --- what the author is told, whatever else the contract says ----------------------------------------------
+
+
+def secret_contract() -> dict:
+    unknowns = {"loss": {"meaning": "what is lost", "unit": "kg", "whole": False}}
+    contract = one_reading(
+        [num("total"), num("other")],
+        [num("x"), num("w", "1"), word("flag", "")],
+        {"tank.total": TENTH, "logs.x": constant("1/2")},
+        eq(TOTAL, [SUM, {"unknown": "loss"}, {"constant": "4", "unit": "kg"}]),
+        unknowns=unknowns,
+    )
+    contract["documents"] = [
+        {"id": "tank", "title": "Guide", "from": "2024-01-01", "to": None, "open_because": "a"}
+    ]
+    return contract
+
+
+def claim_of(c: dict) -> dict:
+    return c["claims"][0]
+
+
+def unknown_of(c: dict) -> dict:
+    return claim_of(c)["readings"][0]["unknowns"]["loss"]
+
+
+UNSHOWN = {
+    "smallest": lambda c: renamed(c, "sum", "min"),
+    "largest": lambda c: renamed(c, "sum", "max"),
+    "filter": lambda c: of_term(c).update(where=copy.deepcopy(USED)),
+    "presence_filter": lambda c: of_term(c).update(where=[{"field": "logs.w", "present": True}]),
+    "factor": lambda c: of_term(c).update(times=[{"constant": "7", "unit": "1"}]),
+    "weight": weighted,
+    "constant_term": lambda c: claim_of(c)["readings"][0]["equations"][0]["right"].pop(),
+    "at_least": relation(">="),
+    "text_missing_code": lambda c: c["tables"][1]["fields"][3].update(missing=["zyx"]),
+    "unknown_bounds": lambda c: unknown_of(c).update(min="9001", max="9002", whole=True),
+    "rows_by_key": lambda c: claim_of(c).update(expect={"logs": {"keys": [["zyx"], ["zyy"]]}}),
+    "rows_by_number": lambda c: claim_of(c).update(expect={"logs": {"count": 9003}}),
+    "no_end": lambda c: c["documents"][0].update({"from": None, "to": "1901-02-03", "open_because": "zyx"}),
+    "hashes": lambda c: c["documents"][0].update(sha256="d" * 64, text_sha256="e" * 64),
+    "population": lambda c: claim_of(c).update(population_id="zyx"),
+    "why_undated": lambda c: claim_of(c).update(undated_because="zyx"),
+    "why_table_undated": lambda c: c["tables"][0].update(undated_because="zyx"),
+    "the_same_quantity_twice": lambda c: claim_of(c)["readings"][0]["equations"][0]["right"].append(
+        {"max": "logs.x"}
+    ),
+    "more_citations": lambda c: claim_of(c)["readings"][0]["cites"].append(cite("zyx", place="zyxplace")),
+}
+
+
+@pytest.mark.parametrize("name", UNSHOWN)
+def test_the_text_for_the_author_does_not_move_with_what_is_hidden(name: str) -> None:
+    changed = secret_contract()
+    UNSHOWN[name](changed)
+    assert told_author(changed) == told_author(secret_contract())
+
+
+def seal_of(ref: str) -> dict:
+    claim = {"id": "seal", "description": "sealed", "population_id": "units", "check": "lab"}
+    return claim | {"fields": [ref], "cites": [cite()], "undated_because": "a plate"}
+
+
+@pytest.mark.parametrize("where", ["expected_rows", "factor"])
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason='"Its tables" names a table of a rule')
+def test_a_table_that_only_a_hidden_rule_uses_does_not_move_the_text(where: str) -> None:
+    head = secret_contract()
+    head["tables"].append(table("meta", num("n", "rows", True), num("k", "1")))
+    head["claims"].append(seal_of("meta.n"))  # so that the table is one of the contract's
+    changed = copy.deepcopy(head)
+    if where == "expected_rows":
+        claim_of(changed)["expect"] = {"logs": {"count_field": "meta.n"}}
+    else:
+        of_term(changed)["times"] = [{"field": "meta.k"}]
+        of_uses(changed)["meta.k"] = EXACT
+    assert told_author(changed) == told_author(head)
+
+
+# --- edges and hostile shapes -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shape", [None, 5, "zyxexample", [], ["zyxexample"], {}, {"zyxkey": "zyxvalue"}])
+def test_what_is_not_an_example_at_all(shape: Any) -> None:
+    for call, args in (
+        (example_files, (shape,)),
+        (check_example, (meter_rules(), shape, meter_part())),
+        (missing_cases, (meter_rules(), shape, meter_part())),
+    ):
+        assert "zyx" not in shown(refused("schema_invalid", call, *args))
+
+
+def test_a_deeply_nested_or_wrongly_keyed_example_shows_nothing_of_itself() -> None:
+    deep: Any = "zyxdeep"
+    for _ in range(5000):
+        deep = [deep]
+    given = example(fits_case())
+    given["cases"][0]["rows"]["half"] = deep
+    assert "zyx" not in shown(refused("schema_invalid", example_files, given))
+    given = example(fits_case())
+    given["cases"][0]["rows"]["half"][0]["zyxcolumn"] = 98765
+    error = refused("schema_invalid", example_files, given)
+    assert "zyx" not in shown(error) and "98765" not in shown(error)
+
+
+@pytest.mark.parametrize("name", ["a.csv\n", ".hidden", "..", "a/b", "a b", "\u00e4.csv", "a" * 256, ""])
+def test_a_file_name_that_is_not_plain(name: str) -> None:
+    refused("schema_invalid", example_files, example(fits_case() | {"files": [raw_file(name)]}))
+
+
+def test_one_file_name_is_one_file_in_every_case() -> None:
+    shared_file = [raw_file("a.csv")]
+    both_cases = example(fits_case() | {"files": shared_file}, near_case() | {"files": shared_file})
+    assert example_files(both_cases) == {"a.csv": "c" * 64}
+    for other in (raw_file("a.csv", "invented"), raw_file("A.csv")):
+        twice = example(fits_case() | {"files": shared_file}, near_case() | {"files": [other]})
+        refused("schema_invalid", example_files, twice)
+
+
+@pytest.mark.parametrize("documents", [None, {}, "zyx", [None], ["zyx"], [[]]])
+def test_documents_that_are_no_list_of_objects(tmp_path: Path, documents: Any) -> None:
+    assert "zyx" not in shown(refused("contract_invalid", check_documents, tmp_path, documents))
+
+
+def test_an_open_end_needs_its_reason_only_when_open(tmp_path: Path) -> None:
+    refused("contract_invalid", check_documents, tmp_path, [document(tmp_path, "tank", open_because="zyx")])
+    assert check_documents(tmp_path, []) == {}
+
+
+def test_ids_that_are_no_ids_are_named_by_position() -> None:
+    claim = linear_claim([cite(document="zyx gone")]) | {"id": "zyx claim"}
+    error = refused("contract_invalid", check_citations, [claim], {"tank": MANUAL})
+    assert "zyx" not in shown(error) and "position" in str(error)
+    error = refused("claim_unknown", effective, [], [], "zyx claim", [])
+    assert "zyx" not in shown(error)
+
+
+def test_dates_given_once_are_enough() -> None:
+    claim = linear_claim([cite(document="old")], [cite(document="new")])
+    days = (date(2024, 3, day) for day in (16, 17))
+    assert effective([claim], DOCUMENTS, "total", days) == ["r0", "r1"]
+
+
+def test_only_the_tables_of_the_claim_are_dated() -> None:
+    contract, _ = with_two_periods()
+    contract["tables"].append(table("spare", num("x")))  # neither a date nor a reason
+    contract["claims"].append(seal_of("spare.x"))
+    rows = {"tank": [{"total": "3"}], "logs": log_rows("1", day=["2024-05-01"])}
+    assert row_dates(rules_of(contract), contract, "total", rows) == [date(2024, 5, 1)]
+
+
+def test_places_name_every_part_of_where_it_is() -> None:
+    wrong = fits_case()
+    wrong["readings"]["peak"]["equations"][0]["right"] = numbers("20", "39/2", "98765")
+    given = example(near_case(), wrong) | {"copies_confirmed": []}
+    found = places(check_example(meter_rules(), given, meter_part()))
+    assert found == ["copies_confirmed", "cases[1] reading 'peak' equations[0] right high"]
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="places() repeats names the author made up")
+def test_places_hold_no_name_that_is_only_the_authors() -> None:
+    given = example()
+    place = {"document": "tank", "place": "p"}
+    given["documents"]["zyxdocument"] = {"from": None, "to": None}
+    given["missing_codes"]["zyxtable.zyxfield"] = []
+    given["readings_confirmed"]["zyxclaim"] = {"zyxreading": place}
+    found = places(check_example(meter_rules(), given, meter_part()))
+    assert len(found) == 3 and "zyx" not in "\n".join(found), found
+
+
+@pytest.mark.xfail(strict=True, raises=ValueError, reason="a number of 5000 digits stops missing_cases")
+def test_a_lab_number_of_any_length_does_not_stop_the_count_of_cases() -> None:
+    cases = [sealed("a", "SAT", "1" * 5000), sealed("b", "UNSAT", "1" * 4999 + "2")]
+    assert isinstance(uncovered(seal_part(), *cases), list)
+
+
+def test_a_dash_is_not_one_of_the_five_words() -> None:
+    refused("citation_not_found", quoted, "Fill the tank \u2013 then", "Fill the tank \u2013 then wait.")
+
+
+def test_a_row_that_a_filter_does_not_keep_is_not_one_of_the_two_numbers() -> None:
+    fits = plain_cases(3, ("3 1 A", "5 1 B"))[0]
+    assert checked(plain(), fits) == []
+    assert any("other than zero" in gap for gap in uncovered(plain(), fits))
+
+
+def test_two_values_of_a_text_field_count_only_where_a_verdict_is_decided() -> None:
+    decided = plain_cases(3, ("1 1 A", "2 1 A"))
+    unknown = plain_cases(3, ("1 1 A", "2 1 B"))[3]
+    cases = [*decided[:3], unknown]
+    assert checked(plain(), *cases) == []
+    assert any("two values of logs.flag" in gap for gap in uncovered(plain(), *cases))
+
+
+def test_the_case_of_a_suffix_does_not_make_another_format() -> None:
+    cases = full()
+    cases[1] = cases[1] | {"files": [raw_file("near.CSV", "invented")]}
+    assert gaps(*cases) == []
