@@ -13,7 +13,7 @@ import math
 import random
 import subprocess
 import sys
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from fractions import Fraction as F
 from itertools import product
 
@@ -976,3 +976,67 @@ assert sys.modules["z3"] is None
 """
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
+
+
+# --- the faster ways against the plain ones ----------------------------------------------------------
+
+PLUS, MINUS = linear._ONE, linear._MINUS  # the very objects a shortcut looks for
+
+
+def plain_from_bounds(rows):
+    """Every row against the tightest one-unknown rows, those rows first: no shortcut."""
+    upper, lower = {}, {}
+    for index, r in enumerate(rows):
+        if len(r.coefficients) == 1:
+            v, a = r.coefficients[0]
+            limit, side = r.bound / a, upper if a > 0 else lower
+            if v not in side or (limit < side[v][0] if a > 0 else limit > side[v][0]):
+                side[v] = limit, index, a
+    for index, r in sorted(enumerate(rows), key=lambda item: len(item[1].coefficients) != 1):
+        if all(v in (lower if a > 0 else upper) for v, a in r.coefficients):
+            used = [(a, *(lower if a > 0 else upper)[v]) for v, a in r.coefficients]
+            if sum(a * limit for a, limit, _, _ in used) > r.bound:
+                return sorted([(index, F(1)), *((other, -a / b) for a, _, other, b in used)])
+    return None
+
+
+def test_contradictions_from_bounds_are_those_of_the_plain_search():
+    rng = random.Random(201)
+    seen = Counter()
+    for _ in range(6000):
+        size = rng.randint(2, 4)
+        rows = list(random_system(rng, size, ()).rows)
+        for _ in range(rng.randint(1, 6)):
+            v, bound = rng.randrange(size), F(rng.randint(-4, 4), rng.choice([1, 2]))
+            rows.append(Row(((v, rng.choice([PLUS, MINUS, F(1), F(-1)])),), bound))
+        for _ in range(rng.randint(0, 3)):
+            rows.append(linear._at_most(*rng.sample(range(size), 2)))
+        rng.shuffle(rows)
+        found = linear._from_bounds(tuple(rows))
+        assert found == plain_from_bounds(rows), rows
+        seen[found is None] += 1
+    assert min(seen.values()) > 500, seen
+
+
+def test_whole_number_sums_accept_what_fraction_sums_accept():
+    rng = random.Random(202)
+    seen = Counter()
+    for _ in range(3000):
+        base = random_system(rng, rng.randint(1, 3), ()).rows
+        factors = [F(rng.randint(1, 5), rng.choice([1, 2, 3, 7, 10**30 + 7])) for _ in base]
+        # The negation of a positive multiple of each row, so that some combinations cancel exactly.
+        opposite = [
+            row({v: -f * a for v, a in r.coefficients}, -f * r.bound - rng.choice([0, 0, 1, -1, TINY]))
+            for r, f in zip(base, factors, strict=True)
+        ]
+        system = System(3, base + tuple(opposite))
+        i = rng.randrange(len(base))
+        for m in (factors[i], factors[i] + TINY, factors[i] * 2):
+            tree = {"combine": [[i, str(m)], [len(base) + i, "1"]]}
+            accepted = check_refutation(system, tree)
+            assert accepted == reference(system, tree), (system, tree)
+            seen[accepted] += 1
+        indices = sorted(rng.sample(range(len(system.rows)), rng.randint(1, len(system.rows))))
+        tree = {"combine": [[i, str(F(rng.randint(1, 4), rng.randint(1, 4)))] for i in indices]}
+        assert check_refutation(system, tree) == reference(system, tree), (system, tree)
+    assert min(seen.values()) > 1000, seen

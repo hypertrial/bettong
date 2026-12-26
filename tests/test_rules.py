@@ -17,7 +17,15 @@ import pytest
 import bettong.rules
 from bettong.errors import ValidationError
 from bettong.linear import check_answer, solve_problem
-from bettong.rules import build_problem, check_decision, compile_rules, decide, read_unit
+from bettong.rules import (
+    build_problem,
+    check_decision,
+    claim_rows,
+    compile_rules,
+    decide,
+    read_unit,
+    replay_decision,
+)
 from bettong.solver import Verdict
 
 EXACT = {"radius": {"constant": "0"}}
@@ -2256,6 +2264,7 @@ def test_hostile_values_are_refused_without_raising(make: Any) -> None:
     for unit in (FAILS, FITS_BOTH):
         decision = run(rules, unit)
         assert check_decision(rules, "total", unit, make()) is False
+        assert replay(rules, unit, make()) == REFUSED
         places = [at for at, _ in nodes(decision) if at and (len(at) < 4 or at[-1] == "certificate")]
         for at in places:
             mutated = copy.deepcopy(decision)
@@ -2264,6 +2273,7 @@ def test_hostile_values_are_refused_without_raising(make: Any) -> None:
                 parent = parent[key]
             parent[at[-1]] = make()
             assert check_decision(rules, "total", unit, mutated) is False, at
+            assert replay(rules, unit, mutated) == REFUSED, at
 
 
 def test_a_real_solver_reason() -> None:
@@ -2385,3 +2395,147 @@ def test_a_number_key_is_held_to_its_limits_on_both_paths(key: str, reason: str)
     assert outcome(rules, values) == (unknown(reason) if reason else ("SAT", ""))
     rows = {table: [{"ref": "1", "values": row} for row in found] for table, found in values.items()}
     assert read_unit(rules, "by-lab", rows).reason == reason
+
+
+# --- the rows of a record, and replaying someone else's decision ------------------------------------------
+
+REFUSED = ("mismatch", "not_from_rows")
+
+
+def replay(rules: Any, rows: dict, decision: object, timeout: float | None = None) -> tuple[str, str]:
+    return replay_decision(rules, "total", rows, decision, timeout_seconds=timeout)
+
+
+def test_claim_rows_are_the_claim_tables_in_one_order() -> None:
+    tables = [reported(num("a")), record(num("x"), word("flag")), record(num("y"), id="other")]
+    keep = [{"field": "logs.flag", "keep": ["ok"], "drop": ["no"]}]
+    total = claim(reading({"tank.a": EXACT, "logs.x": EXACT}, eq(f("tank.a"), over("sum", where=keep))))
+    total["expect"] = ANY
+    uses = {"tank.a": EXACT, "other.y": EXACT}
+    second = claim(reading(uses, eq(f("tank.a"), over("sum", "other.y"))), id="second")
+    second["expect"] = {"other": {"unstated": "not said"}}
+    rules = compile_rules(tables, [total, second])
+    rows = logs("2", "5", "3", flag=["ok", "no", "ok"])
+    unit = {"other": [{"n": "0", "y": "1"}], "logs": rows, "tank": [{"a": "5"}]}
+    found = claim_rows(rules, "total", unit)
+    assert list(found) == ["tank", "logs"] and found["logs"] == rows
+    assert all(a is b for a, b in zip(found["logs"], rows, strict=True))  # the very rows given
+    decision = run(rules, unit)
+    assert run(rules, found) == decision and check_decision(rules, "total", found, decision)
+    twice = {"tank": [{"a": "7"}, {"a": "5"}], "logs": rows[::-1] + [rows[0] | {"x": "1"}]}
+    assert claim_rows(rules, "total", twice) == claim_rows(
+        rules, "total", {table: found[::-1] for table, found in twice.items()}
+    )
+    assert claim_rows(rules, "total", {}) == {"tank": [], "logs": []}
+    for call, code in [
+        (lambda: claim_rows(rules, "total", {"logs": [{"n": "1"}]}), "rows_invalid"),
+        (lambda: claim_rows(rules, "none", {}), "claim_unknown"),
+        (lambda: replay_decision(rules, "total", {"x": []}, {}, timeout_seconds=None), "rows_invalid"),
+        (lambda: replay(rules, unit, decision, timeout=0), "invalid_timeout"),
+    ]:
+        with pytest.raises(ValidationError) as info:
+            call()
+        assert info.value.code == code
+
+
+def test_replay_says_what_a_decision_is_worth(monkeypatch: pytest.MonkeyPatch) -> None:
+    rules = two_claims()
+    for unit in (FAILS, FITS_BOTH):
+        assert replay(rules, unit, run(rules, unit)) == ("verified", "")
+    hole = run(rules, HOLE)
+    assert replay(rules, HOLE, hole) == ("inconclusive", "missing_value")
+    assert replay(rules, FAILS, hole) == REFUSED
+
+    def solved(*args: Any, **options: Any) -> Any:
+        raise AssertionError("nothing is solved offline")
+
+    # Somebody's word for it: a unit that can be decided, said to have run out of time.
+    said = {"verdict": "UNKNOWN", "reason": "timeout", "review": []}
+    item = {"result": "undecided", "reason": "timeout", "certificate": None, "wider": None}
+    said["readings"] = [item | {"id": reading_id} for reading_id in ("by-sum", "by-top")]
+    with monkeypatch.context() as patch:
+        patch.setattr(bettong.rules, "solve_problem", solved)
+        assert replay(rules, FAILS, said) == ("inconclusive", "unproven")
+    assert replay(rules, FAILS, said, timeout=30) == ("mismatch", "decided_otherwise")
+    stub_solver(monkeypatch, build_problem(rules, "total", "by-sum", FAILS), Verdict.TIMEOUT, "timeout")
+    stub = bettong.rules.solve_problem
+
+    def give_up(problem: Any, **options: Any) -> Any:
+        if problem == build_problem(rules, "total", "by-top", FAILS):
+            return SimpleNamespace(verdict=Verdict.TIMEOUT, certificate=None, detail="timeout")
+        return stub(problem, **options)
+
+    monkeypatch.setattr(bettong.rules, "solve_problem", give_up)
+    assert replay(rules, FAILS, said, timeout=30) == ("inconclusive", "timeout")
+
+
+# --- limits on the work of a check ------------------------------------------------------------------------
+
+
+def too_large(rules: Any, rows: dict, reason: str) -> dict:
+    """The decision, which is UNKNOWN for a size and is accepted as it stands."""
+    decision = run(rules, rows)
+    assert (decision["verdict"], decision["reason"], decision["review"]) == ("UNKNOWN", reason, [])
+    assert all(item["certificate"] is None and item["wider"] is None for item in decision["readings"])
+    return decision
+
+
+@pytest.mark.parametrize(
+    ("limit", "value"),
+    [("MAX_CLAIM_ROWS", 2), ("_MAX_ROW_BITS", 4), ("_MAX_CHECK_WORK", 0)],
+)
+def test_a_problem_over_a_limit_is_not_tried(monkeypatch: pytest.MonkeyPatch, limit: str, value: int) -> None:
+    rules = two_claims()
+    decision = run(rules, FAILS)
+    monkeypatch.setattr(bettong.rules, limit, value)
+    assert not check_decision(rules, "total", FAILS, decision)
+    again = too_large(rules, FAILS, "problem_too_large")
+    assert replay(rules, FAILS, again) == ("inconclusive", "problem_too_large")  # data, so it is shown
+
+
+@pytest.mark.parametrize(
+    ("limit", "value"),
+    [("MAX_DECISION_BYTES", 200), ("_MAX_CERTIFICATE_BITS", 1)],
+)
+def test_a_certificate_over_a_limit_is_neither_kept_nor_accepted(
+    monkeypatch: pytest.MonkeyPatch, limit: str, value: int
+) -> None:
+    rules = one_total(printed(0), printed(0))
+    unit = unit_of("30", "2", "3")
+    decision = run(rules, unit)
+    certificate = decision["readings"][0]["certificate"]
+    certificate["cases"][0]["combine"] = [
+        [i, str(Fraction(m) / 3)] for i, m in certificate["cases"][0]["combine"]
+    ]
+    assert check_decision(rules, "total", unit, decision)  # a third of each multiplier proves it as well
+    monkeypatch.setattr(bettong.rules, limit, value)
+    assert not check_decision(rules, "total", unit, decision)
+    if limit == "MAX_DECISION_BYTES":
+        again = too_large(rules, unit, "certificate_too_large")
+        assert replay(rules, unit, again) == ("inconclusive", "unproven")
+
+
+def test_a_certificate_too_costly_to_check_is_not_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    rules = one_total(printed(0), printed(0))
+    unit = unit_of("5", "2", "3")
+    assert run(rules, unit)["verdict"] == "SAT"
+    # A point with a denominator: every number of it is another bit of the common one.
+    monkeypatch.setattr(bettong.rules, "_MAX_CERTIFICATE_BITS", 0)
+    real = bettong.rules.solve_problem
+
+    def thirds(problem: Any, **options: Any) -> Any:
+        answer = real(problem, **options)
+        return SimpleNamespace(verdict=answer.verdict, certificate={"point": ["1/3"]}, detail="")
+
+    monkeypatch.setattr(bettong.rules, "solve_problem", thirds)
+    too_large(rules, unit, "certificate_too_large")
+
+
+def test_keys_chosen_to_share_one_hash_are_told_apart_at_once() -> None:
+    keys = [str(i * (2**61 - 1)) for i in range(1, 30_001)]  # as numbers, all have the hash 0
+    logs_table = record(num("x"), id="logs") | {"fields": [num("n", whole=True), num("x")]}
+    total = claim(reading({"tank.a": EXACT, "logs.x": EXACT}, eq(f("tank.a"), over("sum"))), expect=ANY)
+    rules = compile_rules([reported(num("a")), logs_table], [total])
+    rows = {"tank": [{"a": "30000"}], "logs": [{"n": key, "x": "1"} for key in keys]}
+    problem = build_problem(rules, "total", "plain", rows)
+    assert not isinstance(problem, str)

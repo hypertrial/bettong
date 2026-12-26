@@ -22,13 +22,18 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
-from functools import cache, cached_property, partial
+from functools import cache, cached_property, lru_cache, partial
 from itertools import pairwise, product
 from typing import Any
 
 from bettong.errors import BettongError, ValidationError
 from bettong.exact import _MAX_CHARS, format_rational, parse_rational
 from bettong.solver import _MAX_TIMEOUT_SECONDS, Verdict, _z3, check_timeout
+
+# Rows made here hold these very objects, so that "is" can spare an arithmetic step. Other equal numbers only miss it.
+_ZERO, _ONE, _MINUS = Fraction(), Fraction(1), Fraction(-1)
+# A text this short is read and written under any digit limit the interpreter allows, so it is safe to remember.
+_SHORT = 100
 
 
 @dataclass(frozen=True)
@@ -198,16 +203,47 @@ class Problem:
             )
 
     @cached_property
-    def _writable(self) -> bool:
-        """True when every number has a text of at most 1000 characters. Worked out once."""
+    def _numbers_in(self) -> list[Fraction]:
         numbers = [n for value in self.values for n in (value.low, value.high) if n is not None]
         for equation in self.equations:
             numbers += [factor for _, factor in (*equation.values, *equation.extremes)]
             numbers.append(equation.constant)
+        return numbers
+
+    @cached_property
+    def _weight(self) -> int:
+        """What one pass over the numbers costs: one for each, and one more for every 256 bits of it."""
+        return sum(
+            1 + (n.numerator.bit_length() + n.denominator.bit_length()) // 256 for n in self._numbers_in
+        )
+
+    @cached_property
+    def _writable(self) -> bool:
+        """True when every number has a text of at most 1000 characters. Worked out once."""
         try:
-            return all(len(format_rational(number)) <= _MAX_CHARS for number in numbers)
+            return all(
+                # Under 1600 bits each, the two take fewer than 1000 characters: no need to write them.
+                max(number.numerator.bit_length(), number.denominator.bit_length()) < 1600
+                or len(format_rational(number)) <= _MAX_CHARS
+                for number in self._numbers_in
+            )
         except ValidationError:  # more digits than the interpreter writes
             return False
+
+    @cached_property
+    def _shared(self) -> tuple[tuple[Row, ...], tuple[tuple[Row, ...] | None, ...], frozenset[int]]:
+        """What the cases share: the limit rows, the rows of each equation that has no extreme, and the whole
+        unknowns. Worked out once.
+        """
+        limits: list[Row] = []
+        for number, value in enumerate(self.values):
+            if value.low is not None:
+                limits.append(Row(((number, _MINUS),), -value.low))
+            if value.high is not None:
+                limits.append(Row(((number, _ONE),), value.high))
+        plain = tuple(None if q.extremes else _equation_rows(q, ()) for q in self.equations)
+        whole = frozenset(number for number, value in enumerate(self.values) if value.whole)
+        return tuple(limits), plain, whole
 
 
 @dataclass(frozen=True)
@@ -236,11 +272,18 @@ def _number(text: object) -> Fraction | None:
     """Return the value of canonical rational text, or None for anything else."""
     if type(text) is not str:
         return None
+    return _remembered(text) if len(text) <= _SHORT else _read(text)
+
+
+def _read(text: str) -> Fraction | None:
     try:
         value = parse_rational(text)
         return value if format_rational(value) == text else None
     except ValidationError:
         return None
+
+
+_remembered = lru_cache(maxsize=4096)(_read)
 
 
 def _numbers(point: object, size: int) -> list[Fraction] | None:
@@ -265,25 +308,41 @@ def check_point(system: System, point: object) -> bool:
     )
 
 
+def _add(total: tuple[int, int], numerator: int, denominator: int) -> tuple[int, int]:
+    """Return total plus numerator/denominator, as a numerator over a common denominator that is not reduced."""
+    have, below = total
+    if below == denominator:
+        return have + numerator, below
+    common = math.lcm(below, denominator)
+    return have * (common // below) + numerator * (common // denominator), common
+
+
 def _contradiction(rows: tuple[Row, ...], terms: object) -> bool:
     """Return True when terms combine rows into 0 <= a negative number."""
     if type(terms) is not list:
         return False
-    coefficients: dict[int, Fraction] = {}
-    bound, previous = Fraction(), -1
+    # Sums are kept as two whole numbers: exact as with Fraction, and only their signs and zeros are asked.
+    coefficients: dict[int, tuple[int, int]] = {}
+    bound, previous = (0, 1), -1
     for term in terms:
         if type(term) is not list or len(term) != 2:
             return False
         index, multiplier = term[0], _number(term[1])
         if type(index) is not int or not previous < index < len(rows):
             return False
-        if multiplier is None or multiplier <= 0:
+        if multiplier is None or multiplier.numerator <= 0:
             return False
         previous = index
-        bound += multiplier * rows[index].bound
-        for v, a in rows[index].coefficients:
-            coefficients[v] = coefficients.get(v, Fraction()) + multiplier * a
-    return bound < 0 and not any(coefficients.values())
+        times, under = multiplier.numerator, multiplier.denominator
+        chosen = rows[index]
+        bound = _add(bound, times * chosen.bound.numerator, under * chosen.bound.denominator)
+        for v, a in chosen.coefficients:
+            numerator, denominator = times * a.numerator, under * a.denominator
+            total = coefficients.get(v)
+            coefficients[v] = (
+                (numerator, denominator) if total is None else _add(total, numerator, denominator)
+            )
+    return bound[0] < 0 and not any(numerator for numerator, _ in coefficients.values())
 
 
 def _splits(system: System, refutation: object, max_splits: int) -> int | None:
@@ -332,30 +391,43 @@ def _like_terms(terms: list[tuple[int, Fraction]]) -> dict[int, Fraction]:
     """Return the factor of each value, those of a repeated one added together."""
     total: dict[int, Fraction] = {}
     for number, factor in terms:
-        total[number] = total.get(number, Fraction()) + factor
+        total[number] = total[number] + factor if number in total else factor
     return total
+
+
+@lru_cache(maxsize=4096)
+def _at_most(low: int, high: int) -> Row:
+    """Return the row x[low] <= x[high], of two different unknowns."""
+    return row({low: _ONE, high: _MINUS}, _ZERO)
+
+
+def _equation_rows(equation: Equation, choice: tuple[int, ...]) -> tuple[Row, ...]:
+    """Return the rows of an equation in the case in which choice[j] is the member that attains extreme j."""
+    chosen_terms = [(choice[j], factor) for j, factor in equation.extremes]
+    terms = _like_terms([*equation.values, *chosen_terms])
+    rows = []
+    if equation.relation != ">=":
+        rows.append(row(terms, -equation.constant))
+    if equation.relation != "<=":
+        rows.append(row({number: -factor for number, factor in terms.items()}, equation.constant))
+    return tuple(rows)
 
 
 def _system(problem: Problem, choice: tuple[int, ...]) -> System:
     """Return the system of the case in which choice[j] is the member that attains extreme j."""
-    rows: list[Row] = []
-    for number, value in enumerate(problem.values):
-        if value.low is not None:
-            rows.append(Row(((number, Fraction(-1)),), -value.low))
-        if value.high is not None:
-            rows.append(Row(((number, Fraction(1)),), value.high))
+    limits, plain, whole = problem._shared
+    rows = list(limits)
     for extreme, chosen in zip(problem.extremes, choice, strict=True):
-        sign = Fraction(1 if extreme.kind == "max" else -1)  # max: member <= chosen; min: chosen <= member
-        rows += [row({m: sign, chosen: -sign}, Fraction()) for m in extreme.members if m != chosen]
-    for equation in problem.equations:
-        chosen_terms = [(choice[j], factor) for j, factor in equation.extremes]
-        terms = _like_terms([*equation.values, *chosen_terms])
-        if equation.relation != ">=":
-            rows.append(row(terms, -equation.constant))
-        if equation.relation != "<=":
-            rows.append(row({number: -factor for number, factor in terms.items()}, equation.constant))
-    whole = frozenset(number for number, value in enumerate(problem.values) if value.whole)
-    return System(len(problem.values), tuple(rows), whole)
+        if extreme.kind == "max":  # max: member <= chosen; min: chosen <= member
+            rows += [_at_most(m, chosen) for m in extreme.members if m != chosen]
+        else:
+            rows += [_at_most(chosen, m) for m in extreme.members if m != chosen]
+    for equation, ready in zip(problem.equations, plain, strict=True):
+        rows += _equation_rows(equation, choice) if ready is None else ready
+    # Not through System(): these rows are made from a checked Problem, so its check of them cannot fail.
+    system = object.__new__(System)
+    system.__dict__.update(size=len(problem.values), rows=tuple(rows), whole=whole)
+    return system
 
 
 def _holds(problem: Problem, point: object) -> bool:
@@ -435,26 +507,47 @@ def _uncertified() -> BettongError:
 def _write(value: Fraction) -> str:
     """Return value as text. Raises ValidationError (invalid_rational) when it is too long to read back."""
     text = format_rational(value)
-    parse_rational(text)
+    if len(text) > _SHORT:
+        parse_rational(text)
     return text
+
+
+def _times(a: Fraction, b: Fraction) -> Fraction:
+    """Return a * b, without multiplying by 1 or -1."""
+    return b if a is _ONE else -b if a is _MINUS else a * b
 
 
 def _from_bounds(rows: tuple[Row, ...]) -> list[tuple[int, Fraction]] | None:
     """Return (row, multiplier) pairs that contradict one row with the bounds of one-unknown rows, or None."""
     upper: dict[int, tuple[Fraction, int, Fraction]] = {}  # unknown: tightest limit, its row, coefficient
     lower: dict[int, tuple[Fraction, int, Fraction]] = {}
+    ones, others = [], []
     for index, row in enumerate(rows):
-        if len(row.coefficients) == 1:
-            v, a = row.coefficients[0]
-            limit, side = row.bound / a, upper if a > 0 else lower
-            if v not in side or (limit < side[v][0] if a > 0 else limit > side[v][0]):
-                side[v] = limit, index, a
-    # One-unknown rows first, so that crossed bounds give a combination of two rows.
-    for index, row in sorted(enumerate(rows), key=lambda item: len(item[1].coefficients) != 1):
-        if all(v in (lower if a > 0 else upper) for v, a in row.coefficients):
-            used = [(a, *(lower if a > 0 else upper)[v]) for v, a in row.coefficients]
-            if sum(a * limit for a, limit, _, _ in used) > row.bound:  # even the smallest left side
-                return sorted([(index, Fraction(1)), *((other, -a / b) for a, _, other, b in used)])
+        if len(row.coefficients) != 1:
+            others.append((index, row))
+            continue
+        ones.append((index, row))
+        v, a = row.coefficients[0]
+        limit = row.bound if a is _ONE else -row.bound if a is _MINUS else row.bound / a
+        rising = a.numerator > 0
+        side = upper if rising else lower
+        if v not in side or (limit < side[v][0] if rising else limit > side[v][0]):
+            side[v] = limit, index, a
+    # One-unknown rows first, so that crossed bounds give a combination of two rows. Unless the tightest bounds of
+    # some unknown cross, none of them can contradict: its own limit is no tighter than the tightest.
+    crossed = any(v in upper and lower[v][0] > upper[v][0] for v in lower)
+    for index, row in ones + others if crossed else others:
+        terms = row.coefficients
+        if len(terms) == 2 and row.bound is _ZERO:
+            (x, a), (y, b) = terms if terms[0][1] is _ONE else terms[::-1]
+            if a is _ONE and b is _MINUS:  # x - y <= 0 is contradicted only when x is surely above y
+                if x not in lower or y not in upper or not lower[x][0] > upper[y][0]:
+                    continue
+        if all(v in (lower if a.numerator > 0 else upper) for v, a in terms):
+            used = [(a, *(lower if a.numerator > 0 else upper)[v]) for v, a in terms]
+            parts = [_times(a, limit) for a, limit, _, _ in used]
+            if (sum(parts[1:], parts[0]) if parts else 0) > row.bound:  # even the smallest left side
+                return sorted([(index, _ONE), *((other, -a / b) for a, _, other, b in used)])
     return None
 
 
@@ -600,26 +693,44 @@ def find(system: System, *, timeout_seconds: float, max_splits: int = 1000) -> F
 
 
 def _between(problem: Problem) -> list[Fraction] | None:
-    """Return a point that fits one equation over real values with both limits, found without a solver, or None."""
+    """Return a point that fits one equation, found without a solver, or None.
+
+    Every value is real with both limits, and no value stands both in an extreme and elsewhere. So each extreme can
+    be anything between the extremes of its members' limits, whatever the other terms are.
+    """
     boxes = [
         (v.low, v.high)
         for v in problem.values
         if not v.whole and v.low is not None and v.high is not None and v.low <= v.high
     ]
-    if len(problem.equations) != 1 or problem.extremes or len(boxes) != len(problem.values):
+    if len(problem.equations) != 1 or len(boxes) != len(problem.values):
         return None
     equation = problem.equations[0]
     terms = _like_terms(list(equation.values))
+    seen = set(terms)
+    ends = list(boxes)  # and one more for each extreme
+    for extreme in problem.extremes:
+        if not seen.isdisjoint(extreme.members):
+            return None
+        seen.update(extreme.members)
+        pick = max if extreme.kind == "max" else min
+        ends.append((pick(boxes[m][0] for m in extreme.members), pick(boxes[m][1] for m in extreme.members)))
+    terms |= {len(boxes) + j: factor for j, factor in _like_terms(list(equation.extremes)).items()}
     # The corners that make the left side smallest and largest.
-    least = [high if terms.get(i, 0) < 0 else low for i, (low, high) in enumerate(boxes)]
-    most = [low if terms.get(i, 0) < 0 else high for i, (low, high) in enumerate(boxes)]
+    least = [high if terms.get(i, 0) < 0 else low for i, (low, high) in enumerate(ends)]
+    most = [low if terms.get(i, 0) < 0 else high for i, (low, high) in enumerate(ends)]
     bottom, top = (equation.constant + sum(a * x[i] for i, a in terms.items()) for x in (least, most))
     if (equation.relation != ">=" and bottom > 0) or (equation.relation != "<=" and top < 0):
         return None
     if equation.relation != "=":
-        return least if equation.relation == "<=" else most
-    share = -bottom / (top - bottom) if top > bottom else Fraction()
-    return [low + share * (high - low) for low, high in zip(least, most, strict=True)]
+        point = least if equation.relation == "<=" else most
+    else:
+        share = -bottom / (top - bottom) if top > bottom else Fraction()
+        point = [low + share * (high - low) for low, high in zip(least, most, strict=True)]
+    for extreme, attained in zip(problem.extremes, point[len(boxes) :], strict=True):
+        for m in extreme.members:
+            point[m] = min(boxes[m][1], attained) if extreme.kind == "max" else max(boxes[m][0], attained)
+    return point[: len(boxes)]
 
 
 def _promise(problem: Problem, kind: str, member: int) -> tuple[bool, Fraction]:
@@ -663,8 +774,8 @@ def solve_problem(
     """Return whether problem fits, with a certificate of the answer.
 
     Params: timeout_seconds limits the whole call; max_cases limits the number of cases; max_splits limits the
-    splits on whole values of all the cases together. One equation over real values with both limits, and no
-    extreme, needs no Z3.
+    splits on whole values of all the cases together. One equation over real values with both limits needs no Z3
+    to fit, when no value stands both in an extreme and elsewhere.
 
     Cases are tried most promising first, and a refutation is used again for the next case when it holds there, so
     that order decides which refutation a case gets.

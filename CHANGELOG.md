@@ -51,6 +51,12 @@
 - `bettong.rules` turns declared tables and claims, with one unit's raw text, into a decision that `check_decision`
   rebuilds and re-checks. It adds the schema kind `rules`. The pipeline reads text with it, and does not yet decide
   `linear` claims. It is not part of the public API.
+- A decision made elsewhere can be replayed: `rules.claim_rows` gives the rows it depends on, and
+  `rules.replay_decision` says `verified`, `inconclusive` or `mismatch`. Checking has limits, so that a stranger's
+  record cannot make it slow: `MAX_DECISION_BYTES`, `MAX_CLAIM_ROWS`, and bounds on the numbers and on the work of
+  the certificates. `decide` never gives what `check_decision` refuses for its size: it answers `UNKNOWN` with
+  `problem_too_large` or `certificate_too_large`. Deciding and checking are several times faster, with the same
+  results; one equation over separate maxima or minima now fits without Z3, with a point of its own.
 - `lean/` holds a second checker of `bettong.linear` answers, with a proof that it accepts no wrong one. `make lean` builds it and
   compares the two checkers. CI runs that only when one of them changed, and a release needs it.
 - `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.

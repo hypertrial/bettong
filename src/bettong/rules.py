@@ -12,17 +12,19 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from functools import lru_cache
 from typing import Any
 
 from bettong.errors import BlockedError, ValidationError
 from bettong.exact import format_rational, parse_rational
 from bettong.linear import Equation, Extreme, Problem, Value, check_answer, solve_problem
 from bettong.schemas import raise_problems, validate_instance
-from bettong.solver import Verdict
+from bettong.solver import Verdict, check_timeout
 
 _KINDS = ("field", "sum", "mean", "min", "max", "count", "unknown", "constant")
 # The reasons for UNKNOWN that come from reading values, in the order in which one is reported.
 _VALUE_REASONS = (
+    "problem_too_large",  # first: reading stops there, so no later reason is looked for
     "missing_value",
     "not_a_number",
     "unlisted_code",
@@ -32,8 +34,23 @@ _VALUE_REASONS = (
     "outside_range",
     "nothing_selected",
 )
-_SOLVER_REASONS = ("too_many_splits", "number_too_long", "solver_gave_up", "timeout")
+_SOLVER_REASONS = (
+    "too_many_splits",
+    "number_too_long",
+    "solver_gave_up",
+    "timeout",
+    "certificate_too_large",
+)
 _MAX_CASES = 1000  # solve_problem's default
+
+# What a check will take on. Honest units stay far below each; together they bound the work on a stranger's record.
+MAX_DECISION_BYTES = 1 << 20  # one decision as canonical JSON
+MAX_CLAIM_ROWS = 100_000  # one unit's rows in all the tables of a claim
+_MAX_ROW_BITS = 1 << 24  # rows, times the bits of the common denominator of the numbers read from them
+_MAX_CERTIFICATE_BITS = 4000  # the bits of the common denominator of one certificate's numbers
+# The work of a decision's certificates, shared equally among the two each reading can have. One certificate's work is
+# its refutations to add up, times the problem's weight, times that of its longest number.
+_MAX_CHECK_WORK = 8_000_000
 _EXACT = ("constant", Fraction())
 _BARE_UNITS = frozenset({"percent", "ratio", "fraction", "rate", "count", "number"})
 _UNIT = re.compile(r"\s*(?:1|([^\W\d_][\w ]*?)\s*(?:\^\s*(-?[0-9]{1,3}))?)\s*")
@@ -519,13 +536,23 @@ def _parse(text: str) -> Fraction | None:
 
     A number whose lowest terms take more than 1000 characters is not one either.
     """
-    if len(text) > 1000 or not _NUMBER.fullmatch(text):
+    if len(text) > 1000:
+        return None
+    # Only short texts are remembered, so that the memory stays small.
+    return _parsed(text) if len(text) <= 100 else _value_of(text)
+
+
+def _value_of(text: str) -> Fraction | None:
+    if not _NUMBER.fullmatch(text):
         return None
     try:
         number = Fraction(text)
         return number if len(str(number)) <= 1000 else None
     except (ZeroDivisionError, ValueError):
         return None
+
+
+_parsed = lru_cache(maxsize=1 << 14)(_value_of)
 
 
 def _half_unit(text: str, declared: int | None) -> Fraction | None:
@@ -549,6 +576,8 @@ def _cut(field: _Field, low: Fraction, high: Fraction) -> tuple[Fraction, Fracti
 
 def _limit_reason(field: _Field, number: Fraction, radius: Fraction) -> str:
     """Return why the field allows no value within radius of number, or ""."""
+    if field.low is None and field.high is None and not field.whole:
+        return ""  # nothing to break, and radius is not negative
     low, high = _cut(field, number - radius, number + radius)
     if field.whole and math.ceil(number - radius) > math.floor(number + radius):
         return "not_whole"
@@ -594,8 +623,9 @@ def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) 
 def _repeated(table: _Table, keys: list[tuple[str, ...]]) -> bool:
     """Return True when two keys are the same, the parts of number fields compared by value."""
     numbers = [table.fields[name].number for name in table.key]
+    # A value is held as its text: a stranger can choose numbers whose hashes all collide, not texts.
     values = {
-        tuple(_parse(part) if number else part for part, number in zip(key, numbers, strict=True))
+        tuple(str(_parse(part)) if number else part for part, number in zip(key, numbers, strict=True))
         for key in keys
     }
     return len(values) != len(keys)
@@ -805,6 +835,7 @@ class _Numbers:
 
     def __init__(self, rules: Rules, reading: _Reading, data: _Data, widen: int) -> None:
         self.tables, self.reading, self.data, self.widen = rules.tables, reading, data, widen
+        self.common, self.rows = 1, sum(len(data[table]) for table in reading.tables)
         self.reasons: set[str] = set()
         self.values: list[Value] = []
         self.extremes: dict[tuple[str, tuple[int, ...]], int] = {}
@@ -920,6 +951,8 @@ class _Numbers:
 
     def convert(self, table: str, name: str, row: int) -> int | Fraction | None:
         """Turn one text into an exact number or a new Value, or add the reason why it cannot."""
+        if "problem_too_large" in self.reasons:  # nothing more is read, so no sum grows any longer
+            return None
         field = self.tables[table].fields[name]
         text = self.data[table][row][name]
         if text in field.missing:
@@ -942,6 +975,12 @@ class _Numbers:
             if radius is None:
                 self.reasons.add("decimals_unclear")
                 return None
+        for part in (number.denominator, radius.denominator):
+            if self.common % part:
+                self.common = math.lcm(self.common, part)
+                if self.common.bit_length() * self.rows > _MAX_ROW_BITS:
+                    self.reasons.add("problem_too_large")
+                    return None
         if reason := _limit_reason(field, number, radius):
             self.reasons.add(reason)
         elif kind == "constant" and not radius:
@@ -975,6 +1014,8 @@ def _problem(
     rules: Rules, claim: _Claim, reading: _Reading, data: _Data, widen: int
 ) -> tuple[Problem | str, bool]:
     """Return a reading's Problem, or the reason there is none, and whether "fits" may be said of it."""
+    if sum(len(data[table]) for table in claim.tables) > MAX_CLAIM_ROWS:
+        return "problem_too_large", False
     if reason := _shape(rules, claim, reading, data):
         return reason, False
     numbers = _Numbers(rules, reading, data, widen)
@@ -1009,10 +1050,95 @@ def _undecided(reason: str) -> dict[str, Any]:
     return {"result": "undecided", "reason": reason, "certificate": None}
 
 
-def _result(built: Problem | str, tested: bool, timeout_seconds: float) -> dict[str, Any]:
+def _cases(problem: Problem) -> int:
+    return math.prod(len(extreme.members) for extreme in problem.extremes)
+
+
+def _share(claim: _Claim) -> int:
+    """Return the work that each certificate of a claim's decision may take."""
+    return _MAX_CHECK_WORK // (2 * len(claim.readings))
+
+
+def _too_large(problem: Problem, share: int) -> str:
+    """Return why a problem is not even tried, or "". The same for finding and for checking."""
+    cases = _cases(problem)
+    if cases > _MAX_CASES:
+        return "too_many_cases"
+    return "problem_too_large" if cases * problem._weight > share else ""
+
+
+def _affordable(problem: Problem, certificate: object, share: int) -> bool:
+    """Return True when checking certificate against problem is within the limits. Looks at its texts and counts
+    its refutations, and adds nothing up. certificate must be plain JSON, as _within_bytes allows.
+    """
+    refutations, texts = 0, set()
+    pending = [certificate]
+    while pending:
+        node = pending.pop()
+        kind = type(node)
+        if kind is list or kind is tuple:
+            for child in node:  # type: ignore[attr-defined]  # the line above says it is one
+                if type(child) is str:
+                    texts.add(child)
+                else:
+                    pending.append(child)
+        elif kind is dict:
+            refutations += "combine" in node  # type: ignore[operator]
+            pending += node.values()  # type: ignore[attr-defined]
+        elif kind is str:
+            texts.add(node)  # type: ignore[arg-type]
+    longest, common = 0, 1
+    for text in texts:  # each once: a certificate repeats the same few multipliers
+        longest = max(longest, len(text))
+        _, slash, below = text.partition("/")
+        if slash and len(below) <= 1000 and below.isascii() and below.isdigit():
+            try:
+                part = parse_rational(below).numerator
+            except ValidationError:  # more digits than the interpreter reads
+                return False
+            if part and common % part:
+                common = math.lcm(common, part)
+                if common.bit_length() > _MAX_CERTIFICATE_BITS:
+                    return False
+    return max(refutations, 1) * problem._weight * (1 + longest // 64) <= share
+
+
+def _within_bytes(value: object) -> bool:
+    """Return True when value is plain JSON of about MAX_DECISION_BYTES at most as canonical JSON, text escapes
+    not counted. Looks at no more of it than that.
+    """
+    pending, size = [value], 0
+    while pending:  # every node adds to size, so this ends even when value holds itself
+        node = pending.pop()
+        if type(node) is str:
+            size += len(node) + 2
+        elif type(node) is dict:
+            if any(type(key) is not str for key in node):
+                return False
+            size += 1 + sum(len(key) + 4 for key in node) if node else 2
+            pending += node.values()
+        elif type(node) in (list, tuple):
+            size += 1 + len(node) if node else 2  # type: ignore[arg-type]  # the line above says it is one
+            pending += node  # type: ignore[arg-type]
+        elif node is None or type(node) is bool:
+            size += 4
+        elif type(node) is int:
+            size += 1 + node.bit_length() // 4  # about its digits, without writing them
+        else:
+            return False
+        if size > MAX_DECISION_BYTES:
+            return False
+    return True
+
+
+def _result(built: Problem | str, tested: bool, timeout_seconds: float, share: int) -> dict[str, Any]:
     if isinstance(built, str):
         return _undecided(built)
+    if reason := _too_large(built, share):
+        return _undecided(reason)
     answer = solve_problem(built, timeout_seconds=timeout_seconds)
+    if answer.certificate is not None and not _affordable(built, answer.certificate, share):
+        return _undecided("certificate_too_large")
     if answer.verdict == Verdict.SAT and not tested:  # a contradiction holds whatever the untested value is
         return {"result": "undecided", "reason": "value_not_tested", "certificate": answer.certificate}
     result = {Verdict.SAT: "fits", Verdict.UNSAT: "fails"}.get(answer.verdict, "undecided")
@@ -1055,17 +1181,21 @@ def decide(
     reading that would fit, but in which some published value has no effect, is undecided (value_not_tested) and
     keeps the point that fits.
 
+    Nothing is returned that check_decision would refuse for its size: a unit with too many rows or numbers is
+    undecided (problem_too_large), and so is a certificate too large to check (certificate_too_large); when the
+    decision as a whole exceeds MAX_DECISION_BYTES, it keeps no certificate and is UNKNOWN for that reason.
+
     Raises ValidationError (claim_unknown, rows_invalid, invalid_timeout), PreconditionError (solver_missing) and
     BettongError (certificate_invalid, a defect).
 
     Side effect: when Z3 is used, resets its global parameters to their defaults, in the whole process.
     """
     claim = _claim_of(rules, claim_id)
-    data = _sorted_rows(rules, rows)
+    data, share = _sorted_rows(rules, rows), _share(claim)
     readings = [
         {
             "id": reading.id,
-            **_result(*_problem(rules, claim, reading, data, 1), timeout_seconds),
+            **_result(*_problem(rules, claim, reading, data, 1), timeout_seconds, share),
             "wider": None,
         }
         for reading in claim.readings
@@ -1074,9 +1204,17 @@ def decide(
     review: list[str] = []
     if verdict == "UNSAT":
         for reading, entry in zip(claim.readings, readings, strict=True):
-            entry["wider"] = _result(*_problem(rules, claim, reading, data, 2), timeout_seconds)
+            entry["wider"] = _result(*_problem(rules, claim, reading, data, 2), timeout_seconds, share)
         review = _review(claim, [entry["wider"]["result"] for entry in readings])
-    return {"verdict": verdict, "reason": reason, "review": review, "readings": readings}
+    decision = {"verdict": verdict, "reason": reason, "review": review, "readings": readings}
+    if _within_bytes(decision):
+        return decision
+    for entry in readings:  # no certificate is kept, so no reading can still be said to fit or fail
+        if entry["certificate"] is not None:
+            entry.update(_undecided("certificate_too_large"))
+        entry["wider"] = None
+    verdict, reason = _overall(readings)
+    return {"verdict": verdict, "reason": reason, "review": [], "readings": readings}
 
 
 # Checking a decision: nothing in it is trusted.
@@ -1091,15 +1229,17 @@ def _is(value: object, expected: str) -> bool:
     return type(value) is str and value == expected
 
 
-def _holds(built: Problem | str, tested: bool, entry: dict[str, Any]) -> bool:
+def _holds(built: Problem | str, tested: bool, entry: dict[str, Any], share: int) -> bool:
     """Return True when the data and the certificate allow the entry's result and reason."""
     result, reason, certificate = entry["result"], entry["reason"], entry["certificate"]
     if type(result) is not str or type(reason) is not str:
         return False
     if isinstance(built, str):
         return result == "undecided" and certificate is None and reason == built
-    if math.prod(len(extreme.members) for extreme in built.extremes) > _MAX_CASES:
-        return result == "undecided" and certificate is None and reason == "too_many_cases"
+    if too_large := _too_large(built, share):
+        return result == "undecided" and certificate is None and reason == too_large
+    if certificate is not None and not _affordable(built, certificate, share):
+        return False
     if result == "undecided":
         if reason == "value_not_tested":  # only of a reading that would fit, which its point shows
             return not tested and check_answer(built, Verdict.SAT, certificate)
@@ -1117,13 +1257,15 @@ def check_decision(
     """Return True when decision is what rules and rows give, rebuilding every Problem and checking every
     certificate. No solver runs, so an "undecided" for a solver's reason is taken as said.
 
-    A malformed or altered decision gives False. Raises ValidationError (claim_unknown, rows_invalid) for a bad
+    A malformed or altered decision gives False, as does one over MAX_DECISION_BYTES or with a certificate too
+    large to check, without any of it being checked. Raises ValidationError (claim_unknown, rows_invalid) for a bad
     claim_id or rows. No side effects.
     """
     claim = _claim_of(rules, claim_id)
-    data = _sorted_rows(rules, rows)
-    if type(decision) is not dict or not _has_keys(decision, "verdict", "reason", "review", "readings"):
+    data, share = _sorted_rows(rules, rows), _share(claim)
+    if not (_within_bytes(decision) and _has_keys(decision, "verdict", "reason", "review", "readings")):
         return False
+    assert type(decision) is dict  # _has_keys said so
     entries = decision["readings"]
     if type(entries) is not list or len(entries) != len(claim.readings):
         return False
@@ -1131,7 +1273,7 @@ def check_decision(
         if not (
             _has_keys(entry, "id", "result", "reason", "certificate", "wider")
             and _is(entry["id"], reading.id)
-            and _holds(*_problem(rules, claim, reading, data, 1), entry)
+            and _holds(*_problem(rules, claim, reading, data, 1), entry, share)
         ):
             return False
     verdict, reason = _overall(entries)
@@ -1141,7 +1283,7 @@ def check_decision(
             wider = entry["wider"]
             if not (
                 _has_keys(wider, "result", "reason", "certificate")
-                and _holds(*_problem(rules, claim, reading, data, 2), wider)
+                and _holds(*_problem(rules, claim, reading, data, 2), wider, share)
             ):
                 return False
         review = _review(claim, [entry["wider"]["result"] for entry in entries])
@@ -1155,3 +1297,61 @@ def check_decision(
         and all(type(item) is str for item in claimed)
         and claimed == review
     )
+
+
+def claim_rows(
+    rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, str]]]
+) -> dict[str, list[Mapping[str, str]]]:
+    """Return the rows that the claim's decision depends on: every row of each table of the claim.
+
+    Params: rows as in build_problem. The tables come in declared order and each table's rows ordered by key, then
+    by all their values, whatever order they are given in. The rows are the very objects given. decide and
+    check_decision give the same on the result as on rows.
+
+    Raises ValidationError (claim_unknown, rows_invalid). No side effects.
+    """
+    claim = _claim_of(rules, claim_id)
+    data = _checked_rows(rules, rows)
+    ordered = {}
+    for table_id in claim.tables:
+        table = rules.tables[table_id]
+        names = (*table.key, *table.fields)
+        ordered[table_id] = sorted(data[table_id], key=lambda record: [record[name] for name in names])
+    return ordered
+
+
+def replay_decision(
+    rules: Rules,
+    claim_id: str,
+    rows: Mapping[str, Sequence[Mapping[str, str]]],
+    decision: object,
+    *,
+    timeout_seconds: float | None,
+) -> tuple[str, str]:
+    """Return what a decision someone else made is worth: (status, reason).
+
+    ("verified", ""): check_decision accepts it, and it says SAT or UNSAT.
+    ("inconclusive", its reason): accepted, and UNKNOWN for reasons of the data, which the check has shown.
+    ("inconclusive", "unproven"): accepted, but a reading is UNKNOWN only on a solver's word, and timeout_seconds
+    is None, so nothing is solved and Z3 is not needed.
+    ("mismatch", "not_from_rows"): check_decision refuses it.
+    With timeout_seconds, a decision that rests on a solver's word is decided again, with that limit on each solve:
+    ("mismatch", "decided_otherwise") when that gives SAT or UNSAT, else ("inconclusive", its reason).
+
+    Raises ValidationError (claim_unknown, rows_invalid, invalid_timeout), and the errors of decide when it
+    decides again. Nothing else in decision or rows raises. Side effects: those of decide, when it decides again.
+    """
+    if timeout_seconds is not None:
+        check_timeout(timeout_seconds)
+    if not check_decision(rules, claim_id, rows, decision):
+        return "mismatch", "not_from_rows"
+    assert type(decision) is dict  # check_decision said so
+    if decision["verdict"] != "UNKNOWN":
+        return "verified", ""
+    if not any(entry["reason"] in _SOLVER_REASONS for entry in decision["readings"]):
+        return "inconclusive", decision["reason"]
+    if timeout_seconds is None:
+        return "inconclusive", "unproven"
+    if decide(rules, claim_id, rows, timeout_seconds=timeout_seconds)["verdict"] != "UNKNOWN":
+        return "mismatch", "decided_otherwise"
+    return "inconclusive", decision["reason"]
