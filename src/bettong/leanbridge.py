@@ -35,6 +35,23 @@ class LeanAdapter(Protocol):
         ...
 
 
+def is_command(command: object) -> bool:
+    """Tell whether command is a binary and its arguments as separate strings, never a shell line."""
+    return (
+        not isinstance(command, str)
+        and isinstance(command, Sequence)
+        and bool(command)
+        and all(isinstance(part, str) and "\0" not in part for part in command)
+        and bool(command[0])
+    )
+
+
+def kill_group(group: int) -> None:
+    """Send SIGKILL to every process of the group, if any is left. Side effects: kills them."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(group, signal.SIGKILL)
+
+
 def _error(detail: str) -> SolverResult:
     return SolverResult(Verdict.ERROR, detail, "lean")
 
@@ -48,12 +65,7 @@ class LeanBridge:
         Params: command is the binary and its arguments, never a shell line; timeout_seconds limits one
         run; adapter translates. Raises ValidationError (invalid_command, invalid_timeout).
         """
-        if (
-            isinstance(command, str)
-            or not command
-            or not all(isinstance(part, str) and "\0" not in part for part in command)
-            or not command[0]
-        ):
+        if not is_command(command):
             raise ValidationError(
                 "re-decider command is not a list of strings starting with a binary",
                 code="invalid_command",
@@ -99,8 +111,7 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
     if process.returncode is None:  # not reaped yet, so the group id is still this one
         # shortcut: a descendant in a session of its own survives, and delays decide past the
         # timeout while it holds stdout open; add a pid sandbox if one ever does
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
+        kill_group(process.pid)
 
 
 def kill_running() -> None:
