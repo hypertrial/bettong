@@ -353,9 +353,9 @@ def example() -> dict[str, Any]:
         "author": {"agent_id": "author", "session_id": "session"},
         "documents": {},
         "copies_confirmed": [],
-        "missing_codes": {},
-        "text_codes": {},
-        "readings_confirmed": {},
+        "rule": {"tables": [], "claims": []},
+        "rests_on": {},
+        "objections": [],
         "cases": [],
     }
 

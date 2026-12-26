@@ -132,9 +132,9 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "author",
         "documents",
         "copies_confirmed",
-        "missing_codes",
-        "text_codes",
-        "readings_confirmed",
+        "rule",
+        "rests_on",
+        "objections",
         "cases",
     ),
 }
@@ -778,18 +778,18 @@ def test_a_full_example_holds_its_numbers_as_text(low: object, valid: bool) -> N
 
 
 @pytest.mark.parametrize(
-    ("codes", "valid"),
+    ("rests", "valid"),
     [
-        ({"logs.flag": ["A", ""]}, True),
-        ({"logs.flag": "free text"}, True),
-        ({"logs.flag": "any"}, False),
-        ({"logs.flag": ["A", "A"]}, False),
-        ({"logs.flag": [1]}, False),
-        ({"flag": ["A"]}, False),
+        ({"reading": [{"document": "guide", "place": "1"}], "equations": [], "unknowns": {}}, True),
+        ({"reading": "not_found", "unknowns": {"loss": "not_found"}}, True),
+        ({"reading": []}, False),
+        ({"reading": "found"}, False),
+        ({"equations": []}, False),
+        ({"reading": [{"document": "guide"}]}, False),
     ],
 )
-def test_an_example_lists_codes_or_says_free_text(codes: object, valid: bool) -> None:
-    document = with_value(BUILDERS["example"](), ("text_codes",), codes)
+def test_an_example_says_where_each_part_of_its_rule_rests(rests: object, valid: bool) -> None:
+    document = with_value(BUILDERS["example"](), ("rests_on",), {"total": {"plain": rests}})
     if valid:
         validate_instance("example", document)
     else:

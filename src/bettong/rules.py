@@ -1716,3 +1716,30 @@ def only_readings(rules: Rules, claim_id: str, reading_ids: Collection[str]) -> 
     if not kept:  # a claim without readings is a "lab" claim
         raise _not_declared("reading", ", ".join(sorted(reading_ids)))
     return replace(rules, claims={**rules.claims, claim_id: replace(claim, readings=kept)})
+
+
+def used_fields(rules: Rules, claim_id: str) -> list[tuple[str, str]]:
+    """Return (table, field) of each field a claim uses, those only filtered on or counted by included, sorted.
+
+    Raises ValidationError (claim_unknown). No side effects.
+    """
+    rules.claim_tables(claim_id)  # claim_unknown
+    claim = rules.claims[claim_id]
+    filtered = {
+        (item.table, name)
+        for reading in claim.readings
+        for _, terms in reading.equations
+        for _, term in terms
+        for item in (term, *term.times)
+        for name, _, _ in item.where
+    }
+    counted = {argument for kind, argument in claim.expect.values() if kind == "count_field"}
+    return sorted(filtered.union(counted, claim.fields, *(reading.radius for reading in claim.readings)))
+
+
+def unit_powers(text: str) -> frozenset[tuple[str, int]]:
+    """Return a unit of compiled rules as its names with their powers, so that two spellings can be compared.
+
+    No errors and no side effects: text that is no unit, which compile_rules refuses, gives nothing.
+    """
+    return frozenset((name, power) for name, power in (_dimension(text, "", set()) or {}).items() if power)
