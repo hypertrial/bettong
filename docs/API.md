@@ -147,7 +147,14 @@ load_contract(path: Path) -> dict[str, Any]
 
 Reads a contract file, validates it and returns it. Raises `PreconditionError` `file_missing` or
 `file_unreadable`; `ValidationError` `invalid_json`; and the codes of `validate_contract`, such as
-`contract_invalid`, `rules_invalid`, `contract_drift` and `contract_unsealed`. `tables` and `claims` declare what a
+`contract_invalid`, `rules_invalid`, `citation_not_found`, `contract_drift` and `contract_unsealed`. `documents`
+lists the manuals the rule comes from: `{"id", "title", "file", "sha256", "text", "text_sha256", "from", "to"}`, with
+`open_because` when `from` or `to` is null; `file` and `text`, a plain text copy, lie beside the contract. Every
+reading and every `lab` claim then `cites` at least one `{"document", "quote", "place"}`, a quote of at least 5 words
+as they stand in the copy. A claim says `undated_because`, or its tables name `date_field`, a text field, or say
+`undated_because` themselves. `example` is `{"file", "sha256"}` of the worked example, beside the contract. Only an
+exploratory contract may have no documents (`[]`) and `example` `{"none_because": "why"}`; `freeze_contract` turns an
+exploratory contract into a frozen one, which may not. Loading reads none of these files. `tables` and `claims` declare what a
 source holds and what is checked, and have the shapes of the `rules` schema. A claim with `check` `lab` lists in
 `fields` the `table.field` references it uses, each once, at least one of them a number field of a reported table.
 The tables of a claim follow from its fields, or, for a `linear` claim, which gives no `fields`, from its readings.
@@ -192,6 +199,16 @@ contract_content_sha256(contract: Mapping[str, Any]) -> str
 
 Returns the SHA-256 of the canonical JSON of contract without its top-level `content_sha256`. Raises
 `ValidationError` `not_canonical`. No side effects.
+
+### `rules_digest`
+
+```python
+rules_digest(contract: Mapping[str, Any]) -> str
+```
+
+Returns the SHA-256 of the canonical JSON of the contract's `tables`, `claims` and `documents`: the rule that a worked
+example states again, and what its record in the ledger names. Raises `ValidationError` `not_canonical`. No side
+effects.
 
 ### `load_registry`
 
@@ -519,7 +536,9 @@ claim's tables for the unit, and every `source_sha256` must be a source of the r
 those records itself.
 
 If the population counts differ, `SAT`, `UNSAT` and `TIMEOUT` become `UNKNOWN`, and a `population` subclaim records
-both counts. `derivation` holds `kind` and `payload`, and a subclaim `id`, `verdict` and `detail`; any other key is
+both counts. Of a dated claim the record names in `left_out` the readings that its rows' dates leave out (the one
+reading of a `lab` claim is `lab`); when no date is there, or one cannot be read, all are left out and the reason is
+`no_date`; when every date is readable and no reading applies, it raises `rule_not_effective`. `derivation` holds `kind` and `payload`, and a subclaim `id`, `verdict` and `detail`; any other key is
 `claim_invalid`. `source` names one file: with reported tables from several files it names one of them, a known limit.
 Raises `ValidationError` `claim_invalid`, `source_invalid`, `schema_invalid`, `not_canonical`, and the codes of
 `validate_contract`. No side effects. The arguments are not changed.
@@ -601,10 +620,11 @@ build_audit(
     inputs: Mapping[str, str],
     made_by: Mapping[str, Any],
     second_reader: Mapping[str, Any] | Callable[[], Mapping[str, Any]],
+    example: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]
 ```
 
-Returns an audit report (`bettong.audit-report/4`) built from packs of evidence. `expected_refs` holds the expected
+Returns an audit report (`bettong.audit-report/5`) built from packs of evidence. `expected_refs` holds the expected
 `(claim_id, unit_ref)` pairs. `frame` holds `kind` and `window`, and gets `expected`, the number of expected pairs of
 each claim: `{claim_id: number}`. `made_by` holds `package`, `version`, `git_revision` and `actor`. The report has no
 row per record: `counts` is the total over the pairs, `claims` maps every claim of the contract to its own eight
@@ -612,7 +632,10 @@ counts and its `check` (`linear` or `lab`), and `packs` lists each pack as `{cla
 records as canonical JSON lines. `second_reader` is `{"program_sha256", "rows": {table: number}, "pairs": {claim_id:
 number}, "verdicts": {claim_id: {"agreed", "second_decides", "first_decides"}}}`, with `verdicts` for `lab` claims, or
 `{"none_because"}`; it may be a function, which is called once the evidence has been counted. `can_promote` and the
-other gates hold it against the contract (`contract_mismatch`). Raises `ValidationError` with the codes of the packs
+other gates hold it against the contract (`contract_mismatch`). The report's `documents` are the contract's, without the
+names of their files. Its `example` is `{"none_because"}` of a contract without a worked example, else `example`:
+`{"sha256"}`, with `cases`, `reviewers`, `no_near_miss`, `other_session` and `refused` (`{code, detail}` of each freeze
+refused for the example) once it is known; without it, only the contract's `sha256`. Raises `ValidationError` with the codes of the packs
 above, `duplicate_unit` (a pair
 listed twice in `expected_refs`), `out_of_frame` or `schema_invalid`. No side effects.
 
@@ -1167,11 +1190,42 @@ freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> PhaseRe
 Freezes a contract file in place, and pins its version and content hash in the ledger. An exploratory contract
 becomes frozen. A prospective one needs the previous version frozen first. The second reader's files, beside the
 contract, must have the listed hashes (`second_reader_changed`, also for a missing one). The result's output is `contract`, the
-content hash. Raises `PolicyDeniedError` `role_not_allowed` or `contract_version_frozen`, `PreconditionError`
+content hash.
+
+A version that the ledger has not pinned yet is checked first, in this order, and the files of a pinned one are not
+read again: each document and its copy (`document_changed`) and each quote (`citation_not_found`); then, unless the
+contract has no example, the example and its raw files (`example_changed`); an ok `record_example` event of this
+example hash and this `rules_digest` (`example_missing`); that its author's session is not the freezing one, never
+acted as operator, and, after a freeze refused with `worked_example_mismatch` for the same `rules_digest` and another
+example, recorded no example before that refusal (`same_session`); the author's rule against the contract's, then the
+rows, outcomes and verdicts of the cases (`worked_example_mismatch`; the numbers of a case are held only against the
+author's own rule, since the same rule written the other way has others); the author's objections
+(`example_objection`); and the cases that the contract's rule needs (`example_incomplete`). Messages name places, never
+data or a number of the contract. A failed event names the example hash, the `rules_digest` and the record relied on;
+`data.example_event` of the result is the sequence number of that record. Raises `PolicyDeniedError` `role_not_allowed` or `contract_version_frozen`, `PreconditionError`
 `previous_version_not_frozen` or `ledger_moved` (retryable: another event was added in the meantime),
 `ValidationError` `investigation_mismatch`, and the errors of `load_json`,
 `validate_contract`, `Ledger` and `write_atomic`. Side effects: appends one freeze event, also for a failure, and
 replaces the file. A draft that would not be valid once frozen is refused before either is touched.
+
+### `record_example`
+
+```python
+record_example(contract_path: Path, example_path: Path, *, ledger: Ledger, actor: Actor) -> PhaseResult
+```
+
+Records in the ledger that a session worked an example for the contract's tables, claims and documents, which
+`freeze_contract` needs. `actor` is the example's author, as `author` of the example names it, in the role
+`scaffolder`, in a session that never operated. The example and its raw files lie below the folder of the contract.
+The example is checked against itself only, never against the contract's rule: a wrong number or outcome of a case is
+`worked_example_mismatch`, a missing place in the documents or a missing case `example_incomplete`. The contract need
+not list the example yet. The outputs are `example` (its SHA-256) and `rules_digest`; `data.dropped` names the author's
+tables that no claim uses. Raises `PolicyDeniedError` `same_session` and `role_not_allowed`; `ValidationError`
+`example_outside`, `example_changed` (a raw file), `invalid_json`, `schema_invalid`, `reading_not_supported`,
+`document_changed`, `worked_example_mismatch`, `example_incomplete`, `investigation_mismatch` and the errors of
+`load_json` and `validate_contract`; `PreconditionError` `file_missing` and `file_unreadable`; and the errors of
+`Ledger`. Side effects: appends one event `record_example`, also for a failure, whose message gives no detail of the
+example. It is no phase of the order.
 
 ### `register_sources`
 
@@ -1369,6 +1423,10 @@ The gate also holds the counts to the claims (`audit_mismatch`): `agreed` and `f
 `contradictory`, `second_decides` is at most the rest of `expected`, and each table of a claim has at least as many rows
 as the claim has decided pairs. Verdicts of `linear` claims are not compared.
 
+The documents are checked again (`document_changed`). With a worked example, both readers also read its raw files,
+before the population, and their rows must be those of the cases (`worked_example_mismatch`, naming the case and the
+side `reader` or `second_reader`).
+
 ### `qualify_investigation`
 
 ```python
@@ -1379,7 +1437,9 @@ Runs every gate that needs no attestation, and stores the asset `qualification`.
 from the packs of evidence, and never trusts a stored count. A record of another source than the run acquired, or an evidence asset that is not an index of packs, is
 `evidence_mismatch`,
 here and in every later phase. The gates are those of `can_promote`, applied to an audit rebuilt from the evidence,
-plus a replay of every decisive record and of every `declared` record. A `declared` record in which some result
+plus a replay of every decisive record and of every `declared` record. The documents are checked again, and every
+case of the worked example is decided as a golden unit is, `lab` claims by the checker, charged in the same way; its
+verdict must be the case's (`worked_example_mismatch`). A `declared` record in which some result
 rests on the solver's word is decided again, and a different result is `verdict_mismatch`. The rows of every record,
 `lab` or `declared`, must be exactly the unit's rows of the claim's tables in the packs of rows
 (`evidence_mismatch`). The asset's `unproven` counts, per `linear` claim, what a replay kit counts: the records in
@@ -1424,7 +1484,10 @@ rows, the golden regression, the negative controls, and the manifest. The second
 and its rows, pairs and verdicts are compared with the packs in the store; what the audit says of it must still hold
 (`audit_mismatch`). Then it signs the candidate's claim digest. It stores the assets `verification`, `attestation` and
 `attested`. The session that `audit.made_by` names may not attest, whatever the ledger says (`same_session`). The raw
-files are hashed again. The observations and the checker's results are not recomputed; they rest on the operator.
+files are hashed again. The documents, the example and its raw files must still have their hashes
+(`document_changed`, `example_changed`), and unless the contract is exploratory the ledger must hold the record of the
+example (`example_missing`); the cases are not run again. The observations and the checker's results are not
+recomputed; they rest on the operator.
 A machine without the listed files is `second_reader_missing`, as is one without the program that runs them.
 Raises `PolicyDeniedError` `same_session` and `exploratory_not_promotable`, `BlockedError` `not_qualified`,
 `second_reader_missing` or `formatter_missing`, `ValidationError` `candidate_mismatch`, `readers_disagree` (the asset
@@ -1550,9 +1613,16 @@ because its pipe is closed or it was closed at start, the log line has the code 
   overwrite files.
 - `validate {contract,registry,manifest,evidence} PATH [--formatter MODULE:ATTRIBUTE]`: validates one file. With
   `--formatter`, a file in the kit's `evidence/` that its audit does not list is `kit_unlisted_file`.
-- `check --repo PATH --data-dir PATH`: collects every problem in a consumer repository and one data root. Changes
+- `example --contract PATH (--print | --frame FILE | --example FILE) [--ledger PATH] [--agent-id A --session-id S]
+  [--role R]`: the worked example of a contract, for a session that has not seen it. `--print` gives what the author is
+  told (`data.for_author`: no number and no side of the rule); `--frame` writes an example with ids and nulls only
+  (`file_exists` when FILE is there); `--example` is `record_example`, with `--role` `scaffolder` by default and the
+  ledger of the investigation beside the contract's folder unless `--ledger` names one.
+- `check --repo PATH --data-dir PATH [--words]`: collects every problem in a consumer repository and one data root. Changes
   nothing. A check's `status` may be `warn`, which fails nothing: `second_reader_imports_lab`, when a listed file of a
   second reader imports the lab's package or a module named `reader`. It is a plain text search, so only a hint.
+  `digits_in_text`, another warning: a description or meaning of a contract holds a digit, which would reach the
+  example's author. `--words` adds `data.words`, each contract in words, which is not for the example's author.
 - `replay PATH [--solver {z3,none}] [--contract PATH] [--workers N]`: replays one evidence record saved as a JSON
   file, or a replay kit. A `declared` record file needs `--contract`; a kit holds its own. `--workers` is the number of processes that check a kit's packs (default: the usable CPUs less two). For a kit
   the data hold the counts of each claim (`claims`) and the first 20 records that were not verified (`unverified`),
@@ -1652,7 +1722,11 @@ zeros, so a test that qualifies must replace `regression`. No side effects.
 frozen_contract(**changes: Any) -> dict[str, Any]
 ```
 
-Returns `exploratory_contract(**changes)` in frozen mode, unless `changes` sets `mode`, and sealed. No side effects.
+Returns `exploratory_contract(**changes)` in frozen mode, unless `changes` sets `mode`, and sealed. A contract
+that can be promoted needs a second reader, documents and a worked example: unless `changes` gives them, it names
+`second_reader.py`, `manual.pdf` with its copy `manual.txt` and `example.json`, all with hashes of zeros, so a test
+that freezes or runs it must replace them. Without `documents`, every reading and `lab` claim cites that manual and is
+undated. No side effects.
 
 ### `observations`
 

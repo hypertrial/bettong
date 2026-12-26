@@ -5,13 +5,15 @@ ids, positions and kinds, never a quote: it reaches a ledger.
 """
 
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from bettong.errors import ValidationError
-from bettong.rules import Rules
+from bettong.rules import Rules, compile_rules
 from bettong.schemas import raise_problems
 from bettong.second import _path_problem, _read_listed
 
@@ -90,6 +92,20 @@ def _document_problem(entry: object, ids: set[str], paths: set[str]) -> str:
     return ""
 
 
+def check_listed(documents: Sequence[Mapping[str, Any]]) -> None:
+    """Check the shape of a contract's documents, without reading any file.
+
+    Raises ValidationError (contract_invalid) as check_documents does for the shape. No side effects.
+    """
+    if not isinstance(documents, list | tuple):
+        raise _invalid("documents is not a list")
+    ids: set[str] = set()
+    paths: set[str] = set()
+    for at, entry in enumerate(documents):
+        if problem := _document_problem(entry, ids, paths):
+            raise _invalid(f"documents[{at}]{problem}")
+
+
 def check_documents(folder: Path, documents: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     """Check the documents of a contract and their files below folder, and return id -> text of the copy.
 
@@ -100,13 +116,7 @@ def check_documents(folder: Path, documents: Sequence[Mapping[str, Any]]) -> dic
     to, a copy that is not UTF-8) and document_changed (a file that is missing, behind a link, not regular,
     unreadable or with another hash). No side effects.
     """
-    if not isinstance(documents, list | tuple):
-        raise _invalid("documents is not a list")
-    ids: set[str] = set()
-    paths: set[str] = set()
-    for at, entry in enumerate(documents):
-        if problem := _document_problem(entry, ids, paths):
-            raise _invalid(f"documents[{at}]{problem}")
+    check_listed(documents)
     texts = {}
     for at, entry in enumerate(documents):
         found = {}
@@ -170,20 +180,21 @@ def _quoted(quote: str, text: str) -> bool:
     return re.search(rf"(?<!\S)[{_OPENING}]*{re.escape(quote)}[{_CLOSING}]*(?!\S)", text) is not None
 
 
-def check_citations(claims: Sequence[Mapping[str, Any]], texts: Mapping[str, str]) -> None:
+def check_citations(claims: Sequence[Mapping[str, Any]], texts: Mapping[str, str | None]) -> None:
     """Check that every reading of a "linear" claim and every "lab" claim quotes a document, word for word.
 
     Params: claims of a contract; texts as check_documents returns them. A reading and a lab claim hold "cites",
     at least one {"document", "quote", "place"}; a use with exact_because, an unstated expectation and a constant
     may hold "cites", each {"document", "quote"}. Each run of white space counts as one space, in quote and text.
-    A quote has at least 5 words and begins and ends where a word does.
+    A quote has at least 5 words and begins and ends where a word does. A text of None is one that was not read:
+    all is checked but that the quote stands in it.
     Raises ValidationError: contract_invalid (another shape, an unknown document, a document nobody cites) and
     citation_not_found (every missing, short or unfound quote together). No side effects.
     """
     broken: set[str] = set()
     missing: set[str] = set()
     cited: set[str] = set()
-    plain = {name: " ".join(text.split()) for name, text in texts.items()}
+    plain = {name: None if text is None else " ".join(text.split()) for name, text in texts.items()}
     for index, claim in enumerate(claims):
         for reading, what, cites, placed in _citations(claim):
             parts = (
@@ -217,7 +228,7 @@ def check_citations(claims: Sequence[Mapping[str, Any]], texts: Mapping[str, str
                 words = cite["quote"].split()
                 if sum(any(map(str.isalnum, word)) for word in words) < _MIN_WORDS:
                     missing.add(f"{here}: fewer than {_MIN_WORDS} words")
-                elif not _quoted(" ".join(words), plain[document]):
+                elif (copy := plain[document]) is not None and not _quoted(" ".join(words), copy):
                     missing.add(f"{here}: the quote is not in the text copy")
     correct = "Correct the listed citations."
     raise_problems("contract", broken, code="contract_invalid", next_action=correct)
@@ -264,17 +275,26 @@ def row_dates(
     Raises ValidationError: claim_unknown, and contract_invalid (a table with neither, a date_field that is no text
     field, a dated claim without any dated table). No side effects.
     """
-    tables = rules.claim_tables(claim_id)
+    rules.claim_tables(claim_id)  # claim_unknown
     claim = next(claim for claim in contract_part["claims"] if claim["id"] == claim_id)
     if "undated_because" in claim:
         return []
+    dated = _dated(rules, contract_part, claim_id)
+    return [row_date(row[name]) for table, name in dated for row in rows.get(table, ())]
+
+
+def _dated(rules: Rules, contract_part: Mapping[str, Any], claim_id: str) -> list[tuple[str, str]]:
+    """Return (table, date field) of each dated table of a dated claim. Raises ValidationError (contract_invalid)."""
+    tables = rules.claim_tables(claim_id)
     dated = []
     for table in contract_part["tables"]:
         name = table.get("date_field")
+        if not isinstance(name, str):
+            name = None
         if table["id"] not in tables or name is None and "undated_because" in table:
             continue
-        field = rules.tables[table["id"]].fields.get(name)
-        if field is None or field.number:
+        field = None if name is None else rules.tables[table["id"]].fields.get(name)
+        if name is None or field is None or field.number:
             raise _invalid(
                 f"claim {_named(claim_id)}: table {_named(table['id'])} has neither a text field as date_field "
                 "nor undated_because"
@@ -282,7 +302,7 @@ def row_dates(
         dated.append((table["id"], name))
     if not dated:
         raise _invalid(f"claim {_named(claim_id)}: no table has a date, so the claim needs undated_because")
-    return [row_date(row[name]) for table, name in dated for row in rows.get(table, ())]
+    return dated
 
 
 def _spans(documents: Sequence[Mapping[str, Any]]) -> dict[str, tuple[date | None, date | None]]:
@@ -302,6 +322,28 @@ def _common(spans: Mapping[str, tuple[date | None, date | None]], names: Iterabl
     return max((start or date.max for start, _ in found), default=date.max), min(
         (end or date.min for _, end in found), default=date.min
     )
+
+
+def _valid(
+    claim: Mapping[str, Any], spans: Mapping[str, tuple[date | None, date | None]]
+) -> dict[str, tuple[date, date]]:
+    """Return reading -> the first and the last day on which all its documents are valid.
+
+    Raises ValidationError (contract_invalid): an unknown document, or documents of a reading that share no day.
+    """
+    claim_id = claim["id"]
+    cited, quoted = _cited(claim)
+    if any(name not in spans for names in cited.values() for name in names):
+        raise _invalid(f"claim {_named(claim_id)}: a citation of an unknown document")
+    valid = {}
+    for reading, found in cited.items():
+        if reading not in quoted:
+            continue
+        start, end = _common(spans, found)
+        if start > end:
+            raise _invalid(f"claim {_named(claim_id)}, reading {_named(reading)}: its documents share no day")
+        valid[reading] = start, end
+    return valid
 
 
 def effective(
@@ -325,18 +367,7 @@ def effective(
         raise ValidationError(
             f"no claim {_named(claim_id)}", code="claim_unknown", next_action="Name a declared claim."
         )
-    spans = _spans(documents)
-    cited, quoted = _cited(claim)
-    if any(name not in spans for names in cited.values() for name in names):
-        raise _invalid(f"claim {_named(claim_id)}: a citation of an unknown document")
-    valid = {}  # reading: the first and the last day on which all its documents are valid
-    for reading, found in cited.items():
-        if reading not in quoted:
-            continue
-        start, end = _common(spans, found)
-        if start > end:
-            raise _invalid(f"claim {_named(claim_id)}, reading {_named(reading)}: its documents share no day")
-        valid[reading] = start, end
+    valid = _valid(claim, _spans(documents))
     if "undated_because" in claim:
         return list(valid)
     days = list(dates)
@@ -344,3 +375,132 @@ def effective(
         return None
     known = [day for day in days if day is not None]
     return [name for name, (start, end) in valid.items() if all(start <= day <= end for day in known)]
+
+
+# The one place where a contract's tables and claims are compiled.
+
+
+def _without(node: object, *names: str) -> Any:
+    return {key: value for key, value in node.items() if key not in names} if isinstance(node, dict) else node
+
+
+def _changed(node: object, key: str, change: Callable[[Any], Any]) -> Any:
+    """Return node with change applied to each item, or each value, of node[key]."""
+    if not isinstance(node, dict) or key not in node:
+        return node
+    found = node[key]
+    if isinstance(found, list):
+        found = [change(item) for item in found]
+    elif isinstance(found, dict):
+        found = {name: change(value) for name, value in found.items()}
+    return {**node, key: found}
+
+
+def _bare_factor(factor: object) -> Any:
+    return _without(factor, "cites")
+
+
+def _bare_term(term: object) -> Any:
+    return _changed(_without(term, "cites"), "times", _bare_factor)
+
+
+def _bare_equation(equation: object) -> Any:
+    return _changed(_changed(equation, "left", _bare_term), "right", _bare_term)
+
+
+def _bare_reading(reading: object) -> Any:
+    bare = _changed(_without(reading, "cites"), "uses", _bare_factor)
+    return _changed(bare, "equations", _bare_equation)
+
+
+def _bare_claim(claim: object) -> Any:
+    bare = _changed(_without(claim, "cites", "undated_because"), "expect", _bare_factor)
+    return _changed(bare, "readings", _bare_reading)
+
+
+def rules_of(tables: list[Any], claims: list[Any]) -> Rules:
+    """Compile the tables and claims of a contract: what only cites or dates is taken off first.
+
+    Raises as compile_rules. No side effects.
+    """
+    bare_tables = [_without(table, "date_field", "undated_because") for table in tables]
+    return compile_rules(bare_tables, [_bare_claim(claim) for claim in claims])
+
+
+def calendar(rules: Rules, contract: Mapping[str, Any]) -> Rules:
+    """Return rules with the date columns and the days of each dated claim of a contract that has documents.
+
+    Params: contract has checked citations, and rules are rules_of its tables and claims. Without documents there is
+    no day to compare with, so no claim is dated.
+    Raises ValidationError (contract_invalid: a dated claim without dates, documents that share no day). No side
+    effects.
+    """
+    if not contract.get("documents"):
+        return rules
+    spans = _spans(contract["documents"])
+    dates = {}
+    for claim in contract["claims"]:
+        columns = () if "undated_because" in claim else tuple(_dated(rules, contract, claim["id"]))
+        valid = _valid(claim, spans)  # also for an undated claim: its documents must share a day
+        if columns:
+            days = tuple((name, start.toordinal(), end.toordinal()) for name, (start, end) in valid.items())
+            dates[claim["id"]] = columns, days
+    return replace(rules, dates=dates)
+
+
+def check_sources(rules: Rules, contract: Mapping[str, Any]) -> None:
+    """Check what a contract says of its documents, citations and dates, without reading any file.
+
+    Params: contract has passed its schema, and rules are rules_of its tables and claims. A contract that can be
+    promoted has documents; with documents, every reading and "lab" claim cites one and each claim is dated or says
+    why not; without them nothing cites. "date_field" names a text field of its table, "undated_because" is a text.
+    Raises ValidationError (contract_invalid, citation_not_found). No side effects.
+    """
+    documents = contract["documents"]
+    check_listed(documents)
+    if documents:
+        check_citations(contract["claims"], dict.fromkeys(entry["id"] for entry in documents))
+    elif contract["mode"] != "exploratory":
+        raise _invalid("documents: a contract that can be promoted needs them")
+    elif any(names for claim in contract["claims"] for names in _cited(claim)[0].values()):
+        raise _invalid("a citation without any document")
+    for at, table in enumerate(contract["tables"]):
+        if "date_field" not in table:
+            continue
+        name, texts = table["date_field"], {item["id"] for item in table["fields"] if item["kind"] == "text"}
+        if not isinstance(name, str) or name not in texts or "undated_because" in table:
+            raise _invalid(f"tables[{at}].date_field is not a text field, or beside undated_because")
+    for part in ("tables", "claims"):
+        for at, holder in enumerate(contract[part]):
+            why = holder.get("undated_because", "-")
+            if not isinstance(why, str) or not why.strip():
+                raise _invalid(f"{part}[{at}].undated_because is not a text")
+    calendar(rules, contract)
+
+
+def compile_contract(contract: Mapping[str, Any]) -> Rules:
+    """Compile a contract that has passed validate_contract, dates included: what everybody who decides uses.
+
+    Raises as rules_of and calendar. No side effects.
+    """
+    return calendar(rules_of(contract["tables"], contract["claims"]), contract)
+
+
+@lru_cache(maxsize=1 << 14)
+def _ordinal(text: str) -> int | None:
+    day = row_date(text)
+    return None if day is None else day.toordinal()
+
+
+def applying(rules: Rules, claim_id: str, texts: Collection[str]) -> list[str] | None:
+    """Return the readings of a dated claim that apply to a unit whose date cells hold texts, or None for "no_date".
+
+    Params: claim_id is one of rules.dates; texts are the unit's rows' values of the claim's date columns. A "lab"
+    claim has the one reading "lab". What effective returns for the same rows, from days worked out once. No errors
+    and no side effects.
+    """
+    days = [_ordinal(text) for text in {text[:10] for text in texts}]  # a date is at most 10 characters
+    if not days or None in days:
+        return None
+    first, last = min(days), max(days)  # type: ignore[type-var]  # no None among them
+    return [name for name, start, end in rules.dates[claim_id][1] if start <= first and last <= end]  # type: ignore[operator]

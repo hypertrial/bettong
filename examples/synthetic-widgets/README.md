@@ -9,6 +9,9 @@ about the world: no real source, population, measurement or result is involved.
 
 ## What it shows
 
+- A manual, `manual.md` with its text copy, which the contract quotes, and a worked example, `example/`: the rule
+  stated again from the manual and twelve cases worked by hand. The author's session records it before the operator
+  freezes; freezing compares the two statements of the rule.
 - A contract draft, which `freeze_contract` seals as frozen. It has two claims over the same units: `mean` (the
   published count and mean of a unit match its readings) and `extremes` (the published min and max do).
 - `mean` is a `linear` claim: the contract states its rule, Bettong decides it with no lab code, and anyone can check
@@ -25,7 +28,7 @@ about the world: no real source, population, measurement or result is involved.
 - Three units: `widget-a` has several records and is SAT for both claims, `widget-b` has one record and is UNSAT for
   `mean` but SAT for `extremes`, and `widget-c` has no readings and is UNAVAILABLE. Each claim meets the coverage of
   2/3 on its own, by its two decided units.
-- Operator and verifier sessions: the verifier attests the candidate in its own session, then the operator promotes.
+- Author, operator and verifier sessions: the verifier attests the candidate in its own session, then the operator promotes.
 - A replay kit that anyone can check offline.
 
 ## Files
@@ -33,6 +36,8 @@ about the world: no real source, population, measurement or result is involved.
 | File | What it is |
 | --- | --- |
 | `widgets.csv` | The invented population: a published row per unit, then a numbered row per reading. |
+| `manual.md`, `manual.txt` | The invented manual the rule comes from, and its text copy. |
+| `example/` | The worked example, `example.json`, and the raw file of its cases, `cases.csv`. |
 | `golden.csv` | Invented golden units for the regression check. |
 | `lab.py` | The two claims, Reader, Checker, Formatter, negative controls, registry and contract. |
 | `second_reader.py` | The second reader: what a lab writes so that a second program reads the raw files. |
@@ -66,7 +71,7 @@ kit's `manifest.json`, each with its SHA-256), `errors` and `data`:
 
 - `contract.json`: the sealed contract. `content_sha256` is its hash, and the ledger pins it at freeze.
 - `second_reader.py`: the copy that the contract names, with its SHA-256.
-- `ledger.jsonl`: one hash-chained event per phase. The `attest_publication` event is the verifier's, and it is
+- `ledger.jsonl`: one hash-chained event for the recorded example, then one per phase. The `attest_publication` event is the verifier's, and it is
   the only one written by the verifier's session.
 - `data/`: the content store. `assets/` holds the packs of sealed evidence records, the audit and the manifests,
   addressed by digest. `state/` holds the run state that lets a later session resume.
@@ -88,14 +93,14 @@ Everything that records the attestation differs between runs, by design:
   attested and promoted manifests in `data/assets/`, `data/latest.json`, the state file, and
   `kit/attestation.json`, `kit/manifest.json` and `kit/SHA256SUMS`.
 - The ledger records the time of every event, and each event's hash covers that time, so `ledger.jsonl` differs
-  line by line. Events 11 and 12 also carry the digests of the timed attestation.
+  line by line. Events 12 and 13 also carry the digests of the timed attestation.
 
 The kit's evidence records, audit and contract are the same in every run. The claim digest excludes the
 attestation, which is why it stays the same. Two runs in the same second can match by chance, so compare runs
 made a second or more apart.
 
-## Two sessions in one process
+## Three sessions in one process
 
-The operator and the verifier run here as two sessions of one Python process, which only this demo does. The
-verifier's session is a separate `Actor` with its own session id, and it runs no other phase. A real verifier is a
+The example's author, the operator and the verifier run here as three sessions of one Python process, which only this
+demo does. The verifier's session is a separate `Actor` with its own session id, and it runs no other phase. A real author or verifier is a
 separate agent session, started fresh, that only attests. It is not a function call in the operator's process.

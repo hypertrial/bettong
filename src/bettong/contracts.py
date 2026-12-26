@@ -5,11 +5,11 @@ from pathlib import Path
 from typing import Any
 
 from bettong.canonical import digest_of, load_json
+from bettong.documents import check_sources, rules_of
 from bettong.errors import ValidationError
 from bettong.exact import parse_rational
-from bettong.rules import compile_rules
 from bettong.schemas import raise_problems, validate_instance
-from bettong.second import listed_sha256
+from bettong.second import _path_problem, listed_sha256
 
 MAX_GOLDEN_PAIRS = 10_000  # the golden rows are held in memory
 
@@ -17,7 +17,9 @@ MAX_GOLDEN_PAIRS = 10_000  # the golden rows are held in memory
 def validate_contract(contract: Mapping[str, Any]) -> None:
     """Check a contract against its schema and its cross-field rules, and check its content hash when stamped.
 
-    Checks: tables and claims as compile_rules does, which owns their shapes; unique ids in populations; claims
+    Checks: tables and claims as compile_rules does, which owns their shapes; documents, citations and dates as
+    documents.check_sources does; example is a plain relative path, or none_because of an exploratory contract; no
+    file is read; unique ids in populations; claims
     cite known populations; 0 <= min_coverage <= 1; regression.expected keys are
     claim ids, and every claim id unless the mode is exploratory; publication.csv_columns has unit_ref,
     claim_id when there are several claims, and no "reported." column but reported.<table>.<field> of a reported
@@ -31,11 +33,13 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     The content hash is always computed, so a valid contract always has one.
 
     Raises ValidationError: schema_invalid (from either schema), rules_invalid (from compile_rules, also for a
-    repeated claim id), contract_invalid (other cross-field problems, bounded to 20), golden_too_large, not_canonical (the content cannot be hashed), contract_drift (hash mismatch) and contract_unsealed (frozen or prospective without a hash).
+    repeated claim id), citation_not_found (a reading without a quote), contract_invalid (other cross-field
+    problems, bounded to 20), golden_too_large, not_canonical (the content cannot be hashed), contract_drift (hash mismatch) and contract_unsealed (frozen or prospective without a hash).
     No side effects.
     """
     validate_instance("contract", contract)
-    rules = compile_rules(contract["tables"], contract["claims"])
+    rules = rules_of(contract["tables"], contract["claims"])
+    check_sources(rules, contract)
     problems = _duplicate_ids("populations", contract["populations"])
     population_ids = {item["id"] for item in contract["populations"]}
     claim_ids = {item["id"] for item in contract["claims"]}
@@ -74,6 +78,12 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     else:
         listed_sha256(contract["second_reader"]["files"])
         problems.extend(_command_problems(contract["second_reader"]))
+    example = contract["example"]
+    if "none_because" in example:
+        if contract["mode"] != "exploratory":
+            problems.append("$.example: a contract that can be promoted needs a worked example")
+    elif problem := _path_problem(example["file"], set()):
+        problems.append(f"$.example.file: {problem}")
     raise_problems(
         "contract",
         problems,
@@ -118,6 +128,15 @@ def contract_content_sha256(contract: Mapping[str, Any]) -> str:
     Raises ValidationError (not_canonical) when the contract cannot be encoded canonically.
     """
     return digest_of({key: value for key, value in contract.items() if key != "content_sha256"})
+
+
+def rules_digest(contract: Mapping[str, Any]) -> str:
+    """Return the SHA-256 of the canonical JSON of a contract's "tables", "claims" and "documents": the rule that a
+    worked example states again.
+
+    Raises ValidationError (not_canonical). No side effects.
+    """
+    return digest_of({key: contract[key] for key in ("tables", "claims", "documents")})
 
 
 def _command_problems(program: Mapping[str, Any]) -> Iterator[str]:

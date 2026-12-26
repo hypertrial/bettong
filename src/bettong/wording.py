@@ -172,6 +172,7 @@ _ASKED = """
 WHAT YOU STATE, in example.json. Start from the frame; null means that nothing is stated.
 Work everything out from the documents, also where you believe that the contract says otherwise. By naming yourself
 as the author you state that you wrote no table, claim or citation of this contract; Bettong cannot check that.
+The operator also gives you one raw file as a sample of the format, and says how a unit is named. Both hold no rule.
 
 documents: "from" (the day in force, else the day of issue) and "to" (the day before the successor starts, else
 null) of each. copies_confirmed: the documents whose text copy you compared with the original.
@@ -180,16 +181,20 @@ rule, in the contract's own format:
 - each table: role ("reported" for the published row, else "record"), key (the fields that tell rows apart, [] for a
   published row), row_unit (what one row is, as a unit), date_field (the field that dates a row) or undated_because;
 - each field: kind ("number" or "text"), unit (a spelling from the list above), whole, min and max (only if a
-  document states them), missing (the texts that mean no value: "" unless a document says that it is never empty);
+  document states them), missing (the texts that mean no value, asked for text fields too: "" unless a document says
+  that it is never empty);
 - each claim: check ("linear", or "lab" with the fields the lab's checker is given), undated_because if no date
   applies, and in expect for each record table: "keys" if the documents name every row, else "count_field", else
   "count", else "unstated";
 - each reading: uses (how far each number may be from what is read: "printed" n for n decimals, "constant" for plus
-  or minus x, "field" when a field of the row says, "constant" "0" when exact), unknowns (unit, whole, min, max) and
+  or minus x, "field" when a field of the row says, "constant" "0" when exact, "printed" "text" when the documents
+  say nothing about rounding), unknowns (unit, whole, min, max) and
   equations: {"left": [term, ...], "is": "=" or "<=" or ">=", "right": [term, ...]}.
   A term is one of "field", "sum", "mean", "min", "max", "count", "unknown" or "constant" (with "unit"), and may
   hold "where" (filters: "keep" and "drop", or "present"), "weight" and "times" (factors). Every code that the
   documents name goes into "keep" or "drop".
+  Write a number that the documents state as a constant, and "count" only where the number of rows varies. An average
+  is "mean", not a sum divided by a count. Over exactly one row write "sum".
 
 rests_on: for each claim and reading ("lab" for a lab claim) where the documents say it: "reading", each of your
 equations in their order under "equations" and each unknown under "unknowns", each a list of {"document", "place"},
@@ -202,7 +207,16 @@ fit at twice the limits (any contradiction where there are no limits, or say why
 missing code of a number that is used, one with it; for each filter a row with each code that it keeps or drops and
 one with a text that it does not name; for each min or max of a field with a limit, one number within its limit of
 it. For a "lab" claim: one SAT and one UNSAT with the same records whose published numbers differ by one unit in the
-last printed place, and the codes as above. For each kind of file, one is cut from a source.
+last printed place, and the codes as above.
+
+A case is {"id", "claim", "unit_ref", "files", "rows", "readings", "verdict"}:
+- files: {"name", "sha256", "origin"} of each raw file that holds its rows, in the source's format, beside
+  example.json; origin is "invented" or "cut from a source";
+- rows: {table: [{field: text as printed}]}, for exactly the claim's tables;
+- readings (none for a "lab" claim): {reading: {"outcome", "equations": [{"left": {"value", "low", "high"},
+  "right": the same, "unknowns": [the names of those whose terms are left out]}]}}; outcome is "fits",
+  "contradicts", "unknown" (equations []) or "not_effective" (equations []);
+- verdict: "SAT", "UNSAT", "UNKNOWN" or "UNAVAILABLE" (a published number is missing).
 """
 
 
@@ -251,7 +265,10 @@ def for_author(contract_part: Mapping[str, Any]) -> str:
     for entry in contract_part["documents"]:
         files = f" (original: {entry['file']}; text copy: {entry['text']})" if "text" in entry else ""
         out.append(f"- {entry['id']}: {_line(entry['title'])}{files}")
-    units = sorted({_line(unit) for unit in _units([contract_part["tables"], contract_part["claims"]])})
+    unknowns = [
+        reading["unknowns"] for claim in contract_part["claims"] for reading in claim.get("readings", ())
+    ]  # never a constant's unit: it can show a hidden factor
+    units = sorted({_line(unit) for unit in _units([contract_part["tables"], unknowns])})
     out += ["", f"UNITS used somewhere: {', '.join(units)}", "", *_descriptions(contract_part)]
     return "\n".join(out) + "\n" + _ASKED
 
@@ -259,8 +276,8 @@ def for_author(contract_part: Mapping[str, Any]) -> str:
 def frame(contract_part: Mapping[str, Any]) -> dict[str, Any]:
     """Return an example.json with every id of the contract in place and null wherever the author states something.
 
-    Params: as in_words. Its shape says nothing of the rule beyond the ids and which claims have no reading. No side
-    effects.
+    Params: as in_words. It holds one case with every key, to copy. Its shape says nothing of the rule beyond the ids
+    and which claims have no reading. No side effects.
     """
 
     def blank(names: str, **more: Any) -> dict[str, Any]:
@@ -297,7 +314,13 @@ def frame(contract_part: Mapping[str, Any]) -> dict[str, Any]:
         "rule": {"tables": tables, "claims": claims},
         "rests_on": rests_on,
         "objections": None,
-        "cases": None,
+        "cases": [
+            {
+                **blank("id claim unit_ref"),
+                "files": [blank("name sha256 origin")],
+                **blank("rows readings verdict"),
+            }
+        ],
     }
 
 

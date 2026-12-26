@@ -22,6 +22,7 @@ import pytest
 
 from bettong import ledger, pipeline
 from bettong.canonical import sha256_hex
+from bettong.contracts import contract_content_sha256
 from bettong.errors import BettongError
 from bettong.leanbridge import LeanBridge
 from bettong.ledger import Actor, Ledger, RunState
@@ -190,6 +191,43 @@ def second_reader(folder: Path, *, timeout: int = 60, **options: Any) -> dict[st
     return {"command": command, "files": files, "timeout_seconds": timeout}
 
 
+MANUAL = "Every published number of a unit is worked out from the records of that unit.\n"
+# The example of a sourced contract. It is no worked example: importing this module lets it pass the checks of one,
+# also in the processes that tests start, so that the tests of everything else need none. test_freeze_example.py
+# works a real example and meets the checks.
+STAND_IN = {"file": "stand-in/example.json", "sha256": sha256_hex(b"{}")}
+_has_example = pipeline._has_example
+pipeline._has_example = lambda contract: contract["example"] != STAND_IN and _has_example(contract)
+
+
+def sourced(folder: Path, contract: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a draft contract with what a freeze needs beside its rule: a manual written to folder, a
+    quote of it on every reading and lab claim, which are undated, and STAND_IN for the worked example.
+    """
+    for name in ("manual.pdf", "manual.txt"):
+        (folder / name).write_text(MANUAL, encoding="utf-8")
+    (folder / STAND_IN["file"]).parent.mkdir(exist_ok=True)  # "check" takes a *.json beside it for a contract
+    (folder / STAND_IN["file"]).write_bytes(b"{}")
+    sha256 = sha256_hex(MANUAL.encode("utf-8"))
+    manual = {"id": "manual", "title": "Lab manual", "file": "manual.pdf", "sha256": sha256}
+    manual |= {"text": "manual.txt", "text_sha256": sha256, "from": "2000-01-01", "to": "2999-12-31"}
+    made = copy.deepcopy(contract) | {"documents": [manual], "example": dict(STAND_IN)}
+    cite = {"document": "manual", "quote": " ".join(MANUAL.split()[:8]), "place": "1"}
+    for claim in made["claims"]:
+        claim.setdefault("undated_because", "the lab's records carry no date")
+        for part in claim.get("readings", [claim]):
+            part.setdefault("cites", [dict(cite)])
+    return made
+
+
+def sealed(folder: Path, **changes: Any) -> dict[str, Any]:
+    """Return sourced(folder, exploratory_contract(**changes)) as a freeze seals it: in frozen mode unless changes
+    set mode, and stamped.
+    """
+    made = sourced(folder, exploratory_contract(**{"mode": "frozen", **changes}))
+    return {**made, "content_sha256": contract_content_sha256(made)}
+
+
 class Lab:
     """One investigation in a folder: contract, registry, a local source file, ledger and data root.
 
@@ -204,7 +242,7 @@ class Lab:
         self.publication_dir.mkdir()
         self.adapters: dict[str, Any] = {}  # what replaces the default adapters in every run
         changes.setdefault("second_reader", second_reader(root, **(second or {})))
-        write_json(self.contract_path, exploratory_contract(**changes))
+        write_json(self.contract_path, sourced(root, exploratory_contract(**changes)))
         write_json(self.registry_path, registry())
         self.archive_path.write_bytes(source_bytes("archive"))
         if freeze:

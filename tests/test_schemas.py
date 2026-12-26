@@ -310,7 +310,7 @@ def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
     Draft202012Validator.check_schema(schema)
     version = {
         "manifest": 4,
-        "audit-report": 4,
+        "audit-report": 5,
         "evidence": 5,
         "contract": 2,
         "rules": 2,
@@ -794,3 +794,26 @@ def test_an_example_says_where_each_part_of_its_rule_rests(rests: object, valid:
         validate_instance("example", document)
     else:
         _assert_code(document, "example")
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "value", "valid"),
+    [
+        ("contract", ("example",), {"none_because": "no manual"}, True),
+        ("contract", ("example",), {"file": "example/example.json", "sha256": "0" * 64}, True),
+        ("contract", ("example",), {"file": "example/example.json"}, False),
+        ("contract", ("example",), {"none_because": "no manual", "file": "example.json"}, False),
+        ("audit-report", ("example",), {"sha256": "0" * 64, "cases": 3, "refused": []}, True),
+        ("audit-report", ("example",), {"sha256": "0" * 64, "session_id": "session-1"}, False),
+        ("evidence", ("left_out",), ["as-published"], True),
+        ("evidence", ("left_out",), ["as-published", "as-published"], False),
+    ],
+    ids=lambda value: str(value)[:40],
+)
+def test_documents_examples_and_dates(kind: str, path: tuple[str, ...], value: Any, valid: bool) -> None:
+    document = BUILDERS[kind]()
+    document[path[0]] = value
+    if valid:
+        validate_instance(kind, document)
+    else:
+        _assert_code(document, kind)

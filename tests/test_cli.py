@@ -75,6 +75,7 @@ PUBLIC_NAMES = (
     "scale_to_integers",
     "load_contract",
     "contract_content_sha256",
+    "rules_digest",
     "load_registry",
     "validate_registry",
     "Policy",
@@ -119,6 +120,7 @@ PUBLIC_NAMES = (
     "build_publication_candidate",
     "attest_publication",
     "promote_publication",
+    "record_example",
     "replay_evidence_record",
     "replay_evidence_records",
     "open_correction",
@@ -722,7 +724,7 @@ def test_the_capability_manifest_validates_against_its_schema(capsys: pytest.Cap
 
 def test_the_manifest_lists_the_parser_commands_in_order(capsys: pytest.CaptureFixture[str]) -> None:
     names = [command["name"] for command in capability_manifest()["commands"]]
-    assert names == ["capabilities", "doctor", "init", "validate", "check", "replay"]
+    assert names == ["capabilities", "doctor", "init", "validate", "check", "example", "replay"]
     assert re.findall(r"^    ([a-z]+)  ", _help(capsys), re.MULTILINE) == names
 
 

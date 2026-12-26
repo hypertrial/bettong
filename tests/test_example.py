@@ -21,17 +21,17 @@ from typing import Any
 
 import pytest
 
+from bettong.compare import Mismatch, compare_rules, remarks
 from bettong.documents import check_citations, check_documents, effective, row_date, row_dates
 from bettong.errors import ValidationError
 from bettong.example import (
-    Mismatch,
+    _uncovered,
     check_example,
     check_own,
-    compare_rules,
     example_files,
     missing_cases,
+    own_problems,
     places,
-    remarks,
     sides,
 )
 from bettong.rules import Rules, build_problem, compile_rules, decide
@@ -1791,17 +1791,9 @@ def test_the_verdict_of_a_lab_case_without_a_date() -> None:
     assert [item.name for item in checked(of, one | {"verdict": "SAT"})] == ["verdict"]
 
 
-def test_one_file_of_each_format_is_cut_from_a_source() -> None:
+def test_cases_whose_files_are_all_invented_are_enough() -> None:
     invented = [item | {"files": [raw_file(f"{item['id']}.csv", "invented")]} for item in full()]
-    assert check(*invented) == []
-    assert gaps(*invented) == ["files: no file of the kind of cases[0].files[0] is cut from a source"]
-    one_cut = [fits_case(), *invented[1:]]
-    assert gaps(*one_cut) == []
-    upper = invented[1] | {"files": [raw_file("near.CSV", "invented")]}  # the same format
-    assert gaps(one_cut[0], upper, *one_cut[2:]) == []
-    other = invented[-1] | {"files": [raw_file("x.zyxname-9", "invented")]}
-    (found,) = gaps(*one_cut[:-1], other)
-    assert f"cases[{len(one_cut) - 1}].files[0]" in found and "zyx" not in found
+    assert check(*invented) == [] and gaps(*invented) == []
 
 
 def test_the_files_of_an_example() -> None:
@@ -3302,7 +3294,6 @@ def test_a_mistake_the_review_hid_is_a_mismatch(name: str) -> None:
         (lambda e: e["documents"]["tank"].update(to=None), "documents.tank.to"),
         (lambda e: e["rests_on"]["day"].pop("peak"), "rests_on.day.peak"),
         (lambda e: e["rests_on"].pop("day"), "rests_on.day.energy"),
-        (lambda e: e["rests_on"]["day"]["peak"]["equations"].pop(), "rests_on.day.peak"),
         (
             lambda e: e["rests_on"]["day"]["peak"]["reading"][0].update(document="pump"),
             "rests_on.day.peak",
@@ -3472,6 +3463,115 @@ def test_a_lab_claim_and_dates_are_checked_alone_too() -> None:
     assert any("no case" in line for line in wrong), wrong
 
 
+def swapped_cases() -> tuple[dict, list[dict]]:
+    """An author who states both equations of the meter with their sides swapped, and works them out so."""
+    contract = meter_part()
+    cases = [fits_case(), near_case()]
+    for item in cases:
+        for found in item["readings"].values():
+            found["equations"] = [{"left": e["right"], "right": e["left"]} for e in found["equations"]]
+    given = example(*cases, of=contract)
+    for stated_reading in given["rule"]["claims"][0]["readings"]:
+        for equation in stated_reading["equations"]:
+            equation["left"], equation["right"] = equation["right"], equation["left"]
+    return given, cases
+
+
+def test_numbers_are_checked_against_the_authors_own_rule_only() -> None:
+    given, _ = swapped_cases()
+    assert own_problems(given)[0] == [] and compare_rules(meter_part(), given) == []
+    assert check_example(meter_rules(), given, meter_part(), numbers=False) == []
+    assert check_example(meter_rules(), given, meter_part()) != []
+    given["cases"][0]["readings"]["peak"]["equations"][0]["left"]["value"] = "7"
+    assert own_problems(given)[0] == ["cases[0] reading 'peak' equations[0] left value"]
+
+
+def test_an_outcome_that_differs_gives_the_authors_reason_word_only() -> None:
+    wrong = fits_case()
+    wrong["rows"]["half"][1]["status"] = "Q"
+    found, _, _ = own_problems(example(wrong))
+    assert "cases[0] reading 'energy' outcome: unlisted_code" in found, found
+    assert check_example(meter_rules(), example(wrong), meter_part(), numbers=False)[0].advice == ""
+
+
+def test_a_date_field_that_is_no_string_is_missing() -> None:
+    given = example()
+    del given["rule"]["claims"][0]["undated_because"]
+    given["rule"]["tables"][0]["date_field"] = ["day"]
+    _, lacking, _ = own_problems(given)
+    assert lacking and lacking[0].startswith("rule: ")
+
+
+def test_a_term_that_vanishes_but_reads_rows_still_counts() -> None:
+    given = example()
+    total = given["rule"]["claims"][0]["readings"][0]["equations"][0]["right"]
+    total.append({"max": "half.power", "times": [{"constant": "0", "unit": "h"}]})
+    assert places(compare_rules(meter_part(), given))
+    cancelled = meter_part()  # over exactly two rows a mean is half the sum: all terms cancel out
+    same = {"field": "meter.peak", "times": [{"constant": "1", "unit": "1"}]}
+    cancelled["claims"][0]["readings"][1]["equations"].append(eq({"field": "meter.peak"}, same))
+    assert compare_rules(cancelled, example(of=cancelled)) == []
+    assert places(compare_rules(cancelled, example()))
+
+
+def test_the_place_of_an_unknown_table_counts_the_authors_own_list() -> None:
+    given = example()
+    rule = given["rule"]
+    rule["tables"].insert(0, table("unused", num("k")))
+    rule["tables"].append(table("zyxtable", num("k", "MW*h"), rows="rows"))
+    rule["claims"][0]["expect"]["zyxtable"] = {"unstated": "u"}
+    rule["claims"][0]["readings"][0]["uses"]["zyxtable.k"] = constant("0")
+    rule["claims"][0]["readings"][0]["equations"][0]["right"].append({"sum": "zyxtable.k"})
+    found = "\n".join(places(compare_rules(meter_part(), given)))
+    assert "unknown table at position 3" in found and "zyx" not in found, found
+
+
+def test_a_limit_of_a_whole_field_is_rounded_inward_before_a_case_near_it_is_asked_for() -> None:
+    tables = [table("tank", num("total")), table("logs", num("k", whole=True, min="1/2"), rows="rows")]
+    claim = linear(
+        reading(
+            "r",
+            {"tank.total": constant("0"), "logs.k": constant("1/4")},
+            eq({"field": "tank.total"}, {"sum": "logs.k"}),
+        ),
+        id="total",
+        expect={"logs": {"unstated": "u"}},
+    )
+    rules = compile_rules(tables, [claim])
+    unit = {"tank": [{"total": "1"}], "logs": [{"k": "1"}]}
+    assert not any("limit" in line for line in _uncovered(rules, "total", [unit]))
+
+
+def test_a_field_whose_whole_is_not_stated_is_not_whole() -> None:
+    given = example()
+    given["rule"]["tables"][0]["fields"][0]["whole"] = None
+    assert compare_rules(meter_part(), given) == []
+
+
+def test_what_the_author_does_not_find_in_the_documents_is_told_by_check_own() -> None:
+    given = example(*own_cases(), of=depot())
+    given["rests_on"]["total"]["r"]["equations"].pop()
+    assert own_problems(given)[1] == ["rests_on.total.r"]
+
+
+def test_the_author_is_told_how_a_case_is_written() -> None:
+    contract = meter_part()
+    contract["documents"] = [{"id": "tank", "title": "Guide"}]
+    text = " ".join(for_author(contract).split())
+    for words in (
+        "one raw file as a sample of the format, and says how a unit is named",
+        "asked for text fields too",
+        '"printed" "text" when the documents say nothing about rounding',
+        "Over exactly one row write",
+        'A case is {"id", "claim", "unit_ref", "files", "rows", "readings", "verdict"}',
+    ):
+        assert words in text, words
+    assert "cut from a source." not in text
+    (blank,) = frame(contract)["cases"]
+    assert blank.keys() == set("id claim unit_ref files rows readings verdict".split())
+    assert set(blank["files"][0].values()) == {None}
+
+
 # --- what the author is told ------------------------------------------------------------------------------
 
 
@@ -3486,7 +3586,7 @@ def test_the_author_is_told_the_outline_and_what_is_asked() -> None:
         *("Guide (original: docs/guide.pdf; text copy: docs/guide.txt)", "Table logs, record"),
         *("logs.x, number: x", "CLAIM day", "Reading energy", "unpublished number loss: lost"),
         *("Equation 1 is about: loss, tank.total", "Equation 2 is about: tank.share, tank.total"),
-        "UNITS used somewhere: 1, MW, MW*h, h, half hours",
+        "UNITS used somewhere: 1, MW, MW*h, half hours",
         *("WHAT YOU STATE", "no_near_miss", '"keys" if the documents name every row'),
     ):
         assert shown_part in text, shown_part

@@ -67,6 +67,7 @@
         "payload": {"type": "string"}
       }
     },
+    "left_out": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
     "rows": {
       "type": "object",
       "additionalProperties": {

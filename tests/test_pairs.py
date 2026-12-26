@@ -344,7 +344,7 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
     assert [grain(record) for record in records] == list(VERDICTS)
     assert [record["verdict"] for record in records] == list(VERDICTS.values())
 
-    assert audit["schema"] == "bettong.audit-report/4"
+    assert audit["schema"] == "bettong.audit-report/5"
     assert audit["made_by"] == index["made_by"]
     assert "rows" not in audit
     zero = dict.fromkeys(("inconclusive", "unavailable", "missing", "blocked"), 0)

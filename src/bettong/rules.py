@@ -11,6 +11,7 @@ import re
 from collections import Counter
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from fractions import Fraction
 from functools import lru_cache
 from typing import Any
@@ -149,10 +150,17 @@ class _Claim:
 
 @dataclass(frozen=True)
 class Rules:
-    """Checked rules, made by compile_rules. Reusable for any number of units, and picklable."""
+    """Checked rules, made by compile_rules. Reusable for any number of units, and picklable.
+
+    dates is empty unless bettong.documents.compile_contract filled it: for each dated claim its (table, field) date
+    columns and (reading, first day, last day) of each reading, days as ordinals.
+    """
 
     tables: dict[str, _Table]
     claims: dict[str, _Claim]
+    dates: dict[str, tuple[tuple[tuple[str, str], ...], tuple[tuple[str, int, int], ...]]] = dataclass_field(
+        default_factory=dict
+    )
 
     def claim_tables(self, claim_id: str) -> tuple[str, ...]:
         """Return the ids of the tables a claim uses, reported and record, in declared order.

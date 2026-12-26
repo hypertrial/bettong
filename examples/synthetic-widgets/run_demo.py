@@ -2,8 +2,9 @@
 
 Usage: python run_demo.py --out DIR [--json] [--debug]
 
-DIR must be absent or empty, and everything this writes goes under it. The operator and the verifier are two
-sessions of this one process, which only this demo does: a real verifier is a separate agent session.
+DIR must be absent or empty, and everything this writes goes under it. The example's author, the operator and the
+verifier are three sessions of this one process, which only this demo does: each is a separate agent session.
+The author records the worked example of example/ before the operator freezes the contract.
 """
 
 import argparse
@@ -31,6 +32,7 @@ from bettong.pipeline import (
     freeze_contract,
     promote_publication,
     qualify_investigation,
+    record_example,
     register_sources,
     validate_population,
 )
@@ -41,6 +43,7 @@ sys.dont_write_bytecode = True  # keeps __pycache__ out of this folder, which mu
 import lab  # noqa: E402
 
 REVISION = "synthetic-demo"
+AUTHOR = Actor("scaffolder", "widgets-author", "author-session")  # named in example/example.json
 WINDOW = "synthetic window"
 OPERATOR = Actor("operator", "widgets-operator", "operator-session")
 VERIFIER = Actor("verifier", "widgets-verifier", "verifier-session")
@@ -77,6 +80,13 @@ def demo(out: Path) -> CommandResult:
     contract_path.write_bytes(canonical_json_bytes(lab.contract(file_sha256(lab.GOLDEN))) + b"\n")
     (folder / lab.SECOND_READER.name).write_bytes(lab.SECOND_READER.read_bytes())  # beside the contract
     registry_path.write_bytes(canonical_json_bytes(lab.registry()) + b"\n")
+    for name in (lab.MANUAL, lab.MANUAL_TEXT):
+        (folder / name.name).write_bytes(name.read_bytes())
+    example = folder / lab.EXAMPLE.parent.name
+    example.mkdir()
+    for name in sorted(lab.EXAMPLE.parent.iterdir()):
+        (example / name.name).write_bytes(name.read_bytes())
+    record_example(contract_path, example / lab.EXAMPLE.name, ledger=Ledger(ledger_path), actor=AUTHOR)
     freeze_contract(contract_path, ledger=Ledger(ledger_path), actor=OPERATOR)
 
     def open_run(actor: Actor) -> Run:

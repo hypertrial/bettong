@@ -40,6 +40,19 @@ def contract() -> dict[str, Any]:
         "version": 1,
         "question": "Do the published widget counts agree with the widget records?",
         "mode": "exploratory",
+        "documents": [
+            {
+                "id": "manual",
+                "title": "Widget manual",
+                "file": "manual.pdf",
+                "sha256": "0" * 64,
+                "text": "manual.txt",
+                "text_sha256": "0" * 64,
+                "from": "2000-01-01",
+                "to": "2999-12-31",
+            }
+        ],
+        "example": {"file": "example.json", "sha256": "0" * 64},
         "populations": [
             {"id": "widgets", "description": "All synthetic widgets.", "predicate": "kind == 'widget'"}
         ],
@@ -50,6 +63,8 @@ def contract() -> dict[str, Any]:
                 "population_id": "widgets",
                 "check": "lab",
                 "fields": ["published.count", "records.kind"],
+                "undated_because": "Widgets carry no date.",
+                "cites": [{"document": "manual", "quote": "A widget is what its records say.", "place": "1"}],
             }
         ],
         "tables": [
@@ -179,7 +194,7 @@ def evidence() -> dict[str, Any]:
 def audit_report() -> dict[str, Any]:
     """Audit of one pack, consistent with its counts (one compatible unit of one expected)."""
     return {
-        "schema": "bettong.audit-report/4",
+        "schema": "bettong.audit-report/5",
         "investigation": INVESTIGATION,
         "contract_content_sha256": DIGEST_A,
         "frame": {"kind": "confirmation", "expected": {"count": 1}, "window": "synthetic window"},
@@ -223,6 +238,8 @@ def audit_report() -> dict[str, Any]:
         },
         "inputs": {"feed": DIGEST_B},
         "second_reader": {"none_because": "A synthetic audit has no second reader."},
+        "documents": [],
+        "example": {"none_because": "A synthetic audit has no worked example."},
     }
 
 

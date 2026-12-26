@@ -22,6 +22,7 @@ from typing import Any, NoReturn
 import bettong
 from bettong.canonical import digest_of, file_sha256, load_json, read_failure, utc_now
 from bettong.contracts import contract_content_sha256, load_contract, load_registry
+from bettong.documents import compile_contract
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
 from bettong.evidence import check_evidence, replay_evidence, replayer
 from bettong.ledger import ROLES, Actor, Ledger, RunState
@@ -36,11 +37,13 @@ from bettong.pipeline import (
     check_population,
     compare_readers,
     decode_population,
+    draft_contract,
     freeze_contract,
     frozen_as,
     open_correction,
     promote_publication,
     qualify_investigation,
+    record_example,
     register_sources,
     replay_evidence_records,
     validate_population,
@@ -53,6 +56,7 @@ from bettong.schemas import KINDS, load_schema, validate_instance
 from bettong.solver import DECISIVE, Verdict, run_solver
 from bettong.store import Store
 from bettong.testing import SYNTHETIC_CASES, SYNTHETIC_EXPECTED, SyntheticCase, run_synthetic
+from bettong.wording import for_author, frame, in_words
 
 _BUDGETS = ("max_total_bytes", "max_objects", "max_runtime_seconds", "max_solver_calls")
 _UNDECIDED = (
@@ -651,6 +655,8 @@ def _replay(args: argparse.Namespace) -> CommandResult:
             "second_reader": kit.second_reader,
             "second_reader_note": "The kit holds no second reader: its files are only named by their hashes in "
             "contract.json, and this replay did not run it.",
+            "unchecked_note": "Nothing here checks the quotes, the text copies, the sessions or the worked example: "
+            "the kit holds the quotes (contract.json) and no document.",
         }
         if kit.fully_replayed:
             return CommandResult(data)
@@ -721,6 +727,9 @@ def _check(args: argparse.Namespace) -> CommandResult:
     A listed file of a second reader that imports the lab (a package or module of src, or one named reader) is a
     warning, second_reader_imports_lab, which fails nothing: it comes from a plain search of the text for import
     lines, so it is only a hint, and a program can reach the lab's code in other ways.
+
+    A description or meaning of a contract that holds a digit is a warning too, digits_in_text: it would reach the
+    author of the worked example. With --words, data["words"] holds each contract in words.
 
     Returns data.checks [{name, status: ok|warn|fail, detail}], and one error per failed check, with its code and
     next_action. No file contents appear in an error or a check. Raises nothing itself. Side effects: none.
@@ -828,6 +837,9 @@ def _check(args: argparse.Namespace) -> CommandResult:
             )
     lab = {"reader", *(path.stem for path in listed("src", repo / "src", "*", kind="any"))}
     for name, contract in contracts.items():
+        if found := _digits(contract):
+            detail = f"digits_in_text: an author of a worked example reads these: {', '.join(found[:20])}"
+            checks.append({"name": f"{name}: descriptions", "status": "warn", "detail": detail})
         for entry in contract["second_reader"].get("files", []):
             path = (repo / name).parent / entry["path"]
             try:
@@ -952,7 +964,75 @@ def _check(args: argparse.Namespace) -> CommandResult:
                 )
             ]
         record_many(_rel(repo, path), problems)
-    return CommandResult({"checks": checks}, errors=errors)
+    if not args.words:
+        return CommandResult({"checks": checks}, errors=errors)
+    words = {
+        name: f"{in_words(contract, compile_contract(contract))}\nNot for the example's author.\n"
+        for name, contract in contracts.items()
+    }
+    return CommandResult({"checks": checks, "words": words}, errors=errors)
+
+
+def _digits(contract: Mapping[str, Any]) -> list[str]:
+    """Return where a description or meaning of a contract's tables and claims holds a digit, which may give a
+    number of the rule away to the author of a worked example.
+    """
+    texts = []
+    for table in contract["tables"]:
+        texts.append((f"tables.{table['id']}", table["description"]))
+        texts += [(f"tables.{table['id']}.{field['id']}", field["meaning"]) for field in table["fields"]]
+    for claim in contract["claims"]:
+        texts.append((f"claims.{claim['id']}", claim["description"]))
+        for reading in claim.get("readings", ()):
+            head = f"claims.{claim['id']}.{reading['id']}"
+            texts.append((head, reading["description"]))
+            texts += [(f"{head}.{name}", item["meaning"]) for name, item in reading["unknowns"].items()]
+    return [where for where, text in texts if any(map(str.isdigit, text))]
+
+
+def _example(args: argparse.Namespace) -> CommandResult:
+    """What the author of a worked example is told, its frame, or record the example: one of the three.
+
+    Raises ValidationError (usage) unless exactly one is asked for, and with --example without an agent and a
+    session; the errors of draft_contract and record_example; PreconditionError (file_exists, write_failed) for the
+    frame. Side effects: --frame writes a new file, --example appends to the ledger.
+    """
+    if sum((args.print, args.frame is not None, args.example is not None)) != 1:
+        raise _usage("give exactly one of --print, --frame and --example")
+    contract_path = Path(args.contract)
+    contract = draft_contract(contract_path)
+    if args.print:
+        return CommandResult({"for_author": for_author(contract)})
+    if args.frame is not None:
+        target = Path(args.frame)
+        try:
+            with open(target, "x", encoding="utf-8") as handle:
+                handle.write(json.dumps(frame(contract), indent=2) + "\n")
+        except FileExistsError:
+            raise PreconditionError(
+                f"the file exists already: {target}",
+                code="file_exists",
+                next_action="Name a new file: a frame is never written over an example.",
+            ) from None
+        except OSError as error:
+            raise PreconditionError(
+                f"cannot write {target}: {error.strerror}",
+                code="write_failed",
+                next_action="Name a new file in a folder that can be written to.",
+            ) from None
+        return CommandResult({"frame": str(target)}, artifacts=(target,))
+    if args.agent_id is None or args.session_id is None:
+        raise _usage("--example needs --agent-id and --session-id")
+    default = contract_path.resolve().parent.parent / "investigations" / contract["investigation"]
+    ledger = Ledger(Path(args.ledger) if args.ledger else default / "ledger.jsonl")
+    actor = Actor(args.role, args.agent_id, args.session_id)
+    result = record_example(contract_path, Path(args.example), ledger=ledger, actor=actor)
+    note = "Recorded. Nothing was compared with the contract's rule: freeze does that."
+    return CommandResult({**result.outputs, "dropped": result.data["dropped"], "note": note})
+
+
+def _usage(message: str) -> ValidationError:
+    return ValidationError(message, code="usage_invalid", next_action="Run example --help to see the flags.")
 
 
 def _imports(text: str, names: set[str]) -> bool:
@@ -1661,9 +1741,39 @@ COMMANDS: dict[str, _Command] = {
                 {"required": True, "type": _path, "metavar": "PATH", "help": "the consumer repository"},
             ),
             _DATA_DIR,
+            (
+                ("--words",),
+                {
+                    "action": "store_true",
+                    "help": "also every contract in words, for reviewers, not for an example's author",
+                },
+            ),
         ),
-        outputs=("checks",),
+        outputs=("checks", "words"),
         exit_codes=(0, 1, 2, 5),
+    ),
+    "example": _Command(
+        purpose="The worked example: print what its author is told, write its frame, or record it in the ledger.",
+        run=_example,
+        arguments=(
+            (("--contract",), {"required": True, "type": _path, "metavar": "PATH", "help": "the contract"}),
+            (("--print",), {"action": "store_true", "help": "what to tell the author"}),
+            (
+                ("--frame",),
+                {"type": _path, "metavar": "FILE", "help": "write an unfilled example.json there"},
+            ),
+            (("--example",), {"type": _path, "metavar": "FILE", "help": "record this example.json"}),
+            (
+                ("--ledger",),
+                {"type": _path, "metavar": "PATH", "help": "default: the investigation's, beside contracts/"},
+            ),
+            (("--agent-id",), {"metavar": "ID", "help": "the author; required with --example"}),
+            (("--session-id",), {"metavar": "ID", "help": "the author's session; required with --example"}),
+            (("--role",), {"choices": ROLES, "default": "scaffolder", "help": "role of this session"}),
+        ),
+        outputs=("for_author", "frame", "example", "rules_digest", "dropped", "note"),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+        side_effects=("writes a new file (--frame)", "appends one ledger event (--example)"),
     ),
     "replay": _Command(
         purpose="Re-derive the verdict of an evidence record or a replay kit. Exit 0 only when verified. "
@@ -1688,6 +1798,7 @@ COMMANDS: dict[str, _Command] = {
             "unverified",
             "unproven",
             "second_reader",
+            "unchecked_note",
         ),
         exit_codes=(0, 1, 2, 3, 4, 5),
         side_effects=("resets Z3's process-wide parameters while it solves",),

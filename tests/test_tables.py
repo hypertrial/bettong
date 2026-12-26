@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lab import Killed, kill_at, missing_pairs, refused, registry, second_reader, stored_rows
+from lab import Killed, kill_at, missing_pairs, refused, registry, second_reader, sourced, stored_rows
 
 from bettong import pipeline
 from bettong.canonical import canonical_json_bytes, seal_record, sha256_hex
@@ -190,7 +190,7 @@ class Study:
         root.mkdir(exist_ok=True)
         self.workers = workers
         self.root, self.checker, self.controls = root, checker or Checker(), controls
-        self.contract = contract(**changes)
+        self.contract = sourced(root, contract(**changes))
         if expected is None:
             units = sorted({item["unit_ref"] for rows in files for item in rows})
             expected = pairs(*units, claims=tuple(c["id"] for c in self.contract["claims"]))

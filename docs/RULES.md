@@ -207,6 +207,14 @@ Reasons from the size of the problem, or from the solver:
 
 A change to a frozen contract is a new version.
 
+## Documents, dates and the worked example
+
+A contract that can be frozen lists its manuals under `documents`, quotes them in every reading and `lab` claim
+(`cites`), and has a worked `example` (see `docs/API.md`). Say for each claim `undated_because`, or name the
+`date_field` of its tables: a reading then applies to a unit when the documents it cites cover every day of the unit's
+rows. A unit with no date, or with one that cannot be read, is `UNKNOWN`, `no_date`; a unit on whose days no reading
+applies stops the phase (`rule_not_effective`), before anything of its pack is decided.
+
 ## When a rule must stay `lab`
 
 Equations here are linear. Use `check: "lab"`, with your own checker, for what they cannot say:

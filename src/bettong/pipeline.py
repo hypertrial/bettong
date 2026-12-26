@@ -5,6 +5,7 @@ a result whose state was never saved is not used, and running the phase again re
 """
 
 import hashlib
+import json
 import math
 import os
 import pickle
@@ -19,7 +20,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
 from itertools import batched, chain, count, groupby, pairwise
 from operator import itemgetter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import TracebackType
 from typing import Any, Concatenate, Protocol, Self, cast
 
@@ -36,12 +37,15 @@ from bettong.canonical import (
     sync_directory,
     write_atomic,
 )
+from bettong.compare import compare_rules, remarks
 from bettong.contracts import (
     contract_content_sha256,
     load_contract,
     load_registry,
+    rules_digest,
     validate_contract,
 )
+from bettong.documents import applying, check_citations, check_documents, compile_contract
 from bettong.errors import (
     NOT_JUDGED,
     BettongError,
@@ -66,7 +70,9 @@ from bettong.evidence import (
     checked_packs,
     checker_missing,
     decide_record,
+    left_out,
     made_under,
+    not_effective,
     out_of_time,
     public_url,
     published_row,
@@ -75,6 +81,7 @@ from bettong.evidence import (
     replay_checked,
     replayer,
 )
+from bettong.example import check_example, example_files, missing_cases, own_problems, places
 from bettong.fetch import Transport, fetch_url
 from bettong.leanbridge import LeanBridge, check_agreement, check_program
 from bettong.ledger import (
@@ -97,11 +104,15 @@ from bettong.publication import (
     validate_manifest,
 )
 from bettong.regression import NegativeControl, check_golden, qualify, run_negative_controls
-from bettong.rules import MAX_CLAIM_CELLS, Rules, claim_cells, compile_rules, solver_work
+from bettong.rules import MAX_CLAIM_CELLS, Rules, claim_cells, solver_work
 from bettong.schemas import raise_problems, validate_instance
 from bettong.second import (
     Differences,
     Second,
+    _lines,
+    _open_listed,
+    _path_problem,
+    _read_listed,
     compare_pairs,
     compare_rows,
     compare_verdicts,
@@ -619,7 +630,10 @@ def _load(run: Run, name: str) -> Any:
 def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> PhaseResult:
     """Freeze a contract file in place, and pin its version and content hash in the ledger.
 
-    The files of the second reader, beside the contract, must have the hashes it lists.
+    The files of the second reader, beside the contract, must have the hashes it lists. A version that the ledger
+    has not pinned is first held against its documents and quotes and, unless it has none, its worked example
+    (_check_before_freezing gives the order); data then holds example_event, the number of the record_example event
+    relied on. No file of a pinned version is read for this.
 
     An exploratory contract becomes frozen. A prospective one stays prospective, and needs a freeze event for
     the version before it. The result has the output "contract", the content hash. The event is written
@@ -630,7 +644,10 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     Raises PolicyDeniedError: role_not_allowed, and contract_version_frozen when the ledger pins other content
     for this version. Raises PreconditionError: previous_version_not_frozen, and ledger_moved
     (retryable) when another event was added since the ledger was read. Raises ValidationError
-    (investigation_mismatch, second_reader_changed), and the errors of load_json, validate_contract, Ledger and write_atomic.
+    (investigation_mismatch, second_reader_changed, document_changed, citation_not_found, example_changed,
+    example_missing, worked_example_mismatch, example_objection, example_incomplete, reading_not_supported),
+    PolicyDeniedError (same_session, for the example's author), and the errors of load_json, validate_contract,
+    Ledger and write_atomic.
     Side effects: appends one event, also for a failure, and replaces the file. A draft that would not be a
     valid contract once frozen, or a ledger of another investigation, is refused before either is touched.
     """
@@ -641,8 +658,8 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     version = draft["version"]
     action = _freeze_action(version)
     inputs = {"draft": contract_content_sha256(draft)}
-    sealed = {**draft, "mode": "frozen" if draft["mode"] == "exploratory" else draft["mode"]}
-    sealed["content_sha256"] = sha256 = contract_content_sha256(sealed)
+    sealed = _sealed(draft)
+    sha256 = sealed["content_sha256"]
     validate_contract(sealed)
 
     def freeze() -> PhaseResult:
@@ -667,7 +684,13 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
                 next_action="Restore the frozen text, or raise the version to make a new contract.",
             )
         outputs = {"contract": sha256}
-        if pinned is None:
+        data = {"version": version, "mode": sealed["mode"]}
+        if pinned is None:  # a pinned version is left alone, and no document or example of it is read
+            _check_sources_on_disk(contract_path.parent, sealed)
+            if _has_example(sealed):
+                data["example_event"] = _check_before_freezing(
+                    contract_path.parent, sealed, events, actor, inputs
+                )
             _append(
                 ledger,
                 draft,
@@ -680,7 +703,7 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
             )
         if draft != sealed:
             write_atomic(contract_path, canonical_json_bytes(sealed) + b"\n")
-        return PhaseResult("freeze_contract", outputs, {"version": version, "mode": sealed["mode"]})
+        return PhaseResult("freeze_contract", outputs, data)
 
     def record(error: BettongError) -> None:
         _append(ledger, draft, actor, "freeze_contract", action, inputs=inputs, error=error)
@@ -707,6 +730,427 @@ def frozen_as(events: Iterable[Mapping[str, Any]], version: int) -> str | None:
         ),
         None,
     )
+
+
+def draft_contract(path: Path) -> dict[str, Any]:
+    """Read and check a contract that need not be stamped yet: it is returned as freeze_contract would seal it.
+
+    Raises the errors of load_json and validate_contract. No side effects.
+    """
+    draft = load_json(path)
+    validate_instance("contract", draft)
+    contract = draft if "content_sha256" in draft else _sealed(draft)
+    validate_contract(contract)
+    return contract
+
+
+def _sealed(draft: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a contract as freeze_contract stamps it: an exploratory one becomes frozen."""
+    sealed = {**draft, "mode": "frozen" if draft["mode"] == "exploratory" else draft["mode"]}
+    return {**sealed, "content_sha256": contract_content_sha256(sealed)}
+
+
+# The worked example. Messages and ledger events hold places only, never data or a number of the contract.
+
+_PLACES = 50  # places that a message lists
+_AFTER_MISMATCH = ("worked_example_mismatch", "example_objection")
+
+
+def _has_example(contract: Mapping[str, Any]) -> bool:
+    return "file" in contract["example"]
+
+
+def _listed_places(found: Sequence[str]) -> str:
+    more = f"; and {len(found) - _PLACES} more" if len(found) > _PLACES else ""
+    return "; ".join(found[:_PLACES]) + more
+
+
+def _mismatch(found: Sequence[str]) -> ValidationError:
+    return ValidationError(
+        f"the worked example does not agree, at {len(found)} place(s): {_listed_places(found)}",
+        code="worked_example_mismatch",
+        next_action="Read the documents at these places and find out which side is wrong. Do not edit either to "
+        "match the other.",
+    )
+
+
+def _incomplete(found: Sequence[str]) -> ValidationError:
+    return ValidationError(
+        f"the worked example lacks something, at {len(found)} place(s): {_listed_places(found)}",
+        code="example_incomplete",
+        next_action="Have the author add what is listed, working it out from the documents.",
+    )
+
+
+def _changed_example() -> ValidationError:
+    return ValidationError(
+        "the worked example or one of its files is missing or changed",
+        code="example_changed",
+        next_action="Restore the files beside the contract, or list the new hash in a new contract version.",
+    )
+
+
+def _check_sources_on_disk(folder: Path, contract: Mapping[str, Any]) -> None:
+    """Check the documents of a contract and their copies beside it, and that each quote stands in its copy.
+
+    Raises the errors of documents.check_documents and documents.check_citations. No side effects.
+    """
+    if contract["documents"]:
+        check_citations(contract["claims"], check_documents(folder, contract["documents"]))
+
+
+def _beside(listed: str, name: str) -> str:
+    return str(PurePosixPath(listed).parent / name)  # a raw file of an example lies beside it
+
+
+def _read_example(folder: Path, contract: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the contract's worked example, after checking its hash and those of the raw files it names.
+
+    Raises ValidationError (example_changed, invalid_json, schema_invalid). No side effects.
+    """
+    listed = contract["example"]["file"]
+    data = _read_listed(folder, listed, contract["example"]["sha256"], keep=True)
+    if data is None:
+        raise _changed_example()
+    example: dict[str, Any] = loads_strict(data)
+    for name, sha256 in example_files(example).items():
+        if _read_listed(folder, _beside(listed, name), sha256) is None:
+            raise _changed_example()
+    return example
+
+
+def _operated(events: Iterable[Mapping[str, Any]], session_id: str) -> bool:
+    return any(
+        event["actor"]["session_id"] == session_id and event["actor"]["role"] == "operator"
+        for event in events
+    )
+
+
+def _recorded(events: Iterable[Mapping[str, Any]], sha256: str, digest: str) -> Mapping[str, Any]:
+    """Return the last ok record_example event of this example and this rules_digest. Raises ValidationError
+    (example_missing).
+    """
+    wanted = {"example": sha256, "rules_digest": digest}
+    for event in reversed(list(events)):
+        if (event["phase"], event["status"], event["outputs"]) == ("record_example", "ok", wanted):
+            return event
+    raise ValidationError(
+        "the ledger has no record of this worked example for these tables, claims and documents",
+        code="example_missing",
+        next_action="Have the author's session run record_example (bettong example --example) for it.",
+    )
+
+
+def _check_before_freezing(
+    folder: Path,
+    contract: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    actor: Actor,
+    inputs: dict[str, str],
+) -> int:
+    """Hold a contract's worked example against it before its version is pinned, and return the number of the
+    record_example event relied on. inputs receives what the freeze event names, also when a check fails.
+
+    Raises ValidationError (example_changed, example_missing, worked_example_mismatch, example_objection,
+    example_incomplete, reading_not_supported) and PolicyDeniedError (same_session). No side effects.
+    """
+    digest = rules_digest(contract)
+    sha256 = contract["example"]["sha256"]
+    inputs |= {"rules_digest": digest, "example": sha256}
+    example = _read_example(folder, contract)
+    event = _recorded(events, sha256, digest)
+    inputs["example_event"] = event["hash"]
+    author = event["actor"]["session_id"]
+    failed = [
+        found["seq"]
+        for found in events
+        if found["phase"] == "freeze_contract"
+        and found["status"] == "failed"
+        and found["error"]["code"] == "worked_example_mismatch"
+        and found["inputs"].get("rules_digest") == digest
+        and found["inputs"].get("example") != sha256
+    ]
+    seen = failed and any(
+        found["phase"] == "record_example"
+        and found["actor"]["session_id"] == author
+        and found["seq"] < failed[-1]
+        for found in events
+    )
+    if author == actor.session_id or _operated(events, author) or seen:
+        raise PolicyDeniedError(
+            "the worked example must come from another session: one that neither freezes nor ever operated, and "
+            "after a mismatch one that recorded no example before it",
+            code="same_session",
+            next_action="Have a fresh session, which has not seen the contract, work and record an example.",
+        )
+    # The author's rule first: its places hold the contract's names only, those of the cases are then the same.
+    if found := places(compare_rules(contract, {**example, "objections": []})):
+        raise _mismatch(found)
+    wrong, lacking, _ = own_problems(example)
+    rules = compile_contract(contract)
+    cases = places(check_example(rules, example, contract, numbers=False))
+    if found := list(dict.fromkeys([*wrong, *cases])):
+        raise _mismatch(found)
+    compare_rules(contract, example)  # the objections
+    if found := list(dict.fromkeys([*lacking, *missing_cases(rules, example, contract, numbers=False)])):
+        raise _incomplete(found)
+    seq: int = event["seq"]
+    return seq
+
+
+def record_example(contract_path: Path, example_path: Path, *, ledger: Ledger, actor: Actor) -> PhaseResult:
+    """Record in the ledger that a session worked an example for a contract's tables, claims and documents.
+
+    Params: the example and its raw files lie below the folder of the contract, and the documents beside the
+    contract. actor is the example's author, in the role "scaffolder", in a session that never operated in this
+    ledger. Only the example's own rule, dates and cases are checked against one another (example.check_own):
+    nothing is compared with the contract's rule, which freeze_contract does. The contract need not list the
+    example yet. The result has the outputs "example" and "rules_digest"; data holds dropped, the author's tables
+    that no claim uses.
+
+    Raises PolicyDeniedError: same_session (an operator, or an author that is not this session) and
+    role_not_allowed. Raises ValidationError: example_outside, example_changed (a raw file), invalid_json,
+    schema_invalid, reading_not_supported, document_changed, worked_example_mismatch (the cases, against the
+    author's own rule), example_incomplete, investigation_mismatch, and the errors of load_json and
+    validate_contract. Raises PreconditionError (file_missing, file_unreadable), and the errors of Ledger.
+    Side effects: appends one event "record_example", also for a failure, whose error gives no detail of the
+    example. It is no phase of the order and moves no state.
+    """
+    contract = draft_contract(contract_path)
+    events = _events_of(ledger, contract["investigation"])
+    digest = rules_digest(contract)
+    action = f"record example version {contract['version']}"
+    inputs = {"contract": contract_content_sha256(contract), "rules_digest": digest}
+
+    def work() -> PhaseResult:
+        operator = actor.role == "operator" or _operated(events, actor.session_id)
+        if operator or actor.role != "scaffolder":
+            raise _not_the_author(operator)
+        folder = contract_path.parent.resolve()
+        try:
+            listed = (example_path.parent.resolve() / example_path.name).relative_to(folder).as_posix()
+        except ValueError:
+            listed = ".."
+        if _path_problem(listed, set()):
+            raise ValidationError(
+                "the example does not lie below the folder of the contract",
+                code="example_outside",
+                next_action="Put the example and its files in a folder beside the contract.",
+            )
+        try:
+            with _open_listed(folder, listed) as handle:
+                data = handle.read()
+        except OSError as error:
+            raise read_failure(example_path, error) from error
+        inputs["example"] = sha256 = sha256_hex(data)
+        example = loads_strict(data)
+        files = example_files(example)  # the shape first
+        if example["author"] != {"agent_id": actor.agent_id, "session_id": actor.session_id}:
+            raise _not_the_author(operator)
+        for name, file_sha256_ in files.items():
+            if _read_listed(folder, _beside(listed, name), file_sha256_) is None:
+                raise _changed_example()
+        _check_sources_on_disk(folder, contract)
+        wrong, lacking, dropped = own_problems(example)
+        if wrong:
+            raise _mismatch(wrong)
+        if lacking:
+            raise _incomplete(lacking)
+        outputs = {"example": sha256, "rules_digest": digest}
+        _append(ledger, contract, actor, "record_example", action, inputs=inputs, outputs=outputs)
+        return PhaseResult("record_example", outputs, {"dropped": dropped})
+
+    def record(error: BettongError) -> None:
+        # The author's mistakes are told to the author alone: the ledger is read by others.
+        told = type(error)(
+            f"the example was not recorded: {error.code}", code=error.code, next_action=error.next_action
+        )
+        _append(ledger, contract, actor, "record_example", action, inputs=inputs, error=told)
+
+    return _guarded("record_example", work, record)
+
+
+def _not_the_author(operator: bool) -> PolicyDeniedError:
+    return PolicyDeniedError(
+        "an example is recorded by its author, in the role scaffolder and a session that never operated",
+        code="same_session" if operator else "role_not_allowed",
+        next_action="Have the session named under author run it with --role scaffolder.",
+    )
+
+
+def _ingest_example(run: Run) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+    """Return the worked example, and the rows the reader decodes from each of its raw files, by their SHA-256.
+
+    Raises the errors of _read_example, the store and the reader. Side effects: the files are stored.
+    """
+    example = _read_example(run.folder, run.contract)
+    listed = run.contract["example"]["file"]
+    files = example_files(example)
+    for name, sha256 in files.items():
+        if run.store.ingest_file(run.folder / _beside(listed, name)) != sha256:
+            raise _changed_example()
+    rules = _rules(run)
+    read = {
+        sha256: _unpacked(rules, (loads_strict(line) for _, line in _decode_file(run, rules, sha256)))
+        for sha256 in sorted(set(files.values()))
+    }
+    return example, read
+
+
+def _example_differences(
+    rules: Rules,
+    example: Mapping[str, Any],
+    read: Mapping[str, Iterable[tuple[str, str, Sequence[str]]]],
+    side: str,
+) -> list[str]:
+    """Return where the rows of the raw files are not the cases' rows, as text without the spaces at both ends.
+
+    read gives (unit_ref, table, the texts of the table's fields in order) of each row of each file. A row of a
+    unit that no case of its file names differs too.
+    """
+    found: list[str] = []
+    named: defaultdict[str, set[str]] = defaultdict(set)
+    for case in example["cases"]:
+        for file in case["files"]:
+            named[file["sha256"]].add(case["unit_ref"])
+    extra = {sha256 for sha256, rows in read.items() if any(unit not in named[sha256] for unit, _, _ in rows)}
+    for at, case in enumerate(example["cases"]):
+        tables = set(rules.claim_tables(case["claim"]))
+        wanted = Counter(
+            (table, tuple((row.get(name) or "").strip(" ") for name in rules.tables[table].fields))
+            for table in tables & case["rows"].keys()
+            for row in case["rows"][table]
+        )
+        files = {file["sha256"] for file in case["files"]}
+        got = Counter(
+            (table, tuple(text.strip(" ") for text in texts))
+            for sha256 in files
+            for unit, table, texts in read[sha256]
+            if unit == case["unit_ref"] and table in tables
+        )
+        if wanted != got or case["rows"].keys() != tables or files & extra:
+            found.append(f"cases[{at}] side {side}: rows")
+    return found
+
+
+def _read_example_twice(run: Run) -> tuple[dict[str, Any], str | None]:
+    """Give the example's raw files to both readers, whose rows must be the cases' rows. Return the facts that the
+    audit keeps of the example, and the SHA-256 of the program the second reader's command led to, if any.
+
+    Raises ValidationError (worked_example_mismatch) and the errors of _ingest_example and second.run_second.
+    """
+    example, read = _ingest_example(run)
+    rules = _rules(run)
+    mine = {
+        sha256: [
+            (
+                row["unit_ref"],
+                row["table"],
+                [row["values"][name] for name in rules.tables[row["table"]].fields],
+            )
+            for row in rows
+        ]
+        for sha256, rows in read.items()
+    }
+    found = _example_differences(rules, example, mine, "reader")
+    settings, started = run.contract["second_reader"], None
+    if "none_because" not in settings:
+        sources = [
+            {"id": f"example-{at}", "url": public_url(f"local:example-{at}"), "sha256": sha256}
+            for at, sha256 in enumerate(read)
+        ]
+        second = _start_second(run, sources, None)
+        started = second.started_sha256
+        theirs: dict[str, list[tuple[str, str, Sequence[str]]]] = {sha256: [] for sha256 in read}
+        for line in _lines(second, second.row_packs):
+            unit, table, sha256, texts = json.loads(line)
+            theirs[sha256].append((unit, table, texts))
+        found += _example_differences(rules, example, theirs, "second_reader")
+    if found:
+        raise _mismatch(found)
+    facts = {
+        "sha256": run.contract["example"]["sha256"],
+        "cases": len(example["cases"]),
+        "reviewers": remarks(run.contract, example),
+        "no_near_miss": sum(map(len, example.get("no_near_miss", {}).values())),
+    }
+    return facts, started
+
+
+def _check_example_verdicts(run: Run) -> None:
+    """Decide the cases of the worked example as golden units are decided: each verdict must be the case's.
+
+    Raises ValidationError (worked_example_mismatch), and the errors of _ingest_example, deciding and the checker.
+    Side effects: those of _decide_here and _check_unit, solver_calls charged.
+    """
+    example, read = _ingest_example(run)
+    rules = _rules(run)
+    under = replayer(run.contract)
+    found = []
+    for at, case in enumerate(example["cases"]):
+        claim_id, unit = case["claim"], case["unit_ref"]
+        tables = rules.claim_tables(claim_id)
+        hashes = sorted({file["sha256"] for file in case["files"]})
+        items = sorted(
+            (
+                row
+                for sha256 in hashes
+                for row in read[sha256]
+                if row["unit_ref"] == unit and row["table"] in tables
+            ),
+            key=itemgetter("table", "source_sha256", "ref"),
+        )
+        if not _is_published(rules, claim_id, items):  # nothing to decide
+            if case["verdict"] in ("SAT", "UNSAT"):
+                found.append(f"cases[{at}]: verdict")
+            continue
+        sources = {
+            sha256: {"id": "example", "url": public_url("local:example"), "sha256": sha256}
+            for sha256 in hashes
+        }
+        if claim_id in under.linear:
+            claim_rows = _claim_rows(rules, claim_id, items)
+            record = _decide_here(run, under, claim_id, unit, claim_rows, sources)
+        else:
+            record = _check_unit(run, rules, claim_id, unit, items, sources)
+        if record["verdict"] != case["verdict"]:
+            found.append(f"cases[{at}]: verdict")
+    if found:
+        raise _mismatch(found)
+
+
+def _worked_facts(run: Run) -> dict[str, Any] | None:
+    """Return what the audit says of the contract's example: the facts compare_readers kept and, for a pinned
+    version, the freezes refused before it and that another session worked the example. None without an example.
+    """
+    if not _has_example(run.contract):
+        return None
+    facts = dict(_load(run, "example"))
+    events = _events_of(run.ledger, run.contract["investigation"])
+    action = _freeze_action(run.contract["version"])
+    pinned = next(
+        (
+            event
+            for event in events
+            if (event["phase"], event["action"], event["status"]) == ("freeze_contract", action, "ok")
+            and event["outputs"].get("contract") == run.state.contract_content_sha256
+        ),
+        None,
+    )
+    if pinned is None:
+        return facts
+    facts["other_session"] = (
+        "example_event" in pinned["inputs"]
+    )  # the freeze refuses the author's own session
+    facts["refused"] = [
+        {"code": event["error"]["code"], "detail": event["error"]["message"]}
+        for event in events
+        if event["phase"] == "freeze_contract"
+        and event["status"] == "failed"
+        and event["error"]["code"] in _AFTER_MISMATCH
+        and event["seq"] < pinned["seq"]
+    ]
+    return facts
 
 
 @_phase
@@ -865,7 +1309,7 @@ def _rules(run: Run) -> Rules:
             code="contract_drift",
             next_action="Do not change run.contract. Open the run again from the contract file.",
         )
-    return compile_rules(run.contract["tables"], run.contract["claims"])
+    return compile_contract(run.contract)
 
 
 def _population_lines(run: Run, rules: Rules) -> Iterator[tuple[bytes, bytes]]:
@@ -1203,19 +1647,27 @@ def compare_readers(run: Run) -> PhaseResult:
     program it led to is in the event's outputs as second_reader_program, and attest_publication runs that program
     or none (command_changed).
 
-    Raises ValidationError: readers_disagree (after the asset is stored, and its digest is in the outputs of the
+    The documents are checked again. With a worked example, both readers first read its raw files, and their rows
+    must be those of the cases; what the audit keeps of the example is the asset, output "example".
+
+    Raises ValidationError: document_changed, citation_not_found, example_changed, worked_example_mismatch,
+    readers_disagree (after the asset is stored, and its digest is in the outputs of the
     failed event; the message counts by table and claim, without data), contract_drift, frame_mismatch and the
     errors of second.run_second; BlockedError (second_reader_missing, second_reader_failed,
     second_reader_timeout); PolicyDeniedError (budget_exceeded, also when the time left cut the program's timeout
     short); and the errors of every phase.
     """
     _rules(run)
+    _check_sources_on_disk(run.folder, run.contract)
+    outputs, pinned = {}, None
+    if _has_example(run.contract):  # before the population: the readers meet the author's rows first
+        facts, pinned = _read_example_twice(run)
+        outputs["example"] = run.store.put_asset(facts)
     settings = run.contract["second_reader"]
     if "none_because" in settings:
-        outputs = {"second": run.store.put_asset(settings)}
+        outputs["second"] = run.store.put_asset(settings)
         return PhaseResult("compare_readers", outputs, dict(settings))
-    second, digest = _read_again(run, "second")
-    outputs = {"second": digest}
+    second, outputs["second"] = _read_again(run, "second", pinned)
     if second.started_sha256 is not None:  # later comparisons of these readings start that program or none
         outputs["second_reader_program"] = second.started_sha256
     return PhaseResult("compare_readers", outputs, {"rows": second.rows, "pairs": second.pairs})
@@ -1238,10 +1690,9 @@ def _read_again(run: Run, name: str, pinned: str | None = None) -> tuple[Second,
         ) from None
 
 
-def _run_and_compare(run: Run, name: str, pinned: str | None) -> tuple[Second, str]:
+def _start_second(run: Run, sources: Sequence[Mapping[str, Any]], pinned: str | None) -> Second:
+    """Run the contract's second reader over sources, within the time the phase has left."""
     settings = run.contract["second_reader"]
-    registry = {source["id"]: source for source in _load(run, "registry")["sources"]}
-    sources = [{**registry[item["id"]], **item} for item in _load(run, "sources")]
     left, limit = _time_left(run), settings["timeout_seconds"]
     try:
         second = run_second(
@@ -1260,6 +1711,13 @@ def _run_and_compare(run: Run, name: str, pinned: str | None) -> tuple[Second, s
         if error.code == "second_reader_timeout" and left < limit:
             raise out_of_time() from None
         raise
+    return second
+
+
+def _run_and_compare(run: Run, name: str, pinned: str | None) -> tuple[Second, str]:
+    registry = {source["id"]: source for source in _load(run, "registry")["sources"]}
+    sources = [{**registry[item["id"]], **item} for item in _load(run, "sources")]
+    second = _start_second(run, sources, pinned)
     _hash_sources(run)  # the program ran as we do: the files must still be those acquired
     units = _load(run, "units")["packs"]
     _check_frame(run, units)
@@ -1601,6 +2059,7 @@ def _decide_pack_task(state: Any, job: Any) -> tuple[list[bytes], Counter[str], 
     lines: list[bytes] = []
     verdicts: Counter[str] = Counter()
     calls, timed_out = 0, []
+    _require_effective(under.rules, claim_id, unit_refs, units)  # before the first decision of the pack
     for unit in unit_refs:
         left = deadline - time.monotonic()
         if left <= 0:
@@ -1685,11 +2144,41 @@ def _records(
     verdicts: Counter[str],
 ) -> Iterator[tuple[str, bytes]]:
     """Yield each unit with the line of its record, checking one unit at a time, and count the verdicts."""
+    unit_refs = list(unit_refs)
+    _require_effective(rules, claim_id, unit_refs, units)  # before the first decision of the pack
     for unit in unit_refs:
         _time_left(run)
         record = _check_unit(run, rules, claim_id, unit, _unpacked(rules, units[unit]), sources)
         verdicts[record["verdict"]] += 1
         yield unit, _record_line(record, claim_id)
+
+
+def _require_effective(
+    rules: Rules, claim_id: str, unit_refs: Sequence[str], units: Mapping[str, list[list[Any]]]
+) -> None:
+    """Refuse (rule_not_effective) units of a dated claim on whose dates no reading applies, naming positions only.
+
+    units holds the lines of each unit in a pack of rows.
+    """
+    if claim_id not in rules.dates:
+        return
+    columns = {
+        table: list(rules.tables[table].fields).index(name) for table, name in rules.dates[claim_id][0]
+    }
+    outside = [
+        at
+        for at, unit in enumerate(unit_refs)
+        if applying(
+            rules, claim_id, [line[4][columns[line[1]]] for line in units[unit] if line[1] in columns]
+        )
+        == []
+    ]
+    if outside:
+        listed = ", ".join(map(str, outside[:20]))
+        raise not_effective(
+            claim_id,
+            f"the dates of {len(outside)} of {len(unit_refs)} units of a pack, at positions {listed}",
+        )
 
 
 def _record_line(record: Mapping[str, Any], claim_id: str) -> bytes:
@@ -1771,6 +2260,9 @@ def _check_unit(
     assert checker is not None  # every phase that comes here has refused that
     rows = _claim_rows(rules, claim_id, items)
     data = read_rows(rules, claim_id, rows)
+    out, undated = left_out(rules, claim_id, rows)
+    if undated:
+        data = replace(data, reason=data.reason or "no_date")
     published = published_row(rules, rows)
     assert published is not None  # a pair is checked only when a reported table has a row
     result = call_adapter(
@@ -1796,6 +2288,7 @@ def _check_unit(
             subject={"ref": unit_ref, "grain": {"claim_id": claim_id}},  # refuses another claim or unit
             rows=rows,
             validate=validate,
+            out=out,
         )
 
     draft = build(claim, validate=False)  # refuses a malformed claim; the final record meets the schema
@@ -2134,6 +2627,7 @@ def _audit(run: Run, window: str) -> dict[str, Any]:
         inputs={name: run.state.digests[name] for name in used},
         made_by=index["made_by"],
         second_reader=partial(_second_reader, run, index),  # compared once the evidence is counted
+        example=_worked_facts(run),
     )
     if audit["packs"] != index["packs"]:
         raise ValidationError(
@@ -2226,6 +2720,10 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     each of its units; exactly those pairs are checked, like any other, second methods included, and a unit
     that no claim lists is refused (unexpected_unit). Its units need not be expected units.
 
+    Before the gates, the documents are checked again, and every case of the worked example is decided as a golden
+    unit is, with the same charges; its verdict must be the case's (worked_example_mismatch, document_changed,
+    example_changed).
+
     Raises BlockedError (not_qualified) naming every failed code, also when the replay is cut short after a
     failure was found: then the code that stopped it is named too. The asset is kept, and its digest is in the
     outputs of the blocked event. Raises PreconditionError (golden_drift, no_negative_controls),
@@ -2233,6 +2731,9 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     command_changed), PreconditionError
     (redecider_missing), BlockedError (redecider_failed), and the errors of check_population and every phase.
     """
+    _check_sources_on_disk(run.folder, run.contract)
+    if _has_example(run.contract):
+        _check_example_verdicts(run)
     results = _evaluate(run, "qualification", golden_path)
     return PhaseResult("qualify_investigation", run._kept, results)
 
@@ -2554,7 +3055,9 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
     operator's qualification is not used. Every raw file is hashed again. Stores the assets
     "verification" (as qualify_investigation's), "attestation", whose ledger_ref is the hash of the candidate's
     event, and "attested", the manifest with that status and attestation. Not computed again: the observations and
-    the checker's results, which rest on the operator.
+    the checker's results, which rest on the operator. The documents, the example and its files must still have
+    their hashes, and unless the contract is exploratory the ledger must hold the record of the example
+    (document_changed, citation_not_found, example_changed, example_missing); its cases are not run again.
 
     Raises PolicyDeniedError: same_session (this session acted in another role, ran another phase, or is the
     one that the audit says made the evidence) and exploratory_not_promotable. Raises BlockedError (not_qualified, with the asset kept,
@@ -2579,6 +3082,12 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
         )
     _hash_sources(run)
     _require_second_reader(run)  # before the long part
+    _check_sources_on_disk(run.folder, run.contract)
+    if _has_example(run.contract):  # its cases were run at qualification: here only that it is the same
+        _read_example(run.folder, run.contract)
+        if run.contract["mode"] != "exploratory":
+            events = _events_of(run.ledger, run.contract["investigation"])
+            _recorded(events, run.contract["example"]["sha256"], rules_digest(run.contract))
     _evaluate(run, "verification", golden_path)
     _compare_again(run)
     _check_manifest(run, manifest)

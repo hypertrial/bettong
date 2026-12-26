@@ -2,12 +2,13 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import partial
 from typing import Any, NamedTuple
 
 from bettong.contracts import contract_content_sha256
+from bettong.documents import compile_contract
 from bettong.evidence import (
     ClaimResult,
     ReplayAdapter,
@@ -15,12 +16,13 @@ from bettong.evidence import (
     build_evidence,
     checker_missing,
     decide_record,
+    left_out,
     replay_evidence,
     replayer,
 )
 from bettong.exact import format_rational, parse_rational, smt_real
 from bettong.pipeline import CheckerAdapter
-from bettong.rules import compile_rules, read_unit
+from bettong.rules import read_unit
 from bettong.solver import DECISIVE, FakeSolver, Solver, Verdict, run_solver
 
 __all__ = [
@@ -114,6 +116,8 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
             "independent": {"required": False, "engine": "none", "command": [], "timeout_seconds": 10},
         },
         "second_reader": {"none_because": "A synthetic contract has no second reader."},
+        "documents": [],
+        "example": {"none_because": "A synthetic contract has no manual to work an example from."},
         "regression": {
             "golden_ref": "golden.json",
             "golden_sha256": "0" * 64,
@@ -143,15 +147,34 @@ def exploratory_contract(**changes: Any) -> dict[str, Any]:
 def frozen_contract(**changes: Any) -> dict[str, Any]:
     """Return exploratory_contract(**changes) in frozen mode (unless changes set mode), sealed.
 
-    A contract that can be promoted needs a second reader: unless changes give second_reader, it names
-    second_reader.py with a placeholder hash of zeros, so a test that runs it must replace second_reader.
+    A contract that can be promoted needs a second reader, documents and a worked example: unless changes give
+    second_reader, documents or example, it names second_reader.py, the manual manual.pdf with its copy manual.txt
+    and example.json, all with placeholder hashes of zeros, so a test that runs or freezes it must replace them.
+    Without documents in changes, every reading and lab claim cites that manual and every claim is undated. Empty
+    documents and an example with none_because, as exploratory_contract() holds them, count as not given.
     """
     program = {
         "command": ["python3", "second_reader.py"],
         "files": [{"path": "second_reader.py", "sha256": "0" * 64}],
         "timeout_seconds": 60,
     }
-    contract = exploratory_contract(**{"mode": "frozen", "second_reader": program, **changes})
+    manual = {"id": "manual", "title": "Widget manual", "file": "manual.pdf", "sha256": "0" * 64}
+    manual |= {"text": "manual.txt", "text_sha256": "0" * 64, "from": "2000-01-01", "to": "2999-12-31"}
+    if not changes.get("documents"):
+        changes.pop("documents", None)
+    if "none_because" in changes.get("example", {}):
+        del changes["example"]
+    needed = {"mode": "frozen", "second_reader": program, "documents": [manual]}
+    needed["example"] = {"file": "example.json", "sha256": "0" * 64}
+    contract = exploratory_contract(
+        **deepcopy({**needed, **changes})
+    )  # the caller's claims are not written to
+    if "documents" not in changes:
+        cite = {"document": "manual", "quote": "A widget is what its readings say.", "place": "1"}
+        for claim in contract["claims"]:
+            claim.setdefault("undated_because", "Widgets carry no date.")
+            for part in claim.get("readings", [claim]):
+                part.setdefault("cites", [dict(cite)])
     return {**contract, "content_sha256": contract_content_sha256(contract)}
 
 
@@ -331,7 +354,7 @@ def run_synthetic(
     """
     verdicts: dict[str, str] = {}
     for name, case in cases.items():
-        rules = compile_rules(case.contract["tables"], case.contract["claims"])
+        rules = compile_contract(case.contract)
         data = read_unit(rules, case.claim_id, case.rows)
         rows = {
             table: [{**row, "source_sha256": _SOURCE["sha256"]} for row in case.rows.get(table, ())]
@@ -344,6 +367,8 @@ def run_synthetic(
             raise checker_missing()
         # The checker may change what it is given.
         claim = checker.check(case.claim_id, case.unit_ref, data.rows, deepcopy(case.contract))
+        if left_out(rules, case.claim_id, rows)[1]:
+            data = replace(data, reason=data.reason or "no_date")
         build = partial(
             build_evidence,
             contract=case.contract,

@@ -45,9 +45,9 @@ A module may import only from modules in an earlier layer. Layers, from the code
 | 1 | `canonical`, `exact`, `solver` | canonical JSON, digests, seals; rationals; verdicts and `run_solver` |
 | 2 | `schemas`, `store`, `leanbridge`, `linear` | the JSON Schemas and their loader; the store; the re-decider subprocess; linear systems and their certificates |
 | 3 | `rules`, `second` | declared tables and claims, the one place that reads a unit's text into numbers; the second reader and the comparison with it |
-| 4 | `contracts`, `worker`, `documents` | contract and registry validation, loading and hashing; Bettong's own tasks in child processes, such as the full check of a pack; the cited documents, the quotes from them and their dates |
-| 5 | `ledger`, `wording`, `example` | actors, the hash-chained ledger, `RunState`, attestations; a contract in words and what the author of a worked example is told; the comparison of that example with the contract, and its cases |
-| 6 | `evidence`, `scaffold` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates |
+| 4 | `worker`, `documents` | Bettong's own tasks in child processes, such as the full check of a pack; the cited documents, the quotes from them and their dates |
+| 5 | `contracts`, `ledger`, `wording`, `compare` | contract and registry validation, loading and hashing; actors, the hash-chained ledger, `RunState`, attestations; a contract in words and what the author of a worked example is told; the author's statement of the rule beside the contract's |
+| 6 | `evidence`, `scaffold`, `example` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates; the cases of a worked example |
 | 7 | `audit`, `publication` | verdict tallies and coverage; manifests, evidence CSV, claim digest |
 | 8 | `policy` | `Policy`, `Usage`, `GateResult`, `can_promote` |
 | 9 | `fetch`, `regression`, `replaykit` | bounded HTTPS fetch; golden checks, negative controls, `qualify`; replay kits |

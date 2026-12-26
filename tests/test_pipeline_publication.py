@@ -60,6 +60,7 @@ from lab import (
     remembered_events,
     saved,
     second_reader,
+    sourced,
     two_claims,
     write_json,
     write_redecider,
@@ -975,7 +976,7 @@ def change_data(lab: Lab) -> None:
 def new_version(lab: Lab, version: int = 2, *, freeze: bool = True, **changes: Any) -> None:
     second = json.loads(lab.contract_path.read_text(encoding="utf-8"))["second_reader"]
     changes = {"regression": golden_regression(), "second_reader": second, **changes}
-    contract = exploratory_contract(version=version, **changes)
+    contract = sourced(lab.root, exploratory_contract(version=version, **changes))
     write_json(lab.contract_path, contract)
     if freeze:
         lab.freeze()

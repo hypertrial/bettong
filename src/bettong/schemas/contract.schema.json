@@ -5,7 +5,8 @@
   "additionalProperties": false,
   "required": [
     "schema", "investigation", "version", "question", "mode", "populations", "claims", "tables",
-    "solver", "second_reader", "regression", "budgets", "policy", "promotion", "publication", "extensions"
+    "solver", "second_reader", "regression", "budgets", "policy", "promotion", "publication", "extensions",
+    "documents", "example"
   ],
   "properties": {
     "schema": {"const": "bettong.contract/2"},
@@ -28,6 +29,17 @@
     },
     "claims": {"type": "array"},
     "tables": {"type": "array"},
+    "documents": {"type": "array"},
+    "example": {
+      "type": "object",
+      "if": {"required": ["none_because"]},
+      "then": {"additionalProperties": false, "properties": {"none_because": {"$ref": "#/$defs/text"}}},
+      "else": {
+        "additionalProperties": false,
+        "required": ["file", "sha256"],
+        "properties": {"file": {"$ref": "#/$defs/text"}, "sha256": {"$ref": "#/$defs/sha256"}}
+      }
+    },
     "solver": {
       "type": "object",
       "additionalProperties": false,

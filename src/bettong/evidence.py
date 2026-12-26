@@ -7,7 +7,8 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypedDict, get_origin, get_type_hints
 
@@ -20,6 +21,7 @@ from bettong.canonical import (
     verify_seal,
 )
 from bettong.contracts import contract_content_sha256, validate_contract
+from bettong.documents import applying, compile_contract
 from bettong.errors import BettongError, BlockedError, PolicyDeniedError, ValidationError
 from bettong.leanbridge import check_lines
 from bettong.rules import (
@@ -28,8 +30,8 @@ from bettong.rules import (
     UnitData,
     check_decision,
     checker_questions,
-    compile_rules,
     decide,
+    only_readings,
     read_unit,
     replay_decision,
     rests_on_a_solver,
@@ -588,7 +590,8 @@ def build_evidence(
     or shared with the record.
     """
     validate_contract(contract)
-    return build_checked_evidence(
+    record = partial(
+        build_checked_evidence,
         contract=contract,
         content_sha256=contract_content_sha256(contract),
         claim=claim,
@@ -597,6 +600,11 @@ def build_evidence(
         subject=subject,
         rows=rows,
     )
+    made = record()  # the claim and the rows are checked first
+    rules = compile_contract(contract)
+    if not rows or made["subject"]["grain"]["claim_id"] not in rules.dates:
+        return made
+    return record(out=left_out(rules, made["subject"]["grain"]["claim_id"], made["rows"])[0])
 
 
 def build_checked_evidence(
@@ -609,9 +617,11 @@ def build_checked_evidence(
     subject: Mapping[str, Any],
     rows: Rows | None = None,
     validate: bool = True,
+    out: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return what build_evidence returns, for a contract that has passed validate_contract and has
     content_sha256 as its contract_content_sha256. Both are taken as given, so that a run validates once.
+    out is what left_out says of a dated claim's rows, which the record names; None for an undated one.
     With validate False the record is not checked against its schema: for a draft, whose final record is.
 
     Raises the errors of build_evidence, without those of validate_contract. No side effects.
@@ -647,6 +657,7 @@ def build_checked_evidence(
             "assumptions": claim["assumptions"],
             "derivation": {**claim["derivation"], "payload_ref": sha256_hex(payload.encode("utf-8"))},
             "rows": rows,
+            **({} if out is None else {"left_out": out}),
         }
     )
     if validate:
@@ -723,7 +734,7 @@ def received(sent: tuple[Any, ...]) -> Replayer:
 
 def replayer(contract: Mapping[str, Any]) -> Replayer:
     """Compile a contract that has passed validate_contract for replay. No side effects."""
-    rules = compile_rules(contract["tables"], contract["claims"])
+    rules = compile_contract(contract)
     return Replayer(
         rules,
         (contract["investigation"], contract["version"], contract_content_sha256(contract)),
@@ -731,6 +742,50 @@ def replayer(contract: Mapping[str, Any]) -> Replayer:
         contract["solver"]["timeout_seconds"],
         pickle.dumps(rules, pickle.HIGHEST_PROTOCOL),
     )
+
+
+# Dates: of a claim in rules.dates, only the readings whose documents cover the days of a unit's rows apply.
+
+
+def left_out(rules: Rules, claim_id: str, rows: Rows) -> tuple[list[str] | None, bool]:
+    """Return the readings of a claim that do not apply to one unit's rows, and whether that is because it cannot
+    be told (no dated row, or a date that cannot be read), when all are left out. (None, False) for an undated claim.
+
+    The one reading of a "lab" claim is "lab". Raises ValidationError (rule_not_effective: every date is readable and
+    no reading applies) and KeyError for rows without a date column. No side effects.
+    """
+    if claim_id not in rules.dates:
+        return None, False
+    columns, days = rules.dates[claim_id]
+    names = applying(
+        rules, claim_id, [row["values"][name] for table, name in columns for row in rows.get(table, ())]
+    )
+    every = [reading for reading, _, _ in days]
+    if names is None:
+        return every, True
+    if not names:
+        raise not_effective(claim_id, "the dates of one unit's rows")
+    return [reading for reading in every if reading not in names], False
+
+
+def not_effective(claim_id: str, dates: str) -> ValidationError:
+    return ValidationError(
+        f"no reading of claim {claim_id} applies on {dates}",
+        code="rule_not_effective",
+        next_action="Leave these units out of the population, or make a new contract version with the documents "
+        "that were in force then.",
+    )
+
+
+def dated_rules(rules: Rules, claim_id: str, out: list[str] | None) -> Rules:
+    """Return rules in which a "linear" claim has only the readings not left out, of which there is at least one."""
+    if not out:
+        return rules
+    return only_readings(rules, claim_id, [r.id for r in rules.claims[claim_id].readings if r.id not in out])
+
+
+# The decision of a "linear" claim whose dates cannot be told: no reading is decided.
+NO_DATE: dict[str, Any] = {"verdict": "UNKNOWN", "reason": "no_date", "review": [], "readings": []}
 
 
 def read_rows(rules: Rules, claim_id: str, rows: Rows, *, entries: bool = True) -> UnitData:
@@ -753,8 +808,11 @@ def check_held(record: Mapping[str, Any], rules: Rules) -> UnitData:
     row of a reported table, reported is what they say, and the source is that of the published row. What the data allow a verdict to be is after_rules' for a "lab" record, and declared_verdict's
     for a declared one: the caller's to compare.
 
-    Raises ValidationError: rows_invalid, evidence_inconsistent (grain, published row, source), verdict_mismatch
-    (reported), claim_unknown and unit_too_large.
+    A record of a dated claim names in "left_out" the readings that its rows' dates leave out, and no other record
+    has it. With no readable date the data returned have a reason, "no_date" if no other.
+
+    Raises ValidationError: rows_invalid, evidence_inconsistent (grain, published row, source, left_out),
+    verdict_mismatch (reported), claim_unknown, unit_too_large and rule_not_effective.
     """
     claim_id, rows = record["subject"]["grain"]["claim_id"], record["rows"]
     if record["subject"]["grain"] != {"claim_id": claim_id}:  # nobody checks what else it might say
@@ -771,7 +829,10 @@ def check_held(record: Mapping[str, Any], rules: Rules) -> UnitData:
         raise _refused("evidence_inconsistent", "the source is not that of the record's rows")
     if record["reported"] != data.reported:
         raise _refused("verdict_mismatch", "the record does not follow from its rows")
-    return data
+    out, undated = left_out(rules, claim_id, rows)
+    if record.get("left_out") != out:
+        raise _refused("evidence_inconsistent", "left_out is not what the dates of the record's rows say")
+    return replace(data, reason=data.reason or "no_date") if undated else data
 
 
 def check_lab(record: Mapping[str, Any], rules: Rules) -> None:
@@ -831,13 +892,20 @@ def decide_record(
     BettongError (internal) when check_decision refuses the decision, which is a defect.
     """
     data = read_rows(under.rules, claim_id, rows, entries=False)
-    decision = decide(under.rules, claim_id, _values(rows), timeout_seconds=timeout_seconds)
-    if timeout_seconds < under.timeout and solver_work(decision)[1]:
-        raise out_of_time()
-    if not check_decision(under.rules, claim_id, _values(rows), decision):
-        raise BettongError(
-            "a decision did not pass its own check", code="internal", next_action="Report this as a fault."
-        )
+    out, undated = left_out(under.rules, claim_id, rows)
+    if undated:
+        decision = dict(NO_DATE)
+    else:
+        rules = dated_rules(under.rules, claim_id, out)
+        decision = decide(rules, claim_id, _values(rows), timeout_seconds=timeout_seconds)
+        if timeout_seconds < under.timeout and solver_work(decision)[1]:
+            raise out_of_time()
+        if not check_decision(rules, claim_id, _values(rows), decision):
+            raise BettongError(
+                "a decision did not pass its own check",
+                code="internal",
+                next_action="Report this as a fault.",
+            )
     published = published_row(under.rules, rows)
     assert published is not None
     source = sources[published["source_sha256"]]
@@ -863,6 +931,7 @@ def decide_record(
             "rows": {
                 table: [{key: row[key] for key in _ROW} for row in found] for table, found in rows.items()
             },
+            **({} if out is None else {"left_out": out}),
         }
     )
     validate_instance("evidence", record)
@@ -966,9 +1035,18 @@ def replay_declared(
         except ValidationError:
             pass  # no decision at all, which the check below refuses
     redone: list[dict[str, Any]] = []
-    status, reason = replay_decision(
-        under.rules, claim_id, _values(rows), decision, timeout_seconds=timeout_seconds, redone=redone
-    )
+    out = record.get("left_out")  # check_held has held it against the rows
+    if out is not None and len(out) == len(under.rules.dates[claim_id][1]):  # no date: nothing is decided
+        status, reason = ("inconclusive", "no_date") if decision == NO_DATE else ("mismatch", "")
+    else:
+        status, reason = replay_decision(
+            dated_rules(under.rules, claim_id, out),
+            claim_id,
+            _values(rows),
+            decision,
+            timeout_seconds=timeout_seconds,
+            redone=redone,
+        )
     if redone:
         calls, slow = solver_work(redone[0])
         if spent is not None:

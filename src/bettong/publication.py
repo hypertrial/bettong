@@ -280,12 +280,22 @@ def build_manifest(
 
 
 def lab_result(result: str | None, audit: Mapping[str, Any]) -> str | None:
-    """Return result without the sentence about the second reader that build_manifest adds: the lab's own text."""
-    return (result or "").removesuffix(_second_sentence(audit)).removesuffix(" ") or None
+    """Return result without the sentences about the second methods that build_manifest adds: the lab's own text."""
+    return (result or "").removesuffix(_added(audit)).removesuffix(" ") or None
 
 
 def _with_second(text: str | None, audit: Mapping[str, Any]) -> str:
-    return f"{text} {_second_sentence(audit)}" if text else _second_sentence(audit)
+    return f"{text} {_added(audit)}" if text else _added(audit)
+
+
+def _added(audit: Mapping[str, Any]) -> str:
+    """Return the sentences that build_manifest ends a result with."""
+    example = audit["example"]
+    if "cases" not in example:
+        return _second_sentence(audit)
+    refused = len(example.get("refused", ()))
+    worked = f"Worked example: {example['cases']} cases, freezes refused for it: {refused}."
+    return f"{worked} {_second_sentence(audit)}"
 
 
 def _second_sentence(audit: Mapping[str, Any]) -> str:
@@ -394,8 +404,8 @@ def validate_manifest(
             raise _refused(
                 "audit_mismatch", "the manifest was made from an audit with another frame or counts"
             )
-        if not (manifest["result"] or "").endswith(_second_sentence(audit)):
-            raise _refused("audit_mismatch", "result does not say what the audit says of the second reader")
+        if not (manifest["result"] or "").endswith(_added(audit)):
+            raise _refused("audit_mismatch", "result does not say what the audit says of the second methods")
     if evidence is None or contract is None or audit is None:
         return
     rows = evidence_rows(evidence, contract=contract, listed=audit["packs"])
