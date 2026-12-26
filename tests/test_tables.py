@@ -591,10 +591,12 @@ TEXTS: dict[str, tuple[str, str | None]] = {
     "10/4": ("ok", "5/2"),
     "0.0": ("ok", "0"),
     "-999.0": ("ok", "-999"),  # a missing code is an exact text
-    "9" * 1000: ("ok", "9" * 1000),
-    "1e999": ("ok", "1" + "0" * 999),  # 1000 characters in lowest terms, the most there may be
-    "1e-997": ("ok", "1/1" + "0" * 997),
-    "1e-998": ("invalid", None),  # 1001 characters
+    # 640 digits are the most there may be: every setting of the interpreter reads them.
+    "9" * 640: ("ok", "9" * 640),
+    "1e639": ("ok", "1" + "0" * 639),
+    "1e640": ("invalid", None),
+    "1e-639": ("ok", "1/1" + "0" * 639),
+    "1e-640": ("invalid", None),
     "1e-999": ("invalid", None),
     "-1e999": ("invalid", None),
     "": ("missing", None),
@@ -617,7 +619,7 @@ TEXTS: dict[str, tuple[str, str | None]] = {
     "1/0": ("invalid", None),
     "1/-2": ("invalid", None),
     "1e1000": ("invalid", None),
-    "9" * 1001: ("invalid", None),
+    "9" * 641: ("invalid", None),
     " ": ("invalid", None),
     ".": ("invalid", None),
 }
