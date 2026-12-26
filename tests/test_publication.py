@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from instances import DIGEST_A, DIGEST_B, DIGEST_C, FEED_URL, second_reader, with_value
+from instances import DIGEST_A, DIGEST_B, DIGEST_C, FEED_URL, example_facts, second_reader, with_value
 
 from bettong import publication
 from bettong.audit import FRAME_KIND, build_audit
@@ -87,6 +87,7 @@ ROWS = list(evidence_rows(PACKS))
 def audit_of(contract: dict[str, Any], evidence: list[dict[str, Any]]) -> dict[str, Any]:
     return build_audit(
         contract=contract,
+        example=example_facts(contract),
         frame={"kind": FRAME_KIND[contract["mode"]], "window": "synthetic window"},
         evidence=[evidence] if evidence else [],
         expected_refs=[(item["subject"]["grain"]["claim_id"], item["subject"]["ref"]) for item in evidence],
@@ -99,7 +100,10 @@ def audit_of(contract: dict[str, Any], evidence: list[dict[str, Any]]) -> dict[s
 
 
 AUDIT = audit_of(CONTRACT, EVIDENCE)
-SENTENCE = "A second reader read the raw files again and agreed on 4 rows, 3 pairs and 2 verdicts."
+SENTENCE = (
+    "The worked example covers 1 case. The ledger records 0 refused freezes. "
+    "A second reader read the raw files again and agreed on 4 rows, 3 pairs and 2 verdicts."
+)
 
 
 class Formatter:

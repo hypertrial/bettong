@@ -741,12 +741,9 @@ def test_the_honest_example_is_recorded_and_the_freeze_names_it(lab: Lab) -> Non
     assert lab.contract()["content_sha256"] == frozen_.outputs["contract"]
 
 
-@pytest.mark.xfail(
-    strict=True, reason="B4.6: the ok event holds the record event's hash, not its sequence number"
-)
-def test_the_ledgers_ok_event_names_the_sequence_number(frozen: Lab) -> None:
+def test_the_ledgers_ok_event_names_the_record_hash(frozen: Lab) -> None:
     first, second = frozen.ledger.events()
-    assert str(second["inputs"]["example_event"]) == str(first["seq"])
+    assert second["inputs"]["example_event"] == first["hash"]
 
 
 def test_a_pinned_version_reads_no_file_again(frozen: Lab, tmp_path: Path) -> None:
@@ -911,7 +908,7 @@ def test_a_citation_that_is_not_in_the_manual(lab: Lab, capsys: pytest.CaptureFi
     lab.record()
     lab.edit(cite_nothing)
     refusal(lab, capsys, "citation_not_found", lab.freeze)
-    refused("citation_not_found", lab.record)
+    lab.record()  # Recording checks the documents but never the contract's quotes.
 
 
 def test_an_example_recorded_for_an_older_rule(lab: Lab, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1037,10 +1034,10 @@ def test_an_author_that_operates_after_recording_is_refused(
     refusal(lab, capsys, "same_session", lab.freeze)
 
 
-def test_another_role_of_the_authors_session_elsewhere_is_no_operator(lab: Lab) -> None:
+def test_another_role_of_the_authors_session_is_also_excluded(lab: Lab) -> None:
     lab.event("attest_publication", Actor("verifier", "another", AUTHOR.session_id))
     lab.record()
-    lab.freeze()
+    refused("same_session", lab.freeze)
 
 
 def test_the_record_relied_on_is_that_of_the_listed_example(lab: Lab) -> None:
@@ -1077,21 +1074,21 @@ def test_after_a_mismatch_another_example_needs_a_fresh_session(
     refusal(lab, capsys, "same_session", lab.freeze)
     lab.write(honest | {"example": lab.contract()["example"]})
     lab.record(Actor("scaffolder", AUTHOR.agent_id, "third-author"))
+    refused("same_session", lab.freeze)  # Correcting the rule cannot erase the earlier mismatch.
+    lab.record(lab.author("fourth-author"))
     lab.freeze()
 
 
-def test_after_a_mismatch_a_corrected_contract_takes_the_unchanged_example(lab: Lab) -> None:
+def test_after_a_mismatch_a_corrected_contract_rejects_a_changed_example(lab: Lab) -> None:
     honest = lab.contract()
     wrong_constant(lab)
     lab.record()
     refused("worked_example_mismatch", lab.freeze)
     lab.write(honest)
     refused("example_missing", lab.freeze)  # the record was for the other rule
-    lab.rework(
-        lambda e: e["cases"].reverse()
-    )  # nor does that mismatch bind a changed example to a fresh session
+    lab.rework(lambda e: e["cases"].reverse())
     lab.record()
-    lab.freeze()
+    refused("same_session", lab.freeze)
 
 
 # B11 and B12.
@@ -1185,7 +1182,9 @@ def test_a_day_outside_every_reading_stops_the_phase_before_it_decides(
     lab = dated(frozen, tmp_path / "lab", POPULATION + raw("z-out", slip(day, "4608.75"), parcels(day)))
     lab.go("compare_readers")
     with lab.open() as run:
+        digest = asset(run, "observations")["packs"][0]["sha256"]
         error = refusal(lab, capsys, "rule_not_effective", lambda: pipeline.check_population(run), (day,))
+        assert digest in str(error)
     assert not lab.checker.asked and "evidence" not in run.state.digests
     assert_clean(SECRETS, str(error))
 
@@ -1285,6 +1284,8 @@ def test_raw_files_that_give_other_rows_than_the_cases(
     other = "second_reader" if side == "reader" else "side reader"
     assert other not in str(error)
     assert "second" not in run.state.digests
+    event = lab.ledger.events()[-1]
+    assert event["inputs"]["example_file"] == lab.contract()["example"]["sha256"]
 
 
 @pytest.mark.parametrize(
@@ -1339,13 +1340,12 @@ def test_a_file_changed_after_the_freeze_stops_the_phases_that_read_it(
 
 def test_attestation_needs_the_record_of_the_example(lab: Lab) -> None:
     lab.record()
-    sealed = pipeline.draft_contract(lab.path)  # a freeze that no record stands behind
+    sealed = pipeline._sealed(lab.contract())  # a freeze that no record stands behind
     lab.ledger = Ledger(lab.root / "investigations" / SLUG / "forged.jsonl")
     lab.write(sealed)
     pinned = {"contract": sealed["content_sha256"]}
     lab.event("freeze_contract", OPERATOR, "freeze version 1", outputs=pinned)
-    lab.go("build_publication_candidate")
-    refused("example_missing", lab.attest)
+    refused("example_missing", lab.go, "check_population")
 
 
 def stamp(lab: Lab) -> None:
@@ -1371,6 +1371,7 @@ def test_qualification_decides_every_case(lab: Lab, claim: str) -> None:
     lab.go("build_audit_report")
     error = refused("worked_example_mismatch", lab.go, "qualify_investigation")
     assert ("cases[2]" if claim == "net" else "cases[7]") in str(error)
+    assert lab.ledger.events()[-1]["inputs"]["example_file"] == lab.contract()["example"]["sha256"]
     assert_clean(SECRETS + CONTRACT_ONLY, str(error), lab.ledger.path.read_text(encoding="utf-8"))
 
 
@@ -1518,3 +1519,233 @@ def test_an_exploratory_contract_without_an_example_can_not_be_promoted(
     lab.go("build_publication_candidate")
     refused("exploratory_not_promotable", lab.attest)
     assert not [event for event in lab.ledger.events() if event["phase"] == "record_example"]
+
+
+def test_corrected_contract_accepts_the_original_example(lab: Lab) -> None:
+    honest = lab.contract()
+    wrong_constant(lab)
+    lab.record()
+    refused("worked_example_mismatch", lab.freeze)
+    lab.write(honest)
+    lab.record()
+    lab.freeze()
+
+
+def test_record_example_does_not_check_contract_quotes(lab: Lab) -> None:
+    lab.edit(
+        lambda c: c["claims"][0]["readings"][0]["cites"][0].update(quote="A sentence absent from the manual.")
+    )
+    lab.record()
+    refused("citation_not_found", lab.freeze)
+
+
+@pytest.mark.parametrize("content, code", [("{", "invalid_json"), ("{}", "schema_invalid")])
+def test_record_example_refuses_a_broken_example(lab: Lab, content: str, code: str) -> None:
+    lab.example_path.write_text(content, encoding="utf-8")
+    refused(code, lab.record)
+
+
+def test_author_cannot_start_a_later_phase(frozen: Lab, tmp_path: Path) -> None:
+    lab = frozen.copy(tmp_path / "author")
+    with lab.open(AUTHOR.session_id) as run:
+        refused("same_session", lab.phase, run, "register_sources")
+
+
+def test_refused_role_attempt_does_not_disqualify_author(lab: Lab) -> None:
+    refused("role_not_allowed", lab.record, Actor("verifier", AUTHOR.agent_id, AUTHOR.session_id))
+    lab.record()
+    lab.freeze()
+
+
+@pytest.mark.parametrize("change", ["missing", "zero", "same_session"])
+def test_gate_requires_worked_example_facts(checked: Lab, tmp_path: Path, change: str) -> None:
+    from bettong.audit import gate_failures
+
+    lab = checked.copy(tmp_path / "gate")
+    audit = asset(lab.go("build_audit_report"), "audit")
+    if change == "missing":
+        audit["example"] = {"sha256": audit["example"]["sha256"]}
+    elif change == "zero":
+        audit["example"]["cases"] = 0
+    else:
+        audit["example"]["other_session"] = False
+    assert gate_failures(audit, lab.contract(), audit["claims"])
+
+
+@pytest.mark.parametrize(
+    "field, value", [("cases", 999), ("reviewers", ["invented reviewer note"]), ("no_near_miss", 99)]
+)
+def test_attestation_recomputes_facts_even_if_audit_and_asset_agree(
+    candidate: Lab, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: Any
+) -> None:
+    lab = candidate.copy(tmp_path / "forged")
+    original_load = pipeline._load
+
+    def forged_load(run: Run, name: str) -> Any:
+        result = original_load(run, name)
+        if name in ("example", "audit"):
+            result = copy.deepcopy(result)
+            facts = result if name == "example" else result["example"]
+            facts[field] = value
+        return result
+
+    # Replace both assets consistently, so merely rebuilding the audit from the asset cannot detect the forgery.
+    monkeypatch.setattr(pipeline, "_load", forged_load)
+    refused("audit_mismatch", lab.attest)
+
+
+def test_attestation_rechecks_author_independence_after_candidate(candidate: Lab, tmp_path: Path) -> None:
+    lab = candidate.copy(tmp_path / "late-author")
+    lab.event("register_sources", Actor("operator", "other", AUTHOR.session_id))
+    refused("same_session", lab.attest)
+
+
+@pytest.mark.parametrize("phase", ["compare_readers", "qualify_investigation"])
+def test_any_phase_mismatch_disqualifies_a_later_changed_example(lab: Lab, phase: str) -> None:
+    lab.record()
+    error = BettongError("case mismatch", code="worked_example_mismatch", next_action="Correct it.")
+    lab.event(phase, OPERATOR, status="failed", error=error.to_dict(), inputs={"example_file": "1" * 64})
+    lab.rework(lambda example: example["cases"].reverse())
+    lab.record()
+    refused("same_session", lab.freeze)
+
+
+def test_failed_own_check_is_not_a_contract_mismatch(lab: Lab) -> None:
+    original = lab.example()
+    lab.rework(drop_case("early-fits"))
+    refused("example_incomplete", lab.record)
+    lab.rework(lambda example: example.update(original))
+    lab.record()
+    lab.freeze()
+
+
+def test_refused_author_phase_attempt_does_not_poison_attestation(frozen: Lab, tmp_path: Path) -> None:
+    lab = frozen.copy(tmp_path / "author-attempt")
+    with lab.open(AUTHOR.session_id) as run:
+        refused("same_session", lab.phase, run, "register_sources")
+    lab.go("build_publication_candidate")
+    lab.attest()
+
+
+def test_undated_golden_unit_cannot_match_a_decisive_expected_verdict(checked: Lab, tmp_path: Path) -> None:
+    lab = checked.copy(tmp_path / "undated-golden")
+    lab.go("build_audit_report")
+    reader = Reader(lab.units(), turned("g-1", lambda values: values.update(day="")))
+    refused("not_qualified", lab.go, "qualify_investigation", reader=reader)
+
+
+def test_interrupted_record_is_retryable_and_can_be_retried(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = pipeline.own_problems
+
+    def interrupted(example: Row) -> Any:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "own_problems", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            lab.record()
+    error = lab.ledger.events()[-1]["error"]
+    assert (error["code"], error["retryable"]) == ("interrupted", True)
+    assert pipeline.own_problems is original
+    lab.record()
+    lab.freeze()
+
+
+def test_corrected_contract_promotes_after_original_example_is_rerecorded(lab: Lab) -> None:
+    honest = lab.contract()
+    wrong_constant(lab)
+    lab.record()
+    refused("worked_example_mismatch", lab.freeze)
+    lab.write(honest)
+    lab.record()
+    lab.freeze()
+    lab.go("build_publication_candidate")
+    lab.attest()
+    (lab.root / "publication").mkdir()
+    with lab.open() as run:
+        lab.phase(run, "promote_publication")
+        assert run.store.get_pointer("latest") is not None
+
+
+def test_real_example_promotion_resumes_after_publication_write_interrupt(
+    candidate: Lab, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = candidate.copy(tmp_path / "resume")
+    lab.attest()
+    (lab.root / "publication").mkdir()
+    original = pipeline.write_atomic
+
+    def interrupted(path: Path, data: bytes) -> Any:
+        if path.parent == lab.root / "publication":
+            raise KeyboardInterrupt
+        return original(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "write_atomic", interrupted)
+        with lab.open() as run, pytest.raises(KeyboardInterrupt):
+            lab.phase(run, "promote_publication")
+    events = [event for event in lab.ledger.events() if event["phase"] == "promote_publication"]
+    assert len([event for event in events if event["status"] == "ok"]) == 1
+    with lab.open() as run:
+        lab.phase(run, "promote_publication")
+        assert run.store.get_pointer("latest") is not None
+    promoted = [
+        event
+        for event in lab.ledger.events()
+        if event["phase"] == "promote_publication" and event["status"] == "ok"
+    ]
+    assert {event["outputs"]["edition"] for event in promoted} == {events[0]["outputs"]["edition"]}
+    assert list((lab.root / "publication").iterdir())
+
+
+@pytest.mark.parametrize(
+    "kind, code",
+    [
+        ("objection", "example_objection"),
+        ("author", "same_session"),
+        ("wrong_number", "worked_example_mismatch"),
+        ("missing", "example_incomplete"),
+    ],
+)
+def test_attestation_rejects_forged_freeze_with_a_record_hash(lab: Lab, kind: str, code: str) -> None:
+    if kind == "objection":
+        lab.rework(objection)
+    elif kind == "author":
+        lab.rework(lambda example: example["author"].update(session_id="different-author"))
+    elif kind == "wrong_number":
+        lab.rework(
+            lambda example: case(example, "late-fits")["readings"]["late"]["equations"][0]["right"].update(
+                high="150814/16"
+            )
+        )
+    else:
+        rows = json.loads(lab.cases_path.read_text(encoding="utf-8"))
+        rows = [row for row in rows if row["unit_ref"] != "ex-early-fits"]
+        lab.cases_path.write_text(json.dumps(rows), encoding="utf-8")
+        sha = file_sha256(lab.cases_path)
+
+        def remove_and_rehash(example: Row) -> None:
+            drop_case("early-fits")(example)
+            for item in example["cases"]:
+                item["files"][0]["sha256"] = sha
+
+        lab.rework(remove_and_rehash)
+    lab.forge_record()
+    record = lab.ledger.events()[-1]
+    sealed = pipeline._sealed(lab.contract())
+    lab.write(sealed)
+    lab.event(
+        "freeze_contract",
+        OPERATOR,
+        "freeze version 1",
+        inputs={
+            "example_event": record["hash"],
+            "example": sealed["example"]["sha256"],
+            "rules_digest": rules_digest(sealed),
+        },
+        outputs={"contract": sealed["content_sha256"]},
+    )
+    lab.go("build_publication_candidate")
+    refused(code, lab.attest)

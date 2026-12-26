@@ -5,7 +5,7 @@ ids, positions and kinds, never a quote: it reaches a ledger.
 """
 
 import re
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import date
 from functools import lru_cache
@@ -15,12 +15,12 @@ from typing import Any
 from bettong.errors import ValidationError
 from bettong.rules import Rules, compile_rules
 from bettong.schemas import raise_problems
-from bettong.second import _path_problem, _read_listed
+from bettong.second import path_problem, read_listed
 
 _ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _DATE = re.compile(
-    r"([0-9]{4})(-?)([0-9]{2})\2([0-9]{2})"
+    r"([0-9]{4})(-?)([0-9]{2})\2([0-9]{2})(?![0-9])"
 )  # YYYY-MM-DD or YYYYMMDD: neither reads as the other
 _DOCUMENT_KEYS = ("id", "title", "file", "sha256", "text", "text_sha256", "from", "to")
 # What may stand against the first and the last word of a quote without being part of it.
@@ -82,7 +82,7 @@ def _document_problem(entry: object, ids: set[str], paths: set[str]) -> str:
         if not _SHA256.fullmatch(entry[name]):
             return f".{name} is not a lowercase SHA-256"
     for name in ("file", "text"):
-        if problem := _path_problem(entry[name], paths):
+        if problem := path_problem(entry[name], paths):
             return f".{name} {problem}"
     for name in ("from", "to"):
         if entry[name] is not None and _day(entry[name]) is None:
@@ -121,7 +121,7 @@ def check_documents(folder: Path, documents: Sequence[Mapping[str, Any]]) -> dic
     for at, entry in enumerate(documents):
         found = {}
         for name, sha256, keep in (("file", "sha256", False), ("text", "text_sha256", True)):
-            data = _read_listed(folder, entry[name], entry[sha256], keep=keep)
+            data = read_listed(folder, entry[name], entry[sha256], keep=keep)
             if data is None:
                 raise ValidationError(
                     f"a file of a document is missing or changed: {entry[name]}",
@@ -276,11 +276,14 @@ def row_dates(
     field, a dated claim without any dated table). No side effects.
     """
     rules.claim_tables(claim_id)  # claim_unknown
-    claim = next(claim for claim in contract_part["claims"] if claim["id"] == claim_id)
-    if "undated_because" in claim:
-        return []
-    dated = _dated(rules, contract_part, claim_id)
-    return [row_date(row[name]) for table, name in dated for row in rows.get(table, ())]
+    dated = date_columns(rules, contract_part, claim_id)
+    return [_cell_date(rules, table, name, row[name]) for table, name in dated for row in rows.get(table, ())]
+
+
+def date_columns(rules: Rules, part: Mapping[str, Any], claim_id: str) -> list[tuple[str, str]]:
+    """Return date fields used by a checked claim, including fields absent from its arithmetic."""
+    claim = next(claim for claim in part["claims"] if claim["id"] == claim_id)
+    return [] if "undated_because" in claim else _dated(rules, part, claim_id)
 
 
 def _dated(rules: Rules, contract_part: Mapping[str, Any], claim_id: str) -> list[tuple[str, str]]:
@@ -487,20 +490,30 @@ def compile_contract(contract: Mapping[str, Any]) -> Rules:
 
 
 @lru_cache(maxsize=1 << 14)
-def _ordinal(text: str) -> int | None:
-    day = row_date(text)
-    return None if day is None else day.toordinal()
+def _parsed_date(prefix: str) -> date | None:
+    return row_date(prefix)
 
 
-def applying(rules: Rules, claim_id: str, texts: Collection[str]) -> list[str] | None:
-    """Return the readings of a dated claim that apply to a unit whose date cells hold texts, or None for "no_date".
-
-    Params: claim_id is one of rules.dates; texts are the unit's rows' values of the claim's date columns. A "lab"
-    claim has the one reading "lab". What effective returns for the same rows, from days worked out once. No errors
-    and no side effects.
-    """
-    days = [_ordinal(text) for text in {text[:10] for text in texts}]  # a date is at most 10 characters
-    if not days or None in days:
+def _cell_date(rules: Rules, table: str, name: str, text: str) -> date | None:
+    # A missing code names the whole cell. Cache only the date and a possible extra digit.
+    if text in rules.tables[table].fields[name].missing:
         return None
-    first, last = min(days), max(days)  # type: ignore[type-var]  # no None among them
-    return [name for name, start, end in rules.dates[claim_id][1] if start <= first and last <= end]  # type: ignore[operator]
+    return _parsed_date(text[:11])
+
+
+def applying(rules: Rules, claim_id: str, cells: Iterable[tuple[str, str, str]]) -> list[str] | None:
+    """Return the readings in force for a unit, or None if any required date is missing or unreadable.
+
+    Each cell gives the table, date field and complete text. The one reading of a lab claim is "lab".
+    An empty list means the dates are known but no reading applies. No side effects.
+    """
+    days = []
+    for table, name, text in cells:
+        day = _cell_date(rules, table, name, text)
+        if day is None:
+            return None
+        days.append(day.toordinal())
+    if not days:
+        return None
+    first, last = min(days), max(days)
+    return [name for name, start, end in rules.dates[claim_id][1] if start <= first and last <= end]

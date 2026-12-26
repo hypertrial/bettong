@@ -231,7 +231,13 @@ def gate_failures(
         )
     stated = _example_of(contract)
     kept = {name: audit["example"].get(name) for name in stated}
-    if audit["documents"] != _documents(contract) or kept != stated:
+    example = audit["example"]
+    incomplete = contract["mode"] != "exploratory" and (
+        example.get("other_session") is not True
+        or not example.get("cases")
+        or not {"reviewers", "no_near_miss", "refused"} <= example.keys()
+    )
+    if audit["documents"] != _documents(contract) or kept != stated or incomplete:
         action = "Rebuild the audit with the contract's documents and worked example."
         failures.append({"code": "contract_mismatch", "next_action": action})
     if all(failure["code"] != "count_mismatch" for failure in failures):  # else its pairs say nothing

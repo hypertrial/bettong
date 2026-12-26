@@ -2405,6 +2405,7 @@ def with_two_periods() -> tuple[dict, list]:
             "k", "total", rows("5", days_2024[:1], ("2",)), "UNSAT", old="contradicts 5 5 5|2 2 2", new=aside
         ),
         worked("l", "total", rows("5.0", days_2024, ("2", "3")), "SAT", old="fits 5 5 5|5 5 5", new=aside),
+        worked("m", "total", rows("5", ("", "2024-05-01")), "UNKNOWN", old="unknown", new="unknown"),
     ]
     return dated_gauge(), cases
 
@@ -2841,8 +2842,7 @@ def test_every_single_change_of_a_value_or_removal_is_a_mismatch_at_its_place() 
             del node[path[-1]]
         else:
             node[path[-1]] = other
-        date_codes = path[:3] == ("tables", 1, "fields") and path[3:5] == (7, "missing")
-        if date_codes or not valid(changed):  # what a date field lists as missing changes no date
+        if not valid(changed):
             continue
         tried[what] += 1
         here = f"{path[0]}.{base[path[0]][path[1]]['id']}"
@@ -3539,7 +3539,7 @@ def test_a_limit_of_a_whole_field_is_rounded_inward_before_a_case_near_it_is_ask
     )
     rules = compile_rules(tables, [claim])
     unit = {"tank": [{"total": "1"}], "logs": [{"k": "1"}]}
-    assert not any("limit" in line for line in _uncovered(rules, "total", [unit]))
+    assert not any("limit" in line for line in _uncovered(rules, "total", [unit], []))
 
 
 def test_a_field_whose_whole_is_not_stated_is_not_whole() -> None:

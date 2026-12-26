@@ -312,7 +312,7 @@ def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
         "manifest": 4,
         "audit-report": 5,
         "evidence": 5,
-        "contract": 2,
+        "contract": 3,
         "rules": 2,
         "attestation": 2,
     }.get(kind, 1)

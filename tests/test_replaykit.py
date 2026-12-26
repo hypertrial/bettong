@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from instances import DIGEST_A, FEED_URL, TIMESTAMP, second_reader, with_value
+from instances import DIGEST_A, FEED_URL, TIMESTAMP, example_facts, second_reader, with_value
 
 from bettong import evidence, replaykit
 from bettong.audit import FRAME_KIND, build_audit
@@ -144,6 +144,7 @@ def make_parts(
     refs += [("mean", f"absent-{n}") for n in range(missing)]
     audit = build_audit(
         contract=contract,
+        example=example_facts(contract),
         frame={"kind": FRAME_KIND[contract["mode"]], "window": "synthetic window"},
         evidence=evidence,
         expected_refs=refs,
@@ -1019,6 +1020,7 @@ def test_a_kit_is_fully_replayed_only_when_every_decisive_record_is_verified_and
     evidence = packed(records)
     audit = build_audit(
         contract=CONTRACT,
+        example=example_facts(CONTRACT),
         frame={"kind": "confirmation", "window": "synthetic window"},
         evidence=evidence,
         expected_refs=[("mean", unit) for unit in CASES],

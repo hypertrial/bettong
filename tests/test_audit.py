@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from instances import DIGEST_B, contract, evidence, second_reader, with_value, without
+from instances import DIGEST_B, contract, evidence, example_facts, second_reader, with_value, without
 
 from bettong import audit
 from bettong.canonical import seal_record
@@ -92,6 +92,7 @@ def assemble(
 ) -> dict[str, Any]:
     return audit.build_audit(
         contract=doc,
+        example=example_facts(doc),
         frame=frame,
         evidence=evidence_packs,
         expected_refs=refs,

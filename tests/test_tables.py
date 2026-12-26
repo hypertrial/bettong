@@ -94,7 +94,7 @@ def contract(tables: list[Row] = TABLES, claims: list[Row] = CLAIMS, **changes: 
         {f"reported.{n}" for c in claims for n in c.get("fields", []) if n.split(".")[0] in published}
     )
     base |= {
-        "schema": "bettong.contract/2",
+        "schema": "bettong.contract/3",
         "tables": tables,
         "claims": claims,
         "regression": {

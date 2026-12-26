@@ -263,9 +263,13 @@ def _form(
             found[*here, "row_unit"] = raw[table_id].get("row_unit") and unit_powers(
                 raw[table_id]["row_unit"]
             )
+            names = {name for used, name in cells if used == table_id} | set(table.key)
             if dated:
-                found[*here, "date_field"] = raw[table_id].get("date_field")
-            for name in {name for used, name in cells if used == table_id} | set(table.key):
+                date_field = raw[table_id].get("date_field")
+                found[*here, "date_field"] = date_field
+                if isinstance(date_field, str) and date_field in table.fields:
+                    names.add(date_field)
+            for name in names:
                 field, there = table.fields[name], (*here, "fields", name)
                 found[there] = "number" if field.number else "text"
                 found[*there, "missing"] = field.missing

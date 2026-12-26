@@ -204,7 +204,7 @@ objections: what in the documents changes a claim and cannot be said with these 
 
 cases, worked out by hand from your own rule: for each reading one that fits and one that contradicts it but would
 fit at twice the limits (any contradiction where there are no limits, or say why under "no_near_miss"); for each
-missing code of a number that is used, one with it; for each filter a row with each code that it keeps or drops and
+missing code of a field used, including dates, one with it; for each filter a row with each code that it keeps or drops and
 one with a text that it does not name; for each min or max of a field with a limit, one number within its limit of
 it. For a "lab" claim: one SAT and one UNSAT with the same records whose published numbers differ by one unit in the
 last printed place, and the codes as above.
@@ -270,7 +270,12 @@ def for_author(contract_part: Mapping[str, Any]) -> str:
     ]  # never a constant's unit: it can show a hidden factor
     units = sorted({_line(unit) for unit in _units([contract_part["tables"], unknowns])})
     out += ["", f"UNITS used somewhere: {', '.join(units)}", "", *_descriptions(contract_part)]
-    return "\n".join(out) + "\n" + _ASKED
+    return (
+        "\n".join(out)
+        + "\n"
+        + _ASKED
+        + "\nWorked example guide: https://github.com/hypertrial/bettong/blob/main/docs/EXAMPLE.md\n"
+    )
 
 
 def frame(contract_part: Mapping[str, Any]) -> dict[str, Any]:
@@ -372,7 +377,12 @@ def in_words(contract_part: Mapping[str, Any], rules: Rules) -> str:
                 line += f". Expected: {words.expected(table, claim['expect'][table])}"
             out.append(line)
         out.append("Missing codes of the fields used:")
-        for table, name in used_fields(rules, claim["id"]):
+        dates = [
+            (table, words.tables[table]["date_field"])
+            for table in compiled.tables
+            if "undated_because" not in claim and "date_field" in words.tables[table]
+        ]
+        for table, name in sorted(set(used_fields(rules, claim["id"])).union(dates)):
             missing = sorted(words.fields[f"{table}.{name}"]["missing"])
             codes = "; ".join(f"{at}) {code!r}" for at, code in enumerate(missing, 1))
             out.append(f"- {table}.{name}: {codes or 'none'}")

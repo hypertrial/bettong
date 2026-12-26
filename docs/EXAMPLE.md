@@ -4,7 +4,7 @@ A contract holds a rule that says how a published number follows from records. N
 that was misread. So you state it a second time from the source's documents, and work a few cases by hand, without
 having seen the contract. Bettong compares the two before the contract may be frozen.
 
-You are a fresh session that wrote nothing of this contract and never ran as operator here. You are given its path `C`,
+Use a fresh session dedicated to recording this example. Do no other work in this investigation. You are given its path `C`,
 one raw file as a sample of the format, and how a unit is named (the last two hold no rule). Open only this guide,
 [RULES.md](RULES.md) for the format, what `--print` and `--frame` give, the documents listed, and your own files and
 folder. Never open the contract, files beside it, lab code, results or the ledger, never run `bettong check --words`,
@@ -17,8 +17,7 @@ checks nothing.
    the folder of `C`.
 
    ```sh
-   uv run --no-sync bettong example --contract C --print --json |
-     python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["for_author"])'
+   uv run --no-sync bettong example --contract C --print
    uv run --no-sync bettong example --contract C --frame example.json
    ```
 
@@ -58,7 +57,7 @@ objection stops the freeze.
 
 For each reading: one case that fits, and one that contradicts it but would fit with every limit doubled. With no limits
 any contradiction will do; if none can be that close, say why under `"no_near_miss": {claim: {reading: why}}`. Also:
-each missing code of each field the rule uses, filter fields too; a row with each code in `keep` or `drop` and one with
+each missing code of each field the rule uses, including date and filter fields; a row with each code in `keep` or `drop` and one with
 a text in neither; for each `min` or `max` of a field with a limit, a number within that limit of it (of a whole field,
 of the whole number just inside). A `lab` claim has no readings: give a `SAT` and an `UNSAT` case with the same records,
 their published numbers one apart in the last decimal place, and the missing codes. One case may serve several needs.
@@ -84,7 +83,8 @@ A case has `id`, `claim`, `unit_ref`, `files`, `rows` (the claim's tables, every
   decimals, `whole`, `min` or `max`.
 - `verdict` is `UNAVAILABLE` when a needed published number is missing, or a needed record number is missing in every
   row. Else `SAT` if a reading fits, `UNSAT` if all contradict, else `UNKNOWN`.
-- Dates are `YYYY-MM-DD` or `YYYYMMDD`. A reading applies only if the documents it rests on cover every row's date;
+- Check the complete date text against the missing codes of that field first. Dates begin with `YYYY-MM-DD`
+  or `YYYYMMDD`. A time after a space or `T` is fine. An extra digit immediately after the day makes it unreadable. A reading applies only if the documents it rests on cover every row's date;
   else it is `not_effective`, with `"equations": []`. A row with no readable date makes every reading `unknown`. A case
   to whose dates no reading applies is refused.
 

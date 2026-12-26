@@ -9,7 +9,7 @@ from bettong.documents import check_sources, rules_of
 from bettong.errors import ValidationError
 from bettong.exact import parse_rational
 from bettong.schemas import raise_problems, validate_instance
-from bettong.second import _path_problem, listed_sha256
+from bettong.second import listed_sha256, path_problem
 
 MAX_GOLDEN_PAIRS = 10_000  # the golden rows are held in memory
 
@@ -82,7 +82,7 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     if "none_because" in example:
         if contract["mode"] != "exploratory":
             problems.append("$.example: a contract that can be promoted needs a worked example")
-    elif problem := _path_problem(example["file"], set()):
+    elif problem := path_problem(example["file"], set()):
         problems.append(f"$.example.file: {problem}")
     raise_problems(
         "contract",

@@ -225,8 +225,13 @@ saved head, and continues. A phase out of order is refused (`phase_out_of_order`
 ## Trust model
 
 There are four roles: `operator`, `falsifier`, `verifier` and `scaffolder`. Each phase names the roles that may
-run it (`role_not_allowed` otherwise). The scaffolder role records only the `init` event and the worked example, whose
-author may neither freeze nor have operated (`same_session`).
+run it (`role_not_allowed` otherwise). The scaffolder role can initialize a project or record an example. Use a separate
+session for the example. The first successful freeze of a version pins an earlier record by event hash. Its
+author may do no other work in that investigation (`same_session`). A refused role or session check leaves
+the author eligible. A mismatch in any phase, including exploration, rules out changes from an author who
+had already attempted a record. A corrected contract can use the same file recorded again by the original author.
+The verifier checks both rules and derives the audit's example facts from the verified files and ledger.
+Promotion rechecks the author's history even when recovering from a failed publication write.
 
 There are no human gates. The verifier's attestation is the only sign-off. It is an agent's ledger event that
 signs the claim digest and four statements: `evidence_replayed`, `second_reader_agrees`, `regression_passed` and

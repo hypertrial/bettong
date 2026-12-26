@@ -115,7 +115,7 @@ def listed_sha256(files: Sequence[Mapping[str, Any]]) -> str:
             and _SHA256.fullmatch(entry["sha256"])
         ):
             raise _shape(f"files[{at}] is not a path and a lowercase SHA-256")
-        if problem := _path_problem(entry["path"], seen):
+        if problem := path_problem(entry["path"], seen):
             raise _shape(f"files[{at}].path {problem}")
     listed = [{"path": entry["path"], "sha256": entry["sha256"]} for entry in files]
     return digest_of(sorted(listed, key=itemgetter("path")))
@@ -129,12 +129,12 @@ def program_sha256(folder: Path, files: Sequence[Mapping[str, Any]]) -> str:
     """
     digest = listed_sha256(files)
     for entry in files:
-        if _read_listed(folder, entry["path"], entry["sha256"]) is None:
+        if read_listed(folder, entry["path"], entry["sha256"]) is None:
             raise _changed(entry["path"])
     return digest
 
 
-def _path_problem(path: str, seen: set[str]) -> str:
+def path_problem(path: str, seen: set[str]) -> str:
     """Return why path is not a plain relative path listed for the first time, or "" and add it to seen."""
     if "\0" in path or any(part in ("", ".", "..") for part in path.split("/")):
         return "is not a plain relative path"
@@ -145,13 +145,13 @@ def _path_problem(path: str, seen: set[str]) -> str:
     return ""
 
 
-def _read_listed(folder: Path, path: str, sha256: str, *, keep: bool = False) -> bytes | None:
+def read_listed(folder: Path, path: str, sha256: str, *, keep: bool = False) -> bytes | None:
     """Return the bytes of folder/path, empty unless keep, when their SHA-256 is sha256.
 
     None for a file that is missing, behind a link, not regular, unreadable or with another hash.
     """
     try:
-        with _open_listed(folder, path) as handle:
+        with open_listed(folder, path) as handle:
             data = handle.read() if keep else b""
             found = hashlib.sha256(data) if keep else hashlib.file_digest(handle, "sha256")
     except OSError:
@@ -264,7 +264,7 @@ def compare_rows(second: Second, ours: Iterable[tuple[str, str, str, Mapping[str
             for line in sorted(found):
                 yield key, line
 
-    theirs = ((sort_key(json.loads(line)[0]), line) for line in _lines(second, second.row_packs))
+    theirs = ((sort_key(json.loads(line)[0]), line) for line in pack_lines(second, second.row_packs))
     differences = Differences()
     for side, line in _apart(theirs, lines()):
         unit, table, source, texts = json.loads(line)
@@ -279,7 +279,7 @@ def compare_pairs(second: Second, ours: Iterable[tuple[str, str]]) -> Difference
 
     Raises BettongError (internal: ours is out of order) and the errors of Store.get_pack_bytes. No side effects.
     """
-    theirs = ((sort_key(*json.loads(line)), line) for line in _lines(second, second.pair_packs))
+    theirs = ((sort_key(*json.loads(line)), line) for line in pack_lines(second, second.pair_packs))
 
     def mine() -> Iterator[tuple[bytes, bytes]]:
         previous = b""
@@ -313,7 +313,7 @@ def compare_verdicts(second: Second, ours: Iterable[tuple[str, str, str]]) -> Di
 
     theirs = (
         (sort_key(claim_id, unit), verdict)
-        for claim_id, unit, verdict in map(json.loads, _lines(second, second.verdict_packs))
+        for claim_id, unit, verdict in map(json.loads, pack_lines(second, second.verdict_packs))
     )
     other = next(theirs, None)
 
@@ -368,13 +368,13 @@ def _apart(
             our = next(ours, None)
 
 
-def _lines(second: Second, packs: Sequence[str]) -> Iterator[bytes]:
+def pack_lines(second: Second, packs: Sequence[str]) -> Iterator[bytes]:
     for digest in packs:
         second.tick()
         yield from second.store.get_pack_bytes(digest).split(b"\n")[:-1]
 
 
-def _open_listed(folder: Path, path: str) -> io.BufferedReader:
+def open_listed(folder: Path, path: str) -> io.BufferedReader:
     """Open folder/path for reading, or raise OSError when a part below folder is a link or of the wrong kind."""
     current = folder
     parts = path.split("/")
@@ -404,7 +404,7 @@ def _copy_listed(folder: Path, entry: Mapping[str, str], program: Path) -> str:
     target = program / entry["path"]
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        handle = _open_listed(folder, entry["path"])
+        handle = open_listed(folder, entry["path"])
     except OSError as error:
         raise _changed(entry["path"]) from error
     with handle:

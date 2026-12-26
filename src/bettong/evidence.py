@@ -758,7 +758,9 @@ def left_out(rules: Rules, claim_id: str, rows: Rows) -> tuple[list[str] | None,
         return None, False
     columns, days = rules.dates[claim_id]
     names = applying(
-        rules, claim_id, [row["values"][name] for table, name in columns for row in rows.get(table, ())]
+        rules,
+        claim_id,
+        ((table, name, row["values"][name]) for table, name in columns for row in rows.get(table, ())),
     )
     every = [reading for reading, _, _ in days]
     if names is None:

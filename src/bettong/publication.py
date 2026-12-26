@@ -294,7 +294,11 @@ def _added(audit: Mapping[str, Any]) -> str:
     if "cases" not in example:
         return _second_sentence(audit)
     refused = len(example.get("refused", ()))
-    worked = f"Worked example: {example['cases']} cases, freezes refused for it: {refused}."
+    count = example["cases"]
+    worked = (
+        f"The worked example covers {count} {'case' if count == 1 else 'cases'}. "
+        f"The ledger records {refused} refused {'freeze' if refused == 1 else 'freezes'}."
+    )
     return f"{worked} {_second_sentence(audit)}"
 
 

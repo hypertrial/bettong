@@ -87,16 +87,16 @@ quotes and dates are invented. Replace them in this order, before `freeze`.
 3. Dates: each claim says `undated_because`, or each of its tables names a `date_field` or says `undated_because`.
    A reading applies to a unit when its documents cover the date of each of the unit's rows.
 4. Names, descriptions and meanings are shown to the example's author. They name things and never state the rule.
-5. Give `regression.expected` an entry for each claim. Until then `bettong example` refuses the contract
-   (`contract_invalid`), as `freeze` does.
+5. Give `regression.expected` an entry for each claim before freeze. The example commands can run while the rest
+   of the contract is still a draft.
 6. Start the author: a fresh session that has not seen the contract, the lab code or any result, and that wrote none
    of them. Give it these things and no others: Bettong's guide
    (https://github.com/hypertrial/bettong/blob/main/docs/EXAMPLE.md), the path of the contract (to pass to the
    command, not to open), one raw file as a sample of the format, and how a unit is named. It works in
    `contracts/<slug>/example/` and records with
    `bettong example --contract <file> --example <example.json> --agent-id <id> --session-id <id>`.
-7. Write the SHA-256 of the recorded file, which the command prints, into `example.sha256` of the contract, and
-   `freeze` in your own session.
+7. Replace `example.none_because` with the file path and the SHA-256 of the recorded file, which the command prints,
+   and `freeze` in your own session.
 
 `contracts/<slug>/example/frame.json` is the unfilled form of the scaffold's contract. It goes stale once you change
 a name: the author writes the form of your contract with `--frame`, into the file the contract names,
@@ -105,11 +105,11 @@ to both readers, and their rows must be the rows of the cases.
 
 Freeze refuses with `example_changed` until the file the contract names is there with its hash, and with
 `example_missing` without a record for these tables, claims and documents. So a change to any of those needs a new
-record. It refuses with `same_session` when the author froze or ever operated. It refuses with
+record. After a contract correction, the original session records the unchanged example again. It refuses with
+`same_session` when the author performed another action in the investigation. It refuses with
 `worked_example_mismatch` when the two statements differ: find out from the documents which side is wrong, and do not
 edit either to match the other. After such a refusal, a changed example needs a session that recorded none before.
-An exploratory run before there is an example needs `"example": {"none_because": "..."}`, and no `bettong example`
-command takes a contract that says so.
+An exploratory run before there is an example can use `"example": {"none_because": "..."}`.
 
 ## Contract
 Freezing is permanent. `freeze` locks the file, its budgets, thresholds and golden digest, so a mistake costs a

@@ -255,7 +255,8 @@ def test_freeze_refuses_until_another_session_has_worked_the_example(tmp_path: P
     init_investigation(PLAIN, repo)
     path = repo / f"contracts/{PLAIN}-contract-v1.json"
     contract = load_json(path)
-    example = repo / "contracts" / contract["example"]["file"]
+    assert "none_because" in contract["example"]
+    example = repo / "contracts" / PLAIN / "example" / "example.json"
     unfilled = load_json(example.with_name("frame.json"))
     assert unfilled == frame(contract)
     assert not example.exists()
@@ -265,6 +266,11 @@ def test_freeze_refuses_until_another_session_has_worked_the_example(tmp_path: P
         freeze_contract(path, ledger=ledger, actor=operator)
     assert caught.value.code == "contract_invalid"  # no golden verdict is expected yet
     contract["regression"]["expected"] = {"main": {"golden-1": "SAT"}}
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    with pytest.raises(ValidationError) as caught:
+        freeze_contract(path, ledger=ledger, actor=operator)
+    assert caught.value.code == "contract_invalid"  # none_because is exploratory only
+    contract["example"] = {"file": f"{PLAIN}/example/example.json", "sha256": "0" * 64}
     path.write_text(json.dumps(contract), encoding="utf-8")
     # The documents and the quotes are checked first, so this also shows that the manual holds its quote.
     with pytest.raises(ValidationError) as caught:

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from instances import example_facts
 
 from bettong import ledger, pipeline
 from bettong.canonical import sha256_hex
@@ -198,6 +199,13 @@ MANUAL = "Every published number of a unit is worked out from the records of tha
 STAND_IN = {"file": "stand-in/example.json", "sha256": sha256_hex(b"{}")}
 _has_example = pipeline._has_example
 pipeline._has_example = lambda contract: contract["example"] != STAND_IN and _has_example(contract)
+
+_worked_facts = pipeline._worked_facts
+
+
+pipeline._worked_facts = lambda run: (
+    example_facts(run.contract) if run.contract["example"] == STAND_IN else _worked_facts(run)
+)
 
 
 def sourced(folder: Path, contract: dict[str, Any]) -> dict[str, Any]:

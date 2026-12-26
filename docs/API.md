@@ -18,11 +18,12 @@ match `inspect.signature`, with module prefixes removed from the annotations.
 - The CLI prints one JSON envelope on stdout: `status` (`ok` or `error`), `command`, `bettong_version`,
   `artifacts` (each with `name`, `path`, `sha256`), `errors` (each with `code`, `message`, `next_action`,
   `retryable`) and `data`. It is one line, unless stdout is a terminal and `--json` is absent, which indents it.
-- Stdout holds only the envelope. Each command also writes one JSON line on stderr:
+- Successful `example --print` writes plain text unless given `--json`. Errors still use the envelope.
+  Each command also writes one JSON line on stderr:
   `{"at", "level", "event": "command_finished", "command", "exit_code", "codes"}`. With `--debug`, an
   unexpected error adds `traceback` to that line.
 - A usage error has command `usage`, code `usage_invalid` and exit code `2`. `--help` prints argparse's help on
-  stdout and exits `0`; it is the only output that is not an envelope.
+  stdout and exits `0`.
 - An unexpected exception becomes code `internal` with its type name only. Its text is never printed.
 
 ## bettong
@@ -145,14 +146,21 @@ effects.
 load_contract(path: Path) -> dict[str, Any]
 ```
 
-Reads a contract file, validates it and returns it. Raises `PreconditionError` `file_missing` or
+Reads a `bettong.contract/3` file, validates it and returns it. Raises `PreconditionError` `file_missing` or
 `file_unreadable`; `ValidationError` `invalid_json`; and the codes of `validate_contract`, such as
 `contract_invalid`, `rules_invalid`, `citation_not_found`, `contract_drift` and `contract_unsealed`. `documents`
 lists the manuals the rule comes from: `{"id", "title", "file", "sha256", "text", "text_sha256", "from", "to"}`, with
 `open_because` when `from` or `to` is null; `file` and `text`, a plain text copy, lie beside the contract. Every
 reading and every `lab` claim then `cites` at least one `{"document", "quote", "place"}`, a quote of at least 5 words
 as they stand in the copy. A claim says `undated_because`, or its tables name `date_field`, a text field, or say
-`undated_because` themselves. `example` is `{"file", "sha256"}` of the worked example, beside the contract. Only an
+`undated_because` themselves. Compare each complete date cell with that field's `missing` codes first. Parse
+`YYYY-MM-DD` or `YYYYMMDD` at the start of other cells. A time after a space or `T` is valid. An extra digit
+immediately after the day makes it unreadable. If any required date is missing or unreadable, an available
+pair gets `UNKNOWN` with `no_date`. An unavailable one remains `UNAVAILABLE`. All row dates must lie within
+each applicable period, including its endpoints. When all dates are readable and no period covers them,
+`rule_not_effective` identifies the pack and positions before any decision in it.
+
+`example` is `{"file", "sha256"}` of the worked example, beside the contract. Only an
 exploratory contract may have no documents (`[]`) and `example` `{"none_because": "why"}`; `freeze_contract` turns an
 exploratory contract into a frozen one, which may not. Loading reads none of these files. `tables` and `claims` declare what a
 source holds and what is checked, and have the shapes of the `rules` schema. A claim with `check` `lab` lists in
@@ -635,7 +643,9 @@ number}, "verdicts": {claim_id: {"agreed", "second_decides", "first_decides"}}}`
 other gates hold it against the contract (`contract_mismatch`). The report's `documents` are the contract's, without the
 names of their files. Its `example` is `{"none_because"}` of a contract without a worked example, else `example`:
 `{"sha256"}`, with `cases`, `reviewers`, `no_near_miss`, `other_session` and `refused` (`{code, detail}` of each freeze
-refused for the example) once it is known; without it, only the contract's `sha256`. Raises `ValidationError` with the codes of the packs
+refused for the example) once it is known. Without supplied facts the audit keeps just the contract's
+`sha256`. Outside exploration the gate requires all five facts, a positive case count and
+`other_session` true. An incomplete report fails with `contract_mismatch`. Raises `ValidationError` with the codes of the packs
 above, `duplicate_unit` (a pair
 listed twice in `expected_refs`), `out_of_frame` or `schema_invalid`. No side effects.
 
@@ -1177,7 +1187,7 @@ folder when they are missing.
 
 Every phase that takes a `Run` first checks that the store is open, the ledger head, the role, the phase before it
 and the runtime left. It then does its work, stores its assets, appends one ledger event and saves the state. So
-every phase may raise `store_closed`, `ledger_tampered`, `role_not_allowed`, `phase_out_of_order` or
+every phase may raise `store_closed`, `ledger_tampered`, `role_not_allowed`, `same_session`, `example_missing`, `phase_out_of_order` or
 `budget_exceeded`, besides its own errors. A phase that reads evidence may also raise `BlockedError`
 `worker_failed` (retryable).
 
@@ -1195,18 +1205,37 @@ content hash.
 A version that the ledger has not pinned yet is checked first, in this order, and the files of a pinned one are not
 read again: each document and its copy (`document_changed`) and each quote (`citation_not_found`); then, unless the
 contract has no example, the example and its raw files (`example_changed`); an ok `record_example` event of this
-example hash and this `rules_digest` (`example_missing`); that its author's session is not the freezing one, never
-acted as operator, and, after a freeze refused with `worked_example_mismatch` for the same `rules_digest` and another
-example, recorded no example before that refusal (`same_session`); the author's rule against the contract's, then the
+example hash and this `rules_digest` (`example_missing`). The ledger must show a separate author session.
+Only `record_example` is allowed for that session in this investigation. Attempts refused with `same_session`
+or `role_not_allowed` do not count as other work.
+
+For each earlier `worked_example_mismatch`, either this exact file had already been recorded successfully or
+its author had made no recording attempt before that mismatch. This includes exploratory runs and earlier
+rules. An author's failed self-check counts as an attempt but never as a mismatch. A violation is
+`same_session`. After a contract correction the original author records the unchanged file again.
+The remaining checks compare the author's rule against the contract's, then the
 rows, outcomes and verdicts of the cases (`worked_example_mismatch`; the numbers of a case are held only against the
 author's own rule, since the same rule written the other way has others); the author's objections
 (`example_objection`); and the cases that the contract's rule needs (`example_incomplete`). Messages name places, never
-data or a number of the contract. A failed event names the example hash, the `rules_digest` and the record relied on;
+data or a number of the contract. A freeze that reaches the record check stores the example hash and
+`rules_digest`. Once it finds the record, `inputs.example_event` pins the hash of that exact earlier event.
+
 `data.example_event` of the result is the sequence number of that record. Raises `PolicyDeniedError` `role_not_allowed` or `contract_version_frozen`, `PreconditionError`
 `previous_version_not_frozen` or `ledger_moved` (retryable: another event was added in the meantime),
 `ValidationError` `investigation_mismatch`, and the errors of `load_json`,
 `validate_contract`, `Ledger` and `write_atomic`. Side effects: appends one freeze event, also for a failure, and
 replaces the file. A draft that would not be valid once frozen is refused before either is touched.
+
+### `draft_contract`
+
+```python
+draft_contract(path: Path) -> dict[str, Any]
+```
+
+Reads a draft with `tables`, `claims` and `documents`. It validates their shape, compiles the rule and
+checks the document list. It returns the draft as written, without stamping it or checking unrelated sections.
+It can raise the errors of `load_json`, `schema_invalid`, `rules_invalid` and `contract_invalid`. It writes nothing.
+Use `load_contract` for full validation.
 
 ### `record_example`
 
@@ -1216,15 +1245,16 @@ record_example(contract_path: Path, example_path: Path, *, ledger: Ledger, actor
 
 Records in the ledger that a session worked an example for the contract's tables, claims and documents, which
 `freeze_contract` needs. `actor` is the example's author, as `author` of the example names it, in the role
-`scaffolder`, in a session that never operated. The example and its raw files lie below the folder of the contract.
-The example is checked against itself only, never against the contract's rule: a wrong number or outcome of a case is
+`scaffolder`, in a session dedicated to this example. The example and its raw files lie below the folder of the contract.
+Recording verifies document and copy hashes and checks the author's own rule. It leaves contract quote
+matching to freeze. A wrong number or outcome of a case is
 `worked_example_mismatch`, a missing place in the documents or a missing case `example_incomplete`. The contract need
 not list the example yet. The outputs are `example` (its SHA-256) and `rules_digest`; `data.dropped` names the author's
 tables that no claim uses. Raises `PolicyDeniedError` `same_session` and `role_not_allowed`; `ValidationError`
 `example_outside`, `example_changed` (a raw file), `invalid_json`, `schema_invalid`, `reading_not_supported`,
 `document_changed`, `worked_example_mismatch`, `example_incomplete`, `investigation_mismatch` and the errors of
-`load_json` and `validate_contract`; `PreconditionError` `file_missing` and `file_unreadable`; and the errors of
-`Ledger`. Side effects: appends one event `record_example`, also for a failure, whose message gives no detail of the
+`load_json` and `draft_contract`. A missing or unreadable file gives `file_missing` or `file_unreadable`.
+Ledger errors also apply. Side effects: appends one event `record_example`, also for a failure, whose message gives no detail of the
 example. It is no phase of the order.
 
 ### `register_sources`
@@ -1425,7 +1455,10 @@ as the claim has decided pairs. Verdicts of `linear` claims are not compared.
 
 The documents are checked again (`document_changed`). With a worked example, both readers also read its raw files,
 before the population, and their rows must be those of the cases (`worked_example_mismatch`, naming the case and the
-side `reader` or `second_reader`).
+side `reader` or `second_reader`). For each example file the second reader receives the same source
+fields as for population files. Its synthetic registry entry identifies a static local file with no credentials.
+The comparison and qualification events include the file hash in `inputs.example_file`. The `example` asset
+contains the facts used to build the audit.
 
 ### `qualify_investigation`
 
@@ -1446,7 +1479,7 @@ rests on the solver's word is decided again, and a different result is `verdict_
 which some result rests on the solver's word, whatever deciding them again found. A solver that times out after less
 than the contract's time, because the runtime budget is nearly spent, is `budget_exceeded`, never `UNKNOWN`: in every
 phase that solves. When `solver.independent.engine` is `lean`, every certificate of every `declared` record,
-and of every golden unit of a `linear` claim, also goes to the program that `solver.independent.command` names. It
+and of every golden unit and worked case of a `linear` claim, also goes to the program that `solver.independent.command` names. It
 reads one JSON line for each and answers `true` or `false`, as `lean/` (`bettong-check`) does: no adapter, one process
 for a pack of records, within the command's `timeout_seconds`. `solver_calls` is charged one for each such record
 before the first call. A certificate it does not accept is `verdict_mismatch`, a program that cannot start
@@ -1486,8 +1519,11 @@ and its rows, pairs and verdicts are compared with the packs in the store; what 
 `attested`. The session that `audit.made_by` names may not attest, whatever the ledger says (`same_session`). The raw
 files are hashed again. The documents, the example and its raw files must still have their hashes
 (`document_changed`, `example_changed`), and unless the contract is exploratory the ledger must hold the record of the
-example (`example_missing`); the cases are not run again. The observations and the checker's results are not
-recomputed; they rest on the operator.
+example pinned by the freeze (`example_missing`). Attestation checks the author's identity and activity,
+compares the two rules again and checks case arithmetic, outcomes, coverage and objections. It recomputes
+case counts, reviewer notes, near-miss exceptions and ledger facts independently of the stored example asset.
+A difference from the audit gives `audit_mismatch`. It does not rerun case adapters. Promotion checks the
+ledger again, including when completing a previously recorded edition.
 A machine without the listed files is `second_reader_missing`, as is one without the program that runs them.
 Raises `PolicyDeniedError` `same_session` and `exploratory_not_promotable`, `BlockedError` `not_qualified`,
 `second_reader_missing` or `formatter_missing`, `ValidationError` `candidate_mismatch`, `readers_disagree` (the asset
@@ -1615,11 +1651,16 @@ because its pipe is closed or it was closed at start, the log line has the code 
   `--formatter`, a file in the kit's `evidence/` that its audit does not list is `kit_unlisted_file`.
 - `example --contract PATH (--print | --frame FILE | --example FILE) [--ledger PATH] [--agent-id A --session-id S]
   [--role R]`: the worked example of a contract, for a session that has not seen it. `--print` gives what the author is
-  told (`data.for_author`: no number and no side of the rule); `--frame` writes an example with ids and nulls only
+  told in plain text, or `data.for_author` with `--json`. It includes a link to the guide. All forms accept
+  unfinished drafts with valid tables, claims and documents. Recording also needs the investigation id.
+  `--frame` writes an example with ids and nulls only
   (`file_exists` when FILE is there); `--example` is `record_example`, with `--role` `scaffolder` by default and the
   ledger of the investigation beside the contract's folder unless `--ledger` names one.
-- `check --repo PATH --data-dir PATH [--words]`: collects every problem in a consumer repository and one data root. Changes
-  nothing. A check's `status` may be `warn`, which fails nothing: `second_reader_imports_lab`, when a listed file of a
+- `check --repo PATH --data-dir PATH [--words] [--reader MODULE:ATTRIBUTE]` checks the repository and one
+  data root. Supply a trusted reader instance or a class with a no-argument constructor to compare raw
+  example files with the cases before freezing. It runs that code locally. A missing import gives
+  `reader_unavailable`, a bad interface `reader_invalid`, and different rows `worked_example_mismatch`.
+  An adjacent `bettong.example/1` file is skipped when listing contracts. A check's `status` may be `warn`, which fails nothing: `second_reader_imports_lab`, when a listed file of a
   second reader imports the lab's package or a module named `reader`. It is a plain text search, so only a hint.
   `digits_in_text`, another warning: a description or meaning of a contract holds a digit, which would reach the
   example's author. `--words` adds `data.words`, each contract in words, which is not for the example's author.
@@ -1679,11 +1720,11 @@ for the data root, used when `--data-dir` is absent. `requests` are the sources 
 ### `run_command`
 
 ```python
-run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pretty: bool) -> int
+run_command(name: str, work: Callable[[], CommandResult], *, debug: bool, pretty: bool, plain_key: str | None = None) -> int
 ```
 
 Runs `work`, prints its envelope on stdout, writes one log line on stderr, and returns the exit code. It is the only
-place that prints an envelope. While `work` runs, stdout goes to `os.devnull`, so nothing else can break the
+place that prints an envelope. With `plain_key`, a successful call prints the named text field alone. While `work` runs, stdout goes to `os.devnull`, so nothing else can break the
 document. A `BettongError` becomes an entry in `errors`. Any other exception becomes `internal`.
 
 ### `CommandResult`

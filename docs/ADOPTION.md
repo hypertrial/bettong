@@ -102,10 +102,10 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    stops with `budget_exceeded`. `max_objects` and `max_total_bytes` count acquired source files only: Bettong's
    packs of rows and of evidence are not charged, whatever their number.
 
-9. Have the worked example written. Do this once the tables, claims, documents and `regression.expected` are final:
-   until `expected` lists every claim, the commands below refuse the contract (`contract_invalid`). The author is a
-   fresh session that has not seen the contract, the lab code or any result, wrote none of them and never ran as
-   operator. Give it [EXAMPLE.md](EXAMPLE.md), the path of the contract, one raw file as a sample of the format, how a
+9. Request the worked example once the tables, claims and documents are ready. The budgets, regression
+   and example entry can still be drafts. Give the author a fresh session dedicated to this one task.
+   It must have no access to the contract's contents, lab code or results. Give it
+   [EXAMPLE.md](EXAMPLE.md), the path of the contract, one raw file as a sample of the format, how a
    unit is named, and a folder below the contract's, such as `contracts/<slug>/example/`. Nothing else. It states the
    rule again in the [conventions](EXAMPLE.md#conventions) that both statements follow, works its cases, and records:
    `bettong example --contract <file> --example <example.json> --agent-id <id> --session-id <id>`. The role is
@@ -118,7 +118,9 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
 10. List the recorded file in the contract: `"example": {"file": <path below the contract's folder>, "sha256": <the
     example value that the command printed>}`. An exploratory contract may say `{"none_because": "..."}` instead, and
     then takes no `bettong example` command. Reviewers read the contract in words with `bettong check --words`, never
-    the author.
+    the author. Once the draft validates, run
+    `bettong check --repo . --data-dir <absolute-path> --reader <module>.reader:Reader`
+    with your trusted reader to catch file-format differences before freezing.
 
 11. Freeze, before any real data is read: `python -m <module>.cli freeze --agent-id <id> --session-id <id>`. This
     stamps the contract and pins its hash in the ledger. A frozen version never changes. A change is a new version
@@ -126,7 +128,9 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
     against the contract, and stops on any difference (`worked_example_mismatch`, `example_missing`, `example_changed`,
     `document_changed`, `same_session`, `example_objection`, `example_incomplete`), naming places only. On a mismatch,
     read the documents at those places and change the side that is wrong, never one to match the other. A changed
-    example needs a session that recorded none before; a changed contract needs a new record of the same example.
+    example needs a session that had never tried to record an example before the mismatch, including
+    mismatches during exploration, reader comparison and qualification. If the contract was wrong, have the
+    original session record the unchanged example again after the correction.
 
 12. Check the repo. Unless the claim is a mean, first replace `SYNTHETIC` in `src/<module>/cli.py` with cases of your
     own claim. Then run `make verify-fast`, which runs the synthetic test. It needs no data and must pass. Create an

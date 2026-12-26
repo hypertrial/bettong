@@ -20,7 +20,7 @@ from bettong.compare import (
     _rested,
     _unsupported,
 )
-from bettong.documents import _named, effective, row_dates
+from bettong.documents import _named, date_columns, effective, row_dates
 from bettong.errors import ValidationError
 from bettong.exact import format_rational, parse_rational
 from bettong.linear import solve_problem
@@ -410,14 +410,16 @@ def _near(field: Any, radius: tuple[str, Any], row: Mapping[str, str], name: str
     return number is not None and argument is not None and abs(number - limit) <= argument
 
 
-def _uncovered(rules: Rules, claim_id: str, units: Sequence[Mapping[str, Any]]) -> Iterator[str]:
+def _uncovered(
+    rules: Rules, claim_id: str, units: Sequence[Mapping[str, Any]], dates: Sequence[tuple[str, str]]
+) -> Iterator[str]:
     """Yield the codes and limits of a claim that no row of its cases reaches, by number and never by text."""
     claim = rules.claims[claim_id]
 
     def rows(table: str) -> Iterator[Mapping[str, str]]:
         return (row for unit in units for row in unit[table])
 
-    for table, name in used_fields(rules, claim_id):
+    for table, name in sorted(set(used_fields(rules, claim_id)).union(dates)):
         field = rules.tables[table].fields[name]
         texts = {row[name] for row in rows(table)}
         for at, code in enumerate(sorted(field.missing), 1):
@@ -509,5 +511,8 @@ def missing_cases(
                     f"{head}: no SAT and UNSAT case with the same records whose published number differs by one unit "
                     "in its last printed place"
                 )
-        missing += [f"{head}: {line}" for line in _uncovered(rules, claim_id, [case["rows"] for case in own])]
+        columns = date_columns(rules, contract_part, claim_id)
+        missing += [
+            f"{head}: {line}" for line in _uncovered(rules, claim_id, [case["rows"] for case in own], columns)
+        ]
     return missing

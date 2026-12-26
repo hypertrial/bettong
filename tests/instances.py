@@ -35,7 +35,7 @@ def _verifier() -> dict[str, str]:
 def contract() -> dict[str, Any]:
     """Exploratory contract: unsealed, one population, claim, tolerance, rule and allowed host."""
     return {
-        "schema": "bettong.contract/2",
+        "schema": "bettong.contract/3",
         "investigation": INVESTIGATION,
         "version": 1,
         "question": "Do the published widget counts agree with the widget records?",
@@ -120,6 +120,20 @@ def contract() -> dict[str, Any]:
         "promotion": {"min_coverage": "2/3", "max_inconclusive": 0},
         "publication": {"csv_columns": ["claim_id", "unit_ref", "count"], "allow_preliminary": False},
         "extensions": {},
+    }
+
+
+def example_facts(contract: dict[str, Any]) -> dict[str, Any]:
+    """Synthetic facts of a worked example for direct audit builders."""
+    if "none_because" in contract["example"]:
+        return dict(contract["example"])
+    return {
+        "sha256": contract["example"]["sha256"],
+        "cases": 1,
+        "reviewers": [],
+        "no_near_miss": 0,
+        "other_session": True,
+        "refused": [],
     }
 
 

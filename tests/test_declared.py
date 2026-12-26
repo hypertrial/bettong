@@ -364,6 +364,7 @@ def forge_candidate(run: Run, target: tuple[str, str], change: Change) -> None:
         inputs={**old["inputs"], "evidence": evidence_digest},
         made_by=old["made_by"],
         second_reader=old["second_reader"],
+        example=old["example"],
     )
     rows = evidence_rows(packs, contract=run.contract, listed=entries)
     columns = run.contract["publication"]["csv_columns"]

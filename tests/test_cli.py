@@ -22,7 +22,7 @@ from typing import Any, NamedTuple
 
 import lab
 import pytest
-from instances import data_sources, evidence, second_reader, with_value, without
+from instances import data_sources, evidence, example_facts, second_reader, with_value, without
 from lab import Formatter
 from test_lab_cli import FREEZE, OPERATOR, SLUG, Lab, make_lab, publish, snapshot, verb
 from test_lab_cli import run as run_lab
@@ -214,6 +214,7 @@ MADE_BY = {
 def _audit(contract: dict[str, Any], records: list[dict[str, Any]]) -> dict[str, Any]:
     audit = build_audit(
         contract=contract,
+        example=example_facts(contract),
         frame={"kind": "confirmation", "window": "synthetic window"},
         evidence=[records],
         expected_refs=[("mean", record["subject"]["ref"]) for record in records],

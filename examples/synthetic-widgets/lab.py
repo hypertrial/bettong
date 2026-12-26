@@ -301,7 +301,7 @@ def contract(golden_sha256: str) -> dict[str, Any]:
     Each claim reaches the coverage of 2/3 by two decided units of three.
     """
     return {
-        "schema": "bettong.contract/2",
+        "schema": "bettong.contract/3",
         "investigation": INVESTIGATION,
         "version": 1,
         "question": "Do the published count, min, mean and max of each invented widget match its readings?",

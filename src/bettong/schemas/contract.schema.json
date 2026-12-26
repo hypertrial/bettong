@@ -9,7 +9,7 @@
     "documents", "example"
   ],
   "properties": {
-    "schema": {"const": "bettong.contract/2"},
+    "schema": {"const": "bettong.contract/3"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "version": {"type": "integer", "minimum": 1},
     "question": {"$ref": "#/$defs/text"},
