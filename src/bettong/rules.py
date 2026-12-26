@@ -81,7 +81,8 @@ _MAX_CERTIFICATE_BITS = 4000  # the bits of the common denominator of one certif
 _MAX_CHECK_WORK = 2_000_000  # the units that check_answer counts, over all the certificates of one decision
 _EXACT = ("constant", Fraction())
 _BARE_UNITS = frozenset({"percent", "ratio", "fraction", "rate", "count", "number"})
-_UNIT = re.compile(r"\s*(?:1|([^\W\d_][\w ]*?)\s*(?:\^\s*(-?[0-9]{1,3}))?)\s*")
+# For stripped text. A name ends with \w, so that a long run of spaces can be read in one way only.
+_UNIT = re.compile(r"1|([^\W\d_](?:[\w ]*\w)?)\s*(?:\^\s*(-?[0-9]{1,3}))?")
 _NUMBER = re.compile(r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?|[0-9]+/[0-9]+)")
 _PLAIN = re.compile(r"[+-]?(?:[0-9]+(?:\.([0-9]+))?|\.([0-9]+))")
 
@@ -196,7 +197,7 @@ def _dimension(text: str, path: str, problems: set[str]) -> Counter[str] | None:
     parts = re.split(r"([*/])", text)
     powers: Counter[str] = Counter()
     for index in range(0, len(parts), 2):
-        match = _UNIT.fullmatch(parts[index])
+        match = _UNIT.fullmatch(parts[index].strip())
         if match is None or (match[1] or "").lower() in _BARE_UNITS:
             problems.add(f"{path}: not a unit that says of what")
             return None

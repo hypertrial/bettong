@@ -713,6 +713,13 @@ def test_a_run_left_early_keeps_the_workers_for_the_next() -> None:
         assert children(os.getpid()) == before
 
 
+def test_a_run_left_half_done_in_this_process_holds_nothing_open() -> None:
+    before = descriptors()
+    left = worker.Workers(1).run("echo", range(3), packs=3)
+    assert next(left) == 0
+    assert descriptors() == before
+
+
 @BOTH
 def test_a_pool_that_is_never_entered_opens_nothing(workers: int) -> None:
     before = descriptors()

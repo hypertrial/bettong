@@ -9,6 +9,7 @@ import pickle
 import random
 import re
 import sys
+import time
 from collections import Counter
 from fractions import Fraction
 from pathlib import Path
@@ -623,6 +624,12 @@ def test_bad_unit_text(unit: str) -> None:
     with pytest.raises(ValidationError) as info:
         two_units(unit, unit)
     assert info.value.code in {"rules_invalid", "schema_invalid"}
+
+
+def test_a_long_run_of_spaces_in_a_unit_is_read_in_one_way() -> None:
+    before = time.process_time()
+    test_bad_unit_text("m" + " " * 100_000 + "!")
+    assert time.process_time() - before < 5  # 2,000 spaces once took 8 s, growing with their cube
 
 
 @pytest.mark.parametrize("term", [number("1", "count"), {"unknown": "k"}], ids=["constant", "unknown"])

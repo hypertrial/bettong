@@ -242,7 +242,9 @@ class Pool:
             raise _internal("a pool needs at least one worker")
         self.workers = workers
         self._setup = None if setup is None else (_target(setup[0]), setup[1])
-        self._selector: selectors.BaseSelector  # made on entering: it holds a descriptor
+        # Made on entering, and only for children: it holds a descriptor, and a run in this process may be left
+        # half done, with nobody to close it.
+        self._selector: selectors.BaseSelector
         self._children: list[_Child] = []
         self._runner: _Runner | None = None
         self._entered = self._open = self._busy = False
@@ -253,13 +255,13 @@ class Pool:
         on a pool that was entered before."""
         if self._entered:
             raise _internal("a pool can be entered once")
-        self._selector = selectors.DefaultSelector()
         self._entered = True
         try:
             setup = b"" if self._setup is None else pickle.dumps(self._setup, _PROTOCOL)
             if self.workers == 1:
                 self._runner = _Runner(setup)
             else:
+                self._selector = selectors.DefaultSelector()
                 for _ in range(self.workers):
                     self._start(setup)
                 for child in self._children:
@@ -284,7 +286,7 @@ class Pool:
         self._open = False
         self._runner = None
         if not self._children:  # nothing that a Ctrl-C could leave behind, so it need not be held back
-            if self._entered:
+            if hasattr(self, "_selector"):  # the first child could not be started
                 self._selector.close()
             return
         with _no_interrupt():
