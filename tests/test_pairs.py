@@ -355,7 +355,9 @@ def test_two_claims_from_freeze_to_a_verified_kit(tmp_path: Path) -> None:
     assert "expected_units" not in audit["frame"]
 
     assert made["csv"] == CSV
-    assert made["edition"]["result"].startswith("average/w1 extreme/w2 extreme/w4 A second reader ")
+    assert made["edition"]["result"].startswith(
+        "average/w1 extreme/w2 extreme/w4 The worked example covers 1 case. The ledger records 0 refused freezes. A second reader "
+    )
 
     kit = tmp_path / "kit"
     build_replay_kit(

@@ -178,10 +178,9 @@ class _JsonReader:
 READER = _JsonReader()
 
 
-@pytest.mark.parametrize("wrong_format", [False, True], ids=["matching-json", "wrong-format"])
-def test_check_feeds_example_raw_files_to_the_explicit_reader(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], wrong_format: bool
-) -> None:
+def _reader_fixture(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], wrong_format: bool = False
+) -> tuple[Path, Path, Path]:
     from test_example_guide import FITS
 
     from bettong.canonical import sha256_hex
@@ -220,6 +219,14 @@ def test_check_feeds_example_raw_files_to_the_explicit_reader(
     (folder / "crates-contract-v1.json").write_text(json.dumps(contract), encoding="utf-8")
     data = tmp_path / "data"
     data.mkdir()
+    return repo, data, folder / "example" / "source.dat"
+
+
+@pytest.mark.parametrize("wrong_format", [False, True], ids=["matching-json", "wrong-format"])
+def test_check_feeds_example_raw_files_to_the_explicit_reader(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], wrong_format: bool
+) -> None:
+    repo, data, _ = _reader_fixture(tmp_path, capsys, wrong_format)
     READER.calls = 0
     code, output = _call(
         capsys,
@@ -292,3 +299,83 @@ def test_check_refuses_an_invalid_explicit_reader(
     )
     assert code != 0
     assert error in {item["code"] for item in json.loads(output)["errors"]}
+
+
+class _PathReader(_JsonReader):
+    def __init__(self) -> None:
+        super().__init__()
+        self.paths: list[Path] = []
+
+    def decode(self, raw_path: Path, contract: dict) -> list[dict]:
+        self.paths.append(raw_path)
+        if raw_path.suffix:
+            return []
+        return super().decode(raw_path, contract)
+
+
+class _WritingReader:
+    def decode(self, raw_path: Path, contract: dict) -> list[dict]:
+        raw_path.write_bytes(b"changed by the reader")
+        raise ValueError("synthetic reader failure")
+
+
+PATH_READER = _PathReader()
+WRITING_READER = _WritingReader()
+
+
+def test_check_reader_gets_one_digest_named_copy_per_unique_content(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bettong.canonical import sha256_hex
+
+    repo, data, source = _reader_fixture(tmp_path, capsys)
+    raw = source.read_bytes()
+    second = source.with_name("another.csv")
+    second.write_bytes(raw)
+    example_path = source.with_name("example.json")
+    example = json.loads(example_path.read_text(encoding="utf-8"))
+    example["cases"][0]["files"].append(example["cases"][0]["files"][0] | {"name": second.name})
+    encoded = json.dumps(example).encode()
+    example_path.write_bytes(encoded)
+    contract_path = repo / "contracts" / "crates-contract-v1.json"
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    contract["example"]["sha256"] = sha256_hex(encoded)
+    contract_path.write_text(json.dumps(contract), encoding="utf-8")
+    PATH_READER.paths.clear()
+    code, output = _call(
+        capsys,
+        "check",
+        "--repo",
+        str(repo),
+        "--data-dir",
+        str(data),
+        "--reader",
+        f"{__name__}:PATH_READER",
+        "--json",
+    )
+    errors = json.loads(output)["errors"]
+    assert "worked_example_mismatch" not in {error["code"] for error in errors}, output
+    assert len(PATH_READER.paths) == 1
+    assert PATH_READER.paths[0].name == sha256_hex(raw)
+    assert source.read_bytes() == second.read_bytes() == raw
+
+
+def test_check_reader_cannot_change_original_raw_file_even_on_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, data, source = _reader_fixture(tmp_path, capsys)
+    original = source.read_bytes()
+    code, output = _call(
+        capsys,
+        "check",
+        "--repo",
+        str(repo),
+        "--data-dir",
+        str(data),
+        "--reader",
+        f"{__name__}:WRITING_READER",
+        "--json",
+    )
+    assert code != 0
+    assert "adapter_failed" in {error["code"] for error in json.loads(output)["errors"]}
+    assert source.read_bytes() == original

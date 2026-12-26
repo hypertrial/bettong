@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from importlib.resources import files
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, NoReturn
 
 import bettong
@@ -25,7 +26,6 @@ from bettong.contracts import contract_content_sha256, load_contract, load_regis
 from bettong.documents import compile_contract
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
 from bettong.evidence import check_evidence, replay_evidence, replayer
-from bettong.example import example_files
 from bettong.ledger import ROLES, Actor, Ledger, RunState
 from bettong.pipeline import (
     Adapters,
@@ -33,6 +33,7 @@ from bettong.pipeline import (
     Run,
     _decoded_rows,
     _example_differences,
+    _example_sources,
     _mismatch,
     _read_example,
     acquire_sources,
@@ -753,7 +754,8 @@ def _check(args: argparse.Namespace) -> CommandResult:
     the named trusted reader checks the rows of each existing worked example's raw files against its cases.
 
     Returns data.checks [{name, status: ok|warn|fail, detail}], and one error per failed check, with its code and
-    next_action. No file contents appear in an error or a check. Raises nothing itself. Side effects: none.
+    next_action. No file contents appear in an error or a check. Raises nothing itself. With --reader, runs the trusted
+    reader on temporary copies in a fresh store and removes the store afterwards.
     """
     repo = Path(args.repo).resolve()
     data_dir = Path(args.data_dir)
@@ -1036,13 +1038,17 @@ def _check_example_reader(folder: Path, contract: Mapping[str, Any], reader: Any
     """Check the example's files and compare the trusted reader's rows with its cases."""
     example = _read_example(folder, contract)
     rules = compile_contract(contract)
-    base = folder / Path(contract["example"]["file"]).parent
     read: dict[str, list[tuple[str, str, Sequence[str]]]] = {}
-    for name, sha256 in example_files(example).items():
-        read[sha256] = [
-            (row["unit_ref"], row["table"], [row["values"][key] for key in rules.tables[row["table"]].fields])
-            for row, _ in _decoded_rows(reader, dict(contract), rules, base / name, sha256)
-        ]
+    with TemporaryDirectory(prefix="bettong-example-") as root, Store(Path(root).resolve()) as store:
+        for sha256 in _example_sources(store, folder, contract, example):
+            read[sha256] = [
+                (
+                    row["unit_ref"],
+                    row["table"],
+                    [row["values"][key] for key in rules.tables[row["table"]].fields],
+                )
+                for row, _ in _decoded_rows(reader, dict(contract), rules, store, sha256)
+            ]
     _read_example(folder, contract)  # a reader must not change its inputs
     differences = _example_differences(rules, example, read, "reader")
     if differences:

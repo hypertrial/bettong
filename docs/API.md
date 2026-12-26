@@ -1658,7 +1658,8 @@ because its pipe is closed or it was closed at start, the log line has the code 
   ledger of the investigation beside the contract's folder unless `--ledger` names one.
 - `check --repo PATH --data-dir PATH [--words] [--reader MODULE:ATTRIBUTE]` checks the repository and one
   data root. Supply a trusted reader instance or a class with a no-argument constructor to compare raw
-  example files with the cases before freezing. It runs that code locally. A missing import gives
+  example files with the cases before freezing. It runs that code locally on temporary copies named by
+  SHA-256, once per distinct file content as in the pipeline, and removes the temporary store. A missing import gives
   `reader_unavailable`, a bad interface `reader_invalid`, and different rows `worked_example_mismatch`.
   An adjacent `bettong.example/1` file is skipped when listing contracts. A check's `status` may be `warn`, which fails nothing: `second_reader_imports_lab`, when a listed file of a
   second reader imports the lab's package or a module named `reader`. It is a plain text search, so only a hint.

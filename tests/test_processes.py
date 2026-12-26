@@ -964,7 +964,9 @@ def test_walks_of_the_rows_at_once_give_the_same_with_workers(at: Stage, tmp_pat
             assert not has_children()
             manifest = asset(run, "manifest")
             found.append((result.outputs, manifest["result"]))
-    assert found[0] == found[1] and found[0][1].startswith("13 rows, twice A second reader ")
+    assert found[0] == found[1] and found[0][1].startswith(
+        "13 rows, twice The worked example covers 1 case. The ledger records 0 refused freezes. A second reader "
+    )
 
 
 def test_an_unknown_csv_column_is_refused_alike(tmp_path: Path, eager: None) -> None:

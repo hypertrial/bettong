@@ -557,7 +557,10 @@ def test_without_a_second_reader_nothing_is_ever_promoted(tmp_path: Path) -> Non
         lab.phase(run, CANDIDATE)
         manifest, audit, packs = asset(run, "manifest"), asset(run, "audit"), evidence_packs(run)
     assert manifest["status"] == "preliminary"
-    assert manifest["result"] == f"1 of 3 published means disagree No second reader: {reason}"
+    assert (
+        manifest["result"]
+        == f"1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. No second reader: {reason}"
+    )
     with lab.open(**VERIFIER) as run:
         refused("exploratory_not_promotable", lab.phase, run, ATTEST)
     with lab.open() as run:
@@ -643,7 +646,7 @@ def test_the_audit_and_the_headline_say_what_the_second_reader_agreed_on(tmp_pat
     with told.open() as run:
         manifest = asset(run, "manifest")
     assert manifest["result"] == (
-        "1 of 3 published means disagree A second reader read the raw files again and agreed on 6 rows, 3 pairs "
+        "1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. A second reader read the raw files again and agreed on 6 rows, 3 pairs "
         "and 2 verdicts."
     )
 

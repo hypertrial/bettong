@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import shutil
+import sys
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
@@ -33,7 +34,9 @@ EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "synthetic-widgets"
 _spec = importlib.util.spec_from_file_location("widgets_lab", EXAMPLE / "lab.py")
 assert _spec is not None and _spec.loader is not None
 widgets = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(widgets)
+with pytest.MonkeyPatch.context() as patch:
+    patch.setattr(sys, "dont_write_bytecode", True)
+    _spec.loader.exec_module(widgets)
 
 AUTHOR = Actor("scaffolder", "widgets-author", "author-session")
 OPERATOR = Actor("operator", "widgets-operator", "operator-session")

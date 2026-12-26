@@ -91,8 +91,8 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    whose `expected` leaves out a claim (`contract_invalid`).
 
 7. Fill the contract, `contracts/<slug>-contract-v1.json`. Replace every TODO, and replace the `4/5` placeholder in
-   `promotion`. Declare in `tables` what a source holds, with each field's missing codes and unit, and give each claim
-   `check: "lab"` and the `fields` it uses. Keep `policy.allowed_hosts` empty for local files. Put the units under `extensions` as `x_...` keys,
+   `promotion`. Declare in `tables` what a source holds, with each field's missing codes and unit, and give each lab claim
+   `check: "lab"` and the `fields` it uses. For declared equations use `check: "linear"`. Keep `policy.allowed_hosts` empty for local files. Put the units under `extensions` as `x_...` keys,
    because the reader gets only the contract. Validate it with `bettong validate contract <file>`.
    Register each source in `contracts/data-sources.json`, and add one request per file to `REQUESTS` in
    `src/<module>/cli.py`. `fetch` refuses an empty `REQUESTS` (`request_invalid`).

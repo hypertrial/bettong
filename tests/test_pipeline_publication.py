@@ -247,7 +247,7 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     assert manifest["attestation"] == digest_of(attestation)
     rows = sum(compared["rows"].values())
     assert manifest["result"] == (
-        f"1 of 3 published means disagree A second reader read the raw files again and agreed on {rows} rows, 3 "
+        f"1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. A second reader read the raw files again and agreed on {rows} rows, 3 "
         "pairs and 2 verdicts."
     )
     assert {source["url"] for source in manifest["sources"]} == {FEED_URL, "local:archive"}

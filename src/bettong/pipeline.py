@@ -1058,21 +1058,29 @@ def _not_the_author(operator: bool) -> PolicyDeniedError:
     )
 
 
+def _example_sources(
+    store: Store, folder: Path, contract: Mapping[str, Any], example: Mapping[str, Any]
+) -> list[str]:
+    """Store every listed file and return the unique digests in the order readers receive them."""
+    listed = contract["example"]["file"]
+    files = example_files(example)
+    for name, sha256 in files.items():
+        if store.ingest_file(folder / _beside(listed, name)) != sha256:
+            raise _changed_example()
+    return sorted(set(files.values()))
+
+
 def _ingest_example(run: Run) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
     """Return the worked example, and the rows the reader decodes from each of its raw files, by their SHA-256.
 
     Raises the errors of _read_example, the store and the reader. Side effects: the files are stored.
     """
     example = _read_example(run.folder, run.contract)
-    listed = run.contract["example"]["file"]
-    files = example_files(example)
-    for name, sha256 in files.items():
-        if run.store.ingest_file(run.folder / _beside(listed, name)) != sha256:
-            raise _changed_example()
+    digests = _example_sources(run.store, run.folder, run.contract, example)
     rules = _rules(run)
     read = {
         sha256: _unpacked(rules, (loads_strict(line) for _, line in _decode_file(run, rules, sha256)))
-        for sha256 in sorted(set(files.values()))
+        for sha256 in digests
     }
     return example, read
 
@@ -1516,15 +1524,14 @@ def _part(encoded: bytes) -> str:
 
 def _decode_file(run: Run, rules: Rules, sha256: str) -> Iterator[tuple[dict[str, Any], bytes]]:
     """Yield each valid row of one source file with its line in a pack. Refuse the others at the end."""
-    path = run.store.raw_path(sha256)
-    yield from _decoded_rows(run.adapters.reader, run.contract, rules, path, sha256)
-    run.store.raw_path(sha256)  # hashed again, in case the reader changed the file
+    yield from _decoded_rows(run.adapters.reader, run.contract, rules, run.store, sha256)
 
 
 def _decoded_rows(
-    reader: ReaderAdapter, contract: dict[str, Any], rules: Rules, path: Path, sha256: str
+    reader: ReaderAdapter, contract: dict[str, Any], rules: Rules, store: Store, sha256: str
 ) -> Iterator[tuple[dict[str, Any], bytes]]:
     """Apply identical validation and bounded error reporting in the pipeline and the CLI."""
+    path = store.raw_path(sha256)
     found = call_adapter("reader", lambda: iter(reader.decode(path, deepcopy(contract))))
     problems = _Problems()
     for at in count():
@@ -1536,6 +1543,7 @@ def _decoded_rows(
         else:
             problems.add(f"$[{at}]{problem}" for problem in pulled)
     _refuse("observation_invalid", problems)
+    store.raw_path(sha256)  # hashed again, in case the reader changed the file
 
 
 def _pull(rules: Rules, found: Iterator[Any], sha256: str) -> tuple[dict[str, Any], bytes] | list[str] | None:
