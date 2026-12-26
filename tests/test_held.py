@@ -3,6 +3,7 @@
 Uses the tank lab of test_declared: "total" is a declared claim, "seen" a lab claim over the same units.
 """
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -379,6 +380,8 @@ def test_junk_for_controls_is_a_failed_adapter(tmp_path: Path, controls: Any) ->
 PROGRAM = """import os, sys, time
 asked = sys.stdin.read()
 if os.path.exists(sys.argv[0] + ".arm"):
+    with open(sys.argv[0] + ".pids", "a") as started:
+        started.write(f"{os.getpid()}\\n")
     if FAIL and '"59/20"' in asked:
         time.sleep(1)
         sys.exit(4)
@@ -393,10 +396,25 @@ def _program(root: Path, fail: bool = False) -> Path:
     return program
 
 
+def _started(program: Path) -> list[int]:
+    """The armed programs that ever ran. They say so themselves: what ps shows differs between systems."""
+    listed = Path(f"{program}.pids")
+    return [int(pid) for pid in listed.read_text().split()] if listed.exists() else []
+
+
 def _alive(program: Path) -> list[int]:
-    listed = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True, check=True)
-    lines = [line.split(None, 1) for line in listed.stdout.splitlines()]
-    return [int(pid) for pid, command in lines if command.endswith(str(program))]
+    left = []
+    for pid in _started(program):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, 0)
+            left.append(pid)
+    return left
+
+
+def _wait_for_two(program: Path) -> None:
+    end = time.monotonic() + 30
+    while len(_alive(program)) < 2 and time.monotonic() < end:
+        time.sleep(0.05)
 
 
 def _gone(program: Path) -> bool:
@@ -429,12 +447,18 @@ def test_no_second_program_outlives_its_worker(
     program = _program(tmp_path, how == "a pack fails")
     lab = with_second(tmp_path / "lab", [sys.executable, str(program)])
     lab.reach("build_audit_report")
-    interrupt = threading.Timer(2, lambda: os.kill(os.getpid(), signal.SIGINT))
+
+    def stop() -> None:
+        _wait_for_two(program)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    interrupt = threading.Thread(target=stop, daemon=True)
     _asking(lab, program, monkeypatch, interrupt.start if how == "interrupted" else lambda: None)
     with opened(lab, 2) as run:
         failure = KeyboardInterrupt if how == "interrupted" else BettongError
         with pytest.raises(failure):
             lab.phase(run, QUALIFY)
+    assert len(_started(program)) >= 2
     assert _gone(program)
 
 
@@ -457,10 +481,8 @@ with T.opened(lab, 2) as run:
 """
     parent = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).parent), str(tmp_path)])
     try:
-        end = time.monotonic() + 30
-        while len(_alive(program)) < 2 and parent.poll() is None and time.monotonic() < end:
-            time.sleep(0.05)
-        assert len(_alive(program)) == 2
+        _wait_for_two(program)
+        assert (len(_alive(program)), parent.poll()) == (2, None)
     finally:
         parent.kill()
         parent.wait()
