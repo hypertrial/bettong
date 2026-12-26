@@ -269,7 +269,7 @@ def test_replay_verb_replays_every_record_of_the_state(tmp_path: Path) -> None:
     ]
 
 
-def test_a_lab_replay_that_contradicts_records_reports_them_all_and_fails(tmp_path: Path) -> None:
+def test_a_lab_replay_ends_at_the_first_contradiction_and_reports_what_it_counted(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     exact = dataclasses.replace(
         lab.adapters,
@@ -283,7 +283,8 @@ def test_a_lab_replay_that_contradicts_records_reports_them_all_and_fails(tmp_pa
     replayed = verb(lab, "replay", *OPERATOR, adapters=wrong)
     assert (replayed.code, codes(replayed)) == (2, ["verdict_mismatch"])
     report = replayed.envelope["data"]["phases"][0]["data"]
-    assert (report["verified"], report["inconclusive"], report["failed"]) == (1, 1, 1)
+    # widget-2 is the first that is contradicted, and the batch ends there.
+    assert (report["verified"], report["inconclusive"], report["failed"]) == (1, 0, 1)
 
     # A batch whose event cannot be written reports what it counted itself, not what the last event holds.
     other = dataclasses.replace(exact, replay=lambda record: Verdict.UNSAT)

@@ -367,18 +367,13 @@ def _check_content(
             )
         if not cited <= {_source_key(source) for source in manifest["sources"]}:
             raise _refused("kit_source_uncited", "the manifest does not cite a source that the evidence uses")
-    # inputs names the digest of the evidence index, which the audit repeats. An attested kit must hold to it.
+    # inputs names the digest of the evidence index, whose made_by and packs the audit repeats.
     inputs = audit["inputs"]
-    if attestation is not None or "evidence" in inputs:
-        index = {
-            "made_by": audit["made_by"],
-            "observations": inputs.get("observations"),
-            "packs": audit["packs"],
-        }
-        if inputs.get("evidence") != digest_of(index):
-            raise _refused(
-                "kit_audit_mismatch", "the audit's made_by and packs are not those of its evidence input"
-            )
+    index = {"made_by": audit["made_by"], "observations": inputs.get("observations"), "packs": audit["packs"]}
+    if inputs.get("evidence") != digest_of(index):
+        raise _refused(
+            "kit_audit_mismatch", "the audit's made_by and packs are not those of its evidence input"
+        )
     if attestation is None:
         if manifest is not None and manifest["attestation"] is not None:
             raise _refused("kit_missing_file", "the manifest names an attestation that the kit lacks")

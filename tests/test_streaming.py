@@ -298,16 +298,8 @@ def test_index_is_true_and_no_unit_is_split(tmp_path: Path, monkeypatch: pytest.
         assert observed.keys() == {"packs"}
         everything: list[tuple[str, str, str, str, str]] = []
         for entry in observed["packs"]:
-            assert entry.keys() == {
-                "sha256",
-                "first",
-                "last",
-                "units",
-                "rows",
-                "names",
-            }  # names: a light pack
+            assert entry.keys() == {"sha256", "units", "rows", "names"}  # names: a light pack
             rows = [parsed(line) for line in pack_lines(run, entry["sha256"])]
-            assert (entry["first"], entry["last"]) == (rows[0][0], rows[-1][0])
             assert (entry["units"], entry["rows"]) == (len({row[0] for row in rows}), len(rows))
             tables: dict[str, set[str]] = {}
             for row in rows:
@@ -319,7 +311,10 @@ def test_index_is_true_and_no_unit_is_split(tmp_path: Path, monkeypatch: pytest.
         assert [entry["units"] for entry in observed["packs"]] == [4, 4, 2]
         assert everything == sorted(set(everything))  # unit, table, record key, source, ref
         assert len(everything) == len(first) + len(second)
-        ends = [(entry["first"], entry["last"]) for entry in observed["packs"]]
+        units = [
+            [parsed(line)[0] for line in pack_lines(run, entry["sha256"])] for entry in observed["packs"]
+        ]
+        ends = [(found[0], found[-1]) for found in units]
         assert all(last < start for (_, last), (start, _) in zip(ends, ends[1:], strict=False))
 
 
@@ -629,8 +624,6 @@ def _entry(at: int, **changes: Any) -> Any:
 
 
 LIES = {
-    "first": _entry(1, first=UNITS[0]),
-    "last": _entry(0, last=UNITS[13]),
     "units": _entry(2, units=1),
     "rows": _entry(3, rows=0),
     "reversed": lambda packs: packs[::-1],

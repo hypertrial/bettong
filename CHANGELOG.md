@@ -6,17 +6,17 @@
   is `{made_by, observations, packs}`, a record loses `validator`, the audit loses `rows` and `generated_by` and gains
   `packs` and `made_by`, and the manifest loses `evidence_content_sha256`: its claim digest covers the audit's packs.
   Every reader checks hash, strict order, one contract and seals, and every gate counts again from the packs. A replay
-  kit holds `evidence/<sha256>.jsonl`, and refuses oversized input (`kit_too_large`); one with an attestation needs
-  `audit.inputs.evidence`, the digest of its evidence index. `replay_evidence_record` takes a
-  record's digest only, and the new `replay_evidence_records` replays the whole evidence in one pass and one event, as
-  a lab's `replay` now does: it goes on past a failed record and then fails with the first error, a `verdict_mismatch`
-  before any other. A formatter gets an iterable over the rows, which it may walk again but has no length or index.
+  kit holds `evidence/<sha256>.jsonl`, and refuses oversized input (`kit_too_large`); every kit needs
+  `audit.inputs.evidence`, the digest of its evidence index. `replay_evidence_record` takes a record's digest only,
+  and the new `replay_evidence_records` replays the whole evidence in one pass and one event, as a lab's `replay` now
+  does: it goes on past a failed record and then fails with the first error, but stops at once at a
+  `verdict_mismatch`. A formatter gets an iterable over the rows, which it may walk again but has no length or index.
   `build_evidence` no longer takes `actor` and `git_revision`; `build_audit` takes `made_by`; `check_coverage`,
   `audit_failures`, `can_promote` and `validate_manifest` take packs; `KitResult` has `claims`, `unverified` and
-  `blocking` in place of `records`. New: `golden_too_large` (a contract with over 10,000 golden pairs) and
-  `record_too_large` (a record over 16 MiB); the session that `audit.made_by` names may not attest. `invalid_verdict`,
-  `missing_digest` and `duplicate_evidence` are gone. New schema numbers: `bettong.evidence/4`,
-  `bettong.audit-report/3` and `bettong.manifest/4`.
+  `blocking` in place of `records`, and so has the data of `bettong replay KIT`. New: `golden_too_large` (a contract
+  with over 10,000 golden pairs) and `record_too_large` (a record over 16 MiB); the session that `audit.made_by` names
+  may not attest. `invalid_verdict`, `missing_digest` and `duplicate_evidence` are gone. New schema numbers:
+  `bettong.evidence/4`, `bettong.audit-report/3` and `bettong.manifest/4`.
 - Breaking, with no conversion: the rows of a population are kept on disk. The asset `observations` lists packs of
   rows, sorted by unit, and `units` lists packs of `[claim_id, unit_ref, present]`; every other record is as before.
   `decode_population`, not `validate_population`, now raises `duplicate_record`, and it refuses a unit with more than

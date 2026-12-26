@@ -806,13 +806,14 @@ def test_another_maker_is_refused_unless_the_evidence_input_is_redone(
     assert (result.verified, result.inconclusive) == (2, 1)
 
 
+@pytest.mark.parametrize("attested_too", [True, False], ids=["attested", "no attestation"])
 @pytest.mark.parametrize(
     "inputs", [{}, {"observations": DIGEST_A, "evidence": DIGEST_A}], ids=["none", "another"]
 )
-def test_an_attested_kit_must_name_the_digest_of_its_evidence_index(
-    tmp_path: Path, inputs: dict[str, str]
+def test_a_kit_must_name_the_digest_of_its_evidence_index(
+    tmp_path: Path, inputs: dict[str, str], attested_too: bool
 ) -> None:
-    parts = make_parts(NARROW)
+    parts = make_parts(NARROW) if attested_too else bare(make_parts(NARROW))
     forged = {**parts, "audit": {**parts["audit"], "inputs": inputs}}
     refusal(lambda: verify_replay_kit(write_kit(tmp_path / "kit", forged)), "kit_audit_mismatch")
 
@@ -1040,6 +1041,7 @@ def test_a_kit_is_fully_replayed_only_when_every_decisive_record_is_verified_and
         inputs={},
         made_by=MADE_BY,
     )
+    audit = evidenced(audit)
     build_replay_kit(tmp_path / "kit", **{**parts, "evidence": evidence, "audit": audit})
     solver = FakeSolver([Verdict(answer) for answer in answers])
     result = verify_replay_kit(tmp_path / "kit", solver=solver)

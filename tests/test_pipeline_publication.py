@@ -48,6 +48,7 @@ from lab import (
     golden_regression,
     kill_at,
     lean_lab,
+    pairs,
     patched,
     publishable,
     raising,
@@ -78,7 +79,7 @@ from bettong.pipeline import PHASES, SIDE_PATHS, Run
 from bettong.publication import build_manifest, validate_manifest
 from bettong.replaykit import build_replay_kit, verify_replay_kit
 from bettong.solver import SolverResult, Verdict, run_solver
-from bettong.testing import FEASIBLE, claim_result, exploratory_contract
+from bettong.testing import FEASIBLE, claim_result, exploratory_contract, observations
 
 HERE = list(PHASES)[list(PHASES).index("replicate_independent") :]
 CANDIDATE, ATTEST, PROMOTE = "build_publication_candidate", "attest_publication", "promote_publication"
@@ -1527,36 +1528,96 @@ def test_all_records_are_replayed_in_one_event(
         assert (run.state.phase, run.state.digests) == (before.phase, before.digests)
 
 
-def test_a_failed_record_does_not_stop_the_batch_and_a_contradiction_is_the_error(at: At) -> None:
+def engineless(payload: str, timeout: float) -> SolverResult:
+    """A solver that is not the contract's for widget-1, and says SAT of everything."""
+    named = payload == claim_result(*CASES["widget-1"])["derivation"]["payload"]
+    return SolverResult(Verdict.SAT, engine="fake" if named else "z3")
+
+
+def test_a_failed_record_does_not_stop_the_batch(at: At) -> None:
     lab = at("check_population")
+    right = fake_solver()
 
     def solver(payload: str, timeout: float) -> SolverResult:
-        if payload == claim_result(*CASES["widget-1"])["derivation"]["payload"]:
-            return SolverResult(Verdict.SAT, engine="fake")  # engine_mismatch, found first
-        return SolverResult(Verdict.SAT, engine="z3")  # widget-2 is recorded UNSAT
+        found = engineless(payload, timeout)
+        return found if found.engine == "fake" else right(payload, timeout)
+
+    with lab.open(solver=solver) as run:
+        refused("engine_mismatch", lab.phase, run, "replay_evidence_records")
+        report = run.store.get_asset(lab.ledger.events()[-1]["outputs"]["replay"])
+        assert (report["verified"], report["inconclusive"], report["failed"]) == (1, 1, 1)
+        assert report["stopped"] is None
+        assert report["blocking"] == report["unverified"][0]
+
+
+def test_the_batch_ends_at_the_first_contradiction_which_is_its_error(at: At) -> None:
+    """At once: a process that dies later would take with it what only the end of the batch writes."""
+    lab = at("check_population")
+    asked: list[str] = []
+
+    def solver(payload: str, timeout: float) -> SolverResult:
+        asked.append(payload)
+        return engineless(payload, timeout)  # widget-2, the second, is recorded UNSAT
 
     with lab.open(solver=solver) as run:
         refused("verdict_mismatch", lab.phase, run, "replay_evidence_records")
         event = lab.ledger.events()[-1]
         assert (event["status"], event["error"]["code"]) == ("failed", "verdict_mismatch")
         report = run.store.get_asset(event["outputs"]["replay"])
-        assert (report["verified"], report["inconclusive"], report["failed"]) == (0, 1, 2)
-        assert [(item["unit_ref"], item["detail"]) for item in report["unverified"][:2]] == [
+        assert (report["verified"], report["inconclusive"], report["failed"]) == (0, 0, 2)
+        assert [(item["unit_ref"], item["detail"]) for item in report["unverified"]] == [
             ("widget-1", "engine_mismatch"),
             ("widget-2", "verdict_mismatch"),
         ]
-        assert report["blocking"] == report["unverified"][0]
+        assert report["stopped"] == "verdict_mismatch" and len(asked) == 2
 
 
-def test_a_batch_that_the_budget_stops_still_records_its_contradiction(tmp_path: Path) -> None:
-    lab = publishable(tmp_path, budgets=budgets(max_solver_calls=3))  # 2 to check, 1 for the batch
-    lab.reach("check_population")
-    with lab.open(solver=lambda payload, timeout: SolverResult(Verdict.UNSAT, engine="z3")) as run:
+def test_a_contradiction_stops_the_batch_before_the_next_record(at: At) -> None:
+    lab = at("check_population")
+    asked: list[str] = []
+
+    def solver(payload: str, timeout: float) -> SolverResult:
+        asked.append(payload)
+        return SolverResult(Verdict.UNSAT, engine="z3")  # widget-1 is recorded SAT
+
+    with lab.open(solver=solver) as run:
         refused("verdict_mismatch", lab.phase, run, "replay_evidence_records")
-        event = lab.ledger.events()[-1]
-        assert event["error"]["code"] == "verdict_mismatch"
-        report = run.store.get_asset(event["outputs"]["replay"])
-        assert (report["failed"], report["stopped"]) == (1, "budget_exceeded")
+    assert len(asked) == 1
+
+
+def test_the_batch_reads_checked_packs(at: At) -> None:
+    lab = at("check_population")
+    with lab.open() as run:
+        index = asset(run, "evidence")
+        found = run.store.get_pack(index["packs"][0]["sha256"])
+        found[0]["assumptions"] = ["added, and not sealed again"]
+        index["packs"][0]["sha256"] = run.store.put_pack(map(canonical_json_bytes, found))
+        forge(run, "check_population", evidence=run.store.put_asset(index))
+        refused("seal_mismatch", lab.phase, run, "replay_evidence_records")
+
+
+def test_a_batch_without_evidence_is_refused(at: At) -> None:
+    lab = at("validate_population")
+    with lab.open() as run:
+        refused("evidence_missing", lab.phase, run, "replay_evidence_records")
+
+
+def test_the_batch_lists_the_first_20_records_that_it_did_not_verify(tmp_path: Path) -> None:
+    units = [f"unit-{n:02}" for n in range(21)]
+    reader = patched(
+        Reader,
+        expected_units=lambda self, contract: pairs(units),
+        decode=lambda self, path, contract: [
+            row for unit in units for row in observations(*CASES["widget-3"], unit_ref=unit)
+        ],
+    )
+    lab = publishable(tmp_path)
+    lab.adapters["reader"] = reader
+    lab.reach("check_population")
+    with lab.open() as run:
+        report = lab.phase(run, "replay_evidence_records").data
+    assert report["inconclusive"] == 21
+    assert [item["unit_ref"] for item in report["unverified"]] == units[:20]
 
 
 @pytest.mark.parametrize(
@@ -1565,8 +1626,9 @@ def test_a_batch_that_the_budget_stops_still_records_its_contradiction(tmp_path:
         (KeyboardInterrupt(), "interrupted"),
         (RuntimeError(), "internal"),
         (ValidationError("synthetic", code="object_corrupt"), "object_corrupt"),
+        (PolicyDeniedError("synthetic", code="budget_exceeded"), "budget_exceeded"),
     ],
-    ids=["interrupted", "internal", "corrupt"],
+    ids=["interrupted", "internal", "corrupt", "budget"],
 )
 def test_a_batch_that_is_cut_short_says_what_stopped_it(
     at: At, monkeypatch: pytest.MonkeyPatch, error: BaseException, stopped: str
@@ -1967,22 +2029,36 @@ def test_a_malformed_claim_reaches_no_second_method(at: At, change: Changes) -> 
         assert (solver.calls, run.usage.solver_calls) == ([], 0)
 
 
-@pytest.mark.parametrize("golden_fails", [False, True], ids=["nothing failed", "golden failed"])
-def test_a_budget_that_runs_out_while_the_gate_counts_is_not_a_finding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, golden_fails: bool
+@pytest.mark.parametrize(
+    ("found", "expected"),
+    [
+        ("nothing", set()),
+        ("golden", {"golden_regression"}),
+        ("unit", {"missing_units", "claim_coverage_below_minimum"}),
+        ("coverage", {"claim_coverage_below_minimum"}),
+    ],
+)
+def test_a_budget_that_runs_out_while_the_gate_counts_hides_no_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: str, expected: set[str]
 ) -> None:
-    changes = {"regression": golden_regression("SAT")} if golden_fails else {}
+    changes = {
+        "golden": {"regression": golden_regression("SAT")},
+        "coverage": promotion(min_coverage="1"),  # widget-3 has no mean
+    }.get(found, {})
     lab = publishable(tmp_path, **changes)
+    if found == "unit":
+        lab.adapters["reader"] = patched(
+            Reader, expected_units=lambda self, contract: pairs([*CASES, "widget-9"])
+        )
     lab.reach("build_audit_report")
     clock, controls = Clock(), pipeline.run_negative_controls
     monkeypatch.setattr(time, "monotonic", clock)
     monkeypatch.setattr(pipeline, "run_negative_controls", clock.slow(10**6, controls))
     with lab.open() as run:
-        if golden_fails:  # what was found before the gate counted stays a finding
+        if expected:  # what needs no pack to be judged stays a finding
             refused("not_qualified", lab.phase, run, QUALIFY)
             results = run.store.get_asset(lab.ledger.events()[-1]["outputs"]["qualification"])
-            codes = {failure["code"] for failure in results["failures"]}
-            assert codes == {"golden_regression", "budget_exceeded"}
+            assert {failure["code"] for failure in results["failures"]} == expected | {"budget_exceeded"}
         else:
             error = refused("budget_exceeded", lab.phase, run, QUALIFY)
             assert isinstance(error, PolicyDeniedError)
@@ -2006,6 +2082,30 @@ def test_a_pack_damaged_between_the_audit_and_the_gate_is_no_gate_failure(
         code = "object_corrupt" if how == "changed" else "object_missing"
         refused(code, lab.phase, run, QUALIFY)
         assert "qualification" not in lab.ledger.events()[-1]["outputs"]
+
+
+def test_a_replay_found_inconclusive_before_the_budget_runs_out_stays_a_finding(
+    at: At, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = at("build_audit_report")
+    clock, controls, right = Clock(), pipeline.run_negative_controls, fake_solver()
+    judged: list[bool] = []  # the controls have run, so what follows is the gate and its replays
+
+    def solver(payload: str, timeout: float) -> SolverResult:
+        if not judged:
+            return right(payload, timeout)
+        clock.now += 10**6
+        return SolverResult(Verdict.UNKNOWN, engine="z3")
+
+    monkeypatch.setattr(time, "monotonic", clock)
+    monkeypatch.setattr(
+        pipeline, "run_negative_controls", lambda *args: judged.append(True) or controls(*args)
+    )
+    with lab.open(solver=solver) as run:
+        refused("not_qualified", lab.phase, run, QUALIFY)
+        results = run.store.get_asset(lab.ledger.events()[-1]["outputs"]["qualification"])
+        codes = {failure["code"] for failure in results["failures"]}
+        assert codes == {"replay_inconclusive", "budget_exceeded"}
 
 
 def test_an_attestation_by_the_session_that_made_the_evidence_does_not_promote(
@@ -2070,6 +2170,19 @@ def test_an_index_of_units_that_names_no_claim_leaves_nothing_unchecked(at: At) 
         assert sum(data["verdicts"].values()) == len(records(run)) == 3
 
 
+def test_replay_by_digest_looks_past_an_index_that_cannot_be_read(at: At) -> None:
+    lab = at("check_population")
+    with lab.open() as run:
+        address = records(run)[0]["digest"]
+    changed = claiming(lambda result: {"assumptions": ["checked again"]})
+    with lab.open(checker=changed) as run:
+        lab.phase(run, "check_population")
+        path = lab.data_root / "assets" / f"{run.state.digests['evidence']}.json"
+        damage(path)  # the newest index, which is searched first
+        assert lab.phase(run, "replay_evidence_record", digest=address).data["status"] == "verified"
+        refused("object_corrupt", lab.phase, run, "replay_evidence_record", digest="a" * 64)
+
+
 @pytest.mark.parametrize("how", ["changed", "gone"])
 def test_replay_by_digest_looks_past_a_pack_that_cannot_be_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
@@ -2088,6 +2201,13 @@ def test_replay_by_digest_looks_past_a_pack_that_cannot_be_read(
         # Not "no evidence holds it": what could not be read may.
         error = refused(code, lab.phase, run, "replay_evidence_record", digest="a" * 64)
         assert sha256 in error.message
+
+
+def test_an_evidence_asset_that_is_no_object_is_named(at: At) -> None:
+    lab = at("check_population")
+    with lab.open() as run:
+        forge(run, "check_population", evidence=run.store.put_asset(["not an object"]))
+        refused("evidence_mismatch", lab.phase, run, "replay_evidence_record", digest="a" * 64)
 
 
 @pytest.mark.parametrize(

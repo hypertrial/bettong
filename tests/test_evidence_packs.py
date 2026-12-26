@@ -1253,7 +1253,7 @@ def measure(root: Path, units: int, step: str) -> dict[str, float]:
     import resource
 
     start = time.monotonic()
-    if step == "check":
+    if step == "population":
         root.mkdir()
         changes = {
             "budgets": {
@@ -1270,7 +1270,7 @@ def measure(root: Path, units: int, step: str) -> dict[str, float]:
         write_json(lab.archive_path, {})
         lab = large(root, units)
         with lab.open() as run:
-            lab.advance(run, CHECK)
+            lab.advance(run, "validate_population")
     elif step == "kit verification":
         assert verify_replay_kit(root / "kit", solver=Cheap()).verified == units
     else:
@@ -1288,6 +1288,7 @@ def measure(root: Path, units: int, step: str) -> dict[str, float]:
                 if step == "audit":
                     lab.phase(run, "replicate_independent")
                 names = {
+                    "check": CHECK,
                     "audit": AUDIT,
                     "qualification": QUALIFY,
                     "candidate": CANDIDATE,
@@ -1300,8 +1301,9 @@ def measure(root: Path, units: int, step: str) -> dict[str, float]:
 
 
 @pytest.mark.skipif(os.environ.get("BETTONG_SLOW") != "1", reason="slow; set BETTONG_SLOW=1")
-def test_peak_memory_after_the_check_does_not_grow_with_the_population(tmp_path: Path) -> None:
-    steps = ("check", "audit", "qualification", "candidate", "attestation", "kit build", "kit verification")
+def test_peak_memory_from_the_check_on_does_not_grow_with_the_population(tmp_path: Path) -> None:
+    steps = ("population", "check", "audit", "qualification", "candidate", "attestation", "kit build")
+    steps += ("kit verification",)
     found: dict[str, dict[int, dict[str, float]]] = {step: {} for step in steps}
     for units in (10_000, 100_000):
         for step in steps:
@@ -1313,4 +1315,6 @@ def test_peak_memory_after_the_check_does_not_grow_with_the_population(tmp_path:
             print(step, units, found[step][units], flush=True)
     grown = {step: round(n[100_000]["peak"] / n[10_000]["peak"], 2) for step, n in found.items()}
     print(grown)
-    assert {step: ratio for step, ratio in grown.items() if step != "check" and ratio > 1.3} == {}, found
+    # Up to validate_population the names of all units are held once; test_streaming.py bounds that, with real rows.
+    del grown["population"]
+    assert {step: ratio for step, ratio in grown.items() if ratio > 1.3} == {}, found

@@ -1353,8 +1353,8 @@ def _lab_correct(lab: _Lab, args: argparse.Namespace) -> CommandResult:
 
 def _lab_replay(lab: _Lab, args: argparse.Namespace) -> CommandResult:
     """Replay every evidence record of the current state, in one phase. Succeeds like a kit: every decisive record
-    verified, and at least one verified. Otherwise BlockedError (replay_inconclusive), or the error of the first
-    record whose replay failed; data holds the report either way.
+    verified, and at least one verified. Otherwise BlockedError (replay_inconclusive), or the error of
+    replay_evidence_records; data holds the report either way.
 
     Raises PreconditionError (evidence_missing) when the state has no evidence; run the audit verb first.
     """

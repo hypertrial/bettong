@@ -702,8 +702,8 @@ whose solver or adapter is absent is inconclusive. A line over 16 MiB (a record,
 over 1 GiB or over 1,000,000 lines is refused before it is parsed (`kit_too_large`). The checks include regular files
 only, `SHA256SUMS` digests, one contract throughout, exactly the packs that `audit.packs` lists, the audit's counts
 recounted from the packs, public source URLs, the manifest's claim digest and `evidence.csv`, its citations,
-`audit.inputs.evidence` (the digest of `{made_by, observations, packs}`, from `audit.made_by`, `audit.inputs` and
-`audit.packs`; a kit with an attestation must have it, `kit_audit_mismatch`), and the
+`audit.inputs.evidence` (every kit must hold it: the digest of `{made_by, observations, packs}`, from
+`audit.made_by`, `audit.inputs` and `audit.packs`, or `kit_audit_mismatch`), and the
 attestation, which must come from a session other than that of `audit.made_by`. A kit without a manifest binds
 nothing to a claim. With an attestation, or a manifest that is attested, promoted or retired, a failed audit gate, or
 an exploratory contract is `kit_not_qualified`. Raises `ValidationError` `kit_too_large`, `kit_path_unsafe`,
@@ -1134,11 +1134,11 @@ decode_population(run: Run) -> PhaseResult
 ```
 
 Reads every source file with the lab's reader, and stores its rows in packs, listed by the asset `observations`:
-`{"packs": [{"sha256", "first", "last", "units", "rows", "names"}]}`. A line of the pack `sha256` is one row,
+`{"packs": [{"sha256", "units", "rows", "names"}]}`. A line of the pack `sha256` is one row,
 `[unit_ref, table, source_sha256, ref, values]`, with `values` the texts in the order of the table's fields. Rows are
 ordered by unit, table, key, source and `ref`, so the order of the reader changes nothing. A pack holds the rows of
-whole units, and closes at 4,000 units or after the unit that brings it to 200,000 rows, whichever comes first;
-`first` and `last` are the unit_refs at its ends. `names` is a
+whole units, and closes at 4,000 units or after the unit that brings it to 200,000 rows, whichever comes first.
+`names` is a
 pack of `[unit_ref, tables that have a row]`, one line for each unit. Rows are sorted on disk, in the store's scratch
 folder, so only a bounded number of them is in memory.
 
@@ -1319,16 +1319,16 @@ verdict is `verdict_mismatch`, a missing binary `redecider_missing`, and a missi
 replay_evidence_records(run: Run) -> PhaseResult
 ```
 
-Replays every record of the state's evidence, once each and in the order of the packs, each as
-`replay_evidence_record` does, holding one pack at a time, and records one event for all of them. It leaves the
-state's phase and digests alone. The result's data holds the counts `verified`, `inconclusive` and `failed`;
-`unverified`, the first 20 records not verified, each as `claim_id`, `unit_ref`, `digest`, `recorded`, `status`,
-`verdict` and `detail`; `blocking`, the first record with a recorded `SAT` or `UNSAT` that was not verified, or
-None; and `stopped`, None or the code of what cut the batch short (`budget_exceeded`, `object_corrupt`,
-`interrupted`, `internal` and the like), also when an earlier record's error is the one raised. A record whose replay raises is `failed`, with the error code as its `detail`, and the batch goes on. Then the
-first such error is raised, a `verdict_mismatch` before any other, even when the budget or an interrupt stopped the
-batch. The event's outputs `replayed` and `replay` are the evidence and data as assets, also on a failure; `replay`
-is absent when the data could not be stored. Raises
+Replays every record of the state's evidence, once each and in the order of the packs, each as `replay_evidence_record`
+does, holding one pack at a time, and records one event for all of them. It leaves the state's phase and digests alone.
+The result's data holds the counts `verified`, `inconclusive` and `failed`; `unverified`, the first 20 records not
+verified, each as `claim_id`, `unit_ref`, `digest`, `recorded`, `status`, `verdict` and `detail`; `blocking`, the first
+record with a recorded `SAT` or `UNSAT` that was not verified, or None; and `stopped`, None or the code of what cut the
+batch short (`budget_exceeded`, `object_corrupt`, `verdict_mismatch`, `interrupted`, `internal` and the like). A record
+whose replay raises is `failed`, with the error code as its `detail`, and the batch goes on; then, unless something cut
+it short, the first such error is raised. A `verdict_mismatch` ends the batch at once and is the error raised, so that
+the contradiction is in the ledger before anything else is replayed. The event's outputs `replayed` and `replay` are
+the evidence and data as assets, also on a failure; `replay` is absent when the data could not be stored. Raises
 `PreconditionError` `evidence_missing`, the errors of `replay_evidence_record` on a record and of the state's packs,
 and every phase.
 
@@ -1395,8 +1395,9 @@ because its pipe is closed or it was closed at start, the log line has the code 
   `--formatter`, a file in the kit's `evidence/` that its audit does not list is `kit_unlisted_file`.
 - `check --repo PATH --data-dir PATH`: collects every problem in a consumer repository and one data root. Changes
   nothing.
-- `replay PATH [--solver {z3,none}]`: replays one evidence record, or a replay kit. Exit 0 only when verified,
-  which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
+- `replay PATH [--solver {z3,none}]`: replays one evidence record saved as a JSON file, or a replay kit. For a kit
+  the data hold the counts of each claim (`claims`) and the first 20 records that were not verified (`unverified`),
+  not every record. Exit 0 only when verified, which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
   in the data (null without a manifest) with the publication or the ledger.
 
 A lab's own command line, from `lab_main`, has these verbs: `doctor`, `freeze`, `fetch`, `audit --window W`,

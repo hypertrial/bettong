@@ -23,7 +23,7 @@ from types import TracebackType
 from typing import Any, Concatenate, Protocol, Self, cast
 
 import bettong
-from bettong.audit import FRAME_KIND, build_audit, check_headline, recount_frame
+from bettong.audit import FRAME_KIND, build_audit, check_headline, gate_failures, recount_frame
 from bettong.canonical import (
     canonical_json_bytes,
     digest_of,
@@ -787,9 +787,9 @@ def decode_population(run: Run) -> PhaseResult:
     A row is stored as [unit_ref, table, source_sha256, ref, values in the order of the table's fields]. Rows are
     ordered by unit_ref, table, key, source and ref, so the order of the reader changes nothing. A pack holds the
     rows of whole units, and closes at PACK_UNITS units, or after the unit that brings it to PACK_ROWS rows or
-    PACK_BYTES bytes of lines, whichever comes first. The asset holds packs, each with sha256, first and last (its
-    unit_refs at the ends), units, rows, and names: the sha256 of a pack of [unit_ref, tables that have a row].
-    Rows are sorted on disk, so only a bounded number is in memory.
+    PACK_BYTES bytes of lines, whichever comes first. The asset holds packs, each with sha256, units, rows, and
+    names: the sha256 of a pack of [unit_ref, tables that have a row]. Rows are sorted on disk, so only a bounded
+    number is in memory.
 
     Raises ValidationError: observation_invalid (a row of the wrong shape, of an unknown table, or without exactly
     the table's fields as text), duplicate_record (two rows of a unit and table with the same source and ref) and
@@ -839,8 +839,6 @@ def _write_packs(run: Run, merged: Iterable[tuple[bytes, bytes]]) -> list[dict[s
         packs.append(
             {
                 "sha256": sha256,
-                "first": found[0][0],
-                "last": found[-1][0],
                 "units": len(found),
                 "rows": sum(rows for _, _, rows in found),
                 "names": names,
@@ -1722,7 +1720,11 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
                     failures.append({"code": "replay_inconclusive", "next_action": action})
     except (BettongError, KeyboardInterrupt) as error:
         code = error.code if isinstance(error, BettongError) else "interrupted"
-        failures = failures or list(qualify(golden=golden, controls=controls).failures)
+        # Without what the gate had collected: what needs no pack is judged again.
+        failures = failures or [
+            *gate_failures(audit, run.contract, audit["claims"]),
+            *qualify(golden=golden, controls=controls).failures,
+        ]
         if code not in NOT_JUDGED or not failures:
             raise
         # The error alone would look harmless, and hide the failures already found.
@@ -2248,9 +2250,9 @@ def replay_evidence_records(run: Run) -> PhaseResult:
     claim_id, unit_ref, digest, recorded, status, verdict and detail; and blocking, the first record with a
     recorded SAT or UNSAT that was not verified, or None; and stopped, None or the code of what cut the batch
     short, as the event of a phase would name it. A record whose replay raises is "failed", with the error code as
-    its detail, and the next one is replayed. Then the first such error is raised, a verdict_mismatch before any
-    other. The event's outputs "replayed" and "replay" are the evidence and data, also on a failure; "replay" is
-    absent when data could not be stored.
+    its detail, and the next one is replayed; then, unless something cut the batch short, the first such error is
+    raised. A verdict_mismatch ends the batch at once, and is the error raised. The event's outputs "replayed" and "replay" are the evidence and data,
+    also on a failure; "replay" is absent when data could not be stored.
     Raises PreconditionError (evidence_missing), the errors of replay_evidence_record on a record and of the
     state's packs, and every phase.
     """
@@ -2269,7 +2271,8 @@ def replay_evidence_records(run: Run) -> PhaseResult:
         "blocking": None,
         "stopped": None,
     }
-    refusal: BettongError | None = None
+    failure: BettongError | None = None  # of the first record whose replay raised
+    contradiction: BettongError | None = None
     try:
         for records in _checked_evidence(run):
             for record in records:
@@ -2281,8 +2284,9 @@ def replay_evidence_records(run: Run) -> PhaseResult:
                     if error.code in NOT_JUDGED:  # about the run, not this record: budget_exceeded
                         raise
                     status, verdict, detail = "failed", record["verdict"], error.code
-                    if refusal is None or error.code == "verdict_mismatch" != refusal.code:
-                        refusal = error
+                    failure = failure or error
+                    if error.code == "verdict_mismatch":
+                        contradiction = error
                 report[status] += 1
                 if status == "verified":
                     continue
@@ -2299,6 +2303,8 @@ def replay_evidence_records(run: Run) -> PhaseResult:
                     report["unverified"].append(item)
                 if report["blocking"] is None and Verdict(record["verdict"]) in DECISIVE:
                     report["blocking"] = item
+                if contradiction is not None:  # now: an event written later could be lost with the process
+                    raise contradiction
     except BaseException as error:
         stop = "internal" if isinstance(error, Exception) else "interrupted"  # as _guarded names them
         report["stopped"] = error.code if isinstance(error, BettongError) else stop
@@ -2309,8 +2315,10 @@ def replay_evidence_records(run: Run) -> PhaseResult:
             run._kept["replay"] = run.store.put_asset(report)
         finally:
             # Whatever else fails: a contradiction that was found must reach the ledger (_require_no_doubt).
-            if refusal is not None:
-                raise refusal from None
+            if contradiction is not None:
+                raise contradiction from None
+    if failure is not None:
+        raise failure
     run._action = f"replay {'verified' if report['verified'] and not report['blocking'] else 'inconclusive'}"
     return PhaseResult("replay_evidence_records", dict(run._kept), report)
 
