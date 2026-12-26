@@ -22,7 +22,6 @@ from bettong.contracts import contract_content_sha256, validate_contract
 from bettong.errors import PreconditionError, ValidationError
 from bettong.evidence import (
     MAX_RECORD_BYTES,
-    SCHEMA_CHECKED,
     Packs,
     ReplayAdapter,
     checked_packs,
@@ -32,6 +31,7 @@ from bettong.ledger import required_statements, verify_attestation
 from bettong.publication import require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
 from bettong.solver import DECISIVE, Solver, check_timeout
+from bettong.worker import Workers, worker_count
 
 _SUMS = "SHA256SUMS"
 _REQUIRED = ("audit.json", "contract.json")
@@ -83,13 +83,15 @@ def build_replay_kit(
     evidence: Iterable[Sequence[Mapping[str, Any]]],
     manifest: Mapping[str, Any] | None = None,
     attestation: Mapping[str, Any] | None = None,
+    workers: int | None = None,
 ) -> dict[str, str]:
     """Write a replay kit to out_dir and return {file name: SHA-256} for every file SHA256SUMS lists.
 
     evidence gives the packs of records, read once, one at a time. The kit holds contract.json, audit.json,
     evidence/<sha256>.jsonl for each pack, manifest.json and attestation.json when given, and SHA256SUMS. Its
     bytes depend only on the arguments. Everything verify_replay_kit checks, except the replay itself, is checked
-    before the first write to out_dir, on a copy in the system's temporary directory.
+    before the first write to out_dir, on a copy in the system's temporary directory. workers is as in
+    verify_replay_kit, and checks that copy; it changes no byte of the kit.
 
     Raises PreconditionError: kit_not_empty (out_dir is not absent or an empty real directory), write_failed
     and file_unreadable. Raises ValidationError (not_canonical, kit_audit_mismatch for a pack given twice) and
@@ -102,6 +104,7 @@ def build_replay_kit(
     payloads |= {} if attestation is None else {"attestation.json": attestation}
     documents = {name: canonical_json_bytes(payload) for name, payload in payloads.items()}
     digests = {name: sha256_hex(data) for name, data in documents.items()}
+    processes = Workers(worker_count(workers))
     try:
         with tempfile.TemporaryDirectory() as folder:
             staged = Path(folder)
@@ -114,7 +117,8 @@ def build_replay_kit(
                     raise _refused("kit_audit_mismatch", "a pack of evidence is given twice")
                 (staged / name).write_bytes(data)
                 digests[name] = digest
-            _check_content(staged, documents, digests)
+            _check_content(staged, documents, digests, processes)
+            processes.close()
             _write_kit(out_dir, staged, documents, digests)
     except OSError as error:
         raise PreconditionError(
@@ -123,6 +127,8 @@ def build_replay_kit(
             next_action="Check that the parent directory and the system temporary directory are writable and "
             "have free space.",
         ) from error
+    finally:
+        processes.close()
     return dict(sorted(digests.items()))
 
 
@@ -147,12 +153,23 @@ def _write_kit(
 
 
 def verify_replay_kit(
-    kit_dir: Path, *, solver: Solver | None = None, adapter: ReplayAdapter | None = None
+    kit_dir: Path,
+    *,
+    solver: Solver | None = None,
+    adapter: ReplayAdapter | None = None,
+    workers: int | None = None,
 ) -> KitResult:
-    """Check a kit using nothing but its folder, then replay every evidence record, holding one pack at a time.
+    """Check a kit using nothing but its folder, then replay every evidence record.
+
+    Memory: this process holds the records of one pack at a time and, with workers, what is kept of the records of
+    the packs that wait their turn (at most 2 * workers). Each worker holds one pack too. workers=1 limits it to
+    the one pack.
 
     Params: solver replays "smtlib" payloads, within the contract's timeout; adapter replays the lab's
-    "lean-input" and "exact" payloads. A record whose solver or adapter is absent is inconclusive.
+    "lean-input" and "exact" payloads. A record whose solver or adapter is absent is inconclusive. workers is
+    the number of processes that check the packs (None: the usable CPUs less two, at least 1; with few packs,
+    none are started). They import Bettong only: solver and adapter run in this process. The result and the
+    errors are the same for any number.
 
     Checks: no line over MAX_LINE_BYTES (a record, or one of the other files), no pack over MAX_PACK_BYTES or
     MAX_PACK_LINES, refused before parsing; only regular files, all listed in SHA256SUMS with the right digest;
@@ -173,18 +190,29 @@ def verify_replay_kit(
     Raises ValidationError: kit_too_large, kit_path_unsafe (a symlink or special file), kit_sums_invalid,
     kit_missing_file, kit_unlisted_file, kit_digest_mismatch, invalid_json, contract_mismatch,
     kit_audit_mismatch, duplicate_unit, kit_not_qualified, kit_source_uncited, source_invalid,
-    attestation_mismatch, and the codes of validate_contract, check_evidence, validate_manifest,
-    verify_attestation (also PolicyDeniedError) and replay_evidence.
+    attestation_mismatch, usage_invalid (workers), and the codes of validate_contract, check_evidence,
+    validate_manifest, verify_attestation (also PolicyDeniedError) and replay_evidence.
+    Raises BlockedError (worker_failed, retryable) when a worker process ends without an answer.
     Raises PreconditionError: file_missing (no kit_dir) and file_unreadable. No side effects.
     """
+    processes = Workers(worker_count(workers))
+    try:
+        return _verify(kit_dir, solver, adapter, processes)
+    finally:
+        processes.close()
+
+
+def _verify(
+    kit_dir: Path, solver: Solver | None, adapter: ReplayAdapter | None, workers: Workers
+) -> KitResult:
     documents, digests = _read_kit(kit_dir)
-    contract, audit, manifest, claims = _check_content(kit_dir, documents, digests)
+    contract, audit, manifest, claims = _check_content(kit_dir, documents, digests, workers)
     timeout = contract["solver"]["timeout_seconds"]
     check_timeout(timeout)
     verified = inconclusive = 0
     unverified: list[dict[str, str]] = []
     blocking: dict[str, str] | None = None
-    packs = checked_packs(kit_packs(kit_dir, audit), contract=contract, listed=audit["packs"])
+    packs = checked_packs(kit_packs(kit_dir, audit, workers), contract=contract, listed=audit["packs"])
     for entry, records in packs:
         for record in records:
             result = replay_checked(record, solver=solver, adapter=adapter, timeout_seconds=timeout)
@@ -216,29 +244,24 @@ def verify_replay_kit(
     )
 
 
-def kit_packs(kit_dir: Path, audit: Mapping[str, Any]) -> Packs:
-    """Return the packs that a kit's audit, which passes validate_instance, lists, read from the kit one at a
-    time. Iterating them raises ValidationError (kit_too_large, kit_path_unsafe, kit_digest_mismatch,
-    kit_audit_mismatch for a file that is no pack, invalid_json, schema_invalid) and PreconditionError (file_missing,
-    file_unreadable).
+def kit_packs(kit_dir: Path, audit: Mapping[str, Any], workers: Workers | None = None) -> Packs:
+    """Return the packs that a kit's audit, which passes validate_instance, lists, for checked_packs to read from
+    the kit one at a time, checking them in workers (None: in this process). Reading them raises ValidationError
+    (kit_too_large, kit_path_unsafe, kit_digest_mismatch, kit_audit_mismatch for a file that is no pack,
+    invalid_json, schema_invalid) and PreconditionError (file_missing, file_unreadable).
     """
-    return Packs(audit["packs"], partial(_load_pack, kit_dir))
+    path = partial(_pack_path, kit_dir)
+    read = partial(_pack_data, kit_dir)
+    return Packs(audit["packs"], read, path, kit=True, workers=workers or Workers())
 
 
-def _load_pack(kit_dir: Path, digest: str) -> list[Any]:
-    new, records = digest not in SCHEMA_CHECKED, []
-    for line in _pack_lines(kit_dir, digest):
-        record = loads_strict(line)
-        if new:  # before the next line is parsed: what is no record must not add up
-            validate_instance("evidence", record)
-        records.append(record)
-    SCHEMA_CHECKED.add(digest)  # so that checked_packs does not check the schema again
-    return records
+def _pack_path(folder: Path, digest: str) -> Path:
+    return folder / "evidence" / f"{digest}.jsonl"
 
 
-def _pack_lines(folder: Path, digest: str) -> list[bytes]:
-    """Return the lines of one pack, within the limits of a kit and hashed again at every read."""
-    path = folder / "evidence" / f"{digest}.jsonl"
+def _pack_data(folder: Path, digest: str) -> bytes:
+    """Return the bytes of one pack, within the limits of a kit and hashed again at every read."""
+    path = _pack_path(folder, digest)
     data = _read_file(path, MAX_PACK_BYTES)
     if sha256_hex(data) != digest:
         raise _refused("kit_digest_mismatch", f"{path.name} does not hold the pack it is named after")
@@ -249,7 +272,7 @@ def _pack_lines(folder: Path, digest: str) -> list[bytes]:
         raise _refused("kit_too_large", f"{path.name} has a line of more than {MAX_LINE_BYTES} bytes")
     if lines.pop() or not lines or not all(lines):
         raise _refused("kit_audit_mismatch", f"{path.name} is not a pack of records")
-    return lines
+    return data
 
 
 def _read_file(path: Path, limit: int) -> bytes:
@@ -288,7 +311,7 @@ def _read_kit(kit_dir: Path) -> tuple[dict[str, bytes], dict[str, str]]:
         if name.startswith("evidence/"):
             if name != f"evidence/{digest}.jsonl":
                 raise _refused("kit_audit_mismatch", "an evidence file is not named after its pack")
-            _pack_lines(kit_dir, digest)
+            _pack_data(kit_dir, digest)
         else:
             documents[name] = _read_file(kit_dir / name, MAX_LINE_BYTES)
             if sha256_hex(documents[name]) != digest:
@@ -312,7 +335,7 @@ def _find_files(kit_dir: Path) -> set[str]:
 
 
 def _check_content(
-    folder: Path, files: Mapping[str, bytes], digests: Mapping[str, str]
+    folder: Path, files: Mapping[str, bytes], digests: Mapping[str, str], workers: Workers
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, dict[str, dict[str, int]]]:
     """Check that the kit's documents and the packs in folder are valid and agree. Return the contract, the
     audit, the manifest and the counts of each claim, recounted from the packs.
@@ -336,11 +359,11 @@ def _check_content(
     if held != sorted(f"evidence/{entry['sha256']}.jsonl" for entry in audit["packs"]):
         raise _refused("kit_audit_mismatch", "the kit does not hold exactly the packs that the audit lists")
 
-    packs = kit_packs(folder, audit)
+    packs = kit_packs(folder, audit, workers)
     cited: set[tuple[str, str, str]] = set()  # the sources the records use
 
     def checked() -> Checked:
-        for entry, records in checked_packs(packs, contract=contract, listed=audit["packs"]):
+        for entry, records in checked_packs(packs, contract=contract, listed=audit["packs"], need="counts"):
             require_public_urls([record["source"] for record in records])
             cited.update(_source_key(record["source"]) for record in records)
             yield entry, records

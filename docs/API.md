@@ -534,6 +534,8 @@ claim, and the records of all packs together are strictly increasing in `(claim_
 reads packs checks this, each record's seal and that all records are under one contract, and reads one pack at a
 time. It refuses them with the codes of `check_evidence`, `contract_mismatch`, `duplicate_unit` (a pair twice in a
 row) or `evidence_mismatch` (no records, two claims in one pack, out of order, or not the packs the audit lists).
+Packs given as objects are checked in full on every pass. Packs that Bettong reads itself, from a store or a kit, are
+checked in full once for a `Run` or a call and afterwards by the SHA-256 of their bytes (see the architecture).
 
 ### `build_audit`
 
@@ -673,6 +675,7 @@ build_replay_kit(
     evidence: Iterable[Sequence[Mapping[str, Any]]],
     manifest: Mapping[str, Any] | None = None,
     attestation: Mapping[str, Any] | None = None,
+    workers: int | None = None,
 ) -> dict[str, str]
 ```
 
@@ -681,7 +684,8 @@ Writes a replay kit to `out_dir` and returns `{file name: SHA-256}` for every fi
 `contract.json`, `audit.json`, `evidence/<sha256>.jsonl` for each pack (one record per line), and `manifest.json` and
 `attestation.json` when given, with `SHA256SUMS`. Everything that `verify_replay_kit` checks, apart from the replay,
 is checked before the first write to `out_dir`, on a copy in the system's temporary directory, which needs room for
-the packs. Raises `PreconditionError` `kit_not_empty`, `write_failed` or `file_unreadable`, `ValidationError`
+the packs. `workers` is as in `verify_replay_kit` and changes no byte of the kit.
+Raises `PreconditionError` `kit_not_empty`, `write_failed` or `file_unreadable`, `ValidationError`
 `not_canonical`, and the codes of `verify_replay_kit`. Side effects: creates `out_dir` and its parents, and writes
 the files. `SHA256SUMS` is written last, so a failed build leaves a folder that does not verify. Delete it before
 building again.
@@ -694,10 +698,13 @@ verify_replay_kit(
     *,
     solver: Callable[[str, float], SolverResult] | None = None,
     adapter: Callable[[Mapping[str, Any]], Verdict] | None = None,
+    workers: int | None = None,
 ) -> KitResult
 ```
 
-Checks the kit from its folder alone, then replays every evidence record, holding one pack in memory. A record
+Checks the kit from its folder alone, then replays every evidence record. The calling process holds the records of
+one pack at a time and, with workers, what is kept of the records of the packs that wait their turn (at most twice
+the workers); each worker holds one pack too, so `workers=1` is the way to limit memory to one pack. A record
 whose solver or adapter is absent is inconclusive. A line over 16 MiB (a record, or one of the other files), a pack
 over 1 GiB or over 1,000,000 lines is refused before it is parsed (`kit_too_large`). The checks include regular files
 only, `SHA256SUMS` digests, one contract throughout, exactly the packs that `audit.packs` lists, the audit's counts
@@ -711,6 +718,12 @@ an exploratory contract is `kit_not_qualified`. Raises `ValidationError` `kit_to
 `contract_mismatch`, `kit_audit_mismatch`, `duplicate_unit`, `kit_not_qualified`, `kit_source_uncited`,
 `source_invalid` or `attestation_mismatch`, and the codes of the validators it calls. Raises `PreconditionError`
 `file_missing` or `file_unreadable`. No side effects.
+
+`workers` is the number of processes that check the packs: `None` means the usable CPUs less two, at least 1. With
+fewer than four packs none are started. They import Bettong only, so `solver` and `adapter` run in this process, and
+the result and errors are the same for any number. Anything but `None` or an integer of at least 1 is
+`ValidationError` `usage_invalid`; a worker that ends without an answer is `BlockedError` `worker_failed`
+(retryable).
 
 ### `KitResult`
 
@@ -1066,14 +1079,17 @@ Run.open(
     actor: Actor,
     adapters: Adapters,
     git_revision: str,
+    workers: int | None = None,
 ) -> Self
 ```
 
 One session's work under one contract. `Run.open` returns a context manager that holds the store's writer lock
 until it is closed. The state file is `data_root/state/<contract content sha256>.json`, so an edited contract
 starts clean. `data_root` must be absolute, and an investigation has one data root. `git_revision` is recorded in
-evidence. A run resumes at the phase after the one saved in the state, or starts with `register_sources`. Raises
-`ValidationError` `investigation_mismatch`, `state_mismatch`, `store_path_unsafe` or `ledger_tampered`;
+evidence. `workers` is the number of processes that check packs of evidence, as in `verify_replay_kit`; a phase
+stops them when it ends, and the number is stored nowhere. A run resumes at the phase after the one saved in the state, or starts with `register_sources`. Raises
+`ValidationError` `investigation_mismatch`, `state_mismatch`, `store_path_unsafe`, `ledger_tampered` or
+`usage_invalid` (`workers`);
 `PolicyDeniedError` `contract_version_frozen`; `PreconditionError` `write_failed` or `data_root_shared`; and the
 errors of `load_contract`, `Store`, `Ledger` and `RunState.load`. Side effects: creates the data root and its state
 folder when they are missing.
@@ -1081,7 +1097,8 @@ folder when they are missing.
 Every phase that takes a `Run` first checks that the store is open, the ledger head, the role, the phase before it
 and the runtime left. It then does its work, stores its assets, appends one ledger event and saves the state. So
 every phase may raise `store_closed`, `ledger_tampered`, `role_not_allowed`, `phase_out_of_order` or
-`budget_exceeded`, besides its own errors.
+`budget_exceeded`, besides its own errors. A phase that reads evidence may also raise `BlockedError`
+`worker_failed` (retryable).
 
 ### `freeze_contract`
 
@@ -1395,7 +1412,8 @@ because its pipe is closed or it was closed at start, the log line has the code 
   `--formatter`, a file in the kit's `evidence/` that its audit does not list is `kit_unlisted_file`.
 - `check --repo PATH --data-dir PATH`: collects every problem in a consumer repository and one data root. Changes
   nothing.
-- `replay PATH [--solver {z3,none}]`: replays one evidence record saved as a JSON file, or a replay kit. For a kit
+- `replay PATH [--solver {z3,none}] [--workers N]`: replays one evidence record saved as a JSON file, or a replay
+  kit. `--workers` is the number of processes that check a kit's packs (default: the usable CPUs less two). For a kit
   the data hold the counts of each claim (`claims`) and the first 20 records that were not verified (`unverified`),
   not every record. Exit 0 only when verified, which means that the records replay. To know that a kit is the published claim, compare `claim_digest` and `status`
   in the data (null without a manifest) with the publication or the ledger.
@@ -1443,8 +1461,8 @@ lab_main(
 Runs a lab's own command line for one investigation, with one envelope for each verb. `data_env` names the variable
 for the data root, used when `--data-dir` is absent. `requests` are the sources that `fetch` acquires, and
 `synthetic` are the cases that `demo` runs. The shared flags are `--data-dir`, `--contract`, `--agent-id`,
-`--session-id`, `--role` (default `operator`; `attest` defaults to `verifier`), `--git-revision`, `--json` and
-`--debug`. Returns the exit code. It raises nothing itself, except that `--help` exits through `SystemExit(0)`.
+`--session-id`, `--role` (default `operator`; `attest` defaults to `verifier`), `--git-revision`, `--workers N` (as
+`Run.open`), `--json` and `--debug`. Returns the exit code. It raises nothing itself, except that `--help` exits through `SystemExit(0)`.
 
 ### `run_command`
 

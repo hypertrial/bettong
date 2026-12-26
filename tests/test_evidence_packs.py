@@ -33,7 +33,7 @@ from lab import (
     write_json,
 )
 
-from bettong import contracts, pipeline, replaykit
+from bettong import contracts, evidence, pipeline, replaykit
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.cli import main
 from bettong.ledger import STATEMENTS, Actor, build_attestation
@@ -1101,7 +1101,8 @@ def test_a_line_over_the_limit_is_refused_before_parsing(kit: Kit, monkeypatch: 
     write_sums(kit)
     parsed: list[int] = []
     loads = replaykit.loads_strict
-    monkeypatch.setattr(replaykit, "loads_strict", lambda data: parsed.append(len(data)) or loads(data))
+    for module in (replaykit, evidence):  # the documents of a kit, and the lines of its packs
+        monkeypatch.setattr(module, "loads_strict", lambda data: parsed.append(len(data)) or loads(data))
     seconds, peak = too_large(kit)
     assert seconds < 5 and peak < 80 * MIB and parsed == []
 

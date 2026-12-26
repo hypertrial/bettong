@@ -222,15 +222,7 @@ class Store:
         missing last newline or a line that is not canonical; invalid_json, not_canonical).
         """
         data = self.get_pack_bytes(digest)
-        path = self._object("assets", digest + ".jsonl")
-        lines = data.split(b"\n")
-        if lines.pop() or not lines or not all(lines):
-            raise _corrupt(path)
-        values = [loads_strict(line) for line in lines]
-        # One encode of the whole list equals the joined lines only when every line is canonical.
-        if canonical_json_bytes(values) != b"[" + b",".join(lines) + b"]":
-            raise _corrupt(path)
-        return values
+        return pack_values(self._object("assets", digest + ".jsonl"), data)
 
     def get_pack_bytes(self, digest: str) -> bytes:
         """Return the bytes of the pack with this digest, after hashing all of them; its lines are not parsed.
@@ -553,6 +545,20 @@ class Store:
             raise PreconditionError(
                 "the store is closed", code="store_closed", next_action="Open the store again to write."
             )
+
+
+def pack_values(path: Path, data: bytes, *, canonical: bool = True) -> list[Any]:
+    """Return the values of the lines of a pack's bytes. path is named in errors. canonical False is for bytes
+    that have passed this check before. Raises the errors of Store.get_pack on the lines. No side effects.
+    """
+    lines = data.split(b"\n")
+    if lines.pop() or not lines or not all(lines):
+        raise _corrupt(path)
+    values = [loads_strict(line) for line in lines]
+    # One encode of the whole list equals the joined lines only when every line is canonical.
+    if canonical and canonical_json_bytes(values) != b"[" + b",".join(lines) + b"]":
+        raise _corrupt(path)
+    return values
 
 
 def _pack_chunks(lines: Iterable[bytes]) -> Iterator[bytes]:

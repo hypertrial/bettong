@@ -53,7 +53,6 @@ from bettong.errors import (
 )
 from bettong.evidence import (
     MAX_RECORD_BYTES,
-    SCHEMA_CHECKED,
     ClaimResult,
     Packs,
     ReplayAdapter,
@@ -91,6 +90,7 @@ from bettong.rules import Rules, compile_rules, linear_not_wired, read_unit
 from bettong.schemas import raise_problems, validate_instance
 from bettong.solver import DECISIVE, Solver, SolverResult, Verdict, run_solver
 from bettong.store import Store, sort_key
+from bettong.worker import Workers, worker_count
 
 # The canonical order, and the roles that may run each phase.
 PHASES: dict[str, tuple[str, ...]] = {
@@ -236,6 +236,7 @@ class Run:
     adapters: Adapters
     git_revision: str
     usage: Usage
+    workers: Workers = field(default_factory=Workers)  # for the full check of evidence; closed after a phase
     # Reset by the wrapper for each phase: when it began, its ledger action, the outputs to keep if it fails,
     # the ledger head its result depends on (None: any), what to do once its event is in the ledger, and whether
     # the state keeps its phase and digests.
@@ -256,12 +257,18 @@ class Run:
         actor: Actor,
         adapters: Adapters,
         git_revision: str,
+        workers: int | None = None,
     ) -> Self:
         """Open the store and resume from the saved state, or start clean when this contract has none.
 
         The state lives in data_root/state/<contract content sha256>.json, so an edited contract starts
         clean, budgets included. git_revision is the lab's revision, recorded in evidence. data_root must be
         absolute. An investigation has one data root, which it shares with no other.
+
+        workers is the number of processes that check packs of evidence (None: the usable CPUs less two, at
+        least 1; with few packs, none are started). They import Bettong only: the lab's adapters run in this
+        process. A phase stops them when it ends. Results, errors and every stored byte are the same for any
+        number, which is stored nowhere.
 
         The next phase is the one after state.phase in PHASES; register_sources when state.phase is empty or
         "open_correction". An exploratory run goes from build_audit_report to build_publication_candidate, and
@@ -271,13 +278,15 @@ class Run:
 
         Raises ValidationError: investigation_mismatch (the ledger holds another investigation's events),
         state_mismatch (the state file is not for this contract), store_path_unsafe, and ledger_tampered, also
-        when the event that any saved state of this investigation was saved after is gone. Raises
+        when the event that any saved state of this investigation was saved after is gone, and usage_invalid
+        (workers). Raises
         PolicyDeniedError (contract_version_frozen: an exploratory contract whose version the ledger pins),
         PreconditionError: write_failed, and data_root_shared when the root holds the state of another
         investigation. Also raises the errors of load_contract, Store, Ledger and RunState.load.
         Side effects: creates the data root and its state folder when missing, and holds the store's writer
         lock until the run is closed.
         """
+        processes = Workers(worker_count(workers))
         contract = load_contract(contract_path)
         policy = Policy.from_contract(contract)
         investigation, sha256 = contract["investigation"], contract_content_sha256(contract)
@@ -314,7 +323,19 @@ class Run:
         except BaseException:
             store.close()
             raise
-        return cls(contract, policy, store, ledger, state, state_path, actor, adapters, git_revision, usage)
+        return cls(
+            contract,
+            policy,
+            store,
+            ledger,
+            state,
+            state_path,
+            actor,
+            adapters,
+            git_revision,
+            usage,
+            processes,
+        )
 
     def __enter__(self) -> Self:
         """Return the open run."""
@@ -323,8 +344,11 @@ class Run:
     def __exit__(
         self, kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None
     ) -> None:
-        """Close the store."""
-        self.store.close()
+        """Stop the workers and close the store."""
+        try:
+            self.workers.close()
+        finally:
+            self.store.close()
 
 
 def _state_folder(root: Path) -> Path:
@@ -362,15 +386,20 @@ def _events_of(ledger: Ledger, investigation: str) -> list[dict[str, Any]]:
 def _guarded[T](phase: str, work: Callable[[], T], record: Callable[[BettongError], None]) -> T:
     """Return work(). When it fails, pass the error to record, then raise it.
 
-    An unexpected exception is replaced by an "internal" error that names only its type. An interrupt is
-    recorded as "interrupted" and raised as it is. If recording fails too, the raised error carries a note.
+    An unexpected exception is replaced by an "internal" error that names only its type. An interrupt is raised
+    as it is and recorded as "interrupted", unless its __cause__ is a BettongError that judged something: a Pool
+    links the two when Ctrl-C comes while it stops its workers for that error, which is then what is recorded.
+    If recording fails too, the raised error carries a note.
     """
     try:
         return work()
     except BaseException as error:
         raised = error
     # Outside the handler, so that a replaced exception, whose text can hold data, is not chained.
-    failure = raised
+    # An interrupt casts no doubt on an attestation, so it must not take a finding's place. Only __cause__: Python
+    # sets __context__ to whatever is being handled up the stack, a caller's or a lab's own error included.
+    cause = raised.__cause__ if isinstance(raised, KeyboardInterrupt) else None
+    failure = cause if isinstance(cause, BettongError) and cause.code not in NOT_JUDGED else raised
     if not isinstance(failure, BettongError):
         interrupted = not isinstance(raised, Exception)
         failure = BettongError(
@@ -494,7 +523,10 @@ def _phase[**P](
                 run.state = replace(run.state, counters=run.usage.to_dict())
                 run.state.save(run.state_path)
 
-        return _guarded(phase, attempt, record)
+        try:
+            return _guarded(phase, attempt, record)
+        finally:
+            run.workers.close()  # once the event is recorded: a Ctrl-C while they stop changes nothing in it
 
     return run_phase
 
@@ -1179,7 +1211,6 @@ def check_population(run: Run) -> PhaseResult:
             while (first := next(records, None)) is not None:
                 taken: list[str] = []  # the units of this pack
                 sha256 = run.store.put_pack(_full_pack(first, records, taken))
-                SCHEMA_CHECKED.add(sha256)  # every record was checked against the schema as it was built
                 entries.append(
                     {
                         "claim_id": claim_id,
@@ -1554,22 +1585,21 @@ def _evidence(run: Run, index: Mapping[str, Any]) -> Packs:
     """
     acquired = {item["sha256"]: (item["id"], public_url(item["url"])) for item in _load(run, "sources")}
 
-    def load(digest: str) -> list[Any]:
+    def read(digest: str) -> bytes:
         _time_left(run)
-        records = run.store.get_pack(digest)
-        for at, record in enumerate(records):  # what is no record at all is for checked_packs to refuse
-            source = record.get("source") if isinstance(record, dict) else None
-            if not isinstance(source, dict) or not isinstance(sha256 := source.get("sha256"), str):
-                continue
-            if acquired.get(sha256) != (source.get("id"), source.get("url")):
-                raise ValidationError(
-                    f"record {at} of a pack names a source that the run did not acquire",
-                    code="evidence_mismatch",
-                    next_action="Run check_population and every phase after it again.",
-                )
-        return records
+        return run.store.get_pack_bytes(digest)
 
-    return Packs(index["packs"], load)
+    def path(digest: str) -> Path:
+        return run.store.root / "assets" / f"{digest}.jsonl"
+
+    return Packs(
+        index["packs"],
+        read,
+        path,
+        acquired=acquired,
+        tick=partial(_time_left, run),
+        workers=run.workers,
+    )
 
 
 def _checked_evidence(run: Run) -> Iterator[Sequence[Mapping[str, Any]]]:
@@ -1597,7 +1627,7 @@ def _recount(run: Run, expected: Sequence[tuple[str, str]]) -> dict[str, Any] | 
     _hash_sources(run)  # in case the adapter changed a file
     counts = loads_strict(canonical_json_bytes(found))
     index = _index(run)
-    packs = checked_packs(_evidence(run, index), contract=run.contract, listed=index["packs"])
+    packs = checked_packs(_evidence(run, index), contract=run.contract, listed=index["packs"], need="counts")
     try:
         check_headline(
             recount_frame(run.contract, packs, expected), counts if isinstance(counts, dict) else {}

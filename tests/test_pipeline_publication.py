@@ -1635,7 +1635,7 @@ def test_a_batch_that_is_cut_short_says_what_stopped_it(
 ) -> None:
     lab = at("check_population")
     with lab.open() as run:
-        monkeypatch.setattr(run.store, "get_pack", raising(error))
+        monkeypatch.setattr(run.store, "get_pack_bytes", raising(error))
         with pytest.raises((BettongError, KeyboardInterrupt)):
             lab.phase(run, "replay_evidence_records")
         event = lab.ledger.events()[-1]

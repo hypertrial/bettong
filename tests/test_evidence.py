@@ -482,7 +482,7 @@ def test_a_record_says_nothing_about_who_made_it() -> None:
 def test_a_pack_that_passed_does_not_let_a_changed_one_skip_the_schema() -> None:
     record = build()
     list(checked_packs([[record]]))
-    list(checked_packs([[record]]))  # the second time without the schema, by the digest of these bytes
+    list(checked_packs([[record]]))  # records given as objects are checked in full again
     unknown = seal_record({**{k: v for k, v in record.items() if k != "digest"}, "note": "x"})
     refusal(lambda: list(checked_packs([[unknown]])), "schema_invalid")
     altered = {**record, "verdict": "UNSAT"}
