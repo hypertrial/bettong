@@ -485,14 +485,6 @@ def _guarded[T](
         elif cause is failure:
             raised.__cause__ = clean
         failure = clean
-    if failure.adapter_line is not None:
-        # Lab-provided advice can name paths or contain raw data.
-        failure = type(failure)(
-            "A lab adapter failed.",
-            code=failure.code,
-            next_action="Check the lab adapter.",
-            retryable=failure.retryable,
-        )
     try:
         record(failure)
     except Exception as problem:

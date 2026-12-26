@@ -42,6 +42,8 @@ BettongError(message: str, *, code: str | None = None, next_action: str = '', re
 
 Base class of every error Bettong raises. `exit_code` is the CLI exit status for the class. `to_dict()` returns
 `code`, `message`, `next_action` and `retryable`. When `code` is None the class default applies.
+For an adapter failure, the Python exception retains the lab's advice. Its `to_dict()` and the ledger use
+generic text and advice. The public CLI may add an exception type, source line and input locations.
 
 ### `ValidationError`
 

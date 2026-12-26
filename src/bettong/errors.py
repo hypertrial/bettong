@@ -31,15 +31,16 @@ class BettongError(Exception):
         self.next_action = next_action
         self.retryable = retryable
         # Console-only diagnostics stay out of to_dict() and therefore out of the ledger.
+        self._from_adapter = False
         self.adapter_line: int | None = None
         self.input_files: list[tuple[str, int | None]] = []
 
     def to_dict(self) -> dict[str, str | bool]:
-        """Return the error as a CLI envelope entry: code, message, next_action and retryable."""
+        """Return the recordable fields. Adapter advice and diagnostics may disclose lab inputs."""
         return {
             "code": self.code,
-            "message": self.message,
-            "next_action": self.next_action,
+            "message": "A lab adapter failed." if self._from_adapter else self.message,
+            "next_action": "Check the lab adapter." if self._from_adapter else self.next_action,
             "retryable": self.retryable,
         }
 
@@ -101,6 +102,7 @@ def call_adapter[T](name: str, call: Callable[[], T]) -> T:
         failure = BettongError(
             message, code="adapter_failed", next_action=f"Correct the {name}, then run again."
         )
+    failure._from_adapter = True
     trace = caught.__traceback__
     while trace is not None:
         if not str(trace.tb_frame.f_globals.get("__name__", "")).startswith("bettong."):
