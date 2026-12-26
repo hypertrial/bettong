@@ -128,6 +128,8 @@ def test_invalid_batch_is_atomic_and_retry_is_allowed(qualified: Lab, bad: str) 
             if e["phase"] == "review_contradictions" and e["status"] == "ok"
         ]
     )
+    # Check the item on its own first. In the batch, duplicate entry IDs could mask a missing validation.
+    refused(code, submit, qualified, [invalid])
     refused(code, submit, qualified, [good, invalid])
     after = len(
         [
