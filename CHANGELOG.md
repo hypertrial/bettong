@@ -56,7 +56,11 @@
   record cannot make it slow: `MAX_DECISION_BYTES`, `MAX_CLAIM_ROWS`, and bounds on the numbers and on the work of
   the certificates. `decide` never gives what `check_decision` refuses for its size: it answers `UNKNOWN` with
   `problem_too_large` or `certificate_too_large`. Deciding and checking are several times faster, with the same
-  results; one equation over separate maxima or minima now fits without Z3, with a point of its own.
+  results; one equation over separate maxima or minima now fits without Z3, with a point of its own. A decision
+  holds each distinct tree of a certificate once, with its number for every case (`rules.expand_certificate` writes
+  them out), so that a month of hourly records is decided. A decision too large keeps its verdict and gives up the
+  certificates of the wider run first. `replay_decision` decides again wherever a result is somebody's word, and
+  compares every result.
 - `lean/` holds a second checker of `bettong.linear` answers, with a proof that it accepts no wrong one. `make lean` builds it and
   compares the two checkers. CI runs that only when one of them changed, and a release needs it.
 - `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.

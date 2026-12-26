@@ -724,3 +724,20 @@ def test_invalid_structure_is_refused(values, extremes, equations):
     with pytest.raises(ValidationError) as caught:
         solve(Problem(values, extremes, equations))
     assert caught.value.code == "system_invalid"
+
+
+def test_a_point_too_long_to_write_leaves_the_search_to_find_a_shorter_one():
+    p, q = 10**400 + 1, 10**400 + 3
+    problem = P([V(F(1, p), 1), V(F(1, q), 1)], [E("=", -1, (0, 1), (1, 1))])
+    assert any(len(str(x)) > 1000 for x in linear._between(problem))
+    answer = linear.solve_problem(problem, timeout_seconds=30)
+    assert answer.verdict == linear.Verdict.SAT
+    assert linear.check_answer(problem, answer.verdict, answer.certificate)
+
+
+def test_a_check_takes_the_work_that_was_counted_and_stops_without_it():
+    problem = P([V(0, 1), V(0, 2)], [E(">=", -4, extremes=[(0, 1)])], ("max", 0, 1))
+    answer = linear.solve_problem(problem, timeout_seconds=30)
+    assert answer.verdict == linear.Verdict.UNSAT and answer.work > 0
+    for work, expected in [(answer.work, True), (answer.work - 1, False), (0, False)]:
+        assert linear.check_answer(problem, answer.verdict, answer.certificate, work=[work]) is expected

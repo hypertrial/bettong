@@ -231,28 +231,59 @@ class Problem:
             return False
 
     @cached_property
-    def _shared(self) -> tuple[tuple[Row, ...], tuple[tuple[Row, ...] | None, ...], frozenset[int]]:
-        """What the cases share: the limit rows, the rows of each equation that has no extreme, and the whole
-        unknowns. Worked out once.
-        """
-        limits: list[Row] = []
+    def _layout(self) -> "_Layout":
+        """Where the rows of every case stand, and those that all cases share. Worked out once."""
+        base: list[Row | None] = []
+        bound_at: dict[tuple[int, int], int] = {}  # value and side, -1 low and 1 high: the row
         for number, value in enumerate(self.values):
-            if value.low is not None:
-                limits.append(Row(((number, _MINUS),), -value.low))
-            if value.high is not None:
-                limits.append(Row(((number, _ONE),), value.high))
-        plain = tuple(None if q.extremes else _equation_rows(q, ()) for q in self.equations)
+            for side, limit in ((-1, value.low), (1, value.high)):
+                if limit is not None:
+                    bound_at[number, side] = len(base)
+                    base.append(Row(((number, _MINUS if side < 0 else _ONE),), -limit if side < 0 else limit))
+        chosen_at: list[int] = []  # the first row of each extreme
+        of_choice: dict[int, tuple[int, int]] = {}  # row: its extreme, and which of the others
+        for j, extreme in enumerate(self.extremes):
+            chosen_at.append(len(base))
+            for k in range(len(extreme.members) - 1):
+                of_choice[len(base)] = j, k
+                base.append(None)
+        of_equation: dict[
+            int, tuple[int, int]
+        ] = {}  # row: its equation, which has an extreme, and the first row
+        for number, equation in enumerate(self.equations):
+            if equation.extremes:
+                first = len(base)
+                for _ in range(2 if equation.relation == "=" else 1):
+                    of_equation[len(base)] = number, first
+                    base.append(None)
+            else:
+                base += _equation_rows(equation, ())
+        positions = tuple({member: k for k, member in enumerate(e.members)} for e in self.extremes)
         whole = frozenset(number for number, value in enumerate(self.values) if value.whole)
-        return tuple(limits), plain, whole
+        return _Layout(base, whole, bound_at, tuple(chosen_at), positions, of_choice, of_equation)
+
+
+@dataclass(frozen=True)
+class _Layout:
+    base: list[Row | None]  # None where the choice of a case decides the row
+    whole: frozenset[int]
+    bound_at: dict[tuple[int, int], int]
+    chosen_at: tuple[int, ...]
+    positions: tuple[dict[int, int], ...]
+    of_choice: dict[int, tuple[int, int]]
+    of_equation: dict[int, tuple[int, int]]
 
 
 @dataclass(frozen=True)
 class Answer:
-    """What solve_problem decided. certificate is None unless the verdict is SAT or UNSAT."""
+    """What solve_problem decided. certificate is None unless the verdict is SAT or UNSAT, and work is what
+    check_answer counted for it.
+    """
 
     verdict: Verdict
     certificate: dict[str, Any] | None
     detail: str
+    work: int = 0
 
 
 def row(coefficients: Mapping[int, Fraction], bound: Fraction) -> Row:
@@ -317,10 +348,65 @@ def _add(total: tuple[int, int], numerator: int, denominator: int) -> tuple[int,
     return have * (common // below) + numerator * (common // denominator), common
 
 
-def _contradiction(rows: tuple[Row, ...], terms: object) -> bool:
-    """Return True when terms combine rows into 0 <= a negative number."""
+def _cost(total: tuple[int, int]) -> int:
+    """Return the units of work of a sum: more than in proportion to its length, as finding a common one costs."""
+    bits = total[0].bit_length() + total[1].bit_length()
+    return 1 + (bits >> 8) * (1 + (bits >> 13))
+
+
+class _CaseRows:
+    """The rows of _system(problem, choice), each made only when it is asked for."""
+
+    def __init__(self, problem: Problem, choice: tuple[int, ...], work: list[int]) -> None:
+        self.problem, self.choice, self.work = problem, choice, work
+        self.base = problem._layout.base
+        self.made: dict[int, Row] = {}
+
+    def __len__(self) -> int:
+        return len(self.base)
+
+    def __getitem__(self, index: int) -> Row:
+        found = self.base[index] or self.made.get(index)
+        if found is None:
+            self._make(index)
+            found = self.made[index]
+        return found
+
+    def _make(self, index: int) -> None:
+        layout = self.problem._layout
+        if index in layout.of_choice:
+            j, k = layout.of_choice[index]
+            extreme, chosen = self.problem.extremes[j], self.choice[j]
+            member = extreme.members[k if k < layout.positions[j][chosen] else k + 1]
+            pair = (member, chosen) if extreme.kind == "max" else (chosen, member)
+            self.made[index] = _at_most(*pair)
+            self.work[0] -= 1
+        else:
+            number, first = layout.of_equation[index]
+            equation = self.problem.equations[number]
+            self.made.update(enumerate(_equation_rows(equation, self.choice), first))
+            self.work[0] -= 3 * (len(equation.values) + len(equation.extremes))  # added, sorted and negated
+
+
+_Rows = tuple[Row, ...] | _CaseRows
+_Known = dict[int, tuple[list[Any], bool]]  # id of a combination: it, and whether it is a contradiction
+
+
+def _contradiction(
+    rows: _Rows, added: tuple[Row, ...], terms: object, work: list[int], known: _Known
+) -> bool:
+    """Return True when terms combine rows, and the added ones after them, into 0 <= a negative number.
+
+    work holds the units left, and is counted down; False as well once none are left. known keeps the answers for
+    combinations that only name rows which every case has: they are the same in every case.
+    """
     if type(terms) is not list:
         return False
+    if (before := known.get(id(terms))) is not None and before[0] is terms:
+        work[0] -= 1
+        return before[1]
+    base = rows.base if isinstance(rows, _CaseRows) else None
+    size, shared = len(rows), base is not None
     # Sums are kept as two whole numbers: exact as with Fraction, and only their signs and zeros are asked.
     coefficients: dict[int, tuple[int, int]] = {}
     bound, previous = (0, 1), -1
@@ -328,34 +414,52 @@ def _contradiction(rows: tuple[Row, ...], terms: object) -> bool:
         if type(term) is not list or len(term) != 2:
             return False
         index, multiplier = term[0], _number(term[1])
-        if type(index) is not int or not previous < index < len(rows):
+        if type(index) is not int or not previous < index < size + len(added):
             return False
         if multiplier is None or multiplier.numerator <= 0:
             return False
         previous = index
         times, under = multiplier.numerator, multiplier.denominator
-        chosen = rows[index]
+        if index < size:
+            chosen = rows[index]
+            shared = shared and base is not None and base[index] is not None
+        else:
+            chosen, shared = added[index - size], False
         bound = _add(bound, times * chosen.bound.numerator, under * chosen.bound.denominator)
+        work[0] -= len(term[1]) // 64 + _cost(bound)  # reading the multiplier, and adding up the bound
         for v, a in chosen.coefficients:
             numerator, denominator = times * a.numerator, under * a.denominator
             total = coefficients.get(v)
-            coefficients[v] = (
-                (numerator, denominator) if total is None else _add(total, numerator, denominator)
-            )
-    return bound[0] < 0 and not any(numerator for numerator, _ in coefficients.values())
+            total = (numerator, denominator) if total is None else _add(total, numerator, denominator)
+            coefficients[v] = total
+            work[0] -= _cost(total)
+        if work[0] < 0:
+            return False
+    found = bound[0] < 0 and not any(numerator for numerator, _ in coefficients.values())
+    if shared:
+        known[id(terms)] = terms, found
+    return found
 
 
-def _splits(system: System, refutation: object, max_splits: int) -> int | None:
-    """Return the number of splits of a refutation of system, or None when it is not one of at most max_splits."""
+def _splits(
+    rows: _Rows,
+    whole: frozenset[int],
+    refutation: object,
+    max_splits: int,
+    work: list[int],
+    known: _Known,
+) -> int | None:
+    """Return the number of splits of a refutation of rows, or None when it is not one of at most max_splits."""
     splits = 0
     pending: list[tuple[object, tuple[Row, ...]]] = [(refutation, ())]  # a stack: trees can be deep
     while pending:
         node, added = pending.pop()
+        work[0] -= 1
         # A key of another type runs its own code when compared, and could raise.
         if type(node) is not dict or any(type(key) is not str for key in node):
             return None
         if node.keys() == {"combine"}:
-            if not _contradiction(system.rows + added, node["combine"]):
+            if not _contradiction(rows, added, node["combine"], work, known):
                 return None
         elif node.keys() == {"split", "low", "high"}:
             splits += 1
@@ -363,7 +467,7 @@ def _splits(system: System, refutation: object, max_splits: int) -> int | None:
             if splits > max_splits or type(split) is not list or len(split) != 2:
                 return None
             variable, cut = split[0], _number(split[1])
-            if type(variable) is not int or variable not in system.whole:
+            if type(variable) is not int or variable not in whole:
                 return None
             if cut is None or cut.denominator != 1:
                 return None
@@ -379,7 +483,7 @@ def check_refutation(system: System, refutation: object, *, max_splits: int = 10
 
     Anything else, and a tree of more than max_splits splits, gives False. No errors and no side effects.
     """
-    return _splits(system, refutation, max_splits) is not None
+    return _splits(system.rows, system.whole, refutation, max_splits, [sys.maxsize], {}) is not None
 
 
 def _case_count(problem: Problem) -> int:
@@ -415,18 +519,11 @@ def _equation_rows(equation: Equation, choice: tuple[int, ...]) -> tuple[Row, ..
 
 def _system(problem: Problem, choice: tuple[int, ...]) -> System:
     """Return the system of the case in which choice[j] is the member that attains extreme j."""
-    limits, plain, whole = problem._shared
-    rows = list(limits)
-    for extreme, chosen in zip(problem.extremes, choice, strict=True):
-        if extreme.kind == "max":  # max: member <= chosen; min: chosen <= member
-            rows += [_at_most(m, chosen) for m in extreme.members if m != chosen]
-        else:
-            rows += [_at_most(chosen, m) for m in extreme.members if m != chosen]
-    for equation, ready in zip(problem.equations, plain, strict=True):
-        rows += _equation_rows(equation, choice) if ready is None else ready
+    every = _CaseRows(problem, choice, [sys.maxsize])
+    rows = tuple(every[index] for index in range(len(every)))
     # Not through System(): these rows are made from a checked Problem, so its check of them cannot fail.
     system = object.__new__(System)
-    system.__dict__.update(size=len(problem.values), rows=tuple(rows), whole=whole)
+    system.__dict__.update(size=len(problem.values), rows=rows, whole=problem._layout.whole)
     return system
 
 
@@ -450,19 +547,34 @@ def _holds(problem: Problem, point: object) -> bool:
 
 
 def check_answer(
-    problem: Problem, verdict: str, certificate: object, *, max_cases: int = 1000, max_splits: int = 1000
+    problem: Problem,
+    verdict: str,
+    certificate: object,
+    *,
+    max_cases: int = 1000,
+    max_splits: int = 1000,
+    work: list[int] | None = None,
 ) -> bool:
     """Return True when certificate, in the module's format, proves verdict, "SAT" or "UNSAT", for problem.
 
-    max_splits is over all the cases together. Anything else gives False, as do a problem with a number of more
-    than 1000 characters and, for UNSAT, more than max_cases cases. No errors and no side effects.
+    max_splits is over all the cases together. work, when given, holds one number: the units of work the check may
+    take, which it counts down; a certificate that needs more gives False. Anything else gives False, as do a
+    problem with a number of more than 1000 characters and, for UNSAT, more than max_cases cases. No errors and no
+    side effects but on work.
     """
     if type(certificate) is not dict or any(type(key) is not str for key in certificate):
         return False
     if not problem._writable:
         return False
+    work = [sys.maxsize] if work is None else work
     if verdict == Verdict.SAT:
-        return certificate.keys() == {"point"} and _holds(problem, certificate["point"])
+        if certificate.keys() != {"point"}:
+            return False
+        point = certificate["point"]
+        texts = point if type(point) in (list, tuple) else ()
+        longest = max((len(text) for text in texts if type(text) is str), default=0)
+        work[0] -= problem._weight * (1 + min(longest, _MAX_CHARS) // 64)
+        return work[0] >= 0 and _holds(problem, point)
     if verdict != Verdict.UNSAT or certificate.keys() != {"cases"}:
         return False
     trees, count = certificate["cases"], _case_count(problem)
@@ -470,9 +582,11 @@ def check_answer(
     if type(trees) is not list or count > max_cases or len(trees) != count:
         return False
     left = max_splits
+    known: _Known = {}
     for choice, tree in zip(product(*(e.members for e in problem.extremes)), trees, strict=True):
-        used = _splits(_system(problem, choice), tree, left)
-        if used is None:
+        work[0] -= 1 + len(choice)
+        used = _splits(_CaseRows(problem, choice, work), problem._layout.whole, tree, left, work, known)
+        if used is None or work[0] < 0:
             return False
         left -= used
     return True
@@ -742,27 +856,69 @@ def _promise(problem: Problem, kind: str, member: int) -> tuple[bool, Fraction]:
     return True, -limit if kind == "max" else limit
 
 
+def _moved(
+    problem: Problem, node: dict[str, Any], old: tuple[int, ...], new: tuple[int, ...]
+) -> dict[str, Any] | None:
+    """Return the combination that names for the case new the rows that node names for the case old, or None.
+
+    A guess at a refutation of new, checked like any other: cases often differ only in which limit they need.
+    """
+    if "combine" not in node:
+        return None
+    layout = problem._layout
+    bounds = {index: at for at, index in layout.bound_at.items()}
+    replaced = {a: b for a, b in zip(old, new, strict=True) if a != b}
+    terms = []
+    for index, multiplier in node["combine"]:
+        if index in bounds:  # a limit of the old choice becomes that of the new one
+            number, side = bounds[index]
+            index = layout.bound_at.get((replaced.get(number, number), side))
+        elif index in layout.of_choice:  # the same member against the new choice
+            j, k = layout.of_choice[index]
+            positions = layout.positions[j]
+            member = problem.extremes[j].members[k if k < positions[old[j]] else k + 1]
+            if member == new[j]:
+                return None
+            index = layout.chosen_at[j] + positions[member] - (positions[member] > positions[new[j]])
+        if index is None:
+            return None
+        terms.append([index, multiplier])
+    return {"combine": sorted(terms, key=lambda term: term[0])}
+
+
 def _search_cases(problem: Problem, deadline: float, max_splits: int) -> tuple[Verdict, dict[str, Any]]:
     """Return the verdict and certificate of problem: the first case that fits, or a refutation of every case."""
     point = _between(problem)
     if point is not None:
-        return Verdict.SAT, {"point": [_write(x) for x in point]}
+        try:
+            return Verdict.SAT, {"point": [_write(x) for x in point]}
+        except ValidationError as error:  # too long to write: the search may find a shorter one
+            if error.code != "invalid_rational":
+                raise
     load = cache(_z3)  # one context for all the cases
     promising = [sorted(e.members, key=partial(_promise, problem, e.kind)) for e in problem.extremes]
     trees: dict[tuple[int, ...], dict[str, Any] | None] = {}
     left = max_splits
     tree: dict[str, Any] | None = None
+    last: tuple[int, ...] = ()
+    unlimited = [sys.maxsize]
+    known: _Known = {}
     for choice in product(*promising):
         if time.monotonic() >= deadline:
             raise _Undecided(Verdict.TIMEOUT, "timeout")
-        system = _system(problem, choice)
-        # Every case has its rows in the same places, so the last refutation often does for this one too.
-        used = None if tree is None else _splits(system, tree, left)
+        rows = _CaseRows(problem, choice, unlimited)
+        used = None
+        # The last refutation often does for this case too, as it is or with the rows of this choice.
+        if tree is not None:
+            used = _splits(rows, problem._layout.whole, tree, left, unlimited, known)
+            if used is None and (moved := _moved(problem, tree, last, choice)) is not None:
+                used = _splits(rows, problem._layout.whole, moved, left, unlimited, known)
+                tree = moved
         if used is None:
-            found, tree, used = _search(system, deadline, left, load)
+            found, tree, used = _search(_system(problem, choice), deadline, left, load)
             if found is not None:
                 return Verdict.SAT, {"point": list(found)}
-        trees[choice], left = tree, left - used
+        trees[choice], left, last = tree, left - used, choice
     return Verdict.UNSAT, {
         "cases": [trees[choice] for choice in product(*(e.members for e in problem.extremes))]
     }
@@ -777,8 +933,8 @@ def solve_problem(
     splits on whole values of all the cases together. One equation over real values with both limits needs no Z3
     to fit, when no value stands both in an extreme and elsewhere.
 
-    Cases are tried most promising first, and a refutation is used again for the next case when it holds there, so
-    that order decides which refutation a case gets.
+    Cases are tried most promising first, and a refutation is used again for the next case when it holds there, as
+    it is or with that case's rows, so that order decides which refutation a case gets.
 
     Returns Answer with SAT and {"point": ...}, UNSAT and {"cases": ...}, or no certificate: UNKNOWN
     (too_many_cases; too_many_splits; number_too_long; solver_gave_up) or TIMEOUT. The first case that decides
@@ -800,6 +956,7 @@ def solve_problem(
     if isinstance(outcome, _Undecided):
         return Answer(outcome.verdict, None, outcome.detail)
     verdict, certificate = outcome
-    if not check_answer(problem, verdict, certificate, max_cases=max_cases, max_splits=max_splits):
+    work = [sys.maxsize]
+    if not check_answer(problem, verdict, certificate, max_cases=max_cases, max_splits=max_splits, work=work):
         raise _uncertified()
-    return Answer(verdict, certificate, "")
+    return Answer(verdict, certificate, "", sys.maxsize - work[0])
