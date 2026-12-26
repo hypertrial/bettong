@@ -8,6 +8,7 @@ import pytest
 from lab import CASES, VERIFIER, publishable, refused, second_reader
 
 from bettong import pipeline
+from bettong.canonical import sha256_hex
 
 
 @pytest.mark.parametrize(
@@ -53,3 +54,17 @@ def test_comparison_event_must_itself_name_identity(tmp_path: Path, monkeypatch:
         }
         monkeypatch.setattr(pipeline, "_proofs", lambda *_: iter([proof]))
         refused("command_changed", pipeline._check_second_identity, run)
+
+
+def test_missing_listed_executable_still_reports_missing(tmp_path: Path) -> None:
+    reader = second_reader(tmp_path, units=list(CASES))
+    executable = tmp_path / "listed-reader"
+    executable.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    executable.chmod(0o755)
+    reader["command"][0] = executable.name
+    reader["files"].append({"path": executable.name, "sha256": sha256_hex(executable.read_bytes())})
+    lab = publishable(tmp_path, second_reader=reader)
+    lab.reach("build_publication_candidate")
+    executable.unlink()
+    with lab.open(**VERIFIER) as run:
+        refused("second_reader_missing", lab.phase, run, "attest_publication")

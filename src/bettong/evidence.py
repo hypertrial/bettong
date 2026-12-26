@@ -22,7 +22,14 @@ from bettong.canonical import (
 )
 from bettong.contracts import contract_content_sha256, validate_contract
 from bettong.documents import applying, compile_contract
-from bettong.errors import BettongError, BlockedError, PolicyDeniedError, PreconditionError, ValidationError
+from bettong.errors import (
+    NOT_JUDGED,
+    BettongError,
+    BlockedError,
+    PolicyDeniedError,
+    PreconditionError,
+    ValidationError,
+)
 from bettong.leanbridge import check_lines
 from bettong.rules import (
     MAX_DECISION_BYTES,
@@ -417,9 +424,9 @@ def _check_pack_task(state: Any, job: Any) -> Any:
         except PolicyDeniedError as expired:
             if expired.code == "budget_exceeded":
                 # Only inspect completed results. Starting another replay would exceed the budget.
-                for own in outcomes:
-                    if own and isinstance(own[3], BettongError) and own[3].code != "budget_exceeded":
-                        raise own[3] from expired
+                completed = (own[3] for own in outcomes if own and isinstance(own[3], BettongError))
+                if reported := preferred_failure(completed):
+                    raise reported from expired
             raise
         return found, None, outcomes
     return found, [{key: record[key] for key in keys} for record in records] if keys else None, None
@@ -905,6 +912,17 @@ def check_lab(record: Mapping[str, Any], rules: Rules) -> None:
         raise _refused("verdict_mismatch", "the record does not follow from its rows")
 
 
+def preferred_failure(errors: Iterable[BettongError]) -> BettongError | None:
+    """A completed contradiction invalidates an attestation. Otherwise keep the first substantive failure."""
+    first = None
+    for error in errors:
+        if error.code == "verdict_mismatch":
+            return error
+        if first is None and error.code not in NOT_JUDGED:
+            first = error
+    return first
+
+
 def out_of_time() -> PolicyDeniedError:
     """The refusal of work that the runtime budget cut short: what is left undone is not UNKNOWN."""
     return PolicyDeniedError(
@@ -1054,17 +1072,14 @@ def ask_second(records: Mapping[int, Mapping[str, Any]], under: Replayer) -> dic
     def ask() -> None:
         limit = min(timeout_seconds, ends - time.monotonic())
         if limit <= 0:
-            if refused:
-                raise next(iter(refused.values()))
-            raise out_of_time()
+            raise preferred_failure(refused.values()) or out_of_time()
         try:
             answers = check_lines(command, limit, lines)
         except BettongError as error:
             if error.code == "redecider_failed" and limit < timeout_seconds and time.monotonic() >= ends:
-                if refused:
-                    raise next(iter(refused.values())) from error
-                raise out_of_time() from error
-            refused.update(dict.fromkeys(owners, error))
+                raise (preferred_failure(refused.values()) or out_of_time()) from error
+            for at in owners:
+                refused.setdefault(at, error)  # an earlier batch may already have disproved this record
         else:
             for at, accepted in zip(owners, answers, strict=True):
                 if not accepted:
@@ -1077,9 +1092,7 @@ def ask_second(records: Mapping[int, Mapping[str, Any]], under: Replayer) -> dic
 
     for at, record in records.items():
         if time.monotonic() >= ends:
-            if refused:
-                raise next(iter(refused.values()))
-            raise out_of_time()
+            raise preferred_failure(refused.values()) or out_of_time()
         claim_id = record["subject"]["grain"]["claim_id"]
         decision = loads_strict(record["derivation"]["payload"])
         for line in checker_questions(under.rules, claim_id, _values(record["rows"]), decision):

@@ -71,3 +71,19 @@ def test_pack_removed_after_dispatch_is_object_missing(tmp_path, count):
         assert caught.value.code == "object_missing"
     finally:
         workers.close()
+
+
+def test_later_batch_failure_cannot_erase_a_disproved_record(monkeypatch):
+    under = SimpleNamespace(second=(["checker"], 10, 100), rules=None)
+    record = {"subject": {"grain": {"claim_id": "claim"}}, "derivation": {"payload": "{}"}, "rows": {}}
+    monkeypatch.setattr(evidence, "checker_questions", lambda *args: [b"one", b"two"])
+    monkeypatch.setattr(evidence, "_BATCH_LINES", 1)
+    monkeypatch.setattr(evidence.time, "monotonic", lambda: 99)
+
+    def answer(command, limit, lines):
+        if lines == [b"one"]:
+            return [False]
+        raise evidence.BlockedError("late", code="redecider_failed")
+
+    monkeypatch.setattr(evidence, "check_lines", answer)
+    assert evidence.ask_second({0: record}, under)[0].code == "verdict_mismatch"

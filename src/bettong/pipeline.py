@@ -85,6 +85,7 @@ from bettong.evidence import (
     made_under,
     not_effective,
     out_of_time,
+    preferred_failure,
     public_url,
     published_row,
     read_rows,
@@ -599,14 +600,8 @@ def _phase[**P](
                             raise _separate_session()
                 _require_role(phase, run.actor)
                 inputs.update(_established(run, phase))
-                if phase in (
-                    "build_audit_report",
-                    "qualify_investigation",
-                    "attest_publication",
-                    "promote_publication",
-                ):
-                    if phase != "promote_publication" or not _cut_short(run):
-                        _check_second_identity(run)
+                if phase in ("build_audit_report", "qualify_investigation"):
+                    _check_second_identity(run)
                 _time_left(run)
                 pins = phase in ("check_population", "qualify_investigation", "attest_publication")
                 if pins:
@@ -2907,7 +2902,8 @@ def _replayed(
     """Yield (claim_id, unit_ref, digest, recorded verdict, ours, replay) of every record of the state's
     evidence, one checked pack at a time. ours tells a declared record, or one of a "linear" claim, which is to be
     replayed whatever its verdict. When checking against the population, a lab verdict is the one before
-    the headline drops late results so every reported decision has to replay. Declared records are replayed in the run's workers, and what rests on a solver's word once
+    the headline drops late results so every reported decision has to replay. Inconclusive lab records are
+    omitted in that mode. Declared records are replayed in the run's workers, and what rests on a solver's word once
     more in this process; replay() returns the result, or raises the error of the replay. With
     against_population, the rows of every record must be the unit's rows in the packs of rows (evidence_mismatch).
     """
@@ -2921,29 +2917,40 @@ def _replayed(
         population=_population_of(run, index["packs"]) if against_population else None,
     )
     for entry, items in packs:
+        claim_id = entry["claim_id"]
         for item in items:
+            found: ReplayResult | BettongError
             try:
                 _time_left(run)
+                if isinstance(item, dict):
+                    ours = claim_id in under.linear
+                    raw_lab = against_population and not ours
+                    unit, digest = item["subject"]["ref"], item["digest"]
+                    recorded = item["with_late"] if raw_lab else item["verdict"]
+                    if raw_lab and recorded not in DECISIVE:
+                        continue  # Qualification does not ask the lab to replay inconclusive records.
+                    try:
+                        found = _replay(run, item, under, raw_lab=raw_lab)
+                    except BettongError as error:
+                        found = error
+                else:
+                    unit, digest, recorded, found = item
+                    ours = True
+                if isinstance(found, PolicyDeniedError) and found.code == "budget_exceeded":
+                    raise found
             except PolicyDeniedError as expired:
-                # These errors are already in hand. Never start another replay to look for one.
-                for result in items:
-                    if not isinstance(result, dict) and isinstance(result[3], BettongError):
-                        if result[3].code not in NOT_JUDGED:
-                            raise result[3] from expired
+                # A completed finding belongs to its own record. Abort the pack without attributing it
+                # to the unit whose replay ran out of time.
+                if expired.code == "budget_exceeded":
+                    errors = (
+                        row[3]
+                        for row in items
+                        if not isinstance(row, dict) and isinstance(row[3], BettongError)
+                    )
+                    if failure := preferred_failure(errors):
+                        raise failure from expired
                 raise
-            if isinstance(item, dict):
-                raw_lab = against_population and entry["claim_id"] not in under.linear
-                yield (
-                    entry["claim_id"],
-                    item["subject"]["ref"],
-                    item["digest"],
-                    item["with_late"] if raw_lab else item["verdict"],
-                    entry["claim_id"] in under.linear,
-                    partial(_replay, run, item, under, raw_lab=raw_lab),
-                )
-            else:
-                unit, digest, recorded, found = item
-                yield entry["claim_id"], unit, digest, recorded, True, partial(_given, found)
+            yield claim_id, unit, digest, recorded, ours, partial(_given, found)
 
 
 def _given(found: ReplayResult | BettongError) -> ReplayResult:
@@ -3495,6 +3502,7 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
         )
     _hash_sources(run)
     _require_second_reader(run)  # before the long part
+    _check_second_identity(run)
     _check_sources_on_disk(run.folder, run.contract)
     if _has_example(run.contract):
         example = _read_example(run.folder, run.contract)
@@ -3638,6 +3646,8 @@ def promote_publication(run: Run, *, publication_dir: Path, allow_private: bool 
         edition = _edition(run, current)
         _fresh(run, edition, event=current)
     else:
+        # An unfinished predecessor can coexist with a newly attested correction.
+        _check_second_identity(run)
         edition = _judged_edition(run)
     if edition["restricted"]:
         if not allow_private:
