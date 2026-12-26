@@ -117,11 +117,12 @@ and hashes the bytes again, and compares what was remembered: the entry, the con
 and the order across packs. Nothing of this is stored, and attestation and kit verification, each in its own session
 or call, do their own full check. Records that a caller gives as objects are checked in full every time.
 
-The full check, and the cutting down of records to what a pass needs, run in child processes that import Bettong
-only. A worker gets the path of a pack and the digest the main process computed, refuses other bytes, and writes
-nothing. The main process reads and hashes every pack first, decides what holds across packs, keeps the totals and
-touches the ledger. The reader, checker, replay, formatter and re-decider run in the main process. Results, errors,
-events and every stored byte are the same for any number of workers.
+The full check, and the cutting down of records to what a pass needs, run in child processes that import Bettong only;
+with one worker, or fewer than four packs, in the main process. A worker gets the path of a pack and the digest the
+main process computed, refuses other bytes, and writes nothing. The main process reads and hashes every pack first,
+decides what holds across packs, keeps the totals and touches the ledger. The reader, checker, replay, formatter and
+re-decider run in the main process. Results, errors, events and every stored byte are the same for any number of
+workers.
 
 ## Modes
 

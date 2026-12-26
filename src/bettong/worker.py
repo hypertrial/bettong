@@ -10,7 +10,6 @@ import importlib
 import io
 import os
 import pickle
-import queue
 import selectors
 import signal
 import subprocess
@@ -132,6 +131,8 @@ def serve() -> None:
 
     Side effects: descriptor 0 becomes os.devnull and 1 standard error, so that no print can reach the wire.
     """
+    import queue  # only a child needs it: a lab's own queue.py must not stop it from importing bettong
+
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})  # the parent starts us with it blocked
     jobs = os.fdopen(os.dup(0), "rb")

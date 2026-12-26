@@ -1016,3 +1016,12 @@ def test_no_file_and_no_environment_is_touched(
     error = failure(workers, "step", [raising(RuntimeError(os.environ["WIDGET_TOKEN"]))])
     assert SECRET not in repr(error.to_dict()) + "".join(capfd.readouterr())
     assert (dict(os.environ), list(sys.path), list(tmp_path.iterdir())) == (environment, path, [])
+
+
+def test_a_queue_module_of_a_lab_does_not_stop_the_import(tmp_path: Path) -> None:
+    (tmp_path / "queue.py").write_text('raise RuntimeError("the lab\'s own module")\n')
+    (tmp_path / "lab.py").write_text("import bettong.worker\nprint('imported')\n")
+    done = subprocess.run(
+        [sys.executable, str(tmp_path / "lab.py")], capture_output=True, text=True, timeout=60
+    )
+    assert (done.returncode, done.stdout) == (0, "imported\n"), done.stderr
