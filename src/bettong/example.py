@@ -6,6 +6,7 @@ ids, positions and kinds, never a quote, a value or a unit name: it reaches a le
 
 import math
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -40,10 +41,12 @@ _NOT_EXACT = "sides_not_exact"
 _ADVICE = "move one of the two terms across the equation"
 _AGGREGATE_KINDS = ("sum", "mean", "min", "max")
 _CUT = "cut from a source"
+_FREE = "free text"
 _WORK = "work this out from the documents"
 # The keys the example schema names: only these go into the path of a problem, any other key may be data.
 _EXAMPLE_KEYS = frozenset(
-    "schema author agent_id session_id documents from to copies_confirmed missing_codes readings_confirmed "
+    "schema author agent_id session_id documents from to copies_confirmed missing_codes text_codes "
+    "readings_confirmed "
     "document place cases id claim unit_ref files name sha256 origin rows readings verdict outcome equations "
     "left right value low high unknowns".split()
 )
@@ -258,6 +261,23 @@ def check_citations(claims: Sequence[Mapping[str, Any]], texts: Mapping[str, str
     raise_problems("contract", unused, code="contract_invalid", next_action=correct)
 
 
+def _cited(claim: Mapping[str, Any]) -> tuple[dict[str, set[str]], set[str]]:
+    """Return reading -> the documents it cites, and the readings that cite for themselves. "lab" claim: "lab"."""
+    lab = claim["check"] == "lab"
+    cited: dict[str, set[str]] = {
+        name: set() for name in (["lab"] if lab else [reading["id"] for reading in claim["readings"]])
+    }
+    quoted: set[str] = set()
+    for reading, _, cites, placed in _citations(claim):
+        if lab:
+            reading = "lab"
+        if reading and cites:
+            cited[reading].update(cite["document"] for cite in cites)
+            if placed:
+                quoted.add(reading)
+    return cited, quoted
+
+
 def row_dates(
     rules: Rules,
     contract_part: Mapping[str, Any],
@@ -321,17 +341,7 @@ def effective(
         )
         for entry in documents
     }
-    lab = claim["check"] == "lab"
-    names = ["lab"] if lab else [reading["id"] for reading in claim["readings"]]
-    cited: dict[str, set[str]] = {name: set() for name in names}
-    quoted: set[str] = set()  # readings that cite for themselves
-    for reading, _, cites, placed in _citations(claim):
-        if lab:
-            reading = "lab"
-        if reading and cites:
-            cited[reading].update(cite["document"] for cite in cites)
-            if placed:
-                quoted.add(reading)
+    cited, quoted = _cited(claim)
     if any(name not in spans for names in cited.values() for name in names):
         raise _invalid(f"claim {_named(claim_id)}: a citation of an unknown document")
     valid = {}  # reading: the first and the last day on which all its documents are valid
@@ -634,49 +644,98 @@ def _reading_names(rules: Rules) -> dict[str, list[str]]:
     }
 
 
-def _whole(
-    rules: Rules, example: Mapping[str, Any], documents: Sequence[Mapping[str, Any]]
-) -> Iterator[Mismatch]:
-    """Yield what the author says of the documents, the missing codes and the readings that is not so."""
+def _items(reading: Any) -> list[Any]:
+    """Return every term and factor of a reading."""
+    return [item for _, terms in reading.equations for _, term in terms for item in (term, *term.times)]
+
+
+def _text_fields(rules: Rules, contract_part: Mapping[str, Any]) -> dict[tuple[str, str], set[str]]:
+    """Return (table, field) -> the codes the contract's filters name, for each text field of the claims' tables
+    that is neither key nor date.
+    """
+    used = {table for claim in rules.claims.values() for table in claim.tables}
+    dates = {(table["id"], table.get("date_field")) for table in contract_part["tables"]}
+    found: dict[tuple[str, str], set[str]] = {
+        (table_id, name): set()
+        for table_id, table in rules.tables.items()
+        if table_id in used
+        for name, field in table.fields.items()
+        if not field.number and name not in table.key and (table_id, name) not in dates
+    }
+    for claim in rules.claims.values():
+        for item in (item for reading in claim.readings for item in _items(reading)):
+            for name, keep, drop in item.where:
+                if (item.table, name) in found:
+                    missing = rules.tables[item.table].fields[name].missing
+                    found[item.table, name] |= ((keep or frozenset()) | drop) - missing
+    return found
+
+
+def _whole(rules: Rules, example: Mapping[str, Any], contract_part: Mapping[str, Any]) -> Iterator[Mismatch]:
+    """Yield what the author says of the documents, the codes and the readings that is not so.
+
+    A name that only the example has is not repeated: it is "unknown", with its position in the example.
+    """
 
     def wrong(name: str, expected: str | None, reading: str = "") -> Mismatch:
         return Mismatch("", None, reading, None, "", name, expected)
 
-    spans = {entry["id"]: entry for entry in documents}
+    spans = {entry["id"]: entry for entry in contract_part["documents"]}
     given = example["documents"]
-    for name in [*spans, *sorted(given.keys() - spans.keys())]:
-        if name not in spans or name not in given:
+    for name in spans:
+        if name not in given:
             yield wrong(f"document {_named(name)}", None)
             continue
         for end in ("from", "to"):
             if given[name][end] != spans[name][end]:
                 yield wrong(f"document {_named(name)} {end}", given[name][end])
+    for at, name in enumerate(given):
+        if name not in spans:
+            yield wrong(f"unknown document at position {at}", None)
     if set(example["copies_confirmed"]) != spans.keys():
         yield wrong("copies_confirmed", ", ".join(sorted(example["copies_confirmed"])))
 
-    numbers = {
+    declared = {
         f"{table_id}.{name}": field
         for table_id, table in rules.tables.items()
         for name, field in table.fields.items()
-        if field.number
     }
     used = {f"{table}.{name}" for claim_id in rules.claims for table, name in _used_fields(rules, claim_id)}
     codes = example["missing_codes"]
-    for ref in sorted(codes.keys() | used & numbers.keys()):
-        if ref not in codes or ref not in numbers or set(codes[ref]) != numbers[ref].missing:
+    for ref in sorted({ref for ref in used if declared[ref].number} - codes.keys()):
+        yield wrong(f"missing_codes {ref}", None)
+    for at, (ref, found) in enumerate(codes.items()):
+        if ref not in declared:
+            yield wrong(f"missing_codes of unknown field at position {at}", None)
+        elif not declared[ref].number or set(found) != declared[ref].missing:
             yield wrong(f"missing_codes {ref}", None)
 
-    declared = _reading_names(rules)
+    named = {f"{table}.{name}": found for (table, name), found in _text_fields(rules, contract_part).items()}
+    codes = example["text_codes"]
+    for ref, filtered in named.items():
+        if ref not in codes or not filtered <= set(() if codes[ref] == _FREE else codes[ref]):
+            yield wrong(f"text_codes {ref}", None)
+    for at, ref in enumerate(codes):
+        if ref not in declared:
+            yield wrong(f"text_codes of unknown field at position {at}", None)
+
+    readings = _reading_names(rules)
+    cited = {claim["id"]: _cited(claim)[0] for claim in contract_part["claims"]}
     confirmed = example["readings_confirmed"]
-    for claim_id, names in declared.items():
+    for claim_id, names in readings.items():
         for name in names:
             found = confirmed.get(claim_id, {}).get(name)
-            if found is None or found["document"] not in spans:
+            if found is None or found["document"] not in cited[claim_id][name]:
                 expected = None if found is None else found["document"]
                 yield wrong(f"readings_confirmed of claim {_named(claim_id)}", expected, name)
-    for claim_id in sorted(confirmed):
-        for name in sorted(set(confirmed[claim_id]) - set(declared.get(claim_id, ()))):
-            yield wrong(f"readings_confirmed of claim {_named(claim_id)}", None, name)
+    for at, (claim_id, found) in enumerate(confirmed.items()):
+        if claim_id not in readings:
+            yield wrong(f"readings_confirmed of unknown claim at position {at}", None)
+            continue
+        for number, name in enumerate(found):
+            if name not in readings[claim_id]:
+                head = f"readings_confirmed of claim {_named(claim_id)}"
+                yield wrong(f"{head}, unknown reading at position {number}", None)
 
 
 def check_example(
@@ -687,7 +746,9 @@ def check_example(
     Params: example is the parsed example.json; contract_part holds the "tables", "claims" and "documents" of a
     checked contract, the documents already checked; rules are compiled from the same tables and claims.
     The example gives every document's from and to, confirms every copy, gives the missing codes of every number
-    field the claims use and where it found every reading (a "lab" claim is the reading "lab"). Each case gives
+    field the claims use, the codes of every text field of their tables that is neither key nor date (all that a
+    filter of the contract names, or "free text" when there is none) and where it found every reading (a "lab"
+    claim is the reading "lab"), in a document that the reading cites. Each case gives
     rows for exactly its claim's tables, and for a "linear" claim every reading, each number of each side (compared
     by value), each outcome and the verdict. Only the readings that effective names are decided: the others are
     "not_effective" without equations; with no_date every reading is "unknown" without equations. A case in which
@@ -711,7 +772,7 @@ def check_example(
         code="reading_not_supported",
         next_action="Correct the reading, or cite the document that states it, in a new contract version.",
     )
-    found = list(_whole(rules, example, contract_part["documents"]))
+    found = list(_whole(rules, example, contract_part))
     for position, case in enumerate(example["cases"]):
         found.extend(_case(rules, contract_part, position, case))
     return found
@@ -739,43 +800,508 @@ def _passing(rules: Rules, term: Any, rows: Sequence[Mapping[str, str]]) -> Iter
             yield row
 
 
-def _can_show(
-    rules: Rules, claim_id: str, reading: Any, rows: Mapping[str, Sequence[Mapping[str, str]]]
-) -> bool:
-    """Return True when a case that fits a reading could tell it from a wrong one: no side of value zero, and two
-    different numbers other than zero under each sum, mean, maximum and minimum.
+def _number(text: str) -> Fraction | None:
+    try:
+        return parse_rational(text)
+    except ValidationError:
+        return None
+
+
+def _nonzero(field: Any, text: str) -> bool:
+    return text not in field.missing and bool(_number(text))
+
+
+def _nonzero_numbers(field: Any) -> int:
+    """Return how many different numbers other than zero a field's limits allow: 0, 1, or 2 for two and more."""
+    if field.low is None or field.high is None:
+        return 2
+    if not field.whole:
+        return 2 if field.low < field.high else int(field.low != 0)
+    low, high = math.ceil(field.low), math.floor(field.high)
+    return min(2, high - low + 1 - (low <= 0 <= high))
+
+
+def _zero_or_one(field: Any) -> bool:
+    """Return True when a field's limits allow no other number than 0 and 1."""
+    if field.low is None or field.high is None:
+        return False
+    if field.whole:
+        return math.ceil(field.low) >= 0 and math.floor(field.high) <= 1
+    return field.low == field.high and field.low in (0, 1)
+
+
+def _value(rules: Rules, term: Any, rows: Mapping[str, Sequence[Mapping[str, str]]]) -> Fraction:
+    """Return the value of a term over one unit's printed numbers, 0 also when a number cannot be read."""
+    if term.kind == "constant":
+        value = term.number
+    elif term.kind == "field":
+        value = _number(rows[term.table][0][term.name]) or Fraction()
+    else:
+        chosen = list(_passing(rules, term, rows[term.table]))
+        numbers = [
+            Fraction(1)
+            if term.kind == "count"
+            else (_number(row[term.name]) or Fraction())
+            * (_number(row[term.weight]) or Fraction() if term.weight else 1)
+            for row in chosen
+        ]
+        if term.kind in ("min", "max"):
+            value = (min if term.kind == "min" else max)(numbers, default=Fraction())
+        else:
+            value = sum(numbers, Fraction()) / (len(numbers) if term.kind == "mean" and numbers else 1)
+    for factor in term.times:
+        value *= _value(rules, factor, rows)
+    return value
+
+
+def _bound(rules: Rules, terms: Sequence[Any], end: int) -> Fraction | None:
+    """Return a number that a side cannot pass, by the declared limits: end 0 from below, 1 from above.
+
+    None when the limits set none, or it takes more than constant factors to tell.
     """
-    for (_, terms), entry in zip(reading.equations, sides(rules, claim_id, rows)[reading.id], strict=True):
-        for sign, side in ((1, "left"), (-1, "right")):
-            items = [
-                item
-                for way, term in terms
-                if way == sign and term.kind != "unknown"
-                for item in (term, *term.times)
-            ]
-            # A side of constants and unknowns alone says nothing of the data, whatever its value.
-            if any(item.kind != "constant" for item in items) and not parse_rational(entry[side]["value"]):
+    total = Fraction()
+    for term in terms:
+        if term.weight or any(factor.kind != "constant" for factor in term.times):
+            return None
+        scale = math.prod((factor.number for factor in term.times), start=Fraction(1))
+        if term.kind == "constant":
+            ends: tuple[Fraction | None, Fraction | None] = (term.number, term.number)
+        elif term.kind == "count":
+            ends = (Fraction(), None)
+        else:
+            field = rules.tables[term.table].fields[term.name]
+            ends = (field.low, field.high)
+            if term.kind == "sum":  # over any number of rows
+                ends = (
+                    Fraction() if field.low is not None and field.low >= 0 else None,
+                    Fraction() if field.high is not None and field.high <= 0 else None,
+                )
+        limit = ends[end if scale >= 0 else 1 - end]
+        if limit is None:
+            return None
+        total += scale * limit
+    return total
+
+
+def _ranges(entry: Mapping[str, Any]) -> tuple[Fraction, Fraction, Fraction, Fraction]:
+    return tuple(parse_rational(entry[side][end]) for side in ("left", "right") for end in ("low", "high"))  # type: ignore[return-value]
+
+
+def _meets(relation: str, entry: Mapping[str, Any]) -> bool:
+    low, high, other_low, other_high = _ranges(entry)
+    return (relation == ">=" or low <= other_high) and (relation == "<=" or high >= other_low)
+
+
+def _wholly(word: str, entry: Mapping[str, Any]) -> bool:
+    low, high, other_low, other_high = _ranges(entry)
+    return high < other_low if word == "below" else low > other_high
+
+
+_Unit = Mapping[str, Sequence[Mapping[str, str]]]
+_Need = tuple[str, bool | None]  # what is asked and whether the cases have it, or an exemption and None
+
+
+def _equation_needs(
+    rules: Rules,
+    claim_id: str,
+    reading: Any,
+    at: str,
+    fits: list[_Unit],
+    counting: list[_Unit],
+    single: set[str],
+) -> Iterator[_Need]:
+    """Yield what the cases of one "linear" reading must show of its equations and terms."""
+    computed = [sides(rules, claim_id, rows)[reading.id] for rows in counting]
+    asked_nonzero: list[tuple[int, str]] = []  # (equation, side)
+    aggregates: list[tuple[Any, int, bool]] = []  # (term, rows other than zero, and they differ)
+    for number, (_, terms) in enumerate(reading.equations):
+        by_side = [
+            [term for sign, term in terms if sign == way and term.kind != "unknown"] for way in (1, -1)
+        ]
+        where = f"{at}, equation {number + 1}"
+        for side, mine, other in zip(("left", "right"), by_side, by_side[::-1], strict=True):
+            if all(item.kind == "constant" for term in mine for item in (term, *term.times)):
+                continue
+            if all(item.kind == "constant" for term in other for item in (term, *term.times)):
+                yield f"{where}: the {side} side may be 0, as the other is only constants", None
+            else:
+                asked_nonzero.append((number, side))
+        for word, end in (("below", 0), ("above", 1)):
+            limit = _bound(rules, by_side[0], end), _bound(rules, by_side[1], 1 - end)
+            if None not in limit and (limit[0] >= limit[1] if word == "below" else limit[0] <= limit[1]):  # type: ignore[operator]
+                yield (
+                    f"{where}: no case with the left side {word} the right: the declared limits exclude it",
+                    None,
+                )
+                continue
+            yield (
+                f"{where}: no case it fits or contradicts with the left side wholly {word} the right and every "
+                "other equation met",
+                any(
+                    _wholly(word, found[number])
+                    and all(
+                        _meets(relation, found[at_])
+                        for at_, (relation, _) in enumerate(reading.equations)
+                        if at_ != number
+                    )
+                    for found in computed
+                    if isinstance(found, list)
+                ),
+            )
+    for term in _items(reading):
+        if term.kind not in _AGGREGATE_KINDS:
+            continue
+        field = rules.tables[term.table].fields[term.name]
+        allowed = _nonzero_numbers(field)
+        if term.table in single:
+            yield f"{at}: one row of {term.table} is expected, so no two numbers under a sum or such", None
+        elif allowed < 2:
+            yield (
+                f"{at}: the limits of {term.table}.{term.name} allow {allowed} number(s) other than zero",
+                None,
+            )
+        if term.table not in single and allowed:
+            aggregates.append((term, 2, allowed > 1))
+
+    def shows(rows: _Unit) -> bool:
+        found = sides(rules, claim_id, rows)[reading.id]
+        if not all(parse_rational(found[number][side]["value"]) for number, side in asked_nonzero):
+            return False
+        for term, least, differ in aggregates:
+            numbers = [_number(row[term.name]) for row in _passing(rules, term, rows[term.table])]
+            nonzero = [number for number in numbers if number]
+            if len(set(nonzero) if differ else nonzero) < least:
                 return False
-        for _, term in terms:
-            for item in (term, *term.times):
-                if item.kind in _AGGREGATE_KINDS:
-                    values = {Fraction(row[item.name]) for row in _passing(rules, item, rows[item.table])}
-                    if len(values - {0}) < 2:
-                        return False
-    return True
+        return True
+
+    # D18: no factor can hide behind a 0 or a 1.
+    fields = []
+    for table_id in rules.claims[claim_id].tables:
+        for name, field in rules.tables[table_id].fields.items():
+            if field.number and not _zero_or_one(field):
+                fields.append((table_id, name, field))
+            elif field.number and (not _nonzero_numbers(field) or (field.low or 0) > 0):
+                yield f"{at}: {table_id}.{name} may be 0 or 1, as its limits allow one number only", None
+            elif field.number:
+                # A weight or factor that is 0 or 1 shows only in a row where it is 0 and the rest is not.
+                yield (
+                    f"{at}: no case it fits or contradicts with {table_id}.{name} 0 in a row whose other numbers "
+                    "are not 0",
+                    any(
+                        _number(row[name]) == 0
+                        and all(
+                            _nonzero(other, row[key])
+                            for key, other in rules.tables[table_id].fields.items()
+                            if other.number and not _zero_or_one(other)
+                        )
+                        for rows in counting
+                        for row in rows[table_id]
+                    ),
+                )
+    terms = []
+    for term in (term for _, found in reading.equations for _, term in found if term.kind != "unknown"):
+        limited = (
+            term.table and term.name and not _nonzero_numbers(rules.tables[term.table].fields[term.name])
+        )
+        if term.kind == "constant" and not term.number or limited:
+            yield f"{at}: a term that can only be 0 may be 0", None
+        else:
+            terms.append(term)
+
+    def bare(rows: _Unit) -> bool:
+        return all(
+            row[name] not in field.missing and _number(row[name]) not in (None, 0, 1)
+            for table_id, name, field in fields
+            for row in rows[table_id]
+        ) and all(_value(rules, term, rows) for term in terms)
+
+    if fits:
+        yield (
+            f"{at}: no case that fits with a value other than zero on both sides of each equation, and two "
+            "different values other than zero under each sum, mean, maximum or minimum",
+            any(map(shows, fits)),
+        )
+        yield (
+            f"{at}: no case that fits in which no number of the claim's tables is 0 or 1 and no term is 0",
+            any(map(bare, fits)),
+        )
 
 
-def _filters(reading: Any) -> list[tuple[str, str, frozenset[str] | None, frozenset[str]]]:
-    """Return (table, field, keep, drop) of each filter of a reading that can drop a row, in a fixed order."""
-    found = {
-        (item.table, name, keep, drop)
-        for _, terms in reading.equations
-        for _, term in terms
-        for item in (term, *term.times)
-        for name, keep, drop in item.where
-        if keep is None or drop  # a list of what is kept, with nothing left out, only refuses other texts
-    }
-    return sorted(found, key=lambda item: (item[0], item[1], sorted(item[2] or ()), sorted(item[3])))
+def _code_needs(
+    rules: Rules,
+    reading: Any,
+    at: str,
+    tables: Iterable[str],
+    listed: Mapping[tuple[str, str], set[str]],
+    fits: list[_Unit],
+    counting: list[_Unit],
+    any_case: list[_Unit],
+    single: set[str],
+) -> Iterator[_Need]:
+    """Yield what the cases of one reading ("lab": reading None) must show of the codes of text fields."""
+    items = _items(reading) if reading else []
+    for (table_id, name), codes in listed.items():
+        if table_id not in tables:
+            continue
+        table = rules.tables[table_id]
+        ref = f"{table_id}.{name}"
+
+        # shortcut: of the claim's numbers, one that can only be 0 counts as there when it is 0.
+        def full(rows: _Unit, tables: Iterable[str] = tables) -> bool:
+            return all(
+                row[key] not in field.missing and (not _nonzero_numbers(field) or _number(row[key]) != 0)
+                for at_ in tables
+                for row in rows[at_]
+                for key, field in rules.tables[at_].fields.items()
+                if field.number
+            )
+
+        filters = [
+            (keep, drop)
+            for item in items
+            if item.table == table_id
+            for key, keep, drop in item.where
+            if key == name
+        ]
+        for number, code in enumerate(sorted(codes), 1):
+            missing = code in table.fields[name].missing
+            read = not missing and all(
+                code not in drop and (keep is None or code in keep) for keep, drop in filters
+            )
+            alone = [
+                rows
+                for rows in (counting if read else any_case)
+                if rows[table_id] and all(row[name] == code for row in rows[table_id]) and full(rows)
+            ]
+            if read:
+                yield (
+                    f"{at}: no case it fits or contradicts in which every row of {table_id} has code {number} of "
+                    f"{ref}, with every number there and none 0",
+                    bool(alone),
+                )
+                continue
+            # No decided case may be possible. A fitting case recoded leaves only the code to decide the outcome.
+            yield (
+                f"{at}: not every term reads a row with code {number} of {ref}, so no decided case is asked",
+                None,
+            )
+            yield (
+                f"{at}: no case that is one that fits with only {ref} set to code {number} in every row of "
+                f"{table_id}",
+                any(
+                    all(
+                        _bag(one[at_])
+                        == _bag([{**row, name: code} for row in fit[at_]] if at_ == table_id else fit[at_])
+                        for at_ in tables
+                    )
+                    for one in alone
+                    for fit in fits
+                ),
+            )
+        # D19: every code once holds each maximum and minimum, so that a filter nobody declared shows.
+        for term in items:
+            if term.table != table_id or term.kind not in ("min", "max"):
+                continue
+            field = table.fields[term.name]
+            sign = 1 if term.kind == "max" else -1
+            for number, code in enumerate(sorted(codes), 1):
+                dropped = any(code in drop for _, drop in filters)
+                unlisted = any(
+                    keep is not None and code not in keep and code not in drop for keep, drop in filters
+                )
+                if (
+                    code in table.fields[name].missing
+                    or unlisted
+                    or dropped
+                    and table_id in single
+                    or field.low is not None
+                    and field.low == field.high
+                ):
+                    yield f"{at}: code {number} of {ref} need not hold the {term.kind} of {term.name}", None
+                    continue
+                held = False
+                for rows in counting:
+                    mine: list[Fraction] = []
+                    others: list[Fraction] = []
+                    for row in rows[table_id]:
+                        if (value := _number(row[term.name])) is not None and row[
+                            term.name
+                        ] not in field.missing:
+                            (mine if row[name] == code else others).append(sign * value)
+                    held = held or bool(mine) and (not others or max(mine) > max(others))
+                yield (
+                    f"{at}: no case it fits or contradicts in which a row with code {number} of {ref} alone holds "
+                    f"the {term.kind} of {term.name} over all rows",
+                    held,
+                )
+
+
+def _bag(rows: Sequence[Mapping[str, str]]) -> Counter[tuple[tuple[str, str], ...]]:
+    return Counter(tuple(sorted(row.items())) for row in rows)
+
+
+def _decimals(field: Any, text: str) -> int | None:
+    match = None if text in field.missing else _PRINTED.fullmatch(text)
+    return None if match is None else len(match[1] or "")
+
+
+def _reprinted(rules: Rules, tables: Sequence[str], cell: tuple[str, str], one: _Unit, other: _Unit) -> bool:
+    """Return True when the units differ only in how the number of the record's cell is printed."""
+    table_id, name = cell
+    if not one[table_id] or not other[table_id]:
+        return False
+    first, second = one[table_id][0][name], other[table_id][0][name]
+    field = rules.tables[table_id].fields[name]
+    places = _decimals(field, first), _decimals(field, second)
+    if None in places or places[0] == places[1] or _number(first) != _number(second):
+        return False
+    same = {table_id: [{**other[table_id][0], name: first}]}
+    return all(_bag(one[at]) == _bag(same.get(at, other[at])) for at in tables)
+
+
+def _claim_needs(rules: Rules, claim_id: str, cases: list[Mapping[str, Any]]) -> Iterator[_Need]:
+    """Yield what the cases of one claim must show beside its readings: rows, printed forms, missing codes."""
+    claim = rules.claims[claim_id]
+    head = f"claim {_named(claim_id)}"
+    fits = [case["rows"] for case in cases if case["verdict"] == "SAT"]
+    used = [(at, name) for at, name in _used_fields(rules, claim_id) if rules.tables[at].fields[name].number]
+    terms = [item for reading in claim.readings for item in _items(reading)]
+    for table_id in claim.tables:
+        table = rules.tables[table_id]
+        if not fits:  # "no case that fits" says it
+            continue
+        if not table.reported:
+            read = [term for term in terms if term.table == table_id and term.kind in _AGGREGATE_KINDS]
+            kind, argument = claim.expect.get(table_id, ("", None))
+            expected = argument if kind == "count" else len(argument) if kind == "keys" else None
+            if (
+                read
+                and expected is not None
+                and expected <= max(1, len({term.where for term in read if term.where}))
+            ):
+                yield (
+                    f"{head}: one row of {table_id} fewer than expected may leave a sum or such no row",
+                    None,
+                )
+                read = []
+            yield (
+                f"{head}: no case that fits beside one that has one row of {table_id} fewer and is otherwise the "
+                "same",
+                any(
+                    len(one[table_id]) == len(other["rows"][table_id]) + 1
+                    and not _bag(other["rows"][table_id]) - _bag(one[table_id])
+                    and all(
+                        _bag(one[name]) == _bag(other["rows"][name])
+                        for name in claim.tables
+                        if name != table_id
+                    )
+                    and all(list(_passing(rules, term, other["rows"][table_id])) for term in read)
+                    for one in fits
+                    for other in cases
+                ),
+            )
+            continue
+        for name, field in table.fields.items():
+            if field.number:
+                yield (
+                    f"{head}: no case that is one that fits with only {table_id}.{name} printed with another count of "
+                    "decimals",
+                    any(
+                        _reprinted(rules, claim.tables, (table_id, name), one, other["rows"])
+                        for one in fits
+                        for other in cases
+                    ),
+                )
+
+    for table_id, name in used:
+        for number, code in enumerate(sorted(rules.tables[table_id].fields[name].missing), 1):
+            yield (
+                f"{head}: no case with missing code {number} of {table_id}.{name}",
+                any(row[name] == code for case in cases for row in case["rows"][table_id]),
+            )
+
+
+def _needs(
+    rules: Rules, cases: list[Mapping[str, Any]], listed: Mapping[tuple[str, str], set[str]]
+) -> Iterator[_Need]:
+    """Yield every requirement of the cases of a worked example, and every exemption from one.
+
+    An exemption is worked out from the rules alone, and only where they make the thing impossible; where that is in
+    doubt, the requirement stays. cases are those Bettong agrees with; listed holds the codes of the text fields.
+    """
+    for claim_id, claim in rules.claims.items():
+        own = [case for case in cases if case["claim"] == claim_id]
+        every = [case["rows"] for case in own]
+        head = f"claim {_named(claim_id)}"
+        single = {
+            table
+            for table, (kind, argument) in claim.expect.items()
+            if kind == "count" and argument == 1 or kind == "keys" and len(argument) == 1
+        }
+        for reading in claim.readings:
+            at = f"{head}, reading {_named(reading.id)}"
+            found: dict[str, list[_Unit]] = {
+                "fits": [],
+                "contradicts": [],
+                "unknown": [],
+                "not_effective": [],
+            }
+            for case in own:
+                found[case["readings"][reading.id]["outcome"]].append(case["rows"])
+            fits, counting = found["fits"], found["fits"] + found["contradicts"]
+            yield f"{at}: no case that fits", bool(fits)
+            # A radius that, doubled, still moves no whole number is none.
+            if all(
+                kind == "constant"
+                and (not radius or rules.tables[table].fields[name].whole and 2 * radius < 1)
+                for (table, name), (kind, radius) in reading.radius.items()
+            ):
+                yield f"{at}: no case that contradicts it", bool(found["contradicts"])
+            else:
+                yield (
+                    f"{at}: no case that contradicts it and fits with every radius doubled",
+                    any(_fits_wider(rules, claim_id, reading.id, rows) for rows in found["contradicts"]),
+                )
+            yield from _equation_needs(rules, claim_id, reading, at, fits, counting, single)
+            yield from _code_needs(rules, reading, at, reading.tables, listed, fits, counting, every, single)
+        if not claim.readings:
+            verdicts = {case["verdict"] for case in own}
+            for word in ("SAT", "UNSAT"):
+                yield f"{head}: no case of verdict {word}", word in verdicts
+            if {"SAT", "UNSAT"} <= verdicts:
+                yield (
+                    f"{head}: no SAT and UNSAT case with the same records whose published number differs by one unit "
+                    "in its last printed place",
+                    any(
+                        _one_step(rules, claim_id, one["rows"], other["rows"])
+                        for one in own
+                        if one["verdict"] == "SAT"
+                        for other in own
+                        if other["verdict"] == "UNSAT"
+                    ),
+                )
+            fits = [case["rows"] for case in own if case["verdict"] == "SAT"]
+            counting = [case["rows"] for case in own if case["verdict"] in ("SAT", "UNSAT")]
+            numbers = [
+                (table, name, field)
+                for table in claim.tables
+                for name, field in rules.tables[table].fields.items()
+                if field.number and not _zero_or_one(field)
+            ]
+            if fits:
+                yield (
+                    f"{head}: no case that fits in which no number of the claim's tables is 0 or 1",
+                    any(
+                        all(
+                            row[name] not in field.missing and _number(row[name]) not in (None, 0, 1)
+                            for table, name, field in numbers
+                            for row in rows[table]
+                        )
+                        for rows in fits
+                    ),
+                )
+            yield from _code_needs(rules, None, head, claim.tables, listed, fits, counting, every, single)
+        yield from _claim_needs(rules, claim_id, own)
 
 
 def _one_step(
@@ -805,23 +1331,32 @@ def _one_step(
     if not rules.tables[table].fields[name].number or None in matches:
         return False
     places = {len(match[1] or "") for match in matches if match}
-    return len(places) == 1 and abs(Fraction(texts[0]) - Fraction(texts[1])) == Fraction(
-        1, 10 ** places.pop()
-    )
+    one_value, other_value = map(_number, texts)
+    if len(places) != 1 or one_value is None or other_value is None:
+        return False
+    return abs(one_value - other_value) == Fraction(1, 10 ** places.pop())
 
 
 def missing_cases(rules: Rules, example: Mapping[str, Any], contract_part: Mapping[str, Any]) -> list[str]:
     """Return what the cases of a worked example do not cover: nothing when they are enough.
 
-    Params: as check_example. Only cases on which it finds nothing count.
-    Each reading of a "linear" claim needs a case that fits it, with no side of value zero and two different numbers
-    other than zero under each sum, mean, maximum and minimum; a case that contradicts it but fits with every radius
-    doubled (with every radius zero, one that contradicts it); and for each filter a case it fits or contradicts in
-    which the filter keeps one row and drops one. A "lab" claim needs a case of verdict SAT and one of UNSAT, and two
-    such with the same records and a published number one unit of its last printed place apart. Each claim needs
-    every missing code of every number field it uses, numbered by the sorted order of the field's codes, as in_words
-    lists them, and for each text field of its record tables that is neither key nor date a case of verdict SAT or
-    UNSAT with two values. For each suffix of the example's files, one file is "cut from a source".
+    Params: as check_example. Only cases on which it finds nothing count; a case counts for a reading that it fits or
+    contradicts. exemptions says what is not asked, because the contract makes it impossible.
+    Each reading of a "linear" claim needs: a case that fits it; a case that contradicts it but fits with every radius
+    doubled (where no radius moves a number, one that contradicts it); for each equation a case with the left side
+    wholly below the right and one with it wholly above, every other equation met; a case that fits with no side 0
+    and two different numbers other than zero under each sum, mean, maximum and minimum; a case that fits with no
+    number of the claim's tables 0 or 1 and no term 0, and for a number limited to 0 or 1 a case where it is 0. Each
+    code of a text field (the example's and the contract's) stands in every row of a case with no number missing or
+    0: a case that fits or contradicts, or, where not every term reads such a row, a fitting case with only that code
+    set. Each code alone once holds each maximum and minimum.
+    A "lab" claim needs a case of verdict SAT and one of UNSAT, two such with the same records and a published number
+    one unit of its last printed place apart, a SAT case without a number 0 or 1, and the codes as above.
+    Each claim needs, for each record table, a case that fits beside one with one row fewer, in which every filtered
+    sum, mean, maximum or minimum still reads a row; for each published number a case that fits beside one with only
+    that number printed with another count of decimals; and every missing code of every number field it uses in a
+    case, numbered by the sorted order of the field's codes. For each suffix of the example's files, one file is "cut
+    from a source".
     Raises ValidationError as check_example, but never reading_not_supported.
     """
     _check_shape(example)
@@ -830,72 +1365,11 @@ def missing_cases(rules: Rules, example: Mapping[str, Any], contract_part: Mappi
         for at, case in enumerate(example["cases"])
         if next(_case(rules, contract_part, at, case), None) is None
     ]
-    date_fields = {table["id"]: table.get("date_field") for table in contract_part["tables"]}
-    missing = []
-    for claim_id, claim in rules.claims.items():
-        cases = [case for case in agreed if case["claim"] == claim_id]
-        decided = [case for case in cases if case["verdict"] in ("SAT", "UNSAT")]
-        head = f"claim {_named(claim_id)}"
-        for reading in claim.readings:
-            at = f"{head}, reading {_named(reading.id)}"
-            found: dict[str, list[Any]] = {"fits": [], "contradicts": [], "unknown": [], "not_effective": []}
-            for case in cases:
-                found[case["readings"][reading.id]["outcome"]].append(case["rows"])
-            if not found["fits"]:
-                missing.append(f"{at}: no case that fits")
-            elif not any(_can_show(rules, claim_id, reading, rows) for rows in found["fits"]):
-                missing.append(
-                    f"{at}: no case that fits with a value other than zero on both sides of each equation, and "
-                    "two different values other than zero under each sum, mean, maximum or minimum"
-                )
-            if all(radius == ("constant", Fraction()) for radius in reading.radius.values()):
-                if not found["contradicts"]:
-                    missing.append(f"{at}: no case that contradicts it")
-            elif not any(_fits_wider(rules, claim_id, reading.id, rows) for rows in found["contradicts"]):
-                missing.append(f"{at}: no case that contradicts it and fits with every radius doubled")
-            # By number, not by name: the author is not told what is filtered on.
-            for number, (table, name, keep, drop) in enumerate(_filters(reading), 1):
-                absent = rules.tables[table].fields[name].missing
-                texts = [[row[name] for row in rows[table]] for rows in found["fits"] + found["contradicts"]]
-                if not any(
-                    any(text not in absent if keep is None else text in keep for text in column)
-                    and any(text in (absent if keep is None else drop) for text in column)
-                    for column in texts
-                ):
-                    missing.append(f"{at}: no case in which filter {number} keeps one row and drops one")
-        if not claim.readings:
-            verdicts = {case["verdict"] for case in cases}
-            absent_words = [word for word in ("SAT", "UNSAT") if word not in verdicts]
-            missing += [f"{head}: no case of verdict {word}" for word in absent_words]
-            if not absent_words and not any(
-                _one_step(rules, claim_id, one["rows"], other["rows"])
-                for one in cases
-                if one["verdict"] == "SAT"
-                for other in cases
-                if other["verdict"] == "UNSAT"
-            ):
-                missing.append(
-                    f"{head}: no SAT and UNSAT case with the same records whose published number differs by one "
-                    "unit in its last printed place"
-                )
-        for table_id in claim.tables:
-            declared = rules.tables[table_id]
-            for name, field in declared.fields.items():
-                if declared.reported or field.number or name in declared.key or name == date_fields[table_id]:
-                    continue
-                if not any(
-                    len({row[name] for row in case["rows"][table_id]} - field.missing) > 1 for case in decided
-                ):
-                    missing.append(
-                        f"{head}: no case of verdict SAT or UNSAT with two values of {table_id}.{name}"
-                    )
-        for table_id, name in _used_fields(rules, claim_id):
-            field = rules.tables[table_id].fields[name]
-            if not field.number:
-                continue
-            for number, code in enumerate(sorted(field.missing), 1):
-                if not any(row[name] == code for case in cases for row in case["rows"][table_id]):
-                    missing.append(f"{head}: no case with missing code {number} of {table_id}.{name}")
+    listed = _text_fields(rules, contract_part)
+    for (table, name), codes in listed.items():
+        given = example["text_codes"].get(f"{table}.{name}", _FREE)
+        codes.update(() if given == _FREE else given)
+    missing = [line for line, met in _needs(rules, agreed, listed) if met is False]
     files = [file for case in agreed for file in case["files"]]
     formats = {(PurePosixPath(file["name"]).suffix.lower(), file["origin"] == _CUT) for file in files}
     missing += [
@@ -903,7 +1377,16 @@ def missing_cases(rules: Rules, example: Mapping[str, Any], contract_part: Mappi
         for suffix, cut in sorted(formats)
         if not cut and (suffix, True) not in formats
     ]
-    return missing
+    return list(dict.fromkeys(missing))
+
+
+def exemptions(rules: Rules, contract_part: Mapping[str, Any]) -> list[str]:
+    """Return what missing_cases does not ask of any example of this contract, and why, for audit and reviewers.
+
+    Params: as check_example. Each line comes from the contract alone, never from an example. No side effects.
+    """
+    listed = _text_fields(rules, contract_part)
+    return list(dict.fromkeys(line for line, met in _needs(rules, [], listed) if met is None))
 
 
 # The contract in words.
@@ -1086,13 +1569,16 @@ def _quantities(terms: Sequence[Mapping[str, Any]], unknowns: Mapping[str, Any])
 def for_author(contract_part: Mapping[str, Any], rules: Rules) -> str:
     """Return what the author of a worked example is told: the structure and descriptions of a contract, no answer.
 
-    Params: as in_words. It holds no constant, limit, filter, missing code, expected row, factor, date or quote,
-    and is the same whatever those are. Titles, file names, descriptions, meanings and the units of fields and of
+    Params: as in_words. It holds no constant, limit, filter, missing code, expected row, factor, date or quote.
+    It names the tables a claim uses, those used only to count rows or as a factor included, since the author needs
+    their rows; else it is the same whatever those are. Titles, file names, descriptions, meanings and the units of fields and of
     unpublished numbers are the contract's own texts and are shown as they are, whatever they say. No side effects.
     """
     out = [
         f'Work every number, code, date and rule out from the documents. Where this says "{_WORK}",',
         "give what the documents say, also where you believe that the contract says otherwise.",
+        "For each text field that is neither a key nor a date, give the codes that the documents name, or say",
+        f'that it holds "{_FREE}".',
         "By naming yourself as the author you state that you wrote no table, claim or citation of this contract.",
         "Bettong cannot check that.",
         "",

@@ -4,7 +4,7 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schema", "author", "documents", "copies_confirmed", "missing_codes", "readings_confirmed", "cases"
+    "schema", "author", "documents", "copies_confirmed", "missing_codes", "text_codes", "readings_confirmed", "cases"
   ],
   "properties": {
     "schema": {"const": "bettong.example/1"},
@@ -29,6 +29,13 @@
       "type": "object",
       "propertyNames": {"$ref": "#/$defs/ref"},
       "additionalProperties": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+    },
+    "text_codes": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/ref"},
+      "additionalProperties": {
+        "anyOf": [{"const": "free text"}, {"type": "array", "uniqueItems": true, "items": {"type": "string"}}]
+      }
     },
     "readings_confirmed": {
       "type": "object",

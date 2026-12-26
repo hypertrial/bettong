@@ -29,6 +29,7 @@ from bettong.example import (
     check_example,
     effective,
     example_files,
+    exemptions,
     for_author,
     in_words,
     missing_cases,
@@ -1224,7 +1225,10 @@ def rules_of(contract: dict) -> Rules:
 def example(*cases: dict, of: dict | None = None) -> dict:
     """An example whose author read the documents, codes and readings as the contract "of" has them."""
     of = of or meter_part()
-    place = {"document": "tank", "place": "section 3"}
+
+    def place(item: dict) -> dict:
+        return {"document": item.get("cites", [{"document": "tank"}])[0]["document"], "place": "section 3"}
+
     return {
         "schema": "bettong.example/1",
         "author": {"agent_id": "author", "session_id": "one"},
@@ -1236,12 +1240,43 @@ def example(*cases: dict, of: dict | None = None) -> dict:
             for field in found["fields"]
             if field["kind"] == "number"
         },
+        "text_codes": text_codes(of),
         "readings_confirmed": {
-            claim["id"]: {item["id"]: dict(place) for item in claim.get("readings", [{"id": "lab"}])}
+            claim["id"]: {item["id"]: place(item) for item in claim.get("readings", [claim | {"id": "lab"}])}
             for claim in of["claims"]
         },
         "cases": list(cases),
     }
+
+
+def text_codes(of: dict) -> dict:
+    """The codes of each text field that is neither key nor date, as the filters of the contract name them."""
+    filters = [
+        item
+        for claim in of["claims"]
+        for read in claim.get("readings", ())
+        for equation in read["equations"]
+        for term in (*equation["left"], *equation["right"])
+        for item in term.get("where", ())
+        if "keep" in item
+    ]
+    found = {}
+    for part_ in of["tables"]:
+        for field in part_["fields"]:
+            ref = f"{part_['id']}.{field['id']}"
+            if (
+                field["kind"] == "text"
+                and field["id"] not in part_["key"]
+                and field["id"] != part_.get("date_field")
+            ):
+                codes = {
+                    code
+                    for item in filters
+                    if item["field"] == ref
+                    for code in item["keep"] + item.get("drop", [])
+                }
+                found[ref] = sorted(codes - set(field["missing"])) or "free text"
+    return found
 
 
 def checked(of: dict, *cases: dict) -> list[Mismatch]:
@@ -1394,7 +1429,7 @@ def test_all_mismatches_come_in_one_fixed_order() -> None:
         ("copies_confirmed", ["pump", "tank", "valve"], "copies_confirmed"),
         ("documents", {"pump": {"from": None, "to": None}}, "document 'tank'"),
         ("documents", {"tank": {"from": "2024-01-01", "to": "2024-12-31"}}, "document 'pump'"),
-        ("documents.valve", {"from": None, "to": None}, "document 'valve'"),
+        ("documents.valve", {"from": None, "to": None}, "unknown document at position 2"),
         ("documents.tank", {"from": "2024-01-02", "to": "2024-12-31"}, "document 'tank' from"),
         ("documents.tank", {"from": None, "to": "2024-12-31"}, "document 'tank' from"),
         ("documents.tank", {"from": "2024-01-01", "to": None}, "document 'tank' to"),
@@ -1502,8 +1537,26 @@ def gaps(*cases: dict) -> list[str]:
     return uncovered(meter_part(), *cases)
 
 
+def more_cases() -> list[dict]:
+    """Each side below the other, one row fewer, and other printed forms."""
+    energy, peak = judged("fits", ENERGY), judged("fits", PEAK)
+    below = judged("contradicts", both(numbers("13", "259/20", "261/20"), ENERGY[0]["right"]))
+    under = judged("contradicts", both(numbers("19", "19", "19"), PEAK[0]["right"]))
+    short = case("short", "UNKNOWN", {"energy": judged("unknown"), "peak": judged("unknown")})
+    del short["rows"]["half"][1]
+    return [
+        case("low", "SAT", {"energy": below, "peak": peak}, energy="13.0"),
+        case("low_peak", "SAT", {"energy": energy, "peak": under}, peak="19"),
+        short,
+        case("printed", "SAT", {"energy": judged("unknown"), "peak": peak}, energy="15.00"),
+        case("printed_peak", "SAT", {"energy": energy, "peak": peak}, peak="20.0"),
+        # "fits" with every half hour left out by the energy reading
+        case("only_b", "SAT", {"energy": judged("unknown"), "peak": peak}, status=("B", "B")),
+    ]
+
+
 def full() -> list[dict]:
-    return [fits_case(), near_case(), *gap_cases(), dropped_case()]
+    return [fits_case(), near_case(), *gap_cases(), dropped_case(), *more_cases()]
 
 
 def test_full_cases_leave_nothing_missing() -> None:
@@ -1512,9 +1565,10 @@ def test_full_cases_leave_nothing_missing() -> None:
 
 def test_without_cases_every_gap_is_listed() -> None:
     found = gaps()
-    # two readings, each fits and just outside; codes: energy 2, peak 1, power 2 (status is not a number); the
-    # filter of the energy reading, and two values of status
-    assert len(found) == 4 + 5 + 1 + 1, found
+    # two readings, each fits and just outside; codes: energy 2, peak 1, power 2 (status is not a number); for each
+    # reading a side below the other and above it, and both codes of status alone; each code holding the maximum (one
+    # row fewer and the printed forms come with a case that fits)
+    assert len(found) == 4 + 5 + 4 + 4 + 2, found
     assert len(set(found)) == len(found)
     for code in ("-999", "n/a"):
         assert code not in "\n".join(found)
@@ -1531,11 +1585,18 @@ def test_each_missing_code_is_needed(left_out: str) -> None:
 
 
 def test_a_reading_needs_one_that_fits() -> None:
-    cases = [near_case()] + [item for item in gap_cases() if item["id"].startswith(("energy", "power"))]
+    cases = [near_case()] + [
+        item for item in gap_cases() if item["id"].startswith(("energy", "power", "status"))
+    ]
     six = both(numbers("6", "119/20", "121/20"), numbers("5", "19/4", "21/4"))
-    cases.append(dropped_case("6.0", six, "contradicts"))  # for the filter and the two values of status
-    # peak fits in the energy cases, energy in none of these; peak's own missing code is left out too
-    found = gaps(*cases)
+    cases.append(dropped_case("6.0", six, "contradicts"))  # for the second code of status
+    cases += [item for item in more_cases() if item["id"] not in ("low_peak", "printed_peak")]
+    under = judged("contradicts", both(numbers("19", "19", "19"), PEAK[0]["right"]))
+    sixteen = judged("contradicts", ENERGY_16)
+    cases.append(case("low_peak", "UNSAT", {"energy": sixteen, "peak": under}, energy="16.0", peak="19"))
+    # peak fits in the energy cases, energy in none of these; peak's own missing code is left out too. Without the
+    # case that the reprinted ones repeat, they say nothing.
+    found = [item for item in gaps(*cases) if "fits with only" not in item]
     assert len(found) == 2 and any("'energy'" in item and "fits" in item for item in found), found
 
 
@@ -1568,21 +1629,24 @@ def test_a_reading_needs_one_just_outside(energy: str, ends: tuple, covers: bool
         peak="21",
     )
     cases = [fits_case(), peak_near, outside(energy, energy_sides(*ends), "contradicts", "SAT"), *gap_cases()]
-    cases.append(dropped_case())
+    cases += [dropped_case(), *more_cases()]
+    far = both(numbers("30", "599/20", "601/20"), ENERGY[0]["right"])  # above, but not just outside
+    cases.append(outside("30.0", far, "contradicts", "SAT") | {"id": "far"})
     assert check(*cases) == []
     assert len(gaps(*cases)) == (0 if covers else 1), gaps(*cases)
 
 
-@pytest.mark.parametrize("position", range(10))
+@pytest.mark.parametrize("position", range(16))
 def test_a_case_with_a_mismatch_does_not_count(position: int) -> None:
     cases = full()
     cases[position] = cases[position] | {
         "verdict": "UNKNOWN" if cases[position]["verdict"] != "UNKNOWN" else "SAT"
     }
-    # Without "fits" each reading still has a case that fits; without "near" neither is just outside; the status
-    # field is text, so its codes are no gap. Every other case is the only one with its code, and the last the only
-    # one that shows the filter and two values of status.
-    assert len(gaps(*cases)) == [0, 2, 1, 1, 1, 1, 1, 0, 0, 2][position], gaps(*cases)
+    # Without "fits" each reading still has a case that fits. "near" is the only one just outside and the only one
+    # above; the status field is text, so its codes are no gap. "fits" is what the two reprinted cases and the one with
+    # every row dropped are compared with. "only_b" alone shows the second code, each other case its own thing.
+    expected = [3, 3, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 2]
+    assert len(gaps(*cases)) == expected[position], gaps(*cases)
 
 
 def test_a_reading_with_no_limit_needs_only_a_contradiction() -> None:
@@ -1609,10 +1673,15 @@ def test_a_reading_with_no_limit_needs_only_a_contradiction() -> None:
             "verdict": verdict,
         }
 
-    codes = 2  # "" of tank.total and of logs.x
-    assert len(uncovered(of, exact("a", "3", "SAT"))) == codes + 1
-    assert len(uncovered(of, exact("a", "3", "SAT"), exact("b", "900", "UNSAT"))) == codes
-    assert len(uncovered(of, exact("b", "900", "UNSAT"))) == codes + 1
+    head = "claim 'total', reading 'r': no case that"
+
+    def lacking(*cases: dict) -> list[str]:
+        asked = (f"{head} contradicts it", f"{head} fits")
+        return [gap for gap in uncovered(of, *cases) if gap in asked or "doubled" in gap]
+
+    assert lacking(exact("a", "3", "SAT")) == [f"{head} contradicts it"]
+    assert lacking(exact("a", "3", "SAT"), exact("b", "900", "UNSAT")) == []
+    assert lacking(exact("b", "900", "UNSAT")) == [f"{head} fits"]
 
 
 def test_a_field_only_tested_for_being_there_needs_its_missing_code() -> None:
@@ -1621,7 +1690,8 @@ def test_a_field_only_tested_for_being_there_needs_its_missing_code() -> None:
     uses = {"tank.total": constant("0"), "logs.x": constant("0")}
     claim = linear(reading("r", uses, eq({"field": "tank.total"}, total)))
     found = uncovered(part([table("tank", num("total")), log], [claim]))
-    assert len(found) == 6, found  # fits, contradicts, the filter, and a code of total, x and z
+    # fits, contradicts, below, above, and a code of total, x and z
+    assert len(found) == 7, found
     assert any("logs.z" in item for item in found)
 
 
@@ -1654,11 +1724,13 @@ def test_the_same_code_in_two_fields_counts_for_each() -> None:
         pit("c", "UNAVAILABLE", depth="-1"),
         pit("d", "UNAVAILABLE", width="-1"),
         pit("e", "UNAVAILABLE", width=""),
+        pit("f", "UNKNOWN", depth="2.0"),  # other printed forms of the two published numbers
+        pit("g", "UNKNOWN", width="3.0"),
     ]
     assert checked(of, *cases) == []
     assert uncovered(of, *cases) == []
     assert len(uncovered(of)) == 2 + 3  # SAT, UNSAT, and the codes of the number fields
-    for left_out in range(5):
+    for left_out in range(7):
         assert len(uncovered(of, *cases[:left_out], *cases[left_out + 1 :])) == 1
     broken = pit("a", "SAT")
     del broken["rows"]["pit"][0]["note"]
@@ -2044,8 +2116,10 @@ def test_a_forgotten_filter_is_not_hidden_by_rows_that_are_alike() -> None:
     three = measured("3", "59/20", "61/20", "3")
     alike = [gauged("a", "3.0", ["1", "2"], "SAT", three)]
     assert checked(gauge(), *alike) == []
-    assert any("two values of logs.q" in gap for gap in uncovered(gauge(), *alike))
-    # With two values the author, who leaves out the rows marked "B", no longer agrees.
+    # The author, who leaves out the rows marked "B", lists that code and owes a case with it alone.
+    given = example(*alike, of=gauge()) | {"text_codes": {"logs.q": ["B", "G"]}}
+    assert any("code 1 of logs.q" in gap for gap in missing_cases(rules_of(gauge()), given, gauge()))
+    # With both codes the author no longer agrees.
     mixed_rows = gauged("a", "1.0", ["1", "2"], "SAT", measured("1", "19/20", "21/20", "1"), ("G", "B"))
     assert checked(gauge(), mixed_rows)
 
@@ -2144,7 +2218,7 @@ def test_only_the_readings_in_force_are_decided() -> None:
     }
     # A reading that is not in force covers nothing.
     gaps_of_new = [gap for gap in uncovered(dated_gauge(), in_2024) if "'new'" in gap]
-    assert len(gaps_of_new) == 2, gaps_of_new  # no case that fits, none that contradicts
+    assert len(gaps_of_new) == 4, gaps_of_new  # no case that fits, that contradicts, that is below, above
 
 
 @pytest.mark.parametrize("days", [("2024-05-01", ""), ("2024-05-01", "soon")])
@@ -2295,7 +2369,21 @@ def with_unknown() -> tuple[dict, list]:
         worked("c", "total", {"tank": [{"total": ""}], "logs": two}, "UNAVAILABLE", r="unknown"),
         worked("d", "total", {"tank": [{"total": "1.0"}], "logs": logs_of("1", "-")}, "UNKNOWN", r="unknown"),
     ]
-    for found in cases[:2]:
+    five = logs_of("2", "3")
+    cases += [
+        worked(
+            "e", "total", {"tank": [{"total": "7.0"}], "logs": five}, "SAT", r="fits 7 139/20 141/20|5 5 5"
+        ),
+        worked(
+            "f",
+            "total",
+            {"tank": [{"total": "7.0"}], "logs": logs_of("2")},
+            "SAT",
+            r="fits 7 139/20 141/20 | 2 2 2",
+        ),
+        worked("g", "total", {"tank": [{"total": "7.00"}], "logs": five}, "UNKNOWN", r="unknown"),
+    ]
+    for found in (*cases[:2], *cases[4:6]):
         found["readings"]["r"]["equations"][0]["unknowns"] = ["loss"]
     return contract, cases
 
@@ -2332,6 +2420,20 @@ def with_weights() -> tuple[dict, list]:
             r="unknown",
         ),
     ]
+
+    def more(id: str, total: str, verdict: str, r: str, *logs: str) -> dict:
+        return worked(
+            id, "total", {"tank": [{"total": total}], "logs": logs_of(*logs, columns="x w")}, verdict, r=r
+        )
+
+    cases += [
+        more("e", "16.0", "SAT", "fits 16 319/20 321/20 | 16 16 16", "2 3", "5 2"),
+        more("f", "10.0", "UNSAT", "contradicts 10 199/20 201/20 | 16 16 16", "2 3", "5 2"),
+        more("g", "16.0", "UNSAT", "contradicts 16 319/20 321/20 | 6 6 6", "2 3"),
+        more("h", "16.00", "UNKNOWN", "unknown", "2 3", "5 2"),
+        more("i", "16.0", "UNKNOWN", "unknown", "- 3", "5 2"),
+        more("j", "16.0", "UNKNOWN", "unknown", "2 -", "5 2"),
+    ]
     return contract, cases
 
 
@@ -2355,6 +2457,17 @@ def with_whole_numbers(radius: str = "0") -> tuple[dict, list]:
         ),
         worked("c", "total", {"tank": [{"total": ""}], "logs": rows}, "UNAVAILABLE", r="unknown"),
         worked("d", "total", {"tank": [{"total": "5"}], "logs": logs_of("2", "-")}, "UNKNOWN", r="unknown"),
+        worked(
+            "e", "total", {"tank": [{"total": "4"}], "logs": rows}, "UNSAT", r="contradicts 4 4 4 | 5 5 5"
+        ),
+        worked(
+            "f",
+            "total",
+            {"tank": [{"total": "5"}], "logs": logs_of("2")},
+            "UNSAT",
+            r="contradicts 5 5 5 | 2 2 2",
+        ),
+        worked("g", "total", {"tank": [{"total": "5.0"}], "logs": rows}, "SAT", r="fits 5 5 5 | 5 5 5"),
     ]
     return contract, cases
 
@@ -2384,6 +2497,21 @@ def with_extremes() -> tuple[dict, list]:
         worked("d", "total", rows("5", "", "2", "5"), "UNAVAILABLE", r="unknown"),
         worked("e", "total", rows("5", "2", "2", "-"), "UNKNOWN", r="unknown"),
     ]
+    ends = "5 9/2 11/2 ; {} {} {}|2 3/2 5/2"
+    cases += [
+        worked(
+            "f", "total", rows("3", "2", "2", "5"), "UNSAT", r=f"contradicts 3 3 3|{ends.format(2, 2, 2)}"
+        ),
+        worked(
+            "g", "total", rows("5", "1", "2", "5"), "UNSAT", r=f"contradicts 5 5 5|{ends.format(1, 1, 1)}"
+        ),
+        worked(
+            "h", "total", rows("5", "3", "2", "5"), "UNSAT", r=f"contradicts 5 5 5|{ends.format(3, 3, 3)}"
+        ),
+        worked("i", "total", rows("5", "2", "2"), "UNSAT", r="contradicts 5 5 5|2 3/2 5/2 ; 2 2 2|2 3/2 5/2"),
+        worked("j", "total", rows("5.0", "2", "2", "5"), "SAT", r=f"fits 5 5 5|{ends.format(2, 2, 2)}"),
+        worked("k", "total", rows("5", "2.0", "2", "5"), "SAT", r=f"fits 5 5 5|{ends.format(2, 2, 2)}"),
+    ]
     return contract, cases
 
 
@@ -2410,6 +2538,12 @@ def with_a_factor_from_the_sheet() -> tuple[dict, list]:
         worked("c", "total", rows("", "0.5", "2", "6"), "UNAVAILABLE", r="unknown"),
         worked("d", "total", rows("2.0", "", "2", "6"), "UNAVAILABLE", r="unknown"),
         worked("e", "total", rows("2.0", "1", "2", "-"), "UNKNOWN", r="unknown"),
+        worked(
+            "f", "total", rows("1.9", "0.5", "2", "6"), "UNSAT", r="contradicts 19/10 37/20 39/20 | 2 2 2"
+        ),
+        worked("g", "total", rows("2.0", "0.5", "2"), "UNSAT", r="contradicts 2 39/20 41/20 | 1 1 1"),
+        worked("h", "total", rows("2.00", "0.5", "2", "6"), "UNKNOWN", r="unknown"),
+        worked("i", "total", rows("2.0", "0.50", "2", "6"), "SAT", r="fits 2 39/20 41/20 | 2 2 2"),
     ]
     return contract, cases
 
@@ -2430,6 +2564,12 @@ def with_a_limit_in_each_row() -> tuple[dict, list]:
         worked("b", "total", rows("8", "2 1", "4 0.5"), "UNSAT", r="contradicts 8 8 8 | 6 9/2 15/2"),
         worked("c", "total", rows("", "2 1", "4 0.5"), "UNAVAILABLE", r="unknown"),
         worked("d", "total", rows("7", "- 1", "4 -"), "UNKNOWN", r="unknown"),
+        worked("e", "total", rows("7", "2 2", "4 0.5"), "SAT", r="fits 7 7 7 | 6 7/2 17/2"),
+        worked("f", "total", rows("3", "2 1", "4 0.5"), "UNSAT", r="contradicts 3 3 3 | 6 9/2 15/2"),
+        worked("g", "total", rows("7", "2 1"), "UNSAT", r="contradicts 7 7 7 | 2 1 3"),
+        worked("h", "total", rows("7.0", "2 2", "4 0.5"), "SAT", r="fits 7 7 7 | 6 7/2 17/2"),
+        worked("i", "total", rows("7", "2 -", "4 0.5"), "UNKNOWN", r="unknown"),
+        worked("j", "total", rows("7", "- 1", "4 0.5"), "UNKNOWN", r="unknown"),
     ]
     return contract, cases
 
@@ -2444,10 +2584,10 @@ def with_a_count() -> tuple[dict, list]:
         expect={"logs": {"count_field": "tank.all"}},
     )
 
-    def rows(total: str, all_: str) -> dict:
+    def rows(total: str, all_: str, *flags: str) -> dict:
         return {
             "tank": [{"total": total, "all": all_}],
-            "logs": logs_of("on", "on", "off", columns="flag"),
+            "logs": logs_of(*(flags or ("on", "on", "off")), columns="flag"),
         }
 
     cases = [
@@ -2455,6 +2595,12 @@ def with_a_count() -> tuple[dict, list]:
         worked("b", "total", rows("3", "3"), "UNSAT", r="contradicts 3 3 3 | 2 2 2"),
         worked("c", "total", rows("", "3"), "UNAVAILABLE", r="unknown"),
         worked("d", "total", rows("2", ""), "UNAVAILABLE", r="unknown"),
+        worked("e", "total", rows("1", "3"), "UNSAT", r="contradicts 1 1 1 | 2 2 2"),
+        worked("f", "total", rows("2", "3", "on", "on"), "UNKNOWN", r="unknown"),
+        worked("g", "total", rows("2.0", "3"), "SAT", r="fits 2 2 2 | 2 2 2"),
+        worked("h", "total", rows("2", "3.0"), "SAT", r="fits 2 2 2 | 2 2 2"),
+        worked("i", "total", rows("2", "3", "off", "off", "off"), "UNSAT", r="contradicts 2 2 2 | 0 0 0"),
+        worked("j", "total", rows("3", "3", "on", "on", "on"), "SAT", r="fits 3 3 3 | 3 3 3"),
     ]
     return contract, cases
 
@@ -2479,6 +2625,20 @@ def with_an_upper_bound(relation: str = "<=", radius: Any = 1) -> tuple[dict, li
         worked("c", "total", rows("", "1", "2"), "UNAVAILABLE", r="unknown"),
         worked("d", "total", rows(inside, "1", "-"), "UNKNOWN", r="unknown"),
     ]
+    if relation == "<=":  # printed to one decimal: another count is unclear
+        six = "4 79/20 81/20"
+        cases += [
+            worked("e", "total", rows("4.0", "2", "3"), "SAT", r=f"fits {six} | 5 5 5"),
+            worked("f", "total", rows("4.0", "2"), "UNSAT", r=f"contradicts {six} | 2 2 2"),
+            worked("g", "total", rows("4.00", "2", "3"), "UNKNOWN", r="unknown"),
+        ]
+    else:  # printed "text": another count only narrows the limit
+        six = "6 119/20 121/20"
+        cases += [
+            worked("e", "total", rows("6.0", "2", "3"), "SAT", r=f"fits {six} | 5 5 5"),
+            worked("f", "total", rows("6.0", "2"), "SAT", r=f"fits {six} | 2 2 2"),
+            worked("g", "total", rows("6.00", "2", "3"), "SAT", r="fits 6 1199/200 1201/200 | 5 5 5"),
+        ]
     return contract, cases
 
 
@@ -2496,6 +2656,14 @@ def with_two_periods() -> tuple[dict, list]:
         worked("d", "total", rows("9", days_2025), "UNSAT", old=aside, new="contradicts 9 9 9|2 2 2"),
         worked("e", "total", rows("", days_2025), "UNAVAILABLE", old=aside, new="unknown"),
         worked("f", "total", rows("3", days_2024, ("1", "")), "UNKNOWN", old="unknown", new=aside),
+        worked("g", "total", rows("1", days_2024), "UNSAT", old="contradicts 1 1 1|3 3 3", new=aside),
+        worked("h", "total", rows("1", days_2025), "UNSAT", old=aside, new="contradicts 1 1 1|2 2 2"),
+        worked("i", "total", rows("5", days_2024, ("2", "3")), "SAT", old="fits 5 5 5|5 5 5", new=aside),
+        worked("j", "total", rows("3", days_2025, ("2", "3")), "SAT", old=aside, new="fits 3 3 3|3 3 3"),
+        worked(
+            "k", "total", rows("5", days_2024[:1], ("2",)), "UNSAT", old="contradicts 5 5 5|2 2 2", new=aside
+        ),
+        worked("l", "total", rows("5.0", days_2024, ("2", "3")), "SAT", old="fits 5 5 5|5 5 5", new=aside),
     ]
     return dated_gauge(), cases
 
@@ -2508,6 +2676,8 @@ def with_a_lab_claim() -> tuple[dict, list]:
     cases = [
         worked("a", "seal", {"pit": [{"depth": "9.9"}], "logs": records}, "SAT"),
         worked("b", "seal", {"pit": [{"depth": "10.0"}], "logs": records[::-1]}, "UNSAT"),
+        worked("c", "seal", {"pit": [{"depth": "9.90"}], "logs": records}, "UNKNOWN"),
+        worked("d", "seal", {"pit": [{"depth": "9.9"}], "logs": records[:1]}, "UNKNOWN"),
     ]
     return contract, cases
 
@@ -2606,12 +2776,34 @@ def test_the_fitting_case_of_a_contract_that_cannot_be_completed_is_right(name: 
     assert checked(contract, *cases) == []
 
 
-@pytest.mark.parametrize("name", REFUSED)
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="D2 asks for what no honest case can give")
+@pytest.mark.parametrize("name", ["balance", "indicator"])
 def test_an_honest_contract_is_not_asked_for_the_impossible(name: str) -> None:
     make, words = REFUSED[name]
     contract, cases = make()
     assert not [gap for gap in uncovered(contract, *cases) if words in gap]
+
+
+def test_a_filter_that_keeps_one_row_by_nature_is_completed_with_invented_cases() -> None:
+    # A real day has one "end" row. The author invents days with two: the rule still says what comes of them.
+    contract, cases = refused_one_row()
+
+    def day(id: str, total: str, verdict: str, r: str, *logs: str) -> dict:
+        rows = {"tank": [{"total": total}], "logs": logs_of(*logs, columns="x kind")}
+        return worked(id, "total", rows, verdict, r=r)
+
+    cases += [
+        day("b", "9", "SAT", "fits 9 9 9 | 9 9 9", "4 end", "9 end"),
+        day("c", "7", "UNSAT", "contradicts 7 7 7 | 9 9 9", "4 start", "9 end"),
+        day("d", "10", "UNSAT", "contradicts 10 10 10 | 9 9 9", "4 start", "9 end"),
+        day("e", "9", "UNKNOWN", "unknown", "4 start", "9 start"),
+        day("f", "9", "SAT", "fits 9 9 9 | 9 9 9", "12 start", "9 end"),
+        day("g", "9.0", "SAT", "fits 9 9 9 | 9 9 9", "4 start", "9 end"),
+        day("h", "9", "UNKNOWN", "unknown", "4 end"),  # one row fewer than "b"
+        day("i", "", "UNAVAILABLE", "unknown", "4 start", "9 end"),
+        day("j", "9", "UNKNOWN", "unknown", "- end", "9 end"),
+    ]
+    assert checked(contract, *cases) == []
+    assert uncovered(contract, *cases) == []
 
 
 # --- contracts with one mistake each, against examples that follow the manual ------------------------------
@@ -2642,6 +2834,28 @@ def depot_cases() -> list:
         worked("d", "total", rows("3.0", ""), "UNAVAILABLE", r="unknown"),
         worked("e", "total", rows("3.0", "4", "2 A", "- A"), "UNKNOWN", r="unknown"),
         worked("f", "total", rows("3.0", "4", "2 A", "-999 A"), "UNKNOWN", r="unknown"),
+        worked(
+            "g",
+            "total",
+            rows("2.0", "4"),
+            "UNSAT",
+            r="contradicts 2 39/20 41/20 | 3 5/2 7/2 ; 4 4 4 | 4 7/2 9/2",
+        ),
+        worked(
+            "h",
+            "total",
+            rows("4.0", "4"),
+            "UNSAT",
+            r="contradicts 4 79/20 81/20 | 3 5/2 7/2 ; 4 4 4 | 4 7/2 9/2",
+        ),
+        worked("i", "total", rows("3.0", "3"), "UNSAT", r=f"contradicts {first} ; 3 3 3 | 4 7/2 9/2"),
+        worked(
+            "j", "total", rows("3.0", "4", "2 A", "4 A", "3 B"), "SAT", r=f"fits {first} ; 4 4 4 | 4 7/2 9/2"
+        ),
+        worked("k", "total", rows("3.0", "4", "2 A", "4 A"), "SAT", r=f"fits {first} ; 4 4 4 | 4 7/2 9/2"),
+        worked("l", "total", rows("3.00", "4"), "UNKNOWN", r="unknown"),
+        worked("m", "total", rows("3.0", "4.0"), "SAT", r=f"fits {first} ; 4 4 4 | 4 7/2 9/2"),
+        worked("n", "total", rows("3.0", "4", "2 B", "4 B", "9 B"), "UNKNOWN", r="unknown"),
     ]
 
 
@@ -2872,7 +3086,6 @@ def test_the_cases_of_a_hidden_mistake_follow_the_manual(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", HIDDEN)
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="a complete example does not show the mistake")
 def test_a_mistake_is_a_mismatch_or_a_gap(name: str) -> None:
     manual, contract, cases = hidden(name)
     given = example(*cases, of=manual)
@@ -2881,7 +3094,6 @@ def test_a_mistake_is_a_mismatch_or_a_gap(name: str) -> None:
     assert check_example(rules, given, contract) or missing_cases(rules, given, contract)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="a filter is not missed by a maximum")
 def test_a_missing_filter_under_a_maximum_is_found() -> None:
     manual = plain(lambda c: renamed(c, "sum", "max"))
     wrong = copy.deepcopy(manual)
@@ -2891,7 +3103,6 @@ def test_a_missing_filter_under_a_maximum_is_found() -> None:
     assert checked(wrong, *cases) or uncovered(wrong, *cases)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="the document the author names is not compared")
 def test_a_reading_cited_to_another_document_than_the_author_found_it_in() -> None:
     given = example(fits_case())
     given["readings_confirmed"]["day"]["peak"]["document"] = "pump"  # the reading cites "tank" only
@@ -2962,8 +3173,7 @@ def seal_of(ref: str) -> dict:
 
 
 @pytest.mark.parametrize("where", ["expected_rows", "factor"])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason='"Its tables" names a table of a rule')
-def test_a_table_that_only_a_hidden_rule_uses_does_not_move_the_text(where: str) -> None:
+def test_a_table_that_only_a_hidden_rule_uses_moves_only_the_list_of_tables(where: str) -> None:
     head = secret_contract()
     head["tables"].append(table("meta", num("n", "rows", True), num("k", "1")))
     head["claims"].append(seal_of("meta.n"))  # so that the table is one of the contract's
@@ -2973,7 +3183,9 @@ def test_a_table_that_only_a_hidden_rule_uses_does_not_move_the_text(where: str)
     else:
         of_term(changed)["times"] = [{"field": "meta.k"}]
         of_uses(changed)["meta.k"] = EXACT
-    assert told_author(changed) == told_author(head)
+    listed = told_author(head).replace("Its tables: tank, logs", "Its tables: tank, logs, meta", 1)
+    assert listed != told_author(head)
+    assert told_author(changed) == listed  # the author needs the rows of "meta"
 
 
 # --- edges and hostile shapes -----------------------------------------------------------------------------
@@ -3056,7 +3268,6 @@ def test_places_name_every_part_of_where_it_is() -> None:
     assert found == ["copies_confirmed", "cases[1] reading 'peak' equations[0] right high"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="places() repeats names the author made up")
 def test_places_hold_no_name_that_is_only_the_authors() -> None:
     given = example()
     place = {"document": "tank", "place": "p"}
@@ -3067,7 +3278,6 @@ def test_places_hold_no_name_that_is_only_the_authors() -> None:
     assert len(found) == 3 and "zyx" not in "\n".join(found), found
 
 
-@pytest.mark.xfail(strict=True, raises=ValueError, reason="a number of 5000 digits stops missing_cases")
 def test_a_lab_number_of_any_length_does_not_stop_the_count_of_cases() -> None:
     cases = [sealed("a", "SAT", "1" * 5000), sealed("b", "UNSAT", "1" * 4999 + "2")]
     assert isinstance(uncovered(seal_part(), *cases), list)
@@ -3083,15 +3293,133 @@ def test_a_row_that_a_filter_does_not_keep_is_not_one_of_the_two_numbers() -> No
     assert any("other than zero" in gap for gap in uncovered(plain(), fits))
 
 
-def test_two_values_of_a_text_field_count_only_where_a_verdict_is_decided() -> None:
-    decided = plain_cases(3, ("1 1 A", "2 1 A"))
-    unknown = plain_cases(3, ("1 1 A", "2 1 B"))[3]
-    cases = [*decided[:3], unknown]
-    assert checked(plain(), *cases) == []
-    assert any("two values of logs.flag" in gap for gap in uncovered(plain(), *cases))
-
-
 def test_the_case_of_a_suffix_does_not_make_another_format() -> None:
     cases = full()
     cases[1] = cases[1] | {"files": [raw_file("near.CSV", "invented")]}
     assert gaps(*cases) == []
+
+
+# What only a possible contract is asked (D23), and the codes of text fields (D16).
+
+
+def asked(of: dict) -> list[str]:
+    return exemptions(rules_of(of), of)
+
+
+def one_total(equation: dict, *logs: dict, total: dict | None = None, **more: Any) -> dict:
+    total = total or num("total")
+    fields = logs or (num("x"),)
+    named = json.dumps(equation)
+    uses = {"tank.total": EXACT} | {
+        f"logs.{item['id']}": EXACT for item in fields if f'"logs.{item["id"]}"' in named
+    }
+    return one_reading([total], list(fields), uses, equation, **more)
+
+
+@pytest.mark.parametrize(
+    ("of", "exemption"),
+    [
+        (lambda: refused_balance()[0], "may be 0, as the other is only constants"),
+        (lambda: refused_indicator()[0], "allow 1 number(s) other than zero"),
+        (lambda: one_total(eq(TOTAL, SUM), expect={"logs": {"count": 1}}), "one row of logs is expected"),
+        (lambda: one_total(eq(TOTAL, SUM), num("x", "kg", True, min="1", max="1")), "allow one number only"),
+        (
+            lambda: one_total(eq(TOTAL, {"max": "logs.x"}), num("x", max="5"), total=num("total", min="10")),
+            "left side below the right: the declared limits exclude it",
+        ),
+    ],
+)
+def test_exemptions_are_worked_out_from_the_contract(of: Any, exemption: str) -> None:
+    contract = of()
+    listed = asked(contract)
+    assert any(exemption in item for item in listed), listed
+    assert not set(listed) & set(uncovered(contract))
+
+
+def test_the_meter_claim_is_exempt_only_for_its_dropped_code_and_excluded_sides_are_not_asked() -> None:
+    (only,) = asked(meter_part())
+    assert "reading 'energy'" in only and "code 2 of half.status" in only
+    contract = one_total(eq(TOTAL, {"max": "logs.x"}), num("x", max="5"), total=num("total", min="10"))
+    found = uncovered(contract)
+    assert not any("below the right" in item for item in found), found
+    assert any("above the right" in item for item in found), found
+
+
+@pytest.mark.parametrize("weighted_by_hand", [True, False])
+def test_a_weight_that_is_0_or_1_does_not_hide(weighted_by_hand: bool) -> None:
+    # "on" marks the rows that count. With every row on, the weighted and the plain sum agree.
+    on = num("on", "1", True, min="0", max="1")
+    plain_sum = one_total(eq(TOTAL, SUM), num("x"), on)
+    weighed = one_total(eq(TOTAL, SUM | {"weight": "logs.on"}), num("x"), on)
+    manual, contract = (weighed, plain_sum) if weighted_by_hand else (plain_sum, weighed)
+
+    def case(total: str, verdict: str, outcome: str, *logs: str) -> dict:
+        rows = {"tank": [{"total": total}], "logs": logs_of(*logs, columns="x on")}
+        side = f"{total} {total} {total}"
+        return worked("a", "total", rows, verdict, r=f"{outcome} {side} | {side}")
+
+    every_on = case("5", "SAT", "fits", "2 1", "3 1")
+    assert authored(manual, contract, every_on) == []
+    assert any("logs.on 0" in item for item in uncovered(contract, every_on))
+    one_off = (
+        case("2", "SAT", "fits", "2 1", "3 0") if weighted_by_hand else case("5", "SAT", "fits", "2 1", "3 0")
+    )
+    assert authored(manual, contract, one_off)
+
+
+@pytest.mark.parametrize(
+    ("codes", "name"),
+    [
+        ({}, "text_codes half.status"),
+        ({"half.status": ["A"]}, "text_codes half.status"),
+        ({"half.status": "free text"}, "text_codes half.status"),
+        ({"half.status": ["A", "B"], "half.zyx": ["A"]}, "text_codes of unknown field at position 1"),
+    ],
+)
+def test_the_codes_of_a_text_field_are_compared(codes: dict, name: str) -> None:
+    given = example(fits_case()) | {"text_codes": codes}
+    (found,) = check_example(meter_rules(), given, meter_part())
+    assert (found.name, found.position, found.case) == (name, None, "")
+
+
+def test_a_code_that_only_the_author_lists_needs_a_case() -> None:
+    given = example(*full()) | {"text_codes": {"half.status": ["A", "B", "C"]}}
+    assert check_example(meter_rules(), given, meter_part()) == []
+    found = missing_cases(meter_rules(), given, meter_part())
+    assert found and all("half.status" in item and "code 3" in item for item in found), found
+
+
+def test_two_numbers_printed_otherwise_in_one_case_show_neither() -> None:
+    cases = full()
+    cases[13]["rows"]["meter"][0]["peak"] = "20.0"  # beside energy "15.00"
+    del cases[14]
+    assert check(*cases) == []
+    found = gaps(*cases)
+    assert [
+        name for name in ("meter.energy", "meter.peak") if any(f"only {name} " in item for item in found)
+    ] == [
+        "meter.energy",
+        "meter.peak",
+    ], found
+
+
+@pytest.mark.parametrize("energy", ["15.00", "15"])  # undecided for its printed form, whatever the filter is
+def test_a_dropped_code_alone_in_a_case_undecided_for_another_reason_does_not_count(energy: str) -> None:
+    other = case("other", "SAT", {"energy": judged("unknown"), "peak": judged("fits", PEAK)}, energy=energy)
+    for row in other["rows"]["half"]:
+        row["status"] = "B"
+    cases = [item for item in full() if item["id"] != "only_b"] + [other]
+    assert check(*cases) == []
+    (found,) = gaps(*cases)
+    assert "set to code 2" in found
+
+
+def test_one_row_fewer_that_leaves_a_filtered_sum_without_a_row_does_not_count() -> None:
+    lone = dropped_case() | {"id": "lone", "unit_ref": "unit-lone"}
+    del lone["rows"]["half"][0]  # the row that the energy reading keeps
+    lone["readings"] = {"energy": judged("unknown"), "peak": judged("unknown")}  # two rows are expected
+    lone["verdict"] = "UNKNOWN"
+    cases = [item for item in full() if item["id"] != "short"] + [lone]
+    assert check(*cases) == []
+    (found,) = gaps(*cases)
+    assert "one row of half fewer" in found

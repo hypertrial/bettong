@@ -354,6 +354,7 @@ def example() -> dict[str, Any]:
         "documents": {},
         "copies_confirmed": [],
         "missing_codes": {},
+        "text_codes": {},
         "readings_confirmed": {},
         "cases": [],
     }

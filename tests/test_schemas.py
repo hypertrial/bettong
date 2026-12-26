@@ -133,6 +133,7 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "documents",
         "copies_confirmed",
         "missing_codes",
+        "text_codes",
         "readings_confirmed",
         "cases",
     ),
@@ -770,6 +771,25 @@ def test_a_full_example_holds_its_numbers_as_text(low: object, valid: bool) -> N
     case |= {"rows": {"tank": [{"total": "1"}]}}
     case |= {"readings": {"plain": {"outcome": "fits", "equations": [equation]}}}
     document = with_value(BUILDERS["example"](), ("cases",), [case])
+    if valid:
+        validate_instance("example", document)
+    else:
+        _assert_code(document, "example")
+
+
+@pytest.mark.parametrize(
+    ("codes", "valid"),
+    [
+        ({"logs.flag": ["A", ""]}, True),
+        ({"logs.flag": "free text"}, True),
+        ({"logs.flag": "any"}, False),
+        ({"logs.flag": ["A", "A"]}, False),
+        ({"logs.flag": [1]}, False),
+        ({"flag": ["A"]}, False),
+    ],
+)
+def test_an_example_lists_codes_or_says_free_text(codes: object, valid: bool) -> None:
+    document = with_value(BUILDERS["example"](), ("text_codes",), codes)
     if valid:
         validate_instance("example", document)
     else:
