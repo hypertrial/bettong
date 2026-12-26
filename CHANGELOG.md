@@ -24,8 +24,9 @@ software together. There is no in-place conversion or cross-version correction. 
 - Bind the rule to source documents and an independent worked example before freezing it. Full and compact example
   files seal the original input. Use `bettong example` to inspect a draft.
 - The ledger records the start of checking. Later readings stay visible but do not enter the headline result.
-  Contradictions require independent review. Overturning a blocking finding needs two additional independent
-  reviewers. A rule correction preserves the original result alongside the corrected one.
+  Independent reviewers examine selected contradictions, including up to 20 ordinary cases per claim. Flagged
+  cases have separate selection rules. Overturning a blocking finding needs two additional independent reviewers.
+  A rule correction preserves the original result alongside the corrected one.
 - Restricted material requires private publications and kits. Only disclosure-checked aggregate summaries can be
   exported publicly. See [Review contradictions](docs/REVIEW.md).
 
