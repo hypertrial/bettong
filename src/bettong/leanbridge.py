@@ -8,6 +8,7 @@ import selectors
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -146,7 +147,8 @@ class LeanBridge:
 
 def wait_for_exit(process: subprocess.Popen[bytes], timeout: float | None) -> bool:
     """Observe child exit without reaping it; the caller must not concurrently reap the child."""
-    if hasattr(os, "waitid"):
+    # Python 3.12 has waitid on Linux and kqueue on macOS. Keep feature detection for other Unix hosts.
+    if sys.platform == "linux" or (sys.platform != "darwin" and hasattr(os, "waitid")):
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             flags = os.WEXITED | os.WNOWAIT
