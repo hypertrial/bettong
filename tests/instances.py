@@ -347,6 +347,10 @@ def rules() -> dict[str, Any]:
     return {"schema": "bettong.rules/2", "tables": [], "claims": []}
 
 
+def example() -> dict[str, Any]:
+    return {"schema": "bettong.example/1", "made_from": [], "copies_confirmed": [], "cases": []}
+
+
 BUILDERS: dict[str, Callable[[], dict[str, Any]]] = {
     "contract": contract,
     "data-sources": data_sources,
@@ -359,6 +363,7 @@ BUILDERS: dict[str, Callable[[], dict[str, Any]]] = {
     "capability-manifest": capability_manifest,
     "run-state": run_state,
     "rules": rules,
+    "example": example,
 }
 
 

@@ -23,6 +23,7 @@ KINDS: tuple[str, ...] = (
     "capability-manifest",
     "run-state",
     "rules",
+    "example",
 )
 
 _MAX_PROBLEMS = 20

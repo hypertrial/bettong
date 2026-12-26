@@ -1663,3 +1663,42 @@ def replay_decision(
     ):
         return status, "unproven"
     return status, again["reason"] if status == "inconclusive" else reason
+
+
+def reading_forms(
+    rules: Rules, claim_id: str, reading_id: str, rows: Mapping[str, Sequence[Mapping[str, str]]]
+) -> (
+    str
+    | tuple[
+        list[tuple[Any, Any, list[str]]], tuple[Value, ...], tuple[Extreme, ...], dict[int, Fraction | None]
+    ]
+):
+    """Return the two sides of each equation of a reading over one unit's rows, each side for itself.
+
+    Returns the reason build_problem gives when there is no Problem. Else (equations, values, extremes, printed):
+    each equation is (left, right, names of the unknowns left out of both), and each side is (factor of each value,
+    factor of each extreme, constant). values holds the limits of every number read that has a radius, extremes
+    what each maximum or minimum is over, and printed each value as its text gives it.
+
+    Raises ValidationError as build_problem. No side effects.
+    """
+    built = build_problem(rules, claim_id, reading_id, rows)
+    if isinstance(built, str):
+        return built
+    reading = next(reading for reading in rules.claims[claim_id].readings if reading.id == reading_id)
+    data = _sorted_rows(rules, rows)
+    numbers = _Numbers(rules, reading, data, 1)
+    equations = []
+    for _, terms in reading.equations:
+        left, right = (
+            numbers.form(tuple((1, term) for sign, term in terms if sign == side and term.kind != "unknown"))
+            for side in (1, -1)
+        )
+        names = sorted({term.name for _, term in terms if term.kind == "unknown"})
+        equations.append((left, right, names))
+    printed = {
+        index: _parse(data[table][row][name])
+        for (table, name, row), index in numbers.cells.items()
+        if type(index) is int
+    }
+    return equations, tuple(numbers.values), tuple(Extreme(*key) for key in numbers.extremes), printed

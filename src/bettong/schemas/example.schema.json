@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bettong worked example",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "made_from", "copies_confirmed", "cases"],
+  "properties": {
+    "schema": {"const": "bettong.example/1"},
+    "made_from": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/sha256"}},
+    "copies_confirmed": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/slug"}},
+    "cases": {"type": "array", "items": {"$ref": "#/$defs/case"}}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}(?!\\n)$"},
+    "slug": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}(?!\\n)$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
+    "number": {"type": "string", "maxLength": 1000, "pattern": "^-?[0-9]+(/0*[1-9][0-9]*|\\.[0-9]+)?(?!\\n)$"},
+    "file": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,254}(?!\\n)$"},
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "claim", "unit_ref", "files", "rows", "verdict"],
+      "properties": {
+        "id": {"$ref": "#/$defs/slug"},
+        "claim": {"$ref": "#/$defs/slug"},
+        "unit_ref": {"$ref": "#/$defs/text"},
+        "files": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/file"}},
+        "rows": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/id"},
+          "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/row"}}
+        },
+        "readings": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/slug"},
+          "additionalProperties": {"$ref": "#/$defs/reading"}
+        },
+        "verdict": {"enum": ["SAT", "UNSAT", "UNKNOWN", "UNAVAILABLE"]}
+      }
+    },
+    "row": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {"type": "string"}
+    },
+    "reading": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["outcome", "equations"],
+      "properties": {
+        "outcome": {"enum": ["fits", "contradicts", "unknown"]},
+        "equations": {"type": "array", "items": {"$ref": "#/$defs/equation"}}
+      }
+    },
+    "equation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["left", "right"],
+      "properties": {
+        "left": {"$ref": "#/$defs/side"},
+        "right": {"$ref": "#/$defs/side"},
+        "unknowns": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}}
+      }
+    },
+    "side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "low", "high"],
+      "properties": {
+        "value": {"$ref": "#/$defs/number"},
+        "low": {"$ref": "#/$defs/number"},
+        "high": {"$ref": "#/$defs/number"}
+      }
+    }
+  }
+}

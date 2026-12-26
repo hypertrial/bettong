@@ -115,13 +115,8 @@ def listed_sha256(files: Sequence[Mapping[str, Any]]) -> str:
             and _SHA256.fullmatch(entry["sha256"])
         ):
             raise _shape(f"files[{at}] is not a path and a lowercase SHA-256")
-        path = entry["path"]
-        if "\0" in path or any(part in ("", ".", "..") for part in path.split("/")):
-            raise _shape(f"files[{at}].path is not a plain relative path")
-        folded = unicodedata.normalize("NFC", path).casefold()  # one file on a disk that ignores case
-        if folded in seen:
-            raise _shape(f"files[{at}].path is listed twice")
-        seen.add(folded)
+        if problem := _path_problem(entry["path"], seen):
+            raise _shape(f"files[{at}].path {problem}")
     listed = [{"path": entry["path"], "sha256": entry["sha256"]} for entry in files]
     return digest_of(sorted(listed, key=itemgetter("path")))
 
@@ -134,14 +129,34 @@ def program_sha256(folder: Path, files: Sequence[Mapping[str, Any]]) -> str:
     """
     digest = listed_sha256(files)
     for entry in files:
-        try:
-            with _open_listed(folder, entry["path"]) as handle:
-                found = hashlib.file_digest(handle, "sha256").hexdigest()
-        except OSError as error:
-            raise _changed(entry["path"]) from error
-        if found != entry["sha256"]:
+        if _read_listed(folder, entry["path"], entry["sha256"]) is None:
             raise _changed(entry["path"])
     return digest
+
+
+def _path_problem(path: str, seen: set[str]) -> str:
+    """Return why path is not a plain relative path listed for the first time, or "" and add it to seen."""
+    if "\0" in path or any(part in ("", ".", "..") for part in path.split("/")):
+        return "is not a plain relative path"
+    folded = unicodedata.normalize("NFC", path).casefold()  # one file on a disk that ignores case
+    if folded in seen:
+        return "is listed twice"
+    seen.add(folded)
+    return ""
+
+
+def _read_listed(folder: Path, path: str, sha256: str, *, keep: bool = False) -> bytes | None:
+    """Return the bytes of folder/path, empty unless keep, when their SHA-256 is sha256.
+
+    None for a file that is missing, behind a link, not regular, unreadable or with another hash.
+    """
+    try:
+        with _open_listed(folder, path) as handle:
+            data = handle.read() if keep else b""
+            found = hashlib.sha256(data) if keep else hashlib.file_digest(handle, "sha256")
+    except OSError:
+        return None
+    return data if found.hexdigest() == sha256 else None
 
 
 def run_second(

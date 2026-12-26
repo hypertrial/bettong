@@ -1,4 +1,4 @@
-"""JSON Schemas for the eleven Bettong kinds.
+"""JSON Schemas for the twelve Bettong kinds.
 
 Field lists below are written out by hand, not taken from the schema files. Assertions use error codes only.
 """
@@ -127,6 +127,7 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "ledger_head",
     ),
     "rules": ("schema", "tables", "claims"),
+    "example": ("schema", "made_from", "copies_confirmed", "cases"),
 }
 
 # Paths to required fields inside nested closed objects.
@@ -311,7 +312,7 @@ def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
 
 def test_kinds_are_the_spec_kinds() -> None:
     assert sorted(KINDS) == sorted(REQUIRED_TOP)
-    assert len(KINDS) == 11
+    assert len(KINDS) == 12
 
 
 def test_unknown_kind_is_refused() -> None:
@@ -750,3 +751,17 @@ def test_a_bad_rules_instance_fails(path: tuple[str | int, ...], value: Any) -> 
     document = _rules_document()
     changed = without(document, path) if value is None else with_value(document, path, value)
     _assert_code(changed, "rules")
+
+
+@pytest.mark.parametrize(("low", "valid"), [("-3/4", True), ("2.50", True), ("1e3", False), (2, False)])
+def test_a_full_example_holds_its_numbers_as_text(low: object, valid: bool) -> None:
+    side = {"value": "1", "low": low, "high": "3"}
+    equation = {"left": side, "right": side, "unknowns": ["loss"]}
+    case = {"id": "one", "claim": "total", "unit_ref": "u1", "files": ["u1.csv"], "verdict": "SAT"}
+    case |= {"rows": {"tank": [{"total": "1"}]}}
+    case |= {"readings": {"plain": {"outcome": "fits", "equations": [equation]}}}
+    document = with_value(BUILDERS["example"](), ("cases",), [case])
+    if valid:
+        validate_instance("example", document)
+    else:
+        _assert_code(document, "example")
