@@ -141,3 +141,31 @@ def test_sweep_cannot_remove_a_local_checkout(tmp_path: Path) -> None:
         Store(tmp_path)
     assert error.value.code == "store_path_unsafe"
     assert (tmp_path / "scratch/.git").is_dir()
+
+
+@pytest.mark.parametrize(
+    "patterns", ["data/*\n!data/raw/", "data/**\n!data/state/", "data\n!data/\ndata/*\n!data/raw/"]
+)
+@pytest.mark.parametrize("exists", [False, True])
+def test_child_wildcard_cannot_prove_the_directory_is_ignored(
+    tmp_path: Path, patterns: str, exists: bool
+) -> None:
+    root = tmp_path / "repo"
+    repo(root)
+    (root / ".gitignore").write_text(patterns + "\n")
+    target = root / "data"
+    if exists:
+        target.mkdir()
+    with pytest.raises(PolicyDeniedError) as error:
+        Store(target)
+    assert error.value.code == "data_in_repository"
+    assert target.exists() == exists and not (target / ".lock").exists()
+
+
+@pytest.mark.parametrize("pattern", ["data/", "data", "/data/", "**/data/"])
+def test_wholly_ignored_absent_destination_is_usable(tmp_path: Path, pattern: str) -> None:
+    root = tmp_path / "repo"
+    repo(root)
+    (root / ".gitignore").write_text(pattern + "\n")
+    with Store(root / "data") as store:
+        assert store.root.is_dir()

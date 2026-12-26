@@ -27,11 +27,11 @@ def test_preserves_every_full_case_and_answer_without_mutation():
     # Compare the original reading and all original cases with the earlier full example.
     original_reading = copy.deepcopy(full)
     added = original_reading["rule"]["claims"][1]["readings"].pop()
-    assert added["id"] == "rounded-mean"
-    del original_reading["rests_on"]["mean"]["rounded-mean"]
+    assert added["id"] == "mean-tolerance"
+    del original_reading["rests_on"]["mean"]["mean-tolerance"]
     for case in original_reading["cases"]:
         if case["claim"] == "mean":
-            del case["readings"]["rounded-mean"]
+            del case["readings"]["mean-tolerance"]
     encoded = json.dumps(original_reading, sort_keys=True, separators=(",", ":")).encode()
     assert (
         hashlib.sha256(encoded).hexdigest()

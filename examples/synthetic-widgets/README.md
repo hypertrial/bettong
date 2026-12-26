@@ -17,6 +17,9 @@ about the world: no real source, population, measurement or result is involved.
 - `mean` is a `linear` claim: the contract states its rule, Bettong decides it with no lab code, and anyone can check
   the result. `extremes` is a `lab` claim, so that the example also shows a checker; its verdict rests on that code.
   [Writing a rule](../../docs/RULES.md) says which to use.
+- The `as-published` reading checks exact equality. The `mean-tolerance` reading allows a difference of up
+  to one quarter gram, with no rounding grid. The half-gram discrepancy in `widget-b` still contradicts
+  both readings. It fits only if that limit is doubled and goes to review.
 - A reader that hands over the text of each cell, and contract tables that say what the texts are. Bettong reads
   them, so a blank is never zero and the published values in the evidence are the source's own.
 - A checker that compares the min and max exactly and writes an SMT-LIB payload that Z3 re-decides.

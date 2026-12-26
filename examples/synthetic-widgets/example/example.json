@@ -54,7 +54,7 @@
             ]
           },
           {
-            "id": "rounded-mean",
+            "id": "mean-tolerance",
             "unknowns": {},
             "uses": {
               "published.count": {"radius": {"constant": "0"}},
@@ -77,7 +77,7 @@
         "reading": [{"document": "manual", "place": "rule 2"}],
         "equations": [[{"document": "manual", "place": "rule 2"}], [{"document": "manual", "place": "rule 2"}]]
       },
-      "rounded-mean": {
+      "mean-tolerance": {
         "reading": [{"document": "manual", "place": "rule 2"}, {"document": "manual", "place": "rule 6"}],
         "equations": [
           [{"document": "manual", "place": "rule 2"}],
@@ -97,7 +97,7 @@
       "verdict": "SAT",
       "readings": {
         "as-published": {"outcome": "fits", "equations": [["2", "2"], ["2", "2"]]},
-        "rounded-mean": {"outcome": "fits", "equations": [["2", "2"], [["2", "7/4", "9/4"], "2"]]}
+        "mean-tolerance": {"outcome": "fits", "equations": [["2", "2"], [["2", "7/4", "9/4"], "2"]]}
       }
     },
     {
@@ -109,7 +109,7 @@
       "verdict": "UNSAT",
       "readings": {
         "as-published": {"outcome": "contradicts", "equations": [["2", "2"], ["5/2", "2"]]},
-        "rounded-mean": {"outcome": "contradicts", "equations": [["2", "2"], [["5/2", "9/4", "11/4"], "2"]]}
+        "mean-tolerance": {"outcome": "contradicts", "equations": [["2", "2"], [["5/2", "9/4", "11/4"], "2"]]}
       }
     },
     {
@@ -121,7 +121,7 @@
       "verdict": "UNAVAILABLE",
       "readings": {
         "as-published": {"outcome": "unknown", "equations": []},
-        "rounded-mean": {"outcome": "unknown", "equations": []}
+        "mean-tolerance": {"outcome": "unknown", "equations": []}
       }
     },
     {
@@ -133,7 +133,7 @@
       "verdict": "UNAVAILABLE",
       "readings": {
         "as-published": {"outcome": "unknown", "equations": []},
-        "rounded-mean": {"outcome": "unknown", "equations": []}
+        "mean-tolerance": {"outcome": "unknown", "equations": []}
       }
     },
     {
@@ -145,7 +145,7 @@
       "verdict": "UNKNOWN",
       "readings": {
         "as-published": {"outcome": "unknown", "equations": []},
-        "rounded-mean": {"outcome": "unknown", "equations": []}
+        "mean-tolerance": {"outcome": "unknown", "equations": []}
       }
     },
     {
@@ -157,7 +157,7 @@
       "verdict": "UNKNOWN",
       "readings": {
         "as-published": {"outcome": "unknown", "equations": []},
-        "rounded-mean": {"outcome": "unknown", "equations": []}
+        "mean-tolerance": {"outcome": "unknown", "equations": []}
       }
     },
     {

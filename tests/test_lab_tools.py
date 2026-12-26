@@ -211,3 +211,44 @@ def test_sizing_distinguishes_smt_and_lean_and_counts_examples(tmp_path: Path) -
     assert _estimates(*args)["suggested_solver_calls"] == 4 + 13
     contract["solver"]["independent"]["engine"] = "lean"
     assert _estimates(*args)["suggested_solver_calls"] == 4 + 26
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_incomplete_history_cannot_publish_an_estimate_from_a_private_store(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], missing: bool
+) -> None:
+    from bettong.cli import _estimates
+    from bettong.ledger import RunState
+    from bettong.store import Store
+
+    lab = make_lab(tmp_path)
+    path = lab.repo / "contracts/data-sources.json"
+    original = path.read_bytes()
+    registry = json.loads(original)
+    registry["sources"][0].update(restricted=True, licence=LICENCE)
+    path.write_text(json.dumps(registry))
+    draft = lab.repo / "contracts/widgets-contract-v1.json"
+    contract = json.loads(draft.read_text())
+    contract["invented_fixtures"] = True
+    draft.write_text(json.dumps(contract))
+    assert verb(lab, "freeze", *FREEZE).code == 0
+    publish(lab, stop_after="audit")
+    state = RunState.load(next((lab.data / "state").glob("*.json")))
+    with Store(lab.data, readonly=True) as store:
+        assert store.get_asset(state.digests["audit"])["restricted"] is True
+        assert _estimates(json.loads(draft.read_text()), draft.parent, store, state, {}, {}) is None
+    path.write_bytes(original)
+    ledger = lab.repo / "investigations" / SLUG / "ledger.jsonl"
+    if missing:
+        ledger.unlink()
+    else:
+        ledger.write_bytes(b"")
+    assert main(["check", "--repo", str(lab.repo), "--data-dir", str(lab.data), "--debug"]) != 0
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert "estimates" not in result["data"]
+    assert not any(
+        word in output.out + output.err
+        for word in ("suggested_solver_calls", LICENCE, "record_bytes_ceiling")
+    )
+    assert ("ledger_missing" if missing else "ledger_tampered") in [err["code"] for err in result["errors"]]

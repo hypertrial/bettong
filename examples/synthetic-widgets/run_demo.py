@@ -127,12 +127,12 @@ def demo(out: Path) -> CommandResult:
                     {
                         "entry": entry["entry"],
                         "finding": "rule-holds",
-                        "because": "A single reading of two grams cannot yield two and a half grams even with half-gram rounding.",
+                        "because": "The half gram difference exceeds the allowed quarter gram.",
                         "cites": [
                             {
                                 "document": "manual",
                                 "place": "6",
-                                "quote": "The mean may instead be rounded to the nearest half gram, including ties.",
+                                "quote": "The published mean may differ from the exact mean by up to a quarter gram, inclusive.",
                             }
                         ],
                     }

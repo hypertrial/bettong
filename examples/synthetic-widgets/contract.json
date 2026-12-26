@@ -52,8 +52,8 @@
           ]
         },
         {
-          "id": "rounded-mean",
-          "description": "The mean may be rounded to the nearest half gram.",
+          "id": "mean-tolerance",
+          "description": "The published mean may differ within the manual’s tolerance.",
           "cites": [
             {
               "document": "manual",
@@ -62,7 +62,7 @@
             },
             {
               "document": "manual",
-              "quote": "The mean may instead be rounded to the nearest half gram, including ties.",
+              "quote": "The published mean may differ from the exact mean by up to a quarter gram, inclusive.",
               "place": "rule 6"
             }
           ],
@@ -183,9 +183,9 @@
       "id": "manual",
       "title": "Widget reporting manual",
       "file": "manual.md",
-      "sha256": "32435e3b3fa0d10c1fa5ad37991a033bc689c9335aa87420f685bb9dfe99e645",
+      "sha256": "76b04410096ecf2abea6fd3a15eef0a3ac27f276e3a637095656463cba5adf5a",
       "text": "manual.txt",
-      "text_sha256": "32435e3b3fa0d10c1fa5ad37991a033bc689c9335aa87420f685bb9dfe99e645",
+      "text_sha256": "76b04410096ecf2abea6fd3a15eef0a3ac27f276e3a637095656463cba5adf5a",
       "from": "2026-01-01",
       "to": null,
       "open_because": "The manual is the edition in force."
@@ -193,6 +193,6 @@
   ],
   "example": {
     "file": "example/example.json",
-    "sha256": "b97e6ed48220147d979d0e85ba632c03dbd4936a896957b6deb22aec5a50d4df"
+    "sha256": "2301b2d826e3dad7b0a52eb9ac8d66b043d16efc4b7c877d260307e49d8fe401"
   }
 }

@@ -1753,7 +1753,7 @@ because its pipe is closed or it was closed at start, the log line has the code 
   `data.estimates` breaks down a fresh confirmatory pass by contract and claim. Supply `--pairs CLAIM=N`
   and `--controls CLAIM=N` once per claim to override the last audit and qualification counts. A hint
   applies to every contract with that claim id. Unknown ids, duplicates and invalid nonnegative counts
-  give `usage_invalid`. Null means an input was unavailable. Sensitive runs omit the estimates.
+  give `usage_invalid`. Null means an input was unavailable. Sensitive runs, failed checks and unverifiable saved audits omit the estimates.
   For D expected pairs, G golden pairs, C controls, E worked cases, R readings and L equal to one for Lean
   and zero otherwise, allow `(1+L)(3D+2G+E)` calls for lab claims and
   `2R(D+2G+2C+E)+L(2D+2G+E)` for declared claims. The suggestion adds spent calls to this estimate.

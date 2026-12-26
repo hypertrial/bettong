@@ -85,11 +85,10 @@ def guard_git_destination(path: Path) -> None:
                     code="data_in_repository",
                     next_action="Use a directory ignored by Git with no tracked files, or outside the checkout.",
                 )
-            ignored = _git(root, env, "check-ignore", "--no-index", "-q", "--", relative + "/")
             tracked = _git(root, env, "ls-files", "-z", "--", ":(literal)" + relative)
-            if ignored.returncode not in (0, 1) or tracked.returncode != 0:
+            if tracked.returncode != 0:
                 raise OSError("cannot inspect Git protection")
-            if ignored.returncode != 0 or tracked.stdout:
+            if tracked.stdout or not _ignored_directory(root, env, relative):
                 raise PolicyDeniedError(
                     "destination is exposed to a remote-backed Git checkout",
                     code="data_in_repository",
@@ -103,11 +102,46 @@ def guard_git_destination(path: Path) -> None:
         ) from error
 
 
-def _git(root: Path, env: Mapping[str, str], *args: str) -> subprocess.CompletedProcess[bytes]:
+def _ignored_directory(root: Path, env: Mapping[str, str], relative: str) -> bool:
+    """Require the directory itself to be excluded, even before it exists.
+
+    A trailing slash alone can match a children-only wildcard like data/*, with an exception
+    for data/raw. The bare path alone misses directory-only patterns for an absent directory.
+    Ask for both rules, ignoring a wildcard hit on the slash unless it also excludes the node.
+    """
+    name = os.fsencode(relative)
+    answer = _git(
+        root,
+        env,
+        "check-ignore",
+        "--no-index",
+        "-v",
+        "-z",
+        "--non-matching",
+        "--stdin",
+        payload=name + b"\0" + name + b"/\0",
+    )
+    fields = answer.stdout.split(b"\0")
+    if (
+        answer.returncode not in (0, 1)
+        or len(fields) != 9
+        or fields[3] != name
+        or fields[7] != name + b"/"
+        or fields[8]
+    ):
+        raise OSError("cannot inspect Git exclusions")
+    rule = fields[6]
+    return bool(rule) and not rule.startswith(b"!") and (rule.endswith(b"/") or fields[:3] == fields[4:7])
+
+
+def _git(
+    root: Path, env: Mapping[str, str], *args: str, payload: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", "-c", "core.fsmonitor=false", "-C", str(root), *args],
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if payload is None else None,
+        input=payload,
         capture_output=True,
         timeout=30,
         check=False,

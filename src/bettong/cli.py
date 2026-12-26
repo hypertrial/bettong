@@ -971,7 +971,7 @@ def _estimates(
     state: RunState | None,
     pairs: Mapping[str, int],
     controls: Mapping[str, int],
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Size one full confirmatory run. A missing count stays unknown. No adapter runs."""
     saved_pairs: dict[str, int] = {}
     saved_controls: Counter[str] | None = None
@@ -986,13 +986,18 @@ def _estimates(
             if "audit" in state.digests:
                 audit = store.get_asset(state.digests["audit"])
                 validate_instance("audit-report", audit)
-                if audit["contract_content_sha256"] == state.contract_content_sha256:
-                    saved_pairs = {key: value["expected"] for key, value in audit["claims"].items()}
+                if (
+                    audit["contract_content_sha256"] != state.contract_content_sha256
+                    or audit["restricted"]
+                    or audit["restrictions"]
+                ):
+                    return None
+                saved_pairs = {key: value["expected"] for key, value in audit["claims"].items()}
             if "qualification" in state.digests:
                 known = store.get_asset(state.digests["qualification"])["controls"]
                 saved_controls = Counter(case["claim_id"] for case in known)
         except (BettongError, KeyError, TypeError, ValueError):
-            pass  # these are optional sizing hints, never evidence of a pass
+            return None  # A missing or inconsistent asset cannot support disclosure.
     lean = int(contract["solver"]["independent"]["engine"] == "lean")
     claims = {}
     total: int | None = 0
@@ -1334,25 +1339,26 @@ def _check(args: argparse.Namespace) -> CommandResult:
     ids = {claim["id"] for contract in contracts.values() for claim in contract["claims"]}
     pairs = _sizes(args.pairs, ids)
     controls = _sizes(args.controls, ids)
+    data: dict[str, Any] = {"checks": checks}
+    if args.words:
+        data["words"] = {
+            name: f"{in_words(contract, compile_contract(contract))}\nNot for the example's author.\n"
+            for name, contract in contracts.items()
+        }
+    # A checked ledger and the saved state's matching head are prerequisites for exposing even totals.
+    if errors or _PRIVATE_OUTPUT.get() or any(not state.ledger_head for _, state in states):
+        return CommandResult(data, errors=errors)
     by_digest = {state.contract_content_sha256: state for _, state in states}
-    estimates = {
-        name: _estimates(
-            contract,
-            (repo / name).parent,
-            store,
-            by_digest.get(contract_content_sha256(contract)),
-            pairs,
-            controls,
-        )
-        for name, contract in contracts.items()
-    }
-    if not args.words:
-        return CommandResult({"checks": checks, "estimates": estimates}, errors=errors)
-    words = {
-        name: f"{in_words(contract, compile_contract(contract))}\nNot for the example's author.\n"
-        for name, contract in contracts.items()
-    }
-    return CommandResult({"checks": checks, "words": words, "estimates": estimates}, errors=errors)
+    estimates = {}
+    for name, contract in contracts.items():
+        state = by_digest.get(contract_content_sha256(contract))
+        if state and state.investigation != contract["investigation"]:
+            return CommandResult(data)
+        estimate = _estimates(contract, (repo / name).parent, store, state, pairs, controls)
+        if estimate is None:
+            return CommandResult(data)
+        estimates[name] = estimate
+    return CommandResult({**data, "estimates": estimates})
 
 
 def _adapter(spec: str, kind: str, method: str) -> Any:
