@@ -32,7 +32,6 @@ _TEMPLATES: tuple[tuple[str, str], ...] = (
     ("replay.md.tmpl", "investigations/__SLUG__/replay.md"),
     ("init.py.tmpl", "src/__MODULE__/__init__.py"),
     ("reader.py.tmpl", "src/__MODULE__/reader.py"),
-    ("checker.py.tmpl", "src/__MODULE__/checker.py"),
     ("cli.py.tmpl", "src/__MODULE__/cli.py"),
     ("test_synthetic.py.tmpl", "tests/test___MODULE___synthetic.py"),
     ("VERIFICATION.md.tmpl", "docs/__MODULE_UPPER___VERIFICATION.md"),
@@ -140,8 +139,9 @@ def init_investigation(slug: str, into: Path, *, data_env: str | None = None) ->
         data_env=env,
         next_action=(
             f"Add bettong[solver]=={bettong.__version__} to the repo's dependencies, include bettong.mk from the "
-            f"Makefile and merge .gitignore.bettong-snippet into .gitignore. Then implement Reader and Checker "
-            f"in src/{module}/, as BETTONG_AGENT.md describes."
+            f"Makefile and merge .gitignore.bettong-snippet into .gitignore. Then implement Reader in "
+            f"src/{module}/reader.py and state the rules of the claim in the contract, as BETTONG_AGENT.md "
+            "describes."
         ),
     )
 

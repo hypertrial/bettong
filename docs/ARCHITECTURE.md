@@ -15,8 +15,9 @@ scaffold.
 
 A lab supplies the domain:
 
-- A reader that turns one source file into rows of text, and a checker that decides one claim for one unit from the values
-  Bettong read from them.
+- A reader that turns one source file into rows of text. A claim is `linear`, a rule in the contract that Bettong
+  decides itself ([RULES.md](RULES.md)), or `lab`: then also a checker that decides it for one unit from the values
+  Bettong read.
 - Where needed: an independent recount, a Lean re-decider, a formatter for publication text and figure, and
   negative controls.
 - The contract, the golden file, the source registry and the synthetic cases.
@@ -89,7 +90,8 @@ pass over its packs and records one event.
 A `declared` record, of a `linear` claim, holds the unit's rows and the decision. Its second method is the check
 that every replay makes: the decision follows from the rows under the contract's rules, and the verdict and reported
 values from both. No solver runs for that check. An `UNKNOWN` that the solver gave a reason for is decided again
-inside the pipeline.
+inside the pipeline. When `solver.independent.engine` is `lean` or `both`, qualification and attestation also give
+every certificate to the contract's checker, such as the proven one in `lean/`, one process for a pack of records.
 
 A decisive verdict (SAT or UNSAT) of a `lab` claim needs a second method for its derivation: `smtlib` goes to the solver,
 `lean-input` to the Lean bridge, and `exact` to the lab's replay adapter. `check_agreement` combines the results.
@@ -126,7 +128,7 @@ or call, do their own full check. Records that a caller gives as objects are che
 The full check, and the cutting down of records to what a pass needs, run in child processes that import Bettong only;
 with one worker, or fewer than four packs, in the main process. A worker gets the path of a pack and the digest the
 main process computed, refuses other bytes, and writes nothing. Workers also decide the units of `linear` claims and
-check `declared` records. The main process reads and hashes every pack first, decides what holds across packs, keeps
+check `declared` records, and start the checker of `lean/` when it is asked. The main process reads and hashes every pack first, decides what holds across packs, keeps
 the totals, and alone writes the ledger. Everything of the lab runs there too: the reader, checker, replay, formatter
 and re-decider. Results, errors, events and every stored byte are the same for any number of workers.
 

@@ -68,7 +68,6 @@ class Scaffolded(NamedTuple):
 
 class Stubs(NamedTuple):
     reader: Any
-    checker: Any
     path_before: list[str]
     path_after: list[str]
     modules_before: frozenset[str]
@@ -95,7 +94,6 @@ def expected_files(slug: str) -> set[str]:
         f"investigations/{slug}/ledger.jsonl",
         f"src/{module}/__init__.py",
         f"src/{module}/reader.py",
-        f"src/{module}/checker.py",
         f"src/{module}/cli.py",
         f"tests/test_{module}_synthetic.py",
         f"docs/{module.upper()}_VERIFICATION.md",
@@ -168,19 +166,16 @@ def _load(path: Path, name: str) -> ModuleType:
 
 @pytest.fixture(scope="module")
 def stubs(scaffolded: Scaffolded, tmp_path_factory: pytest.TempPathFactory) -> Stubs:
-    # The generated checker imports these two, so import them first: loading must then add no modules.
-    importlib.import_module("bettong.evidence")
-    importlib.import_module("bettong.exact")
+    # The generated reader imports this, so import it first: loading must then add no modules.
+    importlib.import_module("bettong.errors")
     probe = tmp_path_factory.mktemp("probe", numbered=True)
     # Loading writes __pycache__, so load from a copy and keep the shared tree clean.
     shutil.copytree(scaffolded.repo / "src", probe / "src")
     folder = probe / "src" / module_of(scaffolded.slug)
     path_before, modules_before = list(sys.path), frozenset(sys.modules)
     reader = _load(folder / "reader.py", "probe_reader")
-    checker = _load(folder / "checker.py", "probe_checker")
     return Stubs(
         reader.Reader,
-        checker.Checker,
         path_before,
         list(sys.path),
         modules_before,
@@ -282,7 +277,6 @@ def test_loading_the_stubs_leaves_sys_path_and_sys_modules_alone(stubs: Stubs) -
 STUB_CALLS: dict[str, Callable[[Stubs], object]] = {
     "Reader.expected_units": lambda stub: stub.reader().expected_units({}),
     "Reader.decode": lambda stub: list(stub.reader().decode(Path("raw.csv"), {})),
-    "Checker.check": lambda stub: stub.checker().check("mean", [], {}, {}),
 }
 
 
@@ -574,7 +568,7 @@ def repo_with_user_files(tmp_path: Path) -> Path:
         pytest.param(("mkdir", 1), id="mkdir-first"),
         pytest.param(("mkdir", 8), id="mkdir-last"),
         pytest.param(("open", 1), id="open-first"),
-        pytest.param(("open", 15), id="open-ledger"),
+        pytest.param(("open", 14), id="open-ledger"),
     ],
 )
 def test_failed_write_part_way_leaves_nothing_new(
@@ -767,7 +761,7 @@ def test_make_other_targets_are_unaffected(tmp_path: Path) -> None:
 @pytest.mark.parametrize("command", [["check"], ["format", "--check"]], ids=["lint", "format"])
 def test_generated_python_passes_repo_ruff(scaffolded: Scaffolded, command: list[str]) -> None:
     python_files = sorted(name for name in expected_files(scaffolded.slug) if name.endswith(".py"))
-    assert len(python_files) == 5
+    assert len(python_files) == 4
     result = subprocess.run(
         [
             sys.executable,
@@ -827,25 +821,28 @@ def _run_generated_test(repo: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_the_generated_synthetic_test_passes_once_a_toy_checker_is_in_place(tmp_path: Path) -> None:
+def test_the_generated_synthetic_test_passes_as_scaffolded_with_no_checker(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     init_investigation(PLAIN, repo)
-    write(repo / f"src/{module_of(PLAIN)}/checker.py", TOY_CHECKER)
     done = _run_generated_test(repo)
     assert done.returncode == 0, done.stdout + done.stderr
     assert "1 passed" in done.stdout
 
 
-def test_the_generated_synthetic_test_fails_on_the_stub_and_is_not_skipped(tmp_path: Path) -> None:
+def test_the_generated_synthetic_test_follows_the_contracts_rule(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     init_investigation(PLAIN, repo)
+    contract = repo / f"contracts/{PLAIN}-contract-v1.json"
+    text = contract.read_text(encoding="utf-8")
+    contract.write_text(
+        text.replace('{"mean": "records.value"}', '{"sum": "records.value"}'), encoding="utf-8"
+    )
     done = _run_generated_test(repo)
     assert done.returncode != 0
     assert "1 failed" in done.stdout
     assert "skipped" not in done.stdout
-    assert "Checker.check is not implemented yet" in done.stdout
 
 
 OWN_CASES = """\
@@ -859,6 +856,7 @@ def _own(published, readings):
 
 
 SYNTHETIC = {"feasible": _own("7/2", ("3", "4")), "infeasible": _own("1", ("2",)), "empty": _own(None, ())}
+ADAPTERS = Adapters(reader=Reader(), checker=Checker())
 """
 
 
@@ -869,11 +867,10 @@ def test_the_generated_synthetic_test_runs_a_labs_own_cases(tmp_path: Path) -> N
     write(repo / f"src/{module_of(PLAIN)}/checker.py", TOY_CHECKER)
     cli = repo / f"src/{module_of(PLAIN)}/cli.py"
     text = cli.read_text(encoding="utf-8")
-    assert text.count("SYNTHETIC = SYNTHETIC_CASES\n") == 1  # the line the lab replaces
-    text = text.replace("from bettong.testing import SYNTHETIC_CASES\n", "").replace(
-        "SYNTHETIC = SYNTHETIC_CASES\n", OWN_CASES
-    )
-    cli.write_text(text, encoding="utf-8")
+    main = 'if __name__ == "__main__":'
+    assert text.count(main) == 1
+    own = f"from {module_of(PLAIN)}.checker import Checker\n{OWN_CASES}\n{main}"
+    cli.write_text(text.replace(main, own), encoding="utf-8")
     done = _run_generated_test(repo)
     assert done.returncode == 0, done.stdout + done.stderr
     assert "1 passed" in done.stdout
@@ -985,7 +982,6 @@ def _lean_scaffold(root: Path, *, engine: str, command: list[str]) -> tuple[Path
     repo.mkdir(parents=True)
     init_investigation(HYPHEN, repo)
     write(repo / "Makefile", MAKEFILE)
-    write(repo / f"src/{module_of(HYPHEN)}/checker.py", TOY_CHECKER)
     (contract,) = (repo / "contracts").glob("*-contract-v1.json")
     document = json.loads(contract.read_text(encoding="utf-8"))
     document["solver"]["independent"] = {

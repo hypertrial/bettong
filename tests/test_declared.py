@@ -6,6 +6,7 @@ as far as an attacker can: record seal, pack, index, audit, manifest and sums.
 """
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from typing import Any
 import pytest
 from lab import Killed, Lab, adapters, asset, kill_at, refused, remembered_events, write_json
 
+import bettong.evidence
 import bettong.rules
 from bettong import pipeline, worker
 from bettong.audit import COUNT_FOR, build_audit
@@ -163,6 +165,7 @@ def make(
     gold: Units = GOLD,
     promotion: tuple[str, int] = ("1/4", 0),
     budget: int = 1000,
+    **changes: Any,
 ) -> Lab:
     """A frozen lab. Without a lab claim it has no checker."""
     mixed = SEEN in claims
@@ -189,6 +192,7 @@ def make(
             "allow_preliminary": False,
         },
         budgets={**exploratory_contract()["budgets"], "max_solver_calls": budget},
+        **changes,
     )
     write_json(lab.golden_path, gold)
     write_json(lab.archive_path, units)
@@ -1137,3 +1141,170 @@ def test_a_killed_process_leaves_its_reservation_charged(tmp_path: Path) -> None
             lab.advance(run, CHECK)
     with opened(lab) as run:
         assert run.usage.solver_calls >= 2 + 4
+
+
+# The second checker: a program that speaks the lines of lean/ (bettong-check)
+
+LEAN = Path(__file__).resolve().parents[1] / "lean" / ".lake" / "build" / "bin" / "bettong-check"
+# A stand-in that checks each line with the Python checker, and misbehaves on a batch that holds the marker.
+STAND_IN = """
+import sys, time
+sys.path.append(sys.argv[1])
+import json
+from test_lean_checker import python_answer
+lines = sys.stdin.read().splitlines()
+with open(sys.argv[2], "a") as log:
+    log.write(f"{len(lines)}\\n")
+mode, marker = sys.argv[3], sys.argv[4]
+answers = ["true" if python_answer(json.loads(line)) else "false" for line in lines]
+if any(marker in line for line in lines):
+    if mode == "false":
+        answers[next(i for i, line in enumerate(lines) if marker in line)] = "false"
+    elif mode == "crash":
+        sys.exit(3)
+    elif mode == "short":
+        answers.pop()
+    elif mode == "words":
+        answers[0] = "yes"
+    elif mode == "sleep":
+        time.sleep(30)
+print(*answers, sep="\\n")
+"""
+U5 = '"99/20"'  # a limit of the published total of u5, and of no golden unit
+
+
+def stand_in(root: Path, mode: str = "good", marker: str = U5) -> tuple[list[str], Path]:
+    """Return the command of the stand-in, and the file that gets the number of lines of each of its processes."""
+    script, log = root / "stand_in.py", root / "processes.txt"
+    script.write_text(STAND_IN, encoding="utf-8")
+    log.touch()
+    return [sys.executable, str(script), str(Path(__file__).parent), str(log), mode, marker], log
+
+
+def with_second(root: Path, command: list[str], timeout: int = 30) -> Lab:
+    solver = exploratory_contract()["solver"]
+    solver["independent"] = {
+        "required": True,
+        "engine": "lean",
+        "command": command,
+        "timeout_seconds": timeout,
+    }
+    root.mkdir(exist_ok=True)
+    return make(root, solver=solver)
+
+
+def certificates(records: list[Record]) -> int:
+    decisions = [json.loads(record["derivation"]["payload"]) for record in records]
+    parts = [part for d in decisions for entry in d["readings"] for part in (entry, entry["wider"])]
+    return sum(part is not None and part["certificate"] is not None for part in parts)
+
+
+def processes(log: Path) -> list[int]:
+    return sorted(int(line) for line in log.read_text(encoding="utf-8").split())
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_the_second_checker_is_asked_every_certificate_once_a_pack(
+    tmp_path: Path, eager: None, workers: int
+) -> None:
+    command, log = stand_in(tmp_path)
+    lab = with_second(tmp_path / "lab", command)
+    with opened(lab, workers) as run:
+        lab.advance(run, AUDIT)
+        assert processes(log) == []  # check_population does not ask
+        spent = run.usage.solver_calls
+        records = every(run)
+        packs = [run.store.get_pack(entry["sha256"]) for entry in asset(run, "evidence")["packs"]]
+        lab.advance(run, CANDIDATE)
+        asked = processes(log)
+        # One process for the golden units, and one for each pack of records, wider runs included.
+        assert len(asked) == 1 + len(packs) == 4
+        for pack in packs:
+            asked.remove(certificates(pack))
+        assert certificates(records) == 16  # u1 to u5 in two readings, u2 to u4 in both once more
+        spent = run.usage.solver_calls - spent
+        log.write_text("", encoding="utf-8")
+        lab.phase(run, "replay_evidence_records")
+        lab.phase(run, "replay_evidence_record", digest=records[0]["digest"])
+        assert processes(log) == []
+    with opened(lab, workers, "session-2", "verifier") as run:
+        lab.phase(run, ATTEST)
+    assert len(processes(log)) == 4
+    plain = make(tmp_path / "plain")
+    with opened(plain) as run:
+        plain.advance(run, AUDIT)
+        without = run.usage.solver_calls
+        plain.advance(run, CANDIDATE)
+        # One more for each golden pair and each declared record.
+        assert spent - (run.usage.solver_calls - without) == 2 + 6
+
+
+def test_a_batch_ends_at_its_limit_of_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    command, log = stand_in(tmp_path, "false")
+    lab = with_second(tmp_path / "lab", command)
+    monkeypatch.setattr(bettong.evidence, "_BATCH_LINES", 2)
+    with opened(lab) as run:
+        lab.advance(run, AUDIT)
+        refused(MISMATCH, lab.advance, run, QUALIFY)
+    assert max(processes(log)) == 2 and len(processes(log)) > 4
+
+
+@pytest.mark.parametrize(
+    ("mode", "code"),
+    [
+        ("false", MISMATCH),
+        ("crash", "redecider_failed"),
+        ("short", "redecider_failed"),
+        ("words", "redecider_failed"),
+        ("sleep", "redecider_failed"),
+    ],
+)
+def test_a_second_checker_that_does_not_accept_stops_qualification(
+    tmp_path: Path, eager: None, mode: str, code: str
+) -> None:
+    command, log = stand_in(tmp_path, mode)
+    lab = with_second(tmp_path / "lab", command, timeout=3)
+    with opened(lab) as run:
+        lab.advance(run, AUDIT)
+    errors = []
+    for workers in (1, 8):
+        twin = copied(lab, tmp_path / f"w{workers}")
+        with opened(twin, workers) as run:
+            errors.append(refused(code, twin.advance, run, QUALIFY).to_dict())
+    assert errors[0] == errors[1]
+
+
+def test_a_golden_unit_is_checked_by_the_second_checker_too(tmp_path: Path) -> None:
+    command, _ = stand_in(tmp_path, "false", '"179/20"')  # the total of gold-unsat
+    lab = with_second(tmp_path / "lab", command)
+    with opened(lab) as run:
+        lab.advance(run, AUDIT)
+        refused(MISMATCH, lab.advance, run, QUALIFY)
+
+
+def test_a_second_checker_that_is_not_there_stops_qualification(tmp_path: Path) -> None:
+    lab = with_second(tmp_path / "lab", [str(tmp_path / "absent")])
+    with opened(lab) as run:
+        lab.advance(run, AUDIT)
+        refused("redecider_missing", lab.advance, run, QUALIFY)
+
+
+def test_attestation_asks_the_second_checker_again(tmp_path: Path) -> None:
+    command, _ = stand_in(tmp_path)
+    lab = with_second(tmp_path / "lab", command)
+    with opened(lab) as run:
+        lab.advance(run, CANDIDATE)
+    script = Path(command[1])
+    script.write_text("raise SystemExit(3)", encoding="utf-8")
+    with opened(lab, session="session-2", role="verifier") as run:
+        refused("redecider_failed", lab.phase, run, ATTEST)
+
+
+def test_the_proven_checker_accepts_a_whole_investigation(tmp_path: Path) -> None:
+    if not LEAN.is_file():
+        reason = f"the Lean checker is not built at {LEAN}; run `make lean`"
+        if os.environ.get("BETTONG_LEAN_REQUIRED") == "1":
+            pytest.fail(reason)
+        pytest.skip(reason)
+    lab = with_second(tmp_path / "lab", [str(LEAN)])
+    lab.reach(PROMOTE)

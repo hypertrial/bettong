@@ -10,7 +10,7 @@ import math
 import re
 import sys
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
@@ -1443,6 +1443,47 @@ def check_decision(
         and all(type(item) is str for item in claimed)
         and claimed == review
     )
+
+
+def checker_questions(
+    rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, str]]], decision: Mapping[str, Any]
+) -> Iterator[bytes]:
+    """Yield one line for the checker in lean/ for each certificate of a decision, wider runs included.
+
+    decision is one that check_decision accepts for rows; lean/README.md gives the line's form. Raises as
+    build_problem. No side effects.
+    """
+
+    def text(number: Fraction | None) -> str | None:
+        return None if number is None else format_rational(number)
+
+    def terms(pairs: tuple[tuple[int, Fraction], ...]) -> list[tuple[int, str | None]]:
+        return [(number, text(factor)) for number, factor in pairs]
+
+    for entry in decision["readings"]:
+        for widen, part in ((1, entry), (2, entry["wider"])):
+            if part is None or part["certificate"] is None:
+                continue
+            built = build_problem(rules, claim_id, entry["id"], rows, widen=widen)
+            assert isinstance(built, Problem)  # no certificate stands without one
+            problem = {
+                "values": [(text(value.low), text(value.high), value.whole) for value in built.values],
+                "extremes": [(extreme.kind, extreme.members) for extreme in built.extremes],
+                "equations": [
+                    (q.relation, terms(q.values), terms(q.extremes), text(q.constant))
+                    for q in built.equations
+                ],
+            }
+            yield canonical_json_bytes(
+                {
+                    "problem": problem,
+                    # "undecided" with a certificate is value_not_tested, whose point shows SAT
+                    "verdict": "UNSAT" if part["result"] == "fails" else "SAT",
+                    "certificate": expand_certificate(part["certificate"]),
+                    "max_cases": _MAX_CASES,
+                    "max_splits": _MAX_CASES,
+                }
+            )
 
 
 def claim_rows(

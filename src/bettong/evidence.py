@@ -19,11 +19,13 @@ from bettong.canonical import (
 )
 from bettong.contracts import contract_content_sha256, validate_contract
 from bettong.errors import BettongError, BlockedError, ValidationError
+from bettong.leanbridge import check_lines
 from bettong.rules import (
     MAX_DECISION_BYTES,
     Rules,
     UnitData,
     check_decision,
+    checker_questions,
     compile_rules,
     decide,
     read_unit,
@@ -88,6 +90,8 @@ _NEEDED = {"counts": ("verdict", "subject", "source"), "records": ()}
 _NEEDED["rows"] = (*_NEEDED["counts"], "reported", "recomputed")
 _NEEDED["replay"] = ()  # outcomes, and records only where the caller has to replay them itself
 _ROW = ("ref", "source_sha256", "values")  # what a record holds of a row
+# A process of the second checker ends its batch at either; the first keeps its answers within leanbridge's limit.
+_BATCH_LINES, _BATCH_BYTES = 10_000, 1 << 24
 Rows = Mapping[str, Sequence[Mapping[str, Any]]]  # by table: the rows of one unit, each as _ROW
 MAX_CHECKED = 10_000  # packs that a session remembers
 
@@ -143,7 +147,8 @@ def checked_packs(
     need names: "counts" verdict, subject and source; "rows" also reported and recomputed; "records" everything.
     "replay", only for packs read from disk, also replays offline every declared record and every record of a
     "linear" claim under replay[0], and gives each as (unit_ref, digest, recorded verdict, ReplayResult or the
-    BettongError of its replay). Any other record is given whole, for the caller to replay; with replay[1], so is
+    BettongError of its replay, or of replay[0].second, the contract's checker, which one process asks about the
+    pack's declared records when it is set). Any other record is given whole, for the caller to replay; with replay[1], so is
     one whose replay rests on a solver's word. population, with replay, gives for each pack in turn the pack of
     rows that its records come from, as (path, sha256, bytes): every record's rows must be exactly the unit's
     rows of its claim's tables there, also for a "lab" claim; else its outcome is that error (evidence_mismatch),
@@ -354,18 +359,23 @@ def _check_pack_task(state: Any, job: Any) -> Any:
         if error is not None:
             return found, None, None
     if replay is not None:
+        under = replay[0]
         outcomes = [_replay_here(record, *replay) for record in records]
+        if under.second is not None:
+            passed = {
+                at: record
+                for at, (record, own) in enumerate(zip(records, outcomes, strict=True))
+                if _is_declared(record, under) and not (own and isinstance(own[3], BettongError))
+            }
+            # shortcut: a worker that is stopped leaves its checker to finish its batch; end it from here if a
+            # checker ever runs long.
+            for at, error in ask_second(passed, under).items():
+                outcomes[at] = _outcome(records[at], error)
         if population is not None:
             for at in _other_rows(records, replay[0].rules, *population):
                 # What a record's own replay already refuses is said first.
                 if (own := outcomes[at]) is None or not isinstance(own[3], BettongError):
-                    record = records[at]
-                    outcomes[at] = (
-                        record["subject"]["ref"],
-                        record["digest"],
-                        record["verdict"],
-                        _rows_not_read(at),
-                    )
+                    outcomes[at] = _outcome(records[at], _rows_not_read(at))
         return found, None, outcomes
     return found, [{key: record[key] for key in keys} for record in records] if keys else None, None
 
@@ -381,6 +391,11 @@ def _replay_here(record: Mapping[str, Any], under: "Replayer", again: bool) -> t
         result = error
     if again and isinstance(result, ReplayResult) and result.detail == "unproven":
         return None
+    return _outcome(record, result)
+
+
+def _outcome(record: Mapping[str, Any], result: ReplayResult | BettongError) -> tuple[Any, ...]:
+    """Return what a worker says of a record that it replayed."""
     return record["subject"]["ref"], record["digest"], record["verdict"], result
 
 
@@ -654,6 +669,8 @@ class Replayer(NamedTuple):
     rules: Rules
     made_under: tuple[str, int, str]  # investigation, version and content hash of the contract
     linear: frozenset[str]  # the ids of the claims whose check is "linear"
+    # command and timeout of the checker that a pack's replay asks too, when qualification or attestation set it
+    second: tuple[tuple[str, ...], float] | None = None
 
 
 def replayer(contract: Mapping[str, Any]) -> Replayer:
@@ -746,6 +763,50 @@ def decide_record(
     )
     validate_instance("evidence", record)
     return record, decision
+
+
+def ask_second(records: Mapping[int, Mapping[str, Any]], under: Replayer) -> dict[int, BettongError]:
+    """Give under.second, the contract's checker, every certificate of declared records that replayed without a
+    refusal. records maps any number to a record. It runs as few processes as the batch limits allow.
+
+    Returns the refusal of each record that did not pass: verdict_mismatch (a certificate is not accepted), or the
+    errors of leanbridge.check_lines for every record of a process that gave no answers.
+    """
+    assert under.second is not None
+    command, timeout_seconds = under.second
+    refused: dict[int, BettongError] = {}
+    lines: list[bytes] = []
+    owners: list[int] = []
+    size = 0
+
+    def ask() -> None:
+        try:
+            answers = check_lines(command, timeout_seconds, lines)
+        except BettongError as error:
+            refused.update(dict.fromkeys(owners, error))
+        else:
+            for at, accepted in zip(owners, answers, strict=True):
+                if not accepted:
+                    refused[at] = _refused(
+                        "verdict_mismatch",
+                        "the re-decider does not accept a certificate of a declared record",
+                    )
+        lines.clear()
+        owners.clear()
+
+    for at, record in records.items():
+        claim_id = record["subject"]["grain"]["claim_id"]
+        decision = loads_strict(record["derivation"]["payload"])
+        for line in checker_questions(under.rules, claim_id, _values(record["rows"]), decision):
+            lines.append(line)
+            owners.append(at)
+            size += len(line)
+            if len(lines) >= _BATCH_LINES or size >= _BATCH_BYTES:
+                ask()
+                size = 0
+    if lines:
+        ask()
+    return refused
 
 
 def _is_declared(record: Mapping[str, Any], under: Replayer | None) -> bool:

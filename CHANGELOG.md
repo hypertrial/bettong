@@ -12,6 +12,13 @@
   larger than 16 MiB is `record_too_large`. Qualification and attestation refuse (`evidence_mismatch`) a record whose
   rows are not those of the packs of rows, and their asset gets `unproven`. Every solver and re-decider charge is saved
   in the run state before the call.
+- `solver.independent.engine` `lean` or `both` works with `linear` claims: qualification and attestation give every
+  certificate, those of golden units included, to the program of `solver.independent.command`, which speaks as
+  `lean/` (`bettong-check`) does, one process for a pack of records. New: `redecider_failed`. Such a contract was
+  refused with `second_method_missing` before.
+- The scaffold starts with a `linear` claim, a mean, and writes no `checker.py`; `BETTONG_AGENT.md` says how to add a
+  `lab` claim. The synthetic example's `mean` claim is `linear`, beside its `lab` claim. `docs/RULES.md` says how to
+  write a rule.
 - Packs of evidence are checked in several processes, and in full once for a session: a later pass reads and hashes
   the bytes again and compares. Records given as objects are checked in full every time, and attestation and kit
   verification do their own full check. New: `Run.open`, `verify_replay_kit` and `build_replay_kit` take `workers`,

@@ -413,12 +413,6 @@ def test_a_lab_claim_without_a_checker_is_refused(tmp_path: Path) -> None:
     refused("checker_missing", run_negative_controls, None, [control], study.contract)
 
 
-def test_a_linear_claim_cannot_have_the_lean_re_decider_yet(tmp_path: Path) -> None:
-    solver = exploratory_contract()["solver"]
-    solver["independent"] = {**solver["independent"], "engine": "both", "command": ["x"]}
-    refusal(linear(tmp_path, solver=solver), "second_method_missing")
-
-
 def test_linear_records_are_the_same_for_any_number_of_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

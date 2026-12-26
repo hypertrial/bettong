@@ -23,8 +23,9 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    the list. Run it once per slug. Then follow the Setup section of
    `BETTONG_AGENT.md`.
 
-3. Write the reader and the checker in `src/<module>/reader.py` and `checker.py`. Until then the stubs block with
-   `domain_adapter_missing`.
+3. Write the reader in `src/<module>/reader.py`; until then the stub blocks with `domain_adapter_missing`. State each
+   claim's rule in the contract, as [RULES.md](RULES.md) describes. Only a `lab` claim needs a checker, in
+   `src/<module>/checker.py` (`BETTONG_AGENT.md` says how to add one).
    - `expected_units` returns a `(claim_id, unit_ref)` tuple for every unit that each claim covers, each pair once,
      whether or not the unit has data. A claim may cover only some units.
    - `decode` yields one row for each row of the source, as `{"unit_ref", "table", "ref", "values"}`. Rows name no
@@ -33,7 +34,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
      missing code or drop a flag: declare the codes in the contract, and Bettong reads the text.
    - Give each row a `ref` that is unique within its unit and table, such as its line number. A repeat is refused
      (`duplicate_record`).
-   - `check(claim_id, unit_ref, rows, contract)` returns a ClaimResult for that claim and unit: verdict, recomputed,
+   - For a `lab` claim, `check(claim_id, unit_ref, rows, contract)` returns a ClaimResult for that claim and unit: verdict, recomputed,
      subclaims, assumptions, a derivation, and the population counts `expected` and `observed`. `rows` is
      `{table: [{"ref", "values"}]}`; take numbers from each value's `value`, which is null unless its `status` is
      `ok`. Use `bettong.exact` for every number, never floats.
@@ -41,7 +42,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
      even a guarded one.
    - A unit without records reports 0 and 0, with verdict UNAVAILABLE. A decisive verdict on an empty population is
      refused (`claim_invalid`).
-   - Bettong writes the published values into the evidence itself, for the fields the claim lists in `fields`. List
+   - Bettong writes the published values into the evidence itself, for the fields a `lab` claim lists in `fields`. List
      every field the claim depends on: a blank or unreadable reported one makes the unit UNAVAILABLE, as does a
      record table without rows. A listed number or number key that breaks the field's `whole`, `min` or `max` in any row
      makes it UNKNOWN. Bettong does not notice when a lab checker skips unreadable record rows and still reports equal
@@ -55,6 +56,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
      and any other count the audit has, each equal to that claim's count in the audit. Only totals are compared.
    - `lean`: a `LeanBridge`, needed for `lean-input` derivations under any engine, and when the engine is `lean` or
      `both`. Its command and timeout must equal `solver.independent.command` and `timeout_seconds` in the contract.
+     `linear` claims need no adapter: the command itself checks their certificates.
    - `replay`: decides `exact` and `lean-input` records. Without it, qualify blocks.
    - `formatter`: only when the publication has text or a figure. Its methods must be deterministic. Set
      `figure_name` to `figure.<extension>` if it writes a figure.
@@ -64,7 +66,7 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
      Otherwise qualify fails.
 
 5. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the
-   reader, the checker and the second methods, so they spend solver calls. Set `regression.golden_sha256` to its
+   reader, the rules or the checker, and the second methods, so they spend solver calls. Set `regression.golden_sha256` to its
    SHA-256, and `regression.expected` to `{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim.
    Bettong checks exactly those pairs, and refuses a golden unit that no claim lists (`unexpected_unit`). The zero placeholder blocks. `freeze` refuses a contract
    whose `expected` leaves out a claim (`contract_invalid`).
@@ -248,10 +250,10 @@ if __name__ == "__main__":
 - Keep data out of `next_action`, error text and correction reasons. They go into the ledger.
 - A hard kill loses that phase's spend. Never delete the state file, `state/<hash>.json`: deleting it resets the
   budgets it holds.
-- Nothing checks that the checker's recomputed values and population counts match its rows. Test that
+- Nothing checks that a `lab` checker's recomputed values and population counts match its rows. Test that
   yourself.
-- A golden file is refused when it changes (`golden_drift`). Its units go through the checker and the second
-  methods, once for each claim that lists them.
+- A golden file is refused when it changes (`golden_drift`). Its units go through the rules or the checker, and the
+  second methods, once for each claim that lists them.
 - Each claim meets `promotion.min_coverage` on its own, and has at least one decided unit
   (`claim_coverage_below_minimum`).
 - `publication.csv_columns` needs `unit_ref`, and `claim_id` when there are several claims

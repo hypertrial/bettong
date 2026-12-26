@@ -16,8 +16,20 @@
       "id": "main",
       "description": "TODO: state what is checked for each unit.",
       "population_id": "main",
-      "check": "lab",
-      "fields": ["published.value", "records.value"]
+      "check": "linear",
+      "expect": {"records": {"unstated": "TODO: replace with keys, count or count_field, or say why none is known."}},
+      "readings": [
+        {
+          "id": "mean",
+          "description": "TODO: the published value is the mean of the records.",
+          "uses": {
+            "published.value": {"radius": {"printed": "text"}},
+            "records.value": {"radius": {"constant": "0"}}
+          },
+          "unknowns": {},
+          "equations": [{"left": [{"field": "published.value"}], "is": "=", "right": [{"mean": "records.value"}]}]
+        }
+      ]
     }
   ],
   "tables": [

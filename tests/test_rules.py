@@ -7,9 +7,11 @@ import json
 import math
 import pickle
 import random
+import re
 import sys
 from collections import Counter
 from fractions import Fraction
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -2762,3 +2764,25 @@ def test_each_table_is_judged_once_and_each_reading_by_its_own_tables() -> None:
     rows = {"tank": [{"a": "4"}], "logs": [{"n": "0", "x": "2"}] * 2, "gauges": [{"m": "", "z": "0"}]}
     decision = run(rules, rows)
     assert [entry["reason"] for entry in decision["readings"]] == ["repeated_key", "missing_key"]
+
+
+def test_the_examples_of_the_rules_page_load_and_decide_as_it_says() -> None:
+    page = (Path(__file__).resolve().parents[1] / "docs" / "RULES.md").read_text(encoding="utf-8")
+    tables: list[dict[str, Any]] = []
+    claims: list[dict[str, Any]] = []
+    seen = 0
+    for block in re.findall(r"```json\n(.*?)```", page, re.DOTALL):
+        example = json.loads(block)
+        tables, claims = example.get("tables", tables), example.get("claims", claims)
+        if "claims" in example:
+            compile_rules(tables, claims)
+        elif "rows" in example:
+            rules = compile_rules(tables, claims)
+            decision = decide(rules, claims[0]["id"], example["rows"], timeout_seconds=30)
+            assert (decision["verdict"], decision["reason"]) == (example["verdict"], example["reason"]), block
+        seen += 1
+    assert seen == page.count("```json") == 7
+    # The page's table of reasons names every one the code can give.
+    reasons = (*bettong.rules._VALUE_REASONS, *bettong.rules._TABLE_REASONS, *bettong.rules._SOLVER_REASONS)
+    reasons += ("no_row", "repeated_row", "no_records", "value_not_tested", "too_many_cases")
+    assert [reason for reason in reasons if f"`{reason}`" not in page] == []

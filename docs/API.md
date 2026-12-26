@@ -1224,8 +1224,9 @@ A decisive checker verdict needs a second method to decide the same derivation: 
 
 A `linear` claim runs no lab code: Bettong decides it from the contract's readings and the unit's rows, in the run's
 worker processes, a pack of rows and claim at a time, and checks each decision before it stores it. Its record has
-derivation kind `declared`, holds the decision as payload and the rows, and needs no second method (one that asks for
-a Lean method is `second_method_missing` in this version). A unit is `UNAVAILABLE` by the same rule 2 as below, for
+derivation kind `declared`, holds the decision as payload and the rows, and no second method runs here. When
+`solver.independent.engine` is `lean` or `both`, `qualify_investigation` and `attest_publication` give every
+certificate to the program of `solver.independent.command`, which speaks as `lean/` (`bettong-check`) does. A unit is `UNAVAILABLE` by the same rule 2 as below, for
 every number that a reading uses. A unit whose solver timed out is decided once more, alone, after the others. Records
 of `lab` claims hold the rows too. The results and stored bytes are the same for any number of workers.
 
@@ -1252,7 +1253,7 @@ from several files that is a known limit.
 Solver and re-decider calls are charged to `solver_calls` before they run; for `linear` claims the most a pack can need
 is reserved before it is decided, and settled with the true number afterwards. The run state is saved with every
 charge before the call it pays for, so a process that is killed leaves it spent. Raises `BlockedError` `checker_missing`
-or `second_method_missing`, `PolicyDeniedError`
+or `second_method_missing` (a `lab` claim), `PolicyDeniedError`
 `command_not_allowed` or `budget_exceeded`, `ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of
 `build_evidence`, the adapters and every phase.
 
@@ -1294,13 +1295,19 @@ plus a replay of every decisive record and of every `declared` record. A `declar
 rests on the solver's word is decided again, and a different result is `verdict_mismatch`. The rows of every record,
 `lab` or `declared`, must be exactly the unit's rows of the claim's tables in the packs of rows
 (`evidence_mismatch`). The asset's `unproven` counts, per `linear` claim, the verified records in which deciding again
-did not come to the solver's every word, such as a second time-out. The golden run checks exactly the pairs of `regression.expected`: a unit of the
+did not come to the solver's every word, such as a second time-out. When `solver.independent.engine` is `lean` or
+`both`, every certificate of every `declared` record, and of every golden unit of a `linear` claim, also goes to the
+program that `solver.independent.command` names. It reads one JSON line for each and answers `true` or `false`, as
+`lean/` (`bettong-check`) does: no adapter, one process for a pack of records, within the command's `timeout_seconds`.
+`solver_calls` is charged one for each such record before the first call. A certificate it does not accept is
+`verdict_mismatch`, a program that cannot start `redecider_missing`, and another exit status, a time-out or anything but
+one answer for each line `redecider_failed`. The golden run checks exactly the pairs of `regression.expected`: a unit of the
 golden file that no claim lists is `unexpected_unit`. The same gates apply again in `attest_publication` and, except
 the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError`
 `not_qualified`, naming every failed code. That is also the code when the budget or an interrupt cuts the replay short
 after a failure was found. The asset is kept, and its digest is in the blocked event. Raises `PreconditionError`
-`golden_drift` or `no_negative_controls`, `ValidationError` `audit_mismatch`, `frame_mismatch` or `verdict_mismatch`,
-and the errors of `check_population` and every phase.
+`golden_drift`, `no_negative_controls` or `redecider_missing`, `BlockedError` `redecider_failed`, `ValidationError`
+`audit_mismatch`, `frame_mismatch` or `verdict_mismatch`, and the errors of `check_population` and every phase.
 
 ### `build_publication_candidate`
 
@@ -1354,7 +1361,8 @@ files, and sets the store's `latest` pointer.
 replay_evidence_record(run: Run, digest: str) -> PhaseResult
 ```
 
-Replays one evidence record, at any time and in any role, and leaves the state's phase and digests alone. `digest`
+Replays one evidence record, at any time and in any role, and leaves the state's phase and digests alone. A `declared`
+record is checked against its own rows; the checker that qualification asks is not run here. `digest`
 is the record's own digest (`invalid_digest` for anything else in form). It is looked for in the packs of every
 evidence asset that the ledger names, the newest first, so records of earlier editions are found too
 (`object_missing`). Each pack is hashed once per call. A pack or evidence asset that cannot be read is passed over;

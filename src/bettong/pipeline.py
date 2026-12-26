@@ -60,6 +60,7 @@ from bettong.evidence import (
     Replayer,
     ReplayResult,
     after_rules,
+    ask_second,
     build_checked_evidence,
     check_evidence,
     checked_packs,
@@ -1157,7 +1158,9 @@ def check_population(run: Run) -> PhaseResult:
 
     A "linear" claim runs no lab code. Bettong decides it with rules.decide, in the run's workers, a pack of rows
     and a claim to a job, and checks its own decision. The record's derivation has kind "declared" and the
-    decision as canonical JSON; recomputed, subclaims and assumptions are empty. The verdict is UNAVAILABLE when a
+    decision as canonical JSON; recomputed, subclaims and assumptions are empty. No second method runs here: with
+    engine lean or both, qualification and attestation give the certificates to the checker (qualify_investigation).
+    The verdict is UNAVAILABLE when a
     number that the claim needs is not there (as below, with the cells that its readings use), else that of the
     decision. A unit whose decision says "timeout" is decided once more after all jobs, alone, and that counts.
     Before a job, solver_calls is charged two for each reading and unit, and then settled with the number of
@@ -1186,7 +1189,7 @@ def check_population(run: Run) -> PhaseResult:
     rows. contract_drift when run.contract was changed.
 
     Raises BlockedError (checker_missing, when a claim's check is "lab" and Adapters has no checker;
-    second_method_missing, also for a "linear" claim when solver.independent.engine is lean or both),
+    second_method_missing),
     PolicyDeniedError (command_not_allowed when the re-decider's
     command or timeout is not the contract's, budget_exceeded), PreconditionError (solver_missing),
     ValidationError (record_too_large, engine_mismatch when the solver
@@ -1200,8 +1203,6 @@ def check_population(run: Run) -> PhaseResult:
     lab = [claim for claim in claims if not rules.claims[claim].readings]
     if lab and run.adapters.checker is None:
         raise checker_missing()
-    if linear:
-        _require_no_second_method(run)
     sources = {source["sha256"]: source for source in _load(run, "sources")}
     missing, holding = _check_frame(run, _load(run, "units")["packs"])
     entries: list[dict[str, Any]] = []
@@ -1279,12 +1280,6 @@ def _put_records(run: Run, claim_id: str, records: Iterator[tuple[str, bytes]]) 
             }
         )
     return entries
-
-
-def _require_no_second_method(run: Run) -> None:
-    """Refuse a "linear" claim when the contract wants the re-decider too: it cannot check declared claims yet."""
-    if run.contract["solver"]["independent"]["engine"] in ("lean", "both"):
-        raise _second_method_missing(["lean"])
 
 
 def _decide_linear(
@@ -1822,10 +1817,15 @@ def _evidence(run: Run, index: Mapping[str, Any]) -> Packs:
 def _replayer(run: Run) -> Replayer:
     """Return what replaying this contract's records needs, after _rules' check that it is still the contract."""
     _rules(run)
-    under = replayer(run.contract)
-    if under.linear:
-        _require_no_second_method(run)
-    return under
+    return replayer(run.contract)
+
+
+def _second_checker(run: Run) -> tuple[tuple[str, ...], float] | None:
+    """Return the command and timeout that also check declared decisions, when the engine is lean or both."""
+    independent = run.contract["solver"]["independent"]
+    if independent["engine"] not in ("lean", "both"):
+        return None
+    return tuple(independent["command"]), independent["timeout_seconds"]
 
 
 def _population_of(run: Run, entries: Sequence[Mapping[str, Any]]) -> Iterator[tuple[str, str, int]]:
@@ -1978,6 +1978,12 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     golden, controls, replay (the number of records replayed), unproven (by "linear" claim, the verified records in
     which deciding again did not come to every word) and failures.
 
+    When solver.independent.engine is lean or both, every certificate of every declared record, and of every golden
+    unit of a "linear" claim, also goes to the program that solver.independent.command names, which speaks as lean/
+    (bettong-check) does: one process for a pack of records, within timeout_seconds, and no adapter. solver_calls is
+    charged one for each such record before the first call. A certificate it does not accept is verdict_mismatch, a
+    program that cannot start redecider_missing, and no answers redecider_failed.
+
     The golden file must be one the reader can decode. regression.expected gives, by claim id, the verdict of
     each of its units; exactly those pairs are checked, like any other, second methods included, and a unit
     that no claim lists is refused (unexpected_unit). Its units need not be expected units.
@@ -1985,8 +1991,8 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     Raises BlockedError (not_qualified) naming every failed code, also when the replay is cut short after a
     failure was found: then the code that stopped it is named too. The asset is kept, and its digest is in the
     outputs of the blocked event. Raises PreconditionError (golden_drift, no_negative_controls),
-    ValidationError (audit_mismatch, frame_mismatch, verdict_mismatch, evidence_mismatch), and the errors of
-    check_population and every phase.
+    ValidationError (audit_mismatch, frame_mismatch, verdict_mismatch, evidence_mismatch), PreconditionError
+    (redecider_missing), BlockedError (redecider_failed), and the errors of check_population and every phase.
     """
     results = _evaluate(run, "qualification", golden_path)
     return PhaseResult("qualify_investigation", run._kept, results)
@@ -2024,7 +2030,9 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
     try:
         gate = can_promote(run.contract, audit, results, None, run.policy, evidence=packs).failures
         failures = [failure for failure in gate if failure["code"] != "attestation_missing"]
-        under = _replayer(run)
+        under = _replayer(run)._replace(second=_second_checker(run))
+        if under.second is not None:  # one call for each declared record, charged before any is made
+            _charge_solver(run, sum(e["records"] for e in audit["packs"] if e["claim_id"] in under.linear))
         for claim_id, _, digest, recorded, ours, replay in _replayed(run, under, against_population=True):
             _time_left(run)
             # Every declared record: a stored UNKNOWN or UNAVAILABLE must follow from its rows too.
@@ -2083,10 +2091,9 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
         next_action="Remove the unit from the golden file, or list it in regression.expected.",
     )
     units = _population(rules, rows, pairs)
-    under = replayer(run.contract)
-    if under.linear:
-        _require_no_second_method(run)
+    under = replayer(run.contract)._replace(second=_second_checker(run))
     verdicts: dict[str, dict[str, str]] = {}
+    declared: list[dict[str, Any]] = []
     for claim_id, unit in pairs:
         # Ordered by place, so that the reader's order changes nothing.
         items = sorted(units.get(unit, []), key=itemgetter("table", "source_sha256", "ref"))
@@ -2094,16 +2101,22 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
             if claim_id in under.linear:
                 claim_rows = _claim_rows(rules, claim_id, items)
                 record = _decide_here(run, under, claim_id, unit, claim_rows, {sha256: source})
+                declared.append(record)
             else:
                 record = _check_unit(run, rules, claim_id, unit, items, {sha256: source})
             verdicts.setdefault(claim_id, {})[unit] = record["verdict"]
+    if under.second is not None and declared:
+        _charge_solver(run, len(declared))
+        for refused in ask_second(dict(enumerate(declared)), under).values():
+            raise refused
     return verdicts
 
 
 def _replay(run: Run, record: Mapping[str, Any], under: Replayer) -> ReplayResult:
     """Replay a record that has passed check_evidence, and run the re-decider too when it decided the record or
     the contract's engine is lean or both. A declared record is replayed against its rows alone, and decided once
-    more, charged to solver_calls, when something in it rests on a solver's word.
+    more, charged to solver_calls, when something in it rests on a solver's word. The checker that qualification and
+    attestation ask about declared records runs in the replay of their packs (_evaluate), not here.
 
     The record is verified only when both derive its verdict again. Raises BlockedError (second_method_missing)
     without a re-decider in Adapters, PreconditionError (redecider_missing) without its binary, ValidationError
@@ -2564,7 +2577,7 @@ def replay_evidence_record(run: Run, digest: str) -> PhaseResult:
     data holds status, verdict and detail as in ReplayResult; an inconclusive replay is not an error, and the
     action of the event names the status. The event's output "replayed" is the digest, also when the replay
     fails. When the re-decider decided the record, or the contract's engine is lean or both, it must derive the
-    verdict again too.
+    verdict again too; a declared record is checked against its rows alone.
     Raises ValidationError (invalid_digest), PreconditionError (object_missing: no pack holds the record), BlockedError
     (second_method_missing), and the errors of Store.get_pack_bytes, replay_evidence, the solver, the re-decider,
     the replay adapter and every phase.

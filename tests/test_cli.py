@@ -971,7 +971,7 @@ def test_init_reports_each_artifact_with_its_digest(
     assert run.code == 0
     env = run.envelope
     written = sorted(path.relative_to(repo).as_posix() for path in repo.rglob("*") if path.is_file())
-    assert len(written) == 16
+    assert len(written) == 15
     assert sorted(Path(item["path"]).relative_to(repo).as_posix() for item in env["artifacts"]) == written
     for item in env["artifacts"]:
         assert item["name"] == Path(item["path"]).name
@@ -988,7 +988,6 @@ SLUG_FILES = (
     f"investigations/{PLAIN}/ledger.jsonl",
     f"src/{PLAIN}/__init__.py",
     f"src/{PLAIN}/reader.py",
-    f"src/{PLAIN}/checker.py",
     f"src/{PLAIN}/cli.py",
     f"tests/test_{PLAIN}_synthetic.py",
     f"docs/{PLAIN.upper()}_VERIFICATION.md",
@@ -2540,7 +2539,7 @@ def test_the_installed_console_script_runs_capabilities_as_one_envelope() -> Non
     assert json.loads(log)["exit_code"] == 0
 
 
-def test_the_generated_lab_cli_fails_closed_until_its_checker_is_written(tmp_path: Path) -> None:
+def test_the_generated_lab_cli_decides_its_synthetic_cases_with_no_lab_code(tmp_path: Path) -> None:
     repo = _scaffold(tmp_path)
     done = subprocess.run(
         [sys.executable, "-m", f"{PLAIN}.cli", "demo"],
@@ -2551,12 +2550,10 @@ def test_the_generated_lab_cli_fails_closed_until_its_checker_is_written(tmp_pat
         timeout=60,
         check=False,
     )
-    assert done.returncode == 3
+    assert done.returncode == 0, done.stdout + done.stderr
     env = json.loads(done.stdout)
-    assert (env["command"], [error["code"] for error in env["errors"]]) == (
-        f"{PLAIN} demo",
-        ["domain_adapter_missing"],
-    )
+    assert (env["command"], env["errors"]) == (f"{PLAIN} demo", [])
+    assert env["data"]["verdicts"] == {"feasible": "SAT", "infeasible": "UNSAT", "empty": "UNAVAILABLE"}
 
 
 def test_a_kit_folder_with_a_record_file_the_audit_does_not_list_is_refused(
