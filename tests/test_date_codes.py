@@ -5,13 +5,13 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+import test_before_freezing as study
+from test_before_freezing import EARLY, Lab, asset, dated, parcels, raw, records, slip
 
 from bettong.canonical import file_sha256
 from bettong.documents import compile_contract, row_date, row_dates
 from bettong.replaykit import build_replay_kit, verify_replay_kit
 from bettong.solver import run_solver
-from tests import test_before_freezing as study
-from tests.test_before_freezing import EARLY, Lab, asset, dated, parcels, raw, records, slip
 
 drafted, frozen = study.drafted, study.frozen
 

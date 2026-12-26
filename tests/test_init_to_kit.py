@@ -5,12 +5,12 @@ import shutil
 from pathlib import Path
 
 import pytest
+from test_before_freezing import AUTHOR, DOCUMENTS, SLUG, Lab, asset
 
 from bettong.cli import main
 from bettong.contracts import contract_content_sha256
 from bettong.replaykit import build_replay_kit, verify_replay_kit
 from bettong.solver import run_solver
-from tests.test_before_freezing import AUTHOR, DOCUMENTS, SLUG, Lab, asset
 
 
 def _scaffolded_lab(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Lab:

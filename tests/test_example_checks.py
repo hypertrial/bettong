@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import test_before_freezing as study
+from test_before_freezing import AUTHOR, Lab, refused, wrong_constant
 
 from bettong import pipeline
 from bettong.cli import main
@@ -12,8 +14,6 @@ from bettong.contracts import validate_registry
 from bettong.documents import compile_contract
 from bettong.errors import ValidationError
 from bettong.ledger import Actor
-from tests import test_before_freezing as study
-from tests.test_before_freezing import AUTHOR, Lab, refused, wrong_constant
 
 drafted, lab, frozen, checked, candidate = (
     study.drafted,

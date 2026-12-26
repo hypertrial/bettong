@@ -4,10 +4,10 @@ import json
 from pathlib import Path
 
 import pytest
+from test_example_guide import MANUAL, RULE, _cases, _contract, _raw
 
 from bettong.cli import main
 from bettong.wording import frame as example_frame
-from tests.test_example_guide import MANUAL, RULE, _cases, _contract, _raw
 
 
 def _call(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, str]:
@@ -182,8 +182,9 @@ READER = _JsonReader()
 def test_check_feeds_example_raw_files_to_the_explicit_reader(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], wrong_format: bool
 ) -> None:
+    from test_example_guide import FITS
+
     from bettong.canonical import sha256_hex
-    from tests.test_example_guide import FITS
 
     repo = tmp_path / "repo"
     repo.mkdir()
