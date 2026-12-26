@@ -70,7 +70,8 @@ from bettong.store import Store
 CHECK, AUDIT, QUALIFY = "check_population", "build_audit_report", "qualify_investigation"
 COMPARE = "compare_readers"
 CANDIDATE, ATTEST, PROMOTE = "build_publication_candidate", "attest_publication", "promote_publication"
-STAGES = ["validate_population", COMPARE, CHECK, AUDIT, QUALIFY, CANDIDATE, ATTEST, PROMOTE]
+REVIEW = "review_contradictions"
+STAGES = ["validate_population", COMPARE, CHECK, AUDIT, QUALIFY, REVIEW, CANDIDATE, ATTEST, PROMOTE]
 PACK_UNITS, FEW = pipeline.PACK_UNITS, worker._FEW  # the real ones
 TESTS = Path(__file__).parent
 Stage = Callable[[str], Lab]
@@ -222,7 +223,7 @@ def damaged(path: Path, other: Path, kind: str) -> Iterator[str]:
 )
 def test_a_pack_changed_after_its_full_check_is_refused(at: Stage, phase: str) -> None:
     """The phase succeeds first, so this process knows every pack; then one changes under it."""
-    before = {AUDIT: CHECK, QUALIFY: AUDIT, CANDIDATE: QUALIFY, ATTEST: CANDIDATE, PROMOTE: CANDIDATE}
+    before = {AUDIT: CHECK, QUALIFY: AUDIT, CANDIDATE: REVIEW, ATTEST: CANDIDATE, PROMOTE: CANDIDATE}
     lab = at(before.get(phase, CHECK))
     who = VERIFIER if phase == ATTEST else {}
     if phase == PROMOTE:  # it can succeed only once: another pass over the evidence fills the memory
@@ -248,7 +249,7 @@ def test_a_pack_changed_after_its_full_check_is_refused(at: Stage, phase: str) -
 @pytest.mark.parametrize("phase", [QUALIFY, CANDIDATE, ATTEST, PROMOTE])
 def test_a_pack_changed_in_the_middle_of_a_phase_is_refused(at: Stage, phase: str) -> None:
     """Lab code runs between two passes over the packs: the solver while qualifying, else the formatter."""
-    lab = at({QUALIFY: AUDIT, CANDIDATE: QUALIFY, ATTEST: CANDIDATE, PROMOTE: ATTEST}[phase])
+    lab = at({QUALIFY: AUDIT, CANDIDATE: REVIEW, ATTEST: CANDIDATE, PROMOTE: ATTEST}[phase])
     with opened(lab, **(VERIFIER if phase == ATTEST else {})) as run:
         last = file_of(run, entries(run)[-1])
         intact = last.read_bytes()
@@ -888,6 +889,8 @@ def whole_run(lab: Lab, kit: Path, workers: int, warm: bool, started: list[Any])
 
     with opened(lab, workers) as run:
         for name in (COMPARE, CHECK, AUDIT, QUALIFY, CANDIDATE):
+            if name == CANDIDATE:
+                lab.advance(run, REVIEW)
             step(name, run)
     with opened(lab, workers, **VERIFIER) as run:
         step(ATTEST, run)
@@ -950,7 +953,7 @@ class Interleaved(Figure):
 
 
 def test_walks_of_the_rows_at_once_give_the_same_with_workers(at: Stage, tmp_path: Path, eager: None) -> None:
-    source = at(QUALIFY)
+    source = at(REVIEW)
     found = []
     for workers in (1, 2):
         lab = copied(source, tmp_path / f"copy-{workers}")
@@ -968,7 +971,7 @@ def test_walks_of_the_rows_at_once_give_the_same_with_workers(at: Stage, tmp_pat
 
 def test_an_unknown_csv_column_is_refused_alike(tmp_path: Path, eager: None) -> None:
     lab = make(tmp_path / "lab", columns=["claim_id", "unit_ref", "recomputed.ghost"])
-    lab.reach(QUALIFY)
+    lab.reach(REVIEW)
     seen = []
     for count in (1, 8):
         with opened(lab, count) as run:
@@ -1154,7 +1157,7 @@ def kill(started: list[Any]) -> None:
 def test_a_phase_cut_short_records_no_success_and_can_be_repeated(
     at: Stage, eager: None, started: list[Any], monkeypatch: pytest.MonkeyPatch, phase: str, how: str
 ) -> None:
-    lab = at({AUDIT: CHECK, CANDIDATE: QUALIFY, ATTEST: CANDIDATE, PROMOTE: ATTEST}[phase])
+    lab = at({AUDIT: CHECK, CANDIDATE: REVIEW, ATTEST: CANDIDATE, PROMOTE: ATTEST}[phase])
     who = VERIFIER if phase == ATTEST else {}
     with opened(lab, 2, **who) as run:
         digests = dict(run.state.digests)
@@ -1216,7 +1219,7 @@ def test_a_kit_build_cut_short_writes_nothing(
 def test_the_budget_of_runtime_ends_while_the_packs_are_read(
     at: Stage, eager: None, started: list[Any], monkeypatch: pytest.MonkeyPatch, phase: str, workers: int
 ) -> None:
-    lab = at({AUDIT: CHECK, CANDIDATE: QUALIFY}[phase])
+    lab = at({AUDIT: CHECK, CANDIDATE: REVIEW}[phase])
     clock = Clock()
     monkeypatch.setattr(pipeline.time, "monotonic", clock)
     with opened(lab, workers) as run:
@@ -1358,6 +1361,8 @@ def test_a_bounded_memory_changes_nothing(
     lab = at(CHECK)
     with opened(lab, workers) as run:
         for phase in (AUDIT, QUALIFY, CANDIDATE):
+            if phase == CANDIDATE:
+                lab.advance(run, REVIEW)
             lab.phase(run, phase)
             assert len(run.workers.remembered) == 3
     with opened(lab, workers, **VERIFIER) as run:

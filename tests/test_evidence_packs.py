@@ -496,7 +496,7 @@ def test_a_pack_already_checked_is_hashed_again(at: At, damage: str) -> None:
 
 def test_a_pack_changed_while_the_formatter_reads_stops_the_candidate(at: At) -> None:
     """Even when the formatter swallows the refusal and answers from what it saw."""
-    lab = at(QUALIFY)
+    lab = at("review_contradictions")
     with lab.open() as run:
         last = file_of(run, entries(run)[-1])
 
@@ -936,6 +936,8 @@ def rewrite(folder: Path, at_: int, records: list[Record]) -> None:
     for record in records:
         before, after = old[record["subject"]["ref"]], record["verdict"]
         if before != after:
+            audit["verdict_totals"][before] -= 1
+            audit["verdict_totals"][after] += 1
             for counts in (audit["counts"], audit["claims"][entry["claim_id"]]):
                 counts[names[before]] -= 1
                 counts[names[after]] += 1

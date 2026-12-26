@@ -7,7 +7,7 @@ from typing import Any
 
 from bettong.canonical import digest_of, load_json
 from bettong.contracts import contract_content_sha256, reading_bases
-from bettong.documents import check_citation, check_documents
+from bettong.documents import check_citation, check_documents, word_count
 from bettong.errors import BettongError, BlockedError, PolicyDeniedError, ValidationError
 from bettong.review import row_hash, select_entries
 from bettong.second import read_listed
@@ -138,7 +138,7 @@ def submitted(
             required.add("reading")
         if not required <= item.keys() or item.keys() - required - {"documents", "answers"}:
             raise _error("finding_invalid")
-        if not isinstance(item["because"], str) or len(item["because"].split()) < 5:
+        if not isinstance(item["because"], str) or word_count(item["because"]) < 5:
             raise _error("finding_invalid")
         if entries is None:
             rule = item["rule"]

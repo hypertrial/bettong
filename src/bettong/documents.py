@@ -207,6 +207,11 @@ def reading_quotes(claim: Mapping[str, Any], name: str) -> set[str]:
     }
 
 
+def word_count(text: str) -> int:
+    """Count whitespace-separated tokens with at least one letter or digit."""
+    return sum(any(map(str.isalnum, word)) for word in text.split())
+
+
 def check_citation(
     citation: Mapping[str, Any], texts: Mapping[str, str | None], *, minimum_words: int = _MIN_WORDS
 ) -> None:
@@ -225,7 +230,7 @@ def check_citation(
         )
     words = citation["quote"].split()
     text = texts[citation["document"]]
-    if sum(any(map(str.isalnum, word)) for word in words) < minimum_words or (
+    if word_count(citation["quote"]) < minimum_words or (
         text is not None and not _quoted(" ".join(words), " ".join(text.split()))
     ):
         raise ValidationError(

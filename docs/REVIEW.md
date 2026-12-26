@@ -19,7 +19,7 @@ Review runs as a falsifier. Sheets must go to an empty or new mode-0700 director
 the evidence or findings. See the API for Python calls.
 
 A findings file is a strict JSON list. Each object has `entry`, `finding` and `because`. `because` has at least five
-words. The allowed findings are `rule-holds`, `our-reading`, `source-changed` and `undecided`. `rule-holds` and
+words. Only tokens with a letter or digit count toward the minimum for reasons and quotations. The allowed findings are `rule-holds`, `our-reading`, `source-changed` and `undecided`. `rule-holds` and
 `our-reading` require a nonempty `cites` list of `{document, place, quote}`. Each quote must appear in the named
 document and have at least eight words. `our-reading` also requires `reading`, a basis in the entry. Optional
 `documents` is a list of document declarations whose files are beside the findings file. No other fields are allowed

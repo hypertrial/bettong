@@ -102,7 +102,7 @@ def test_candidate_cannot_bypass_review_and_partial_retry_does_not_cover_missing
 
 
 @pytest.mark.parametrize(
-    "bad", ["unknown-entry", "bad-citation", "short-reason", "extra-field", "missing-entry"]
+    "bad", ["unknown-entry", "bad-citation", "short-reason", "punctuation", "extra-field", "missing-entry"]
 )
 def test_invalid_batch_is_atomic_and_retry_is_allowed(qualified: Lab, bad: str) -> None:
     found = entries(qualified)
@@ -114,6 +114,8 @@ def test_invalid_batch_is_atomic_and_retry_is_allowed(qualified: Lab, bad: str) 
         invalid["cites"] = [{**CITE, "quote": "Eight invented words do not occur in this document."}]
     elif bad == "short-reason":
         invalid["because"] = "Too short"
+    elif bad == "punctuation":
+        invalid["because"] = ". . . . ."
     elif bad == "extra-field":
         invalid["unexpected"] = True
     else:
