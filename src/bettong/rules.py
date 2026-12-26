@@ -1685,9 +1685,10 @@ def reading_forms(
     built = build_problem(rules, claim_id, reading_id, rows)
     if isinstance(built, str):
         return built
-    reading = next(reading for reading in rules.claims[claim_id].readings if reading.id == reading_id)
+    claim = rules.claims[claim_id]
+    reading = next(reading for reading in claim.readings if reading.id == reading_id)
     data = _sorted_rows(rules, rows)
-    numbers = _Numbers(rules, reading, data, 1)
+    numbers = _Numbers(rules, reading, data, 1, sum(len(data[table]) for table in claim.tables) * claim.walks)
     equations = []
     for _, terms in reading.equations:
         left, right = (
