@@ -43,7 +43,7 @@ from bettong.linear import Answer
 from bettong.pipeline import Run
 from bettong.publication import build_manifest, derive_publication, evidence_rows
 from bettong.regression import NegativeControl
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import verify_replay_kit
 from bettong.solver import Verdict, run_solver
 from bettong.testing import claim_result, exploratory_contract
 
@@ -389,19 +389,9 @@ def forge_candidate(run: Run, target: tuple[str, str], change: Change) -> None:
     )
 
 
-def build_kit(lab: Lab, out: Path, *, manifest: bool = False) -> Path:
+def build_kit(lab: Lab, out: Path) -> Path:
     with opened(lab, session="session-kit") as run:
-        build_replay_kit(
-            out,
-            contract=run.contract,
-            audit=asset(run, "audit"),
-            evidence=[run.store.get_pack(e["sha256"]) for e in asset(run, "evidence")["packs"]],
-            manifest=asset(run, "manifest") if manifest else None,
-            attestation=asset(run, "attestation")
-            if manifest and "attestation" in run.state.digests
-            else None,
-            workers=1,
-        )
+        pipeline.export_kit(run, out, workers=1)
     return out
 
 
@@ -440,6 +430,8 @@ def rekit(
             counts[COUNT_FOR[verdict]] += 1
     for name in COUNT_FOR.values():
         audit["counts"][name] = sum(counts[name] for counts in audit["claims"].values())
+    for verdict in audit["verdict_totals"]:
+        audit["verdict_totals"][verdict] = sum(verdicts.count(verdict) for verdicts in found.values())
     if headline_valid:
         audit["headline"]["claims"] = headline.claims
     index = {name: audit[name] for name in ("made_by", "packs")}
@@ -519,7 +511,7 @@ def test_declared_claims_alone_go_from_freeze_to_a_verified_kit_without_a_checke
     assert records["u1"]["reported"] == {"tank.total": "3"}
     assert records["u6"]["reported"] == {"tank.total": None}
     assert decision(records["u4"])["review"] == ["fits_wider"]
-    result = verify_replay_kit(build_kit(lab, tmp_path / "kit", manifest=True), workers=1)
+    result = verify_replay_kit(build_kit(lab, tmp_path / "kit"), workers=1)
     assert (result.verified, result.inconclusive, result.fully_replayed) == (5, 1, True)
     assert unproven(result) == 0
 
@@ -918,7 +910,7 @@ def test_a_row_of_a_source_the_run_did_not_acquire_is_refused(
 
 def test_a_row_of_a_source_the_manifest_does_not_cite_is_refused(stages: Stage, tmp_path: Path) -> None:
     lab = stages("mixed", CANDIDATE)
-    kit = build_kit(lab, tmp_path / "kit", manifest=True)
+    kit = build_kit(lab, tmp_path / "kit")
     with opened(lab, session="session-look") as run:
         records = by_unit(every(run))
     verify_replay_kit(rekit(kit, tmp_path / "same"), workers=1)
@@ -967,7 +959,7 @@ def test_every_doubt_is_unknown_or_unavailable_and_proven_by_the_rows(tmp_path: 
     found = {unit: (r["verdict"], decision(r)["reason"]) for unit, r in records.items()}
     assert found == {unit: (verdict, reason) for unit, (_, _, verdict, reason) in DOUBT.items()}
     assert records["a-code"]["reported"] == {"tank.total": None}
-    result = verify_replay_kit(build_kit(lab, tmp_path / "kit", manifest=True), workers=1)
+    result = verify_replay_kit(build_kit(lab, tmp_path / "kit"), workers=1)
     assert (result.verified, result.inconclusive, unproven(result)) == (2, 8, 0)
 
 

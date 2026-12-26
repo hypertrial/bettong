@@ -20,7 +20,7 @@ from bettong.cli import main
 from bettong.documents import compile_contract
 from bettong.evidence import check_held, replay_evidence
 from bettong.ledger import Actor, Ledger
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import verify_replay_kit
 from bettong.testing import (
     SyntheticCase,
     claim_result,
@@ -394,12 +394,16 @@ def test_a_record_names_the_readings_left_out_and_a_kit_works_that_out_again(
         forged = seal_record(forged if other is None else forged | {"left_out": other})
         refused("evidence_inconsistent", check_held, forged, rules)
     assert replay_evidence(record, contract=contract_).detail == ("no_date" if verdict == "UNKNOWN" else "")
-    build_replay_kit(
-        tmp_path / "kit",
-        contract=study.run.contract,
-        audit=study.asset("audit"),
-        evidence=[study.run.store.get_pack(pack["sha256"]) for pack in study.asset("evidence")["packs"]],
-    )
+    with pipeline.Run.open(
+        study.contract_path,
+        data_root=study.root / "data",
+        ledger_path=study.ledger,
+        actor=Actor("operator", "agent-operator", "session-kit"),
+        adapters=study.run.adapters,
+        git_revision="synthetic",
+        workers=1,
+    ) as run:
+        pipeline.export_kit(run, tmp_path / "kit", workers=1)
     assert verify_replay_kit(tmp_path / "kit", workers=1).inconclusive == (verdict == "UNKNOWN")
 
 
@@ -466,3 +470,13 @@ def test_check_warns_about_digits_and_gives_the_words(
     assert [item["name"] for item in warned] == ["contracts/contract.json: descriptions"]
     assert "tables.published" in warned[0]["detail"]
     assert data["words"]["contracts/contract.json"].endswith("Not for the example's author.\n")
+
+
+def test_private_manual_name_stays_out_of_example_errors(project: Project) -> None:
+    marker = "private-missing-manual"
+    project.draft.update(invented_fixtures=True)
+    project.draft["documents"][0].update(restricted=True, licence="Private", file=f"{marker}.md")
+    project.write()
+    error = refused("document_changed", project.record)
+    assert marker not in str(error.to_dict())
+    assert marker not in project.ledger.path.read_text()

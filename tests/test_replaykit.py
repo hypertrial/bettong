@@ -43,7 +43,13 @@ Parts = dict[str, Any]  # the keyword arguments of build_replay_kit
 SUMS = "SHA256SUMS"
 CASES = {"widget-1": FEASIBLE, "widget-2": INFEASIBLE, "widget-3": EMPTY}
 CONTRACT = frozen_contract()
-STATED = ["evidence_replayed", "second_reader_agrees", "regression_passed", "coverage_met"]
+STATED = [
+    "evidence_replayed",
+    "second_reader_agrees",
+    "regression_passed",
+    "coverage_met",
+    "contradictions_reviewed",
+]
 
 
 MADE_BY = {
@@ -121,10 +127,11 @@ def relisted(parts: Parts, evidence: list[list[Any]]) -> Parts:
 
 def attest(manifest: dict[str, Any], **changes: Any) -> dict[str, Any]:
     return {
-        "schema": "bettong.attestation/2",
+        "schema": "bettong.attestation/3",
         "subject_digest": manifest["claim_digest"],
         "actor": {"role": "verifier", "agent_id": "agent-verifier", "session_id": "session-verifier"},
         "statements": STATED,
+        "finding_counts": {},
         "ledger_ref": "seq:1",
         "at": TIMESTAMP,
         **changes,
@@ -1085,3 +1092,23 @@ def test_a_kit_without_a_manifest_holds_the_second_readers_counts_to_the_audit(
         counted = {**block, "verdicts": {"mean": {**said, "agreed": said["agreed"] + 1}}}
     parts["audit"] = {**parts["audit"], "second_reader": counted}
     refusal(lambda: verify_replay_kit(write_kit(tmp_path / "kit", parts)), "audit_mismatch")
+
+
+def test_attestation_counts_must_match_even_after_resealing(tmp_path: Path) -> None:
+    parts = attested(make_parts(), finding_counts={"undecided": 1})
+    kit = write_kit(tmp_path / "miscounted", parts)
+    refusal(lambda: verify_replay_kit(kit), "attestation_mismatch")
+
+
+@pytest.mark.parametrize("change", [{"counts": {"rule-holds": 1}}, {"digest": "f" * 64}])
+def test_review_totals_and_digest_must_match_published_history(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    from bettong.publication import claim_digest_for
+
+    parts = make_parts()
+    manifest = parts["manifest"]
+    manifest["reviews"].update(change)
+    manifest["claim_digest"] = claim_digest_for(manifest)
+    kit = write_kit(tmp_path / "miscounted", attested(parts))
+    refusal(lambda: verify_replay_kit(kit), "review_mismatch")

@@ -29,14 +29,16 @@ from bettong.pipeline import (
     check_population,
     compare_readers,
     decode_population,
+    export_kit,
     freeze_contract,
     promote_publication,
     qualify_investigation,
     record_example,
     register_sources,
+    review_contradictions,
     validate_population,
 )
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import verify_replay_kit
 from bettong.solver import run_solver
 
 sys.dont_write_bytecode = True  # keeps __pycache__ out of this folder, which must not change
@@ -111,9 +113,34 @@ def demo(out: Path) -> CommandResult:
                 partial(check_population, run),
                 partial(build_audit_report, run, window=WINDOW),
                 partial(qualify_investigation, run, golden_path=lab.GOLDEN),
-                partial(build_publication_candidate, run),
             ]
         )
+    # Scripted roles illustrate the protocol on invented data. A study needs independent sessions.
+    with open_run(Actor("falsifier", "widgets-reviewer", "review-session")) as run:
+        entries = run.store.get_asset(run.state.digests["review"])
+        answers = folder / "findings.json"
+        answers.write_bytes(
+            canonical_json_bytes(
+                [
+                    {
+                        "entry": entry["entry"],
+                        "finding": "rule-holds",
+                        "because": "The manual states that these weights are exact.",
+                        "cites": [
+                            {
+                                "document": "manual",
+                                "place": "4",
+                                "quote": "All weights are printed as measured, without rounding.",
+                            }
+                        ],
+                    }
+                    for entry in entries
+                ]
+            )
+        )
+        results |= _run_phases([partial(review_contradictions, run, answers)])
+    with open_run(OPERATOR) as run:
+        results |= _run_phases([partial(build_publication_candidate, run)])
     with open_run(VERIFIER) as run:
         results |= _run_phases([partial(attest_publication, run, golden_path=lab.GOLDEN)])
     with open_run(OPERATOR) as run:
@@ -159,14 +186,7 @@ def _build_kit(run: Run, results: dict[str, PhaseResult], kit: Path) -> tuple[di
     edition = run.store.get_asset(results["promote_publication"].outputs["edition"])
     index = run.store.get_asset(results["check_population"].outputs["evidence"])
     evidence = Packs(index["packs"], run.store.get_pack)  # reads one pack at a time
-    build_replay_kit(
-        kit,
-        contract=run.contract,
-        audit=run.store.get_asset(results["build_audit_report"].outputs["audit"]),
-        evidence=evidence,
-        manifest=edition,
-        attestation=run.store.get_asset(results["attest_publication"].outputs["attestation"]),
-    )
+    export_kit(run, kit)
     return edition, evidence
 
 

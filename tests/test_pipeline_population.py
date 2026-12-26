@@ -123,6 +123,7 @@ def test_phases_and_roles_are_those_of_the_spec() -> None:
         *((name, ("operator", "falsifier") if name == "compare_readers" else operator) for name in HERE),
         ("build_audit_report", operator),
         ("qualify_investigation", ("operator", "falsifier")),
+        ("review_contradictions", ("falsifier",)),
         ("build_publication_candidate", operator),
         ("attest_publication", ("verifier",)),
         ("promote_publication", ("operator", "verifier")),

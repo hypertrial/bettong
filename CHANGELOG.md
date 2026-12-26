@@ -2,15 +2,20 @@
 
 ## Unreleased
 
+- Qualification selects contradiction reviews. Independent falsifiers submit findings and later gates recheck the full
+  history, including two-session clearances and supported rule corrections. Restricted sources and documents require
+  private publication and kits. A checked aggregate summary is available only under disclosure and overlap limits.
+  See `docs/REVIEW.md` for the review grammar and workflow.
+
 - Breaking, with no conversion: contracts use `bettong.contract/4`, evidence `bettong.evidence/6`, audits
-  `bettong.audit-report/6` and manifests `bettong.manifest/5`. Each `lab` claim pins `checker_files`;
+  `bettong.audit-report/7`, manifests `bettong.manifest/6` and attestations `bettong.attestation/3`. Each `lab` claim pins `checker_files`;
   `bettong check --checker` and checker-running phases verify them. Each population-check attempt fsyncs a
   `results_started` event before decisions. Records seal late and dropped readings; headline verdicts exclude late
   readings and qualification, attestation and promotion recheck the marks against ledger history. Audits, manifests
   and replay kits report the headline; kits cannot independently check historical claims. The second reader emits
   no verdicts during the first comparison; the audit requests and compares them in a separate pass.
 
-- Contracts now use `bettong.contract/3`. Declare missing codes for each date field. A missing or malformed
+- Declare missing codes for each date field. A missing or malformed
   date makes an available pair `UNKNOWN` during both investigation and replay. Worked examples must cover
   these codes. The freeze pins an independent author's record. Attestation repeats the rule and case checks
   and verifies the example facts against the files and ledger.
@@ -39,7 +44,7 @@
   listed file with no option between them; an interpreter's SHA-256 is recorded at the comparison, and attestation
   starts the same bytes or none (`command_changed`). A falsifier may compare too. The audit and the kit's result say what it agreed on,
   the manifest's `result` ends with a sentence about it, and every promotable contract needs the statement
-  `second_reader_agrees` (`bettong.attestation/2`). `bettong check` warns with `second_reader_imports_lab`. Gone:
+  `second_reader_agrees` and `contradictions_reviewed`. `bettong check` warns with `second_reader_imports_lab`. Gone:
   `replicate_independent`, `Adapters.independent`, `IndependentAdapter`, `required_statements`,
   `promotion.require_independent_replication`, `independent_adapter_missing`, `replication_mismatch`. `build_audit`
   takes `second_reader`; `KitResult` has `second_reader`.

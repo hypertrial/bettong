@@ -20,7 +20,13 @@ DIGEST_B = "b" * 64
 DIGEST_C = "c" * 64
 ZERO_DIGEST = "0" * 64
 ALL_VERDICTS = ["SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR", "UNAVAILABLE"]
-ALL_STATEMENTS = ["evidence_replayed", "second_reader_agrees", "regression_passed", "coverage_met"]
+ALL_STATEMENTS = [
+    "evidence_replayed",
+    "second_reader_agrees",
+    "regression_passed",
+    "coverage_met",
+    "contradictions_reviewed",
+]
 FEED_URL = "https://feed.widgets.example/records"
 
 
@@ -214,7 +220,11 @@ def evidence() -> dict[str, Any]:
 def audit_report() -> dict[str, Any]:
     """Audit of one pack, consistent with its counts (one compatible unit of one expected)."""
     return {
-        "schema": "bettong.audit-report/6",
+        "schema": "bettong.audit-report/7",
+        "ledger_bound": False,
+        "restricted": False,
+        "restrictions": [],
+        "verdict_totals": {"SAT": 1, "UNSAT": 0, "UNAVAILABLE": 0, "UNKNOWN": 0, "ERROR": 0, "TIMEOUT": 0},
         "headline": {
             "claims": {
                 "count": {
@@ -289,7 +299,10 @@ def audit_report() -> dict[str, Any]:
 def manifest() -> dict[str, Any]:
     """Draft manifest: no claim fields, no attestation."""
     return {
-        "schema": "bettong.manifest/5",
+        "schema": "bettong.manifest/6",
+        "restricted": False,
+        "restrictions": [],
+        "reviews": {"counts": {}, "history": [], "digest": DIGEST_A},
         "headline": None,
         "investigation": INVESTIGATION,
         "status": "draft",
@@ -341,7 +354,8 @@ def ledger_event() -> dict[str, Any]:
 def attestation() -> dict[str, Any]:
     """Verifier attestation covering all four statements."""
     return {
-        "schema": "bettong.attestation/2",
+        "schema": "bettong.attestation/3",
+        "finding_counts": {},
         "subject_digest": DIGEST_A,
         "actor": _verifier(),
         "statements": list(ALL_STATEMENTS),

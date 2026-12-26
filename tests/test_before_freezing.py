@@ -9,6 +9,7 @@ import json
 import shutil
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ from bettong.exact import format_rational, parse_rational, smt_real
 from bettong.ledger import Actor, Ledger
 from bettong.pipeline import Adapters, Run
 from bettong.regression import NegativeControl
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import _build_replay_kit, verify_replay_kit
 from bettong.solver import Verdict, run_solver
 from bettong.testing import exploratory_contract
 from bettong.wording import for_author
@@ -546,7 +547,34 @@ class Lab:
                 order.remove("qualify_investigation")  # an exploratory one needs only the audit
             done = order.index(run.state.phase) if run.state.phase in order else 0
             for name in order[done + 1 : order.index(last) + 1]:
-                self.phase(run, name)
+                if name == "review_contradictions":
+                    if run.contract["mode"] == "exploratory" or not run.store.get_asset(
+                        run.state.digests["review"]
+                    ):
+                        continue
+                    findings = self.root / "test-findings.json"
+                    findings.write_text(
+                        json.dumps(
+                            [
+                                {
+                                    "entry": item["entry"],
+                                    "finding": "rule-holds",
+                                    "because": "The manual supports this reading.",
+                                    "cites": [cite("general", "general")],
+                                }
+                                for item in run.store.get_asset(run.state.digests["review"])
+                            ]
+                        ),
+                        encoding="utf-8",
+                    )
+                    original = run.actor
+                    try:
+                        run.actor = Actor("falsifier", "crate-reviewer", "review-session")
+                        pipeline.review_contradictions(run, findings)
+                    finally:
+                        run.actor = original
+                else:
+                    self.phase(run, name)
         return run
 
     def attest(self, **adapters: Any) -> Run:
@@ -1431,8 +1459,6 @@ def test_the_honest_whole_from_freeze_to_a_verified_kit(
         (lab.root / "publication").mkdir()
         lab.phase(run, "promote_publication")
         audit, manifest = asset(run, "audit"), asset(run, "attested")
-        attestation = asset(run, "attestation")
-        packs = [run.store.get_pack(pack["sha256"]) for pack in asset(run, "evidence")["packs"]]
     documents = lab.contract()["documents"]
     kept = ("id", "title", "sha256", "text_sha256", "from", "to")
     assert [{k: found[k] for k in kept} for found in audit["documents"]] == [
@@ -1444,15 +1470,8 @@ def test_the_honest_whole_from_freeze_to_a_verified_kit(
     assert_clean((AUTHOR.session_id, AUTHOR.agent_id), json.dumps(audit), json.dumps(manifest))
 
     kit = tmp_path / "kit"
-    build_replay_kit(
-        kit,
-        contract=run.contract,
-        audit=audit,
-        evidence=packs,
-        manifest=manifest,
-        attestation=attestation,
-        workers=1,
-    )
+    with lab.open("session-kit") as run:
+        pipeline.export_kit(run, kit, workers=1)
     result = verify_replay_kit(kit, solver=run_solver, workers=1)
     assert result.verified == 6 + 2 and result.blocking is None and not result.unverified
     held = [path.name for path in kit.rglob("*") if path.is_file()]
@@ -1472,7 +1491,18 @@ def test_a_kit_works_the_days_out_again(checked: Lab, tmp_path: Path, claim: str
         packs = [run.store.get_pack(pack["sha256"]) for pack in asset(run, "evidence")["packs"]]
 
     def kit(name: str, audit_: Row, packs_: list[list[Row]]) -> Any:
-        build_replay_kit(tmp_path / name, contract=run.contract, audit=audit_, evidence=packs_, workers=1)
+        if name == "honest":
+            with lab.open("session-kit") as current:
+                pipeline.export_kit(current, tmp_path / name, workers=1)
+        else:
+            _build_replay_kit(
+                tmp_path / name,
+                contract=run.contract,
+                audit=audit_,
+                evidence=packs_,
+                workers=1,
+                guard=nullcontext,
+            )
         return verify_replay_kit(tmp_path / name, solver=run_solver, workers=1)
 
     assert kit("honest", audit, packs).blocking is None

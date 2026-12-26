@@ -65,6 +65,10 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "rows",
     ),
     "audit-report": (
+        "restricted",
+        "restrictions",
+        "ledger_bound",
+        "verdict_totals",
         "schema",
         "headline",
         "investigation",
@@ -77,6 +81,9 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "inputs",
     ),
     "manifest": (
+        "restricted",
+        "restrictions",
+        "reviews",
         "schema",
         "headline",
         "investigation",
@@ -110,7 +117,7 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "prev_hash",
         "hash",
     ),
-    "attestation": ("schema", "subject_digest", "actor", "statements", "ledger_ref", "at"),
+    "attestation": ("finding_counts", "schema", "subject_digest", "actor", "statements", "ledger_ref", "at"),
     "exceptions": ("schema", "exceptions"),
     "capability-manifest": (
         "schema",
@@ -314,12 +321,12 @@ def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
     schema = load_schema(kind)
     Draft202012Validator.check_schema(schema)
     version = {
-        "manifest": 5,
-        "audit-report": 6,
+        "manifest": 6,
+        "audit-report": 7,
         "evidence": 6,
         "contract": 4,
         "rules": 2,
-        "attestation": 2,
+        "attestation": 3,
     }.get(kind, 1)
     assert schema["properties"]["schema"]["const"] == f"bettong.{kind}/{version}"
 
@@ -869,3 +876,27 @@ def test_history_refuses_negative_counts_and_unrecognised_categories(kind: str) 
     for entry in ({"UNSAT": -1}, {"other": 1}):
         history["no_longer_expected"]["count"] = entry
         _assert_code(document, kind)
+
+
+@pytest.mark.parametrize("kind", ["audit-report", "manifest"])
+@pytest.mark.parametrize("value", [4, -1, "5", True, None])
+def test_disclosure_must_have_a_safe_integer_minimum(kind: str, value: Any) -> None:
+    document = claiming_manifest("candidate") if kind == "manifest" else BUILDERS[kind]()
+    document.update(
+        restricted=True,
+        restrictions=[{"sha256": DIGEST_A, "licence": "Synthetic licence", "disclosure": {"min_cell": 5}}],
+    )
+    validate_instance(kind, document)
+    document["restrictions"][0]["disclosure"]["min_cell"] = value
+    _assert_code(document, kind)
+
+
+@pytest.mark.parametrize("kind", ["attestation", "manifest"])
+@pytest.mark.parametrize("key,value", [("unsupported", 1), ("undecided", -1), ("our-reading", False)])
+def test_review_counts_are_known_nonnegative_integers(kind: str, key: str, value: Any) -> None:
+    document = claiming_manifest("candidate") if kind == "manifest" else BUILDERS[kind]()
+    counts = document["finding_counts"] if kind == "attestation" else document["reviews"]["counts"]
+    counts["rule-holds"] = 2
+    validate_instance(kind, document)
+    counts[key] = value
+    _assert_code(document, kind)

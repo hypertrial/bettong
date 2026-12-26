@@ -13,6 +13,7 @@ import shutil
 import sys
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from importlib.resources import files
@@ -37,6 +38,7 @@ from bettong.pipeline import (
     _example_sources,
     _mismatch,
     _read_example,
+    _restrictions,
     acquire_sources,
     attest_publication,
     build_audit_report,
@@ -45,17 +47,22 @@ from bettong.pipeline import (
     compare_readers,
     decode_population,
     draft_contract,
+    export_summary,
     freeze_contract,
     frozen_as,
     open_correction,
     promote_publication,
     qualify_investigation,
     record_example,
+    record_finding,
     register_sources,
     replay_evidence_records,
+    review_contradictions,
+    review_sheets,
     validate_population,
 )
 from bettong.policy import Policy
+from bettong.privacy import restrictions as privacy_restrictions
 from bettong.publication import FormatterAdapter, validate_manifest
 from bettong.replaykit import kit_packs, verify_replay_kit
 from bettong.scaffold import init_investigation
@@ -64,6 +71,8 @@ from bettong.solver import DECISIVE, Verdict, run_solver
 from bettong.store import Store
 from bettong.testing import SYNTHETIC_CASES, SYNTHETIC_EXPECTED, SyntheticCase, run_synthetic
 from bettong.wording import for_author, frame, in_words
+
+_PRIVATE_OUTPUT: ContextVar[bool] = ContextVar("cli_private_output", default=False)
 
 _BUDGETS = ("max_total_bytes", "max_objects", "max_runtime_seconds", "max_solver_calls")
 _UNDECIDED = (
@@ -172,8 +181,31 @@ def _stdout_discarded() -> Iterator[None]:
             os.close(saved)
 
 
+@contextlib.contextmanager
+def _stderr_discarded() -> Iterator[None]:
+    """Suppress diagnostics from code that may process restricted material."""
+    real = sys.stderr
+    saved = os.dup(2)
+    with open(os.devnull, "w") as sink, contextlib.redirect_stderr(sink):
+        os.dup2(sink.fileno(), 2)
+        try:
+            yield
+        finally:
+            if real is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    real.flush()
+            os.dup2(saved, 2)
+            os.close(saved)
+
+
 def run_command(
-    name: str, work: Callable[[], CommandResult], *, debug: bool, pretty: bool, plain_key: str | None = None
+    name: str,
+    work: Callable[[], CommandResult],
+    *,
+    debug: bool,
+    pretty: bool,
+    plain_key: str | None = None,
+    sensitive: bool = False,
 ) -> int:
     """Run work, print its envelope on stdout, log one line on stderr, and return the exit code.
 
@@ -198,7 +230,7 @@ def run_command(
     artifacts: list[dict[str, str]] = []
     errors: list[BettongError] = []
     trace: str | None = None
-    with _stdout_discarded():
+    with _stdout_discarded(), _stderr_discarded() if sensitive else contextlib.nullcontext():
         try:
             result = work()
             data, errors = result.data, list(result.errors)
@@ -218,7 +250,7 @@ def run_command(
         except BettongError as error:
             errors = [error]
         except (Exception, SystemExit) as error:
-            if debug:
+            if debug and not sensitive:
                 trace = "".join(traceback.format_exception(error))
             errors = [
                 BettongError(
@@ -227,6 +259,64 @@ def run_command(
                     next_action="Run the command again with --debug, and report the error type.",
                 )
             ]
+    sensitive = sensitive or _PRIVATE_OUTPUT.get()
+    if name == "replay" and data.get("private") is False:
+        sensitive = False
+    if sensitive:
+        trace = None
+        plain_key = None
+        if name.endswith("export-summary") and not errors:
+            phases = data.get("phases", [])
+            data = {"phases": [{"phase": "export_summary", "data": phases[0]["data"]}]} if phases else {}
+        elif name.endswith("review"):
+            phases = data.get("phases", [])
+            data = {"phases": [{"phase": phase["phase"], "data": phase["data"]} for phase in phases]}
+        elif name == "replay" and data.get("private") is True:
+            pass
+        elif name == "validate" and not errors:
+            data = {key: data[key] for key in ("kind", "valid") if key in data}
+        elif name in {"check", "doctor"}:
+            fixed_names = {
+                "python",
+                "data_dir",
+                "writable",
+                "git_tree",
+                "store_lock",
+                "contract",
+                "z3",
+                "redecider",
+            }
+            data = {
+                "checks": [
+                    {
+                        "name": check["name"]
+                        if name == "doctor" and check.get("name") in fixed_names
+                        else f"check-{index}",
+                        "status": check["status"]
+                        if check.get("status") in {"ok", "warn", "fail"}
+                        else "fail",
+                        "detail": "redacted",
+                    }
+                    for index, check in enumerate(data.get("checks", []))
+                    if isinstance(check, dict)
+                ]
+            }
+        else:
+            data = {}
+        artifacts = []
+        errors = [
+            type(error)(
+                "The command failed.",
+                code=error.code,
+                next_action=(
+                    "Restore the ledger of this file's investigation from a trusted copy."
+                    if name == "check" and error.code == "edition_not_in_ledger"
+                    else "Check the error code and private inputs."
+                ),
+                retryable=error.retryable,
+            )
+            for error in errors
+        ]
     code = _exit_code(errors)
     try:
         text = (
@@ -364,18 +454,116 @@ def _dispatch(
     try:
         args = _parser(commands, prog=prog, shared=shared).parse_args(arguments)
     except ValidationError as error:  # raised by _Parser.error, so argparse writes nothing
-        return run_command("usage", partial(_reraise, error), debug=False, pretty=pretty)
+        # Argument values can contain private data. Keep the flag and reason, not the supplied value.
+        message = error.message
+        if "invalid choice:" in message:
+            message = message.split("invalid choice:", 1)[0] + "invalid choice: [redacted]"
+        elif message.startswith("unrecognized arguments:"):
+            message = "unrecognized arguments"
+        elif not message.startswith("the following arguments are required:"):
+            message = "invalid arguments"
+        safe_error = ValidationError(message, code=error.code, next_action=error.next_action)
+        return run_command("usage", partial(_reraise, safe_error), debug=False, pretty=pretty)
     command = commands[args.command]
     plain_key = (
         "for_author" if not prefix and args.command == "example" and args.print and not args.json else None
     )
-    return run_command(
-        f"{prefix}{args.command}",
-        partial(command.run, args),
-        debug=args.debug,
-        pretty=pretty,
-        plain_key=plain_key,
-    )
+    lab = command.run.args[0] if isinstance(command.run, partial) and command.run.args else None
+    private = _lab_sensitive(lab, args) if isinstance(lab, _Lab) else _generic_sensitive(args)
+    token = _PRIVATE_OUTPUT.set(private)
+    try:
+        return run_command(
+            f"{prefix}{args.command}",
+            partial(command.run, args),
+            debug=args.debug,
+            pretty=pretty,
+            plain_key=plain_key,
+            sensitive=private,
+        )
+    finally:
+        _PRIVATE_OUTPUT.reset(token)
+
+
+def _contains_restricted(value: Any) -> bool:
+    if isinstance(value, dict):
+        return value.get("restricted") is True or any(_contains_restricted(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_restricted(item) for item in value)
+    return False
+
+
+def _generic_sensitive(args: argparse.Namespace) -> bool:
+    """Classify generic commands before they read potentially private inputs."""
+    if args.command == "review":
+        return True
+    if args.command == "validate":
+        if args.kind == "manifest":
+            try:
+                path = Path(args.path)
+                audit = path.parent / "audit.json"
+                return (
+                    (path.parent / "PRIVATE").exists()
+                    or _contains_restricted(load_json(path))
+                    or (audit.is_file() and _contains_restricted(load_json(audit)))
+                )
+            except Exception:
+                return True
+        if args.kind in {"registry", "evidence", "contract"}:
+            try:
+                return _contains_restricted(load_json(Path(args.path)))
+            except Exception:
+                return True
+    if args.command == "replay":
+        path = Path(args.path)
+        if path.is_dir():
+            return True
+        try:
+            if args.contract is not None and _contains_restricted(load_json(Path(args.contract))):
+                return True
+            parent = path.resolve().parent
+            roots = (parent, parent.parent) if parent.name == "evidence" else (parent,)
+            for parent in roots:
+                if (parent / "PRIVATE").exists():
+                    return True
+                audit = parent / "audit.json"
+                if audit.is_file() and _contains_restricted(load_json(audit)):
+                    return True
+        except Exception:
+            return True
+        return False
+    if args.command in {"example", "doctor"}:
+        if args.contract is None:
+            return False
+        try:
+            return _contains_restricted(load_json(Path(args.contract)))
+        except Exception:
+            return True
+    if args.command != "check":
+        return False
+    repo = Path(args.repo)
+    try:
+        contracts = [
+            p for p in (repo / "contracts").glob("*.json") if not p.name.startswith(".") and p.is_file()
+        ]
+        for path in contracts:
+            if _contains_restricted(load_json(path)):
+                return True
+        for path in (repo / "publication").glob("*.json"):
+            if not path.name.startswith(".") and path.is_file() and _contains_restricted(load_json(path)):
+                return True
+        for ledger in (repo / "investigations").glob("*/ledger.jsonl"):
+            if ledger.parent.name.startswith("."):
+                continue
+            events = Ledger(ledger).events()
+            if _relevant_history(events):
+                candidates = [p for p in contracts if p.name.startswith(f"{ledger.parent.name}-contract-v")]
+                if not candidates or not args.data_dir:
+                    return True
+                if any(_history_private(events, load_contract(p), Path(args.data_dir)) for p in candidates):
+                    return True
+        return False
+    except Exception:
+        return True
 
 
 def _reraise(error: BaseException) -> CommandResult:
@@ -595,6 +783,8 @@ def _validate_kit_manifest(path: Path, formatter: str) -> None:
         )
     contract = load_contract(kit / "contract.json")
     audit = load_json(kit / "audit.json")
+    if audit.get("restricted"):
+        raise BlockedError("restricted editions cannot use a formatter", code="restricted_source")
     validate_instance("audit-report", audit)  # it says which packs to read
     listed = {f"{entry['sha256']}.jsonl" for entry in audit["packs"]}
     if extra := sorted(item.name for item in (kit / "evidence").glob("*") if item.name not in listed):
@@ -664,8 +854,27 @@ def _replay(args: argparse.Namespace) -> CommandResult:
     solver = run_solver if args.solver == "z3" else None
     if path.is_dir():
         kit = verify_replay_kit(path, solver=solver, workers=args.workers)
+        if kit.private:
+            return CommandResult(
+                {
+                    "kind": "kit",
+                    "private": True,
+                    "fully_replayed": kit.fully_replayed,
+                    "offline_limits": "The replay does not check documents, sessions, or historical changes.",
+                },
+                errors=[]
+                if kit.fully_replayed
+                else [
+                    BlockedError(
+                        "the kit could not be fully replayed",
+                        code="replay_inconclusive",
+                        next_action="Inspect the private kit.",
+                    )
+                ],
+            )
         data: dict[str, Any] = {
             "kind": "kit",
+            "private": False,
             "claim_digest": kit.claim_digest,
             "status": kit.status,
             "verified": kit.verified,
@@ -1476,21 +1685,77 @@ def _actor(args: argparse.Namespace, default_role: str) -> Actor:
     return Actor(args.role or default_role, args.agent_id, args.session_id)
 
 
+def _relevant_history(events: Sequence[Mapping[str, Any]]) -> bool:
+    return any(
+        event["status"] == "ok"
+        and (
+            event["phase"]
+            in {
+                "acquire_sources",
+                "register_sources",
+                "results_started",
+                "review_contradictions",
+                "record_finding",
+            }
+            or any(name.startswith("restricted/") for name in event["outputs"])
+        )
+        for event in events
+    )
+
+
+def _history_private(
+    events: Sequence[Mapping[str, Any]], contract: Mapping[str, Any], directory: Path
+) -> bool:
+    if any(event["investigation"] != contract["investigation"] for event in events):
+        return True
+    store = Store(directory, readonly=True)
+    sources = [
+        source
+        for event in events
+        if event["status"] == "ok" and event["phase"] == "acquire_sources"
+        for source in store.get_asset(event["outputs"]["sources"])
+    ]
+    return bool(privacy_restrictions(store, events, contract, sources))
+
+
+def _lab_sensitive(lab: _Lab, args: argparse.Namespace) -> bool:
+    """Conservatively classify the current inputs and the entire ledger before reporting diagnostics."""
+    try:
+        if args.command == "review":
+            return True
+        contract = load_contract(_lab_contract(lab, args))
+        registry = load_registry(lab.repo / "contracts" / "data-sources.json")
+        if any(item.get("restricted") for item in (*contract.get("documents", []), *registry["sources"])):
+            return True
+        events = Ledger(lab.repo / "investigations" / lab.slug / "ledger.jsonl").events()
+        return _relevant_history(events) and _history_private(events, contract, _lab_data_dir(lab, args))
+    except (Exception, SystemExit):
+        return True
+
+
 def _open(lab: _Lab, args: argparse.Namespace, default_role: str = "operator") -> Run:
     """Open the verb's one Run in this lab's data root and ledger. Use it in a with statement."""
-    _require(args, "agent_id", "session_id", "git_revision")
-    return Run.open(
+    _require(args, "agent_id", "session_id")
+    if default_role != "falsifier":
+        _require(args, "git_revision")
+    run = Run.open(
         _lab_contract(lab, args),
         data_root=_lab_data_dir(lab, args),
         ledger_path=lab.repo / "investigations" / lab.slug / "ledger.jsonl",
         actor=_actor(args, default_role),
         adapters=lab.adapters,
-        git_revision=args.git_revision,
+        git_revision=args.git_revision or "review",
         workers=args.workers,
     )
+    try:
+        if _restrictions(run, None if "sources" in run.state.digests else []):
+            _PRIVATE_OUTPUT.set(True)
+    except Exception:
+        _PRIVATE_OUTPUT.set(True)
+    return run
 
 
-def _finish(calls: Sequence[Callable[[], PhaseResult]]) -> CommandResult:
+def _finish(calls: Sequence[Callable[[], PhaseResult]], *, private_data: bool = True) -> CommandResult:
     """Run the phases in order, stopping at the first failure. Data holds the phases that finished."""
     phases: list[dict[str, Any]] = []
     for call in calls:
@@ -1498,8 +1763,67 @@ def _finish(calls: Sequence[Callable[[], PhaseResult]]) -> CommandResult:
             result = call()
         except BettongError as error:
             return CommandResult({"phases": phases}, errors=[error])
-        phases.append({"phase": result.phase, "outputs": result.outputs, "data": result.data})
+        phases.append(
+            {"phase": result.phase, "outputs": result.outputs, "data": result.data if private_data else {}}
+        )
     return CommandResult({"phases": phases})
+
+
+def _review_run(run: Run, args: argparse.Namespace) -> CommandResult:
+    """Write private review sheets or record submitted findings without echoing their contents."""
+    if sum(value is not None for value in (args.list, args.findings, args.finding)) != 1:
+        raise ValidationError("choose exactly one review action", code="usage_invalid")
+    if args.list is not None:
+        call = partial(review_sheets, run, Path(args.list))
+    elif args.findings is not None:
+        call = partial(review_contradictions, run, Path(args.findings))
+    else:
+        call = partial(record_finding, run, Path(args.finding))
+    result = _finish([call])
+    for phase in result.data["phases"]:
+        phase["data"] = {key: phase["data"][key] for key in ("entries", "recorded") if key in phase["data"]}
+    return result
+
+
+def _lab_review(lab: _Lab, args: argparse.Namespace) -> CommandResult:
+    with _open(lab, args, default_role="falsifier") as run:
+        return _review_run(run, args)
+
+
+class _ReviewReader:
+    """A review uses checked records and never decodes sources."""
+
+    def expected_units(self, contract: dict[str, Any]) -> Iterator[tuple[str, str]]:
+        raise RuntimeError("review cannot read sources")
+
+    def decode(self, raw_path: Path, contract: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        raise RuntimeError("review cannot read sources")
+
+
+def _review(args: argparse.Namespace) -> CommandResult:
+    adapters = Adapters(reader=_ReviewReader())
+    with Run.open(
+        Path(args.contract),
+        data_root=Path(args.data_dir),
+        ledger_path=Path(args.ledger),
+        actor=_actor(args, "falsifier"),
+        adapters=adapters,
+        git_revision=args.git_revision or "review",
+        workers=args.workers,
+    ) as run:
+        return _review_run(run, args)
+
+
+def _lab_export_summary(lab: _Lab, args: argparse.Namespace) -> CommandResult:
+    with _open(lab, args) as run:
+        return _finish([partial(export_summary, run, Path(args.path))], private_data=True)
+
+
+_REVIEW_FLAGS = (
+    (("--list",), {"type": _path, "metavar": "DIR", "help": "write private sheets to this directory"}),
+    (("--findings",), {"type": _path, "metavar": "FILE", "help": "submit findings"}),
+    (("--finding",), {"type": _path, "metavar": "FILE", "help": "submit a rule finding"}),
+)
 
 
 def _lab_doctor(lab: _Lab, args: argparse.Namespace) -> CommandResult:
@@ -1572,10 +1896,17 @@ def _lab_attest(lab: _Lab, args: argparse.Namespace) -> CommandResult:
 
 def _lab_promote(lab: _Lab, args: argparse.Namespace) -> CommandResult:
     """Promote the attested candidate into publication/. The artifacts are the files this call wrote."""
-    publication = lab.repo / "publication"
+    publication = Path(args.publication_dir) if args.publication_dir else lab.repo / "publication"
     before = {path.name for path in publication.iterdir()} if publication.is_dir() else set()
     with _open(lab, args) as run:
-        result = _finish([partial(promote_publication, run, publication_dir=publication)])
+        result = _finish(
+            [
+                partial(
+                    promote_publication, run, publication_dir=publication, allow_private=args.allow_private
+                )
+            ],
+            private_data=True,
+        )
     if result.errors:
         return result
     written = [publication / name for name in result.data["phases"][0]["data"]["files"] if name not in before]
@@ -1671,6 +2002,14 @@ def _lab_commands(lab: _Lab) -> dict[str, _Command]:
             partial(_lab_compare_readers, lab),
         ),
         "qualify": _Command("Run the gates that need no attestation.", partial(_lab_qualify, lab)),
+        "review": _Command(
+            "Write review sheets or submit findings.", partial(_lab_review, lab), _REVIEW_FLAGS
+        ),
+        "export-summary": _Command(
+            "Export a checked aggregate summary.",
+            partial(_lab_export_summary, lab),
+            ((("path",), {"type": _path, "help": "output file"}),),
+        ),
         "candidate": _Command(
             "Build the candidate manifest from the evidence.", partial(_lab_candidate, lab)
         ),
@@ -1680,6 +2019,10 @@ def _lab_commands(lab: _Lab) -> dict[str, _Command]:
         "promote": _Command(
             "Record the attested candidate as the current edition and write it to publication/.",
             partial(_lab_promote, lab),
+            (
+                (("--allow-private",), {"action": "store_true", "help": "permit a private publication"}),
+                (("--publication-dir",), {"type": _path, "help": "publication directory"}),
+            ),
         ),
         "correct": _Command(
             "Open a correction that supersedes the promoted edition.", partial(_lab_correct, lab), (reason,)
@@ -1773,6 +2116,24 @@ _LAB_FLAGS = (
 
 # The commands and their flags. The parser and capability_manifest() are both built from this table.
 COMMANDS: dict[str, _Command] = {
+    "review": _Command(
+        purpose="Write private review sheets or submit findings.",
+        run=_review,
+        arguments=(
+            *_REVIEW_FLAGS,
+            _DATA_DIR,
+            (("--contract",), {"required": True, "type": _path}),
+            (("--ledger",), {"required": True, "type": _path}),
+            (("--agent-id",), {"required": True}),
+            (("--session-id",), {"required": True}),
+            (("--git-revision",), {"default": None}),
+            (("--role",), {"choices": ROLES}),
+            _WORKERS,
+        ),
+        outputs=("phases",),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+        side_effects=("writes private review sheets or records findings",),
+    ),
     "capabilities": _Command(
         purpose="Print the capability manifest: commands, flags, exit codes, modules, schemas, verdicts, modes, limits.",
         run=_capabilities,

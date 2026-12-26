@@ -9,6 +9,17 @@ from bettong.errors import ValidationError
 from bettong.rules import missing_cell, used_fields
 
 
+def missing_inputs(rules: Any, claim_id: str, record: Mapping[str, Any]) -> bool:
+    """Return whether a used input cell has a missing code."""
+    return any(
+        missing_cell(rules.tables[table].fields[name], row["values"][name])
+        for table, name in used_fields(rules, claim_id)
+        if not rules.tables[table].reported
+        for row in record["rows"].get(table, ())
+        if name in row["values"]
+    )
+
+
 class Headline:
     """Accumulate one claim's projection at a time without retaining evidence records."""
 

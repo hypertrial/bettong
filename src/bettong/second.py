@@ -171,6 +171,7 @@ def run_second(
     tick: Callable[[], object] = lambda: None,
     pinned: str | None = None,
     verdicts: bool = True,
+    private: bool = False,
 ) -> Second:
     """Run the second reader over the raw files, and return what it wrote, sorted on disk.
 
@@ -194,7 +195,7 @@ def run_second(
     (no output file, a fault in it, no pairs, or too large); BlockedError: second_reader_missing (the program
     cannot be started), second_reader_failed (an exit status other than 0) and second_reader_timeout;
     PreconditionError (write_failed) and the errors of Store. A failed or late program has the last 20 lines of
-    its standard error written to ours, never into the error.
+    its standard error written to ours, never into the error. With private=True, that text is suppressed.
     Side effects: one process group, killed before the return, a temporary folder, removed, and packs in store.
     """
     if not is_command(command):
@@ -228,7 +229,13 @@ def run_second(
             first = os.path.abspath(found)
         started = None if command[0] in listed else _started_sha256(first, command[0], pinned)
         argv = [first, *(listed.get(part, part) for part in command[1:]), str(root / "job.json")]
-        _run(argv, command[0], root, timeout_seconds)
+        _run(
+            argv,
+            command[0],
+            root,
+            timeout_seconds,
+            private=private or any(source.get("restricted") for source in sources),
+        )
         fields = {table["id"]: tuple(item["id"] for item in table["fields"]) for table in tables}
         checks = {claim["id"]: claim["check"] for claim in claims}
         with _open_output(output) as handle:
@@ -451,7 +458,7 @@ def _private_folder(store: Store) -> Iterator[Path]:
         _remove_tree(root)
 
 
-def _run(argv: list[str], name: str, root: Path, timeout_seconds: float) -> None:
+def _run(argv: list[str], name: str, root: Path, timeout_seconds: float, *, private: bool = False) -> None:
     """Run argv in root/program to its end. Its process group is killed however this returns."""
     environment = {"HOME": str(root), "TMPDIR": str(root), "LANG": "C.UTF-8"}
     if "PATH" in os.environ:
@@ -480,7 +487,8 @@ def _run(argv: list[str], name: str, root: Path, timeout_seconds: float) -> None
                 break
         stderr.close()
     if late:
-        _show(name, tail)
+        if not private:
+            _show(name, tail)
         raise BlockedError(
             f"the second reader {name!r} did not end within {timeout_seconds} seconds",
             code="second_reader_timeout",
@@ -489,7 +497,8 @@ def _run(argv: list[str], name: str, root: Path, timeout_seconds: float) -> None
     if late is None:
         raise _invalid(f"the output is larger than {MAX_OUTPUT_BYTES} bytes")
     if process.returncode:
-        _show(name, tail)
+        if not private:
+            _show(name, tail)
         status = process.returncode
         ended = f"ended with exit code {status}" if status > 0 else f"was killed by signal {-status}"
         raise BlockedError(

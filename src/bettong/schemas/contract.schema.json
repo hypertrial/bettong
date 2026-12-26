@@ -36,6 +36,49 @@
       }
     },
     "tables": {"type": "array"},
+    "replaces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "claim",
+          "reading",
+          "instead_of",
+          "finding"
+        ],
+        "properties": {
+          "claim": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reading": {
+            "type": "string",
+            "minLength": 1
+          },
+          "instead_of": {
+            "$ref": "#/$defs/sha256"
+          },
+          "finding": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "event",
+              "entry"
+            ],
+            "properties": {
+              "event": {
+                "$ref": "#/$defs/sha256"
+              },
+              "entry": {
+                "$ref": "#/$defs/sha256"
+              }
+            }
+          }
+        }
+      }
+    },
+    "invented_fixtures": {"const": true},
     "documents": {"type": "array"},
     "example": {
       "type": "object",

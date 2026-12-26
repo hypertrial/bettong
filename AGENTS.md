@@ -48,9 +48,9 @@ A module may import only from modules in an earlier layer. Layers, from the code
 | 3 | `rules`, `second` | declared tables and claims, the one place that reads a unit's text into numbers; the second reader and the comparison with it |
 | 4 | `worker`, `documents` | Bettong's own tasks in child processes, such as the full check of a pack; the cited documents, the quotes from them and their dates |
 | 5 | `contracts`, `ledger`, `wording`, `compare` | contract and registry validation, loading and hashing; actors, the hash-chained ledger, `RunState`, attestations; a contract in words and what the author of a worked example is told; the author's statement of the rule beside the contract's |
-| 6 | `evidence`, `scaffold`, `example` | sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates; the cases of a worked example |
-| 7 | `audit`, `publication`, `checker`, `history` | verdict tallies and coverage; manifests, evidence CSV, claim digest; checker pins and ledger history |
-| 8 | `policy` | `Policy`, `Usage`, `GateResult`, `can_promote` |
+| 6 | `evidence`, `scaffold`, `example`, `corrections` | correction validation; sealed evidence, `check_evidence`, `replay_evidence`; `bettong init` and its templates; the cases of a worked example |
+| 7 | `audit`, `publication`, `checker`, `history`, `review`, `privacy` | verdict tallies and coverage; manifests, evidence CSV, claim digest; checker pins and ledger history; review selection and privacy rules |
+| 8 | `policy`, `findings` | `Policy`, `Usage`, `GateResult`, `can_promote`; independent findings |
 | 9 | `fetch`, `regression`, `replaykit` | bounded HTTPS fetch; golden checks, negative controls, `qualify`; replay kits |
 | 10 | `pipeline` | adapter protocols, `Run`, the phase functions |
 | 11 | `testing` | synthetic cases, stub transport, `run_synthetic` |
@@ -112,6 +112,8 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | publication | `tests/test_publication.py` |
 | replay kits | `tests/test_replaykit.py` |
 | promotion gate | `tests/test_can_promote.py` |
+| contradiction review and selection | `tests/test_review.py`, `tests/test_review_selection.py` |
+| corrections and restricted material | `tests/test_corrections.py`, `tests/test_restricted.py` |
 | worker processes | `tests/test_worker.py`, `tests/test_processes.py` |
 | ledger and attestation | `tests/test_ledger.py`, `tests/test_attestation.py` |
 | pipeline | `tests/test_pairs.py`, `tests/test_pipeline_population.py`, `tests/test_streaming.py`, `tests/test_pipeline_publication.py`, `tests/test_errors.py` |

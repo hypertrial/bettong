@@ -64,13 +64,14 @@ from bettong.ledger import Actor, RunState
 from bettong.pipeline import Run
 from bettong.policy import can_promote
 from bettong.publication import build_evidence_csv, evidence_rows
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import _build_replay_kit, verify_replay_kit
 from bettong.store import Store
 
 CHECK, AUDIT, QUALIFY = "check_population", "build_audit_report", "qualify_investigation"
 COMPARE = "compare_readers"
 CANDIDATE, ATTEST, PROMOTE = "build_publication_candidate", "attest_publication", "promote_publication"
-STAGES = ["validate_population", COMPARE, CHECK, AUDIT, QUALIFY, CANDIDATE, ATTEST, PROMOTE]
+REVIEW = "review_contradictions"
+STAGES = ["validate_population", COMPARE, CHECK, AUDIT, QUALIFY, REVIEW, CANDIDATE, ATTEST, PROMOTE]
 PACK_UNITS, FEW = pipeline.PACK_UNITS, worker._FEW  # the real ones
 TESTS = Path(__file__).parent
 Stage = Callable[[str], Lab]
@@ -222,7 +223,7 @@ def damaged(path: Path, other: Path, kind: str) -> Iterator[str]:
 )
 def test_a_pack_changed_after_its_full_check_is_refused(at: Stage, phase: str) -> None:
     """The phase succeeds first, so this process knows every pack; then one changes under it."""
-    before = {AUDIT: CHECK, QUALIFY: AUDIT, CANDIDATE: QUALIFY, ATTEST: CANDIDATE, PROMOTE: CANDIDATE}
+    before = {AUDIT: CHECK, QUALIFY: AUDIT, CANDIDATE: REVIEW, ATTEST: CANDIDATE, PROMOTE: CANDIDATE}
     lab = at(before.get(phase, CHECK))
     who = VERIFIER if phase == ATTEST else {}
     if phase == PROMOTE:  # it can succeed only once: another pass over the evidence fills the memory
@@ -248,7 +249,7 @@ def test_a_pack_changed_after_its_full_check_is_refused(at: Stage, phase: str) -
 @pytest.mark.parametrize("phase", [QUALIFY, CANDIDATE, ATTEST, PROMOTE])
 def test_a_pack_changed_in_the_middle_of_a_phase_is_refused(at: Stage, phase: str) -> None:
     """Lab code runs between two passes over the packs: the solver while qualifying, else the formatter."""
-    lab = at({QUALIFY: AUDIT, CANDIDATE: QUALIFY, ATTEST: CANDIDATE, PROMOTE: ATTEST}[phase])
+    lab = at({QUALIFY: AUDIT, CANDIDATE: REVIEW, ATTEST: CANDIDATE, PROMOTE: ATTEST}[phase])
     with opened(lab, **(VERIFIER if phase == ATTEST else {})) as run:
         last = file_of(run, entries(run)[-1])
         intact = last.read_bytes()
@@ -297,7 +298,7 @@ def kit_parts(run: Run) -> dict[str, Any]:
 def kit_of(stages: Stage, tmp_path_factory: pytest.TempPathFactory) -> Path:
     out = tmp_path_factory.mktemp("kit") / "kit"
     with opened(stages(PROMOTE), session="session-look") as run:
-        build_replay_kit(out, **kit_parts(run))
+        pipeline.export_kit(run, out)
     return out
 
 
@@ -739,7 +740,9 @@ def test_public_functions_check_objects_in_full(
     refused("seal_mismatch", lambda: list(evidence_rows(forged, contract=contract, listed=listed)))
     refused("seal_mismatch", lambda: list(evidence_rows(lying(), contract=contract, listed=listed)))
     kit = tmp_path / "forged-kit"
-    built = error_of(build_replay_kit, kit, contract=contract, audit=parts["audit"], evidence=forged)
+    built = error_of(
+        _build_replay_kit, kit, contract=contract, audit=parts["audit"], evidence=forged, guard=nullcontext
+    )
     assert built["code"] in ("seal_mismatch", "kit_audit_mismatch") and not kit.exists()
 
 
@@ -826,14 +829,7 @@ def believed(lab: Lab, kit: Path) -> None:
         fake = [entry_of(run, [first, {**second, "assumptions": ["forged"]}]), *index["packs"][1:]]
         forge(run, CHECK, evidence=run.store.put_asset({**index, "packs": fake}))
         lab.advance(run, CANDIDATE)
-        build_replay_kit(
-            kit,
-            contract=run.contract,
-            audit=asset(run, "audit"),
-            evidence=packs(run),
-            manifest=asset(run, "manifest"),
-            workers=1,  # children would not see the patch
-        )
+        pipeline.export_kit(run, kit, workers=1)
 
 
 def test_what_the_maker_believes_is_not_taken_over_by_a_new_process(at: Stage, tmp_path: Path) -> None:
@@ -893,6 +889,8 @@ def whole_run(lab: Lab, kit: Path, workers: int, warm: bool, started: list[Any])
 
     with opened(lab, workers) as run:
         for name in (COMPARE, CHECK, AUDIT, QUALIFY, CANDIDATE):
+            if name == CANDIDATE:
+                lab.advance(run, REVIEW)
             step(name, run)
     with opened(lab, workers, **VERIFIER) as run:
         step(ATTEST, run)
@@ -901,7 +899,7 @@ def whole_run(lab: Lab, kit: Path, workers: int, warm: bool, started: list[Any])
         step("replay_evidence_records", run)
         made["stored"] = stored(lab, run)
         before = len(started)
-        build_replay_kit(kit, **kit_parts(run), workers=workers)
+        pipeline.export_kit(run, kit, workers=workers)
         children["kit build"] = len(started) - before
     before = len(started)
     result = verify_replay_kit(kit, solver=fake_solver(), workers=workers)
@@ -955,7 +953,7 @@ class Interleaved(Figure):
 
 
 def test_walks_of_the_rows_at_once_give_the_same_with_workers(at: Stage, tmp_path: Path, eager: None) -> None:
-    source = at(QUALIFY)
+    source = at(REVIEW)
     found = []
     for workers in (1, 2):
         lab = copied(source, tmp_path / f"copy-{workers}")
@@ -973,7 +971,7 @@ def test_walks_of_the_rows_at_once_give_the_same_with_workers(at: Stage, tmp_pat
 
 def test_an_unknown_csv_column_is_refused_alike(tmp_path: Path, eager: None) -> None:
     lab = make(tmp_path / "lab", columns=["claim_id", "unit_ref", "recomputed.ghost"])
-    lab.reach(QUALIFY)
+    lab.reach(REVIEW)
     seen = []
     for count in (1, 8):
         with opened(lab, count) as run:
@@ -1159,7 +1157,7 @@ def kill(started: list[Any]) -> None:
 def test_a_phase_cut_short_records_no_success_and_can_be_repeated(
     at: Stage, eager: None, started: list[Any], monkeypatch: pytest.MonkeyPatch, phase: str, how: str
 ) -> None:
-    lab = at({AUDIT: CHECK, CANDIDATE: QUALIFY, ATTEST: CANDIDATE, PROMOTE: ATTEST}[phase])
+    lab = at({AUDIT: CHECK, CANDIDATE: REVIEW, ATTEST: CANDIDATE, PROMOTE: ATTEST}[phase])
     who = VERIFIER if phase == ATTEST else {}
     with opened(lab, 2, **who) as run:
         digests = dict(run.state.digests)
@@ -1205,15 +1203,14 @@ def test_a_kit_build_cut_short_writes_nothing(
 ) -> None:
     out = tmp_path / "kit"
     with opened(at(PROMOTE)) as run:
-        parts = kit_parts(run)
-    with monkeypatch.context() as patch:
-        meanwhile(patch, lambda: (kill if how == "killed" else interrupt)(started))
-        expected = BettongError if how == "killed" else KeyboardInterrupt
-        with pytest.raises(expected) as caught:
-            build_replay_kit(out, **parts, workers=2)
-    assert how != "killed" or caught.value.code == "worker_failed"
-    assert started and not has_children() and not out.exists()
-    build_replay_kit(out, **parts, workers=2)
+        with monkeypatch.context() as patch:
+            meanwhile(patch, lambda: (kill if how == "killed" else interrupt)(started))
+            expected = BettongError if how == "killed" else KeyboardInterrupt
+            with pytest.raises(expected) as caught:
+                pipeline.export_kit(run, out, workers=2)
+        assert how != "killed" or caught.value.code == "worker_failed"
+        assert started and not has_children() and not out.exists()
+        pipeline.export_kit(run, out, workers=2)
     assert verify_replay_kit(out, solver=fake_solver()).verified
 
 
@@ -1222,7 +1219,7 @@ def test_a_kit_build_cut_short_writes_nothing(
 def test_the_budget_of_runtime_ends_while_the_packs_are_read(
     at: Stage, eager: None, started: list[Any], monkeypatch: pytest.MonkeyPatch, phase: str, workers: int
 ) -> None:
-    lab = at({AUDIT: CHECK, CANDIDATE: QUALIFY}[phase])
+    lab = at({AUDIT: CHECK, CANDIDATE: REVIEW}[phase])
     clock = Clock()
     monkeypatch.setattr(pipeline.time, "monotonic", clock)
     with opened(lab, workers) as run:
@@ -1295,10 +1292,15 @@ def test_a_small_population_starts_no_child(
     lab = make(tmp_path / "lab", units=3)
     order = list(pipeline.PHASES)
     for name in order[1 : order.index(PROMOTE) + 1]:
+        if name == "review_contradictions":
+            with opened(lab, workers, session="session-review", role="falsifier") as run:
+                if asset(run, "review"):
+                    lab.phase(run, name)
+            continue
         with opened(lab, workers, **(VERIFIER if name == ATTEST else {})) as run:
             lab.phase(run, name)
     with opened(lab, workers) as run:
-        build_replay_kit(tmp_path / "kit", **kit_parts(run), workers=workers)
+        pipeline.export_kit(run, tmp_path / "kit", workers=workers)
     verify_replay_kit(tmp_path / "kit", solver=fake_solver(), workers=workers)
     assert started == []
 
@@ -1359,6 +1361,8 @@ def test_a_bounded_memory_changes_nothing(
     lab = at(CHECK)
     with opened(lab, workers) as run:
         for phase in (AUDIT, QUALIFY, CANDIDATE):
+            if phase == CANDIDATE:
+                lab.advance(run, REVIEW)
             lab.phase(run, phase)
             assert len(run.workers.remembered) == 3
     with opened(lab, workers, **VERIFIER) as run:

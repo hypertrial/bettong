@@ -26,6 +26,7 @@ from types import TracebackType
 from typing import Any, Concatenate, Protocol, Self, cast
 
 import bettong
+from bettong import findings, privacy, review
 from bettong.audit import FRAME_KIND, build_audit, gate_failures
 from bettong.canonical import (
     canonical_json_bytes,
@@ -145,6 +146,7 @@ PHASES: dict[str, tuple[str, ...]] = {
     "check_population": ("operator",),
     "build_audit_report": ("operator",),
     "qualify_investigation": ("operator", "falsifier"),
+    "review_contradictions": ("falsifier",),
     "build_publication_candidate": ("operator",),
     "attest_publication": ("verifier",),
     "promote_publication": ("operator", "verifier"),
@@ -153,6 +155,9 @@ PHASES: dict[str, tuple[str, ...]] = {
 SIDE_PATHS: dict[str, tuple[str, ...]] = {
     "replay_evidence_record": ROLES,
     "replay_evidence_records": ROLES,
+    "record_finding": ("falsifier",),
+    "review_sheets": ("falsifier",),
+    "export_summary": ("operator", "verifier"),
     "open_correction": ("operator",),
 }
 
@@ -435,7 +440,13 @@ def _events_of(ledger: Ledger, investigation: str) -> list[dict[str, Any]]:
     return events
 
 
-def _guarded[T](phase: str, work: Callable[[], T], record: Callable[[BettongError], None]) -> T:
+def _guarded[T](
+    phase: str,
+    work: Callable[[], T],
+    record: Callable[[BettongError], None],
+    *,
+    sensitive: Callable[[], bool] | None = None,
+) -> T:
     """Return work(). When it fails, pass the error to record, then raise it.
 
     An unexpected exception is replaced by an "internal" error that names only its type. An interrupt is raised
@@ -462,6 +473,18 @@ def _guarded[T](phase: str, work: Callable[[], T], record: Callable[[BettongErro
         )
         if not interrupted:
             raised = failure
+    if sensitive is not None and sensitive():
+        clean = type(failure)(
+            "The private phase failed.",
+            code=failure.code,
+            next_action="Check the error code and private inputs.",
+            retryable=failure.retryable,
+        )
+        if isinstance(raised, BettongError):
+            raised = clean
+        elif cause is failure:
+            raised.__cause__ = clean
+        failure = clean
     try:
         record(failure)
     except Exception as problem:
@@ -532,6 +555,16 @@ def _phase[**P](
         run._action = f"run {run.contract['mode']}"  # exploratory findings are tagged in the ledger
         run._kept, run._judged_on, run._then, run._aside, run._program = {}, None, None, False, None
         inputs = {"contract": run.state.contract_content_sha256}
+        if phase in (
+            "review_contradictions",
+            "record_finding",
+            "review_sheets",
+            "build_publication_candidate",
+            "attest_publication",
+            "export_summary",
+            "promote_publication",
+        ):
+            run._judged_on = run.ledger.head() or {}
         run._attempt = None
         run._started = time.monotonic()
 
@@ -581,7 +614,11 @@ def _phase[**P](
                 _charge_runtime(run)
             head = append(result.outputs)
             if run._then is not None:
-                run._then()
+                if phase in ("promote_publication", "export_summary", "review_sheets"):
+                    with run.ledger.unchanged(head):
+                        run._then()
+                else:
+                    run._then()
             state = replace(run.state, counters=run.usage.to_dict(), ledger_head=head)
             if not run._aside:
                 digests = {**inputs, **result.outputs}
@@ -599,7 +636,7 @@ def _phase[**P](
                 run.state.save(run.state_path)
 
         try:
-            return _guarded(phase, attempt, record)
+            return _guarded(phase, attempt, record, sensitive=lambda: _sensitive_phase(run, phase))
         finally:
             run._attempt = None
             run.workers.close()  # once the event is recorded: a Ctrl-C while they stop changes nothing in it
@@ -619,8 +656,9 @@ def _established(run: Run, phase: str) -> dict[str, str]:
     order = list(PHASES)
     previous = order[order.index(phase) - 1]
     exploratory = run.contract["mode"] == "exploratory"
-    if exploratory and phase == "build_publication_candidate":
-        previous = "build_audit_report"
+    if phase == "build_publication_candidate":
+        # A review may be empty or split among sessions. Rebuild its proof from all findings.
+        previous = "build_audit_report" if exploratory else "qualify_investigation"
     ready = True
     if previous == "freeze_contract":
         events = _events_of(run.ledger, run.contract["investigation"])
@@ -734,6 +772,8 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
                 next_action="Restore the frozen text, or raise the version to make a new contract.",
             )
         outputs = {"contract": sha256}
+        for index, policy in enumerate(privacy.document_restrictions(sealed["documents"])):
+            outputs[f"restricted/{policy['sha256']}/{index}"] = digest_of(policy)
         data = {"version": version, "mode": sealed["mode"]}
         if pinned is None:  # a pinned version is left alone, and no document or example of it is read
             _check_sources_on_disk(contract_path.parent, sealed)
@@ -758,7 +798,12 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     def record(error: BettongError) -> None:
         _append(ledger, draft, actor, "freeze_contract", action, inputs=inputs, error=error)
 
-    return _guarded("freeze_contract", freeze, record)
+    return _guarded(
+        "freeze_contract",
+        freeze,
+        record,
+        sensitive=lambda: any(d.get("restricted") for d in sealed["documents"]),
+    )
 
 
 def _freeze_action(version: int) -> str:
@@ -1081,7 +1126,12 @@ def record_example(contract_path: Path, example_path: Path, *, ledger: Ledger, a
         )
         _append(ledger, contract, actor, "record_example", action, inputs=inputs, error=told)
 
-    return _guarded("record_example", work, record)
+    return _guarded(
+        "record_example",
+        work,
+        record,
+        sensitive=lambda: any(d.get("restricted") for d in contract["documents"]),
+    )
 
 
 def _not_the_author(operator: bool) -> PolicyDeniedError:
@@ -1309,6 +1359,9 @@ def register_sources(run: Run, registry_path: Path) -> PhaseResult:
         _require_succession(run)
     registry = load_registry(registry_path)
     outputs = {"registry": run.store.put_asset(registry)}
+    restricted_docs = [doc for doc in run.contract["documents"] if doc.get("restricted")]
+    if restricted_docs:
+        outputs["restricted_documents"] = run.store.put_asset(restricted_docs)
     return PhaseResult("register_sources", outputs, {"sources": len(registry["sources"])})
 
 
@@ -1856,6 +1909,7 @@ def _start_second(
             run.store,
             partial(_time_left, run),
             pinned,
+            private=_private_reader(run),
             verdicts=verdicts,
         )
     except BlockedError as error:
@@ -1935,7 +1989,9 @@ def _begin_results(run: Run) -> _Attempt:
     head = {"seq": events[-1]["seq"], "hash": events[-1]["hash"]} if events else {}
     inputs = run.state.digests
     history = History(run.store, events, run.contract, inputs)
-    started = run.store.put_asset({"version": bettong.__version__, "contract": run.contract})
+    started = run.store.put_asset(
+        {"version": bettong.__version__, "contract": run.contract, "sources": inputs["sources"]}
+    )
     marker = _append(
         run.ledger,
         run.contract,
@@ -2881,7 +2937,9 @@ def _audit(run: Run, window: str, verdicts: str | None = None, *, verify: bool =
         run.store, _events_of(run.ledger, run.contract["investigation"]), run.contract, run.state.digests
     )
     report = history.report()
+    restrictions = _restrictions(run)
     audit = build_audit(
+        restrictions=restrictions,
         contract=run.contract,
         history=report,
         inspect_pack=partial(history.inspect_pack, report, verify),
@@ -3003,6 +3061,8 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     if _has_example(run.contract):
         _check_example_verdicts(run)
     results = _evaluate(run, "qualification", golden_path)
+    entries = review.select_entries(run.contract, _review_records(run, _load(run, "audit")))
+    run._kept["review"] = run.store.put_asset(entries)
     return PhaseResult("qualify_investigation", run._kept, results)
 
 
@@ -3212,11 +3272,17 @@ def build_publication_candidate(run: Run) -> PhaseResult:
         )
     columns = run.contract["publication"]["csv_columns"]
     audit, index = _load(run, "audit"), _index(run)
+    # Validate the listed packs and their source bindings before using them for review.
     rows = evidence_rows(_evidence(run, index), contract=run.contract, listed=audit["packs"])
-    fields, stored = derive_publication(
-        rows, columns, run.adapters.formatter, write=run.store.put_asset_bytes
-    )
-    manifest = _manifest(run, "preliminary" if preliminary else "candidate", fields, stored)
+    reviews = _reviews(run, audit)
+    if audit["restricted"]:
+        fields: dict[str, str | None] = dict.fromkeys(FIELDS)
+        stored: dict[str, str] = {}
+    else:
+        fields, stored = derive_publication(
+            rows, columns, run.adapters.formatter, write=run.store.put_asset_bytes
+        )
+    manifest = _manifest(run, "preliminary" if preliminary else "candidate", fields, stored, reviews)
     if not preliminary:
         _require_succession(run, manifest["claim_digest"])
     outputs = {
@@ -3230,10 +3296,15 @@ def build_publication_candidate(run: Run) -> PhaseResult:
 
 
 def _manifest(
-    run: Run, status: str, fields: Mapping[str, str | None], files: Mapping[str, str]
+    run: Run,
+    status: str,
+    fields: Mapping[str, str | None],
+    files: Mapping[str, str],
+    reviews: Mapping[str, Any],
 ) -> dict[str, Any]:
     superseded = _load(run, "supersedes")["claim_digest"] if "supersedes" in run.state.digests else None
     return build_manifest(
+        reviews=reviews,
         contract=run.contract,
         status=status,
         fields=fields,
@@ -3371,10 +3442,12 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
     _evaluate(run, "verification", golden_path)
     _compare_again(run)
     _check_manifest(run, manifest)
+    _fresh(run, manifest)
     attestation = build_attestation(
         subject_digest=manifest["claim_digest"],
         actor=run.actor,
         statements=STATEMENTS,
+        finding_counts=manifest["reviews"]["counts"],
         ledger_ref=next(_proofs(run, "build_publication_candidate"))["hash"],
     )
     attested = {**manifest, "status": "attested", "attestation": digest_of(attestation)}
@@ -3452,7 +3525,7 @@ def _check_manifest(run: Run, manifest: Mapping[str, Any]) -> None:
         formatter=run.adapters.formatter,
         read_file=lambda name: run.store.get_asset_bytes(manifest["files"][name]),
     )
-    again = _manifest(run, "candidate", fields, manifest["files"])
+    again = _manifest(run, "candidate", fields, manifest["files"], manifest["reviews"])
     if manifest != again or manifest["claim_digest"] != run.state.digests["claim"]:
         raise ValidationError(
             "the candidate differs from a rebuild in its status, sources, predecessor or claim digest",
@@ -3462,7 +3535,7 @@ def _check_manifest(run: Run, manifest: Mapping[str, Any]) -> None:
 
 
 @_phase
-def promote_publication(run: Run, *, publication_dir: Path) -> PhaseResult:
+def promote_publication(run: Run, *, publication_dir: Path, allow_private: bool = False) -> PhaseResult:
     """Record the attested candidate as the current edition, then write it to publication_dir, which must exist.
 
     The edition is <slug>-<claim16>.json, the attested manifest with status promoted, and its files
@@ -3496,8 +3569,13 @@ def promote_publication(run: Run, *, publication_dir: Path) -> PhaseResult:
     run._aside = next(_proofs(run, "attest_publication"), None) is None
     if current and (run._aside or current["outputs"]["claim"] == run.state.digests["claim"]):
         edition = _edition(run, current)
+        _fresh(run, edition, event=current)
     else:
         edition = _judged_edition(run)
+    if edition["restricted"]:
+        if not allow_private:
+            raise _private()
+        privacy.private_directory(publication_dir)
     if not (publication_dir.is_dir() and os.access(publication_dir, os.W_OK)):
         raise PreconditionError(
             f"not a directory that can be written: {publication_dir}",
@@ -3549,6 +3627,13 @@ def _judged_edition(run: Run) -> dict[str, Any]:
             code="same_session",
             next_action="Have a verifier run attest_publication again in a fresh session, one that does nothing "
             "else. This session took part in another role, so its attestation no longer counts.",
+        )
+    _fresh(run, manifest)
+    if attestation["finding_counts"] != manifest["reviews"]["counts"]:
+        raise ValidationError(
+            "attestation review counts differ",
+            code="attestation_not_recorded",
+            next_action="Rebuild the candidate and attest it again.",
         )
     _require_no_doubt(run, event["seq"])
     audit, verification = _checked_audit(run), _load(run, "verification")
@@ -3612,12 +3697,34 @@ def _targets(run: Run, edition: Mapping[str, Any], folder: Path) -> dict[Path, b
     targets[path(claim, ".json")] = canonical_json_bytes(edition)
     if old_claim is None:
         return targets
-    old = _edition(run, next(event for event in _promotions(run) if event["outputs"]["claim"] == old_claim))
+    event = next(event for event in _promotions(run) if event["outputs"]["claim"] == old_claim)
+    old = _edition(run, event)
+    if old["restricted"] and not edition["restricted"]:
+        raise _private()
     old_digest, old_path = digest_of(old), path(old_claim, ".json")
     if latest in (digest, old_digest):
-        _require_out(old_path, old_digest, "superseded_edition_missing")
+        if latest == old_digest and edition["restricted"] and not old["restricted"]:
+            # The old public destination can never hold this correction. Retire its exact stored
+            # edition in the private destination and leave the public directory untouched.
+            for name, sha256 in sorted(old["files"].items()):
+                targets[path(old_claim, f"-{name}")] = run.store.get_asset_bytes(sha256)
+        else:
+            _require_out(old_path, old_digest, "superseded_edition_missing")
         targets[old_path] = canonical_json_bytes(old)
     else:
+        # This also publishes a cut-short predecessor. Rejudge its own rules and evidence,
+        # including new challenges. Findings about only the successor need not match its snapshot.
+        pins = _signed_inputs(run, old)
+        earlier = run.store.get_asset(pins["audit"])
+        marker = next((e for e in run.ledger.events() if e["hash"] == pins.get("results_started")), None)
+        if marker is None or marker["inputs"].get("contract") != old["contract_content_sha256"]:
+            raise BlockedError(
+                "the earlier edition has no result marker",
+                code="earlier_results_missing",
+                next_action="Restore the original ledger and store.",
+            )
+        contract = run.store.get_asset(marker["outputs"]["started"])["contract"]
+        _reviews(replace(run, contract=contract), earlier, pins)
         targets = _targets(run, old, folder) | targets
     retired = {**old, "status": "retired"}
     validate_manifest(retired)
@@ -3808,8 +3915,8 @@ def open_correction(run: Run, *, reason: str) -> PhaseResult:
 
     Afterwards the state holds only "supersedes", the asset of the edition to replace, and what was spent.
     Run every phase from register_sources again. The edition stays as it is until promote_publication retires
-    it, which also writes what is missing of it when its own promotion was cut short. reason is written to the
-    ledger, as the event's action, so it must hold no data.
+    it, which also writes what is missing of it when its own promotion was cut short. reason goes to the ledger for a
+    public correction, so it must hold no data. Private corrections omit the reason.
 
     Raises ValidationError: reason_missing, and attestation_not_recorded when nothing in the ledger attests that
     edition. Raises PreconditionError: no_promoted_edition, edition_elsewhere, and
@@ -3837,7 +3944,8 @@ def open_correction(run: Run, *, reason: str) -> PhaseResult:
             code="contract_version_older",
             next_action=f"Open the correction under version {version}, or under a newer one.",
         )
-    run._action = f"correct: {reason}"
+    private = edition["restricted"] or _sensitive_phase(run, "open_correction")
+    run._action = "correct restricted edition" if private else f"correct: {reason}"
     outputs = {"supersedes": current["outputs"]["edition"]}
     return PhaseResult("open_correction", outputs, {"claim_digest": edition["claim_digest"]})
 
@@ -3849,4 +3957,329 @@ def _version_of(run: Run, contract_sha256: str) -> int:
         for event in _events_of(run.ledger, run.contract["investigation"])
         if (event["phase"], event["status"]) == ("freeze_contract", "ok")
         and event["outputs"].get("contract") == contract_sha256
+    )
+
+
+def _private() -> PolicyDeniedError:
+    return PolicyDeniedError(
+        "this edition requires a private destination",
+        code="restricted_source",
+        next_action="Rebuild stale audits. Declare invented fixtures and use an explicit private export.",
+    )
+
+
+def _sensitive_phase(run: Run, phase: str) -> bool:
+    """Suppress free text from adapters and correction authors before it can enter the ledger."""
+    if phase in {"review_sheets", "review_contradictions", "record_finding"}:
+        return True
+    try:
+        pins: Mapping[str, str] = run.state.digests
+        if "registry" in pins and any(
+            source.get("restricted") for source in _load(run, "registry")["sources"]
+        ):
+            return True
+        if phase == "open_correction" and (current := _current(run)):
+            pins = _signed_inputs(run, _edition(run, current))
+        sources = run.store.get_asset(pins["sources"]) if "sources" in pins else []
+        return bool(_restrictions(run, sources))
+    except (BettongError, KeyError, TypeError, ValueError, OSError):
+        return True
+
+
+def _private_reader(run: Run) -> bool:
+    """Withhold subprocess output on incomplete history. Its proper gate reports the missing asset."""
+    try:
+        return bool(_restrictions(run))
+    except BettongError:
+        return True
+
+
+def _restrictions(run: Run, sources: Sequence[Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
+    events = _events_of(run.ledger, run.contract["investigation"])
+    # Do not let an unavailable reviewer document degrade to an unrestricted audit.
+    findings.rulings(run.store, events)
+    active = privacy.restrictions(
+        run.store, events, run.contract, _load(run, "sources") if sources is None else sources
+    )
+    if active and not run.contract.get("invented_fixtures"):
+        raise _private()
+    return active
+
+
+def _review_records(run: Run, audit: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    for pack in audit["packs"]:
+        yield from run.store.get_pack(pack["sha256"])
+
+
+def _review_list(run: Run, inputs: Mapping[str, str]) -> list[dict[str, Any]]:
+    try:
+        record: list[dict[str, Any]] = run.store.get_asset(inputs["review"])
+        return record
+    except (KeyError, BettongError):
+        raise BlockedError(
+            "the signed list of reviews is missing",
+            code="findings_missing",
+            next_action="Restore the qualification assets.",
+        ) from None
+
+
+def _reviews(run: Run, audit: Mapping[str, Any], inputs: Mapping[str, str] | None = None) -> dict[str, Any]:
+    pins = run.state.digests if inputs is None else inputs
+    events = _events_of(run.ledger, run.contract["investigation"])
+    if run.contract.get("replaces"):
+        from bettong.corrections import validate_replacements
+
+        validate_replacements(run.store, events, run.contract)
+    if _restrictions(run, run.store.get_asset(pins["sources"])) != audit["restrictions"]:
+        raise _private()
+    entries = None if run.contract["mode"] == "exploratory" else _review_list(run, pins)
+    return findings.judge(
+        run.store,
+        events,
+        run.contract,
+        _review_records(run, audit),
+        entries,
+        restricted=audit["restricted"],
+        actor=run.actor.session_id,
+    )
+
+
+def _signed_inputs(run: Run, manifest: Mapping[str, Any]) -> Mapping[str, str]:
+    for event in reversed(_events_of(run.ledger, run.contract["investigation"])):
+        if (
+            event["phase"] == "attest_publication"
+            and event["status"] == "ok"
+            and (
+                event["outputs"].get("attestation") == manifest["attestation"]
+                and event["inputs"]["contract"] == manifest["contract_content_sha256"]
+                and event["inputs"].get("claim") == manifest["claim_digest"]
+            )
+        ):
+            return cast(Mapping[str, str], event["inputs"])
+    raise ValidationError(
+        "the edition has no matching attestation",
+        code="attestation_not_recorded",
+        next_action="Restore the matching ledger and data root.",
+    )
+
+
+def _fresh(run: Run, manifest: Mapping[str, Any], *, event: Mapping[str, Any] | None = None) -> None:
+    pins = run.state.digests if event is None else _signed_inputs(run, manifest)
+    audit = run.store.get_asset(pins["audit"])
+    if _reviews(run, audit, pins) != manifest["reviews"]:
+        raise ValidationError(
+            "the findings have changed since this candidate was made",
+            code="candidate_mismatch",
+            next_action="Rebuild the candidate and have it attested again.",
+        )
+
+
+def _selected(run: Run) -> list[dict[str, Any]]:
+    if not next(_proofs(run, "qualify_investigation"), None):
+        raise PreconditionError(
+            "contradiction review requires qualification",
+            code="phase_out_of_order",
+            next_action="Qualify the investigation.",
+        )
+    entries = _review_list(run, run.state.digests)
+    if entries != review.select_entries(run.contract, _review_records(run, _load(run, "audit"))):
+        raise BlockedError(
+            "the requested entries differ from a rebuild",
+            code="findings_missing",
+            next_action="Restore the original review assets.",
+        )
+    return entries
+
+
+def _submit(run: Run, path: Path, *, rule: bool) -> PhaseResult:
+    events = _events_of(run.ledger, run.contract["investigation"])
+    submitted = findings.submitted(
+        run.store,
+        events,
+        run.contract,
+        run.folder,
+        path,
+        run.actor.session_id,
+        None if rule else _selected(run),
+    )
+    run._aside = rule or "manifest" in run.state.digests
+    return PhaseResult(
+        "record_finding" if rule else "review_contradictions",
+        {"findings": run.store.put_asset(submitted)},
+        {"recorded": len(submitted)},
+    )
+
+
+@_phase
+def review_contradictions(run: Run, findings_path: Path) -> PhaseResult:
+    """Record one falsifier session's JSON list of findings for a qualified run.
+
+    Partial lists count only for their entries. Raises finding_invalid, citation_not_found, same_session,
+    findings_missing and the errors of every phase. Stores the complete findings privately and logs their digest.
+    """
+    return _submit(run, findings_path, rule=False)
+
+
+@_phase
+def record_finding(run: Run, finding_path: Path) -> PhaseResult:
+    """Record a JSON finding about a rule after results, including exploratory work, without advancing the run.
+
+    Raises finding_invalid, citation_not_found, same_session, findings_missing and the errors of every phase.
+    The finding and any new documents are stored privately. The ledger holds the finding file's digest.
+    """
+    return _submit(run, finding_path, rule=True)
+
+
+@_phase
+def review_sheets(run: Run, directory: Path) -> PhaseResult:
+    """Write private JSON review sheets for a qualified run outside Git, in a new or empty directory.
+
+    The session must be an independent falsifier. Raises same_session, restricted_source, phase_out_of_order,
+    findings_missing, write_failed and the errors of every phase. The ledger records no rows or quotations.
+    """
+    run._aside = True
+    events = _events_of(run.ledger, run.contract["investigation"])
+    findings.independent(events, run.actor.session_id)
+    entries = _selected(run)
+    prior = findings.rulings(run.store, events)
+    by_key: defaultdict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for entry in entries:
+        by_key[entry["claim"], entry["unit"]].append(entry)
+
+    def write() -> None:
+        try:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            privacy.private_directory(directory)
+            if any(directory.iterdir()):
+                raise _private()
+        except OSError:
+            raise _private() from None
+
+        def one(entry: Mapping[str, Any], record: Mapping[str, Any] | None) -> None:
+            out = review.sheet(run.contract, entry, record)
+            out["prior"] = [
+                {
+                    "digest": key,
+                    "finding": r.item["finding"],
+                    "because": r.item["because"],
+                    "cites": r.item.get("cites", []),
+                }
+                for key, r in prior.items()
+                if r.item["target"]["entry"] == entry["entry"]
+            ]
+            write_atomic(directory / (entry["entry"] + ".json"), canonical_json_bytes(out))
+
+        for item in entries:
+            if item["unit"] is None:
+                one(item, None)
+        for record in _review_records(run, _load(run, "audit")):
+            subject = record["subject"]
+            for entry in by_key.get((subject["grain"]["claim_id"], subject["ref"]), ()):
+                one(entry, record)
+
+    run._then = write
+    return PhaseResult("review_sheets", {"review": digest_of(entries)}, {"entries": len(entries)})
+
+
+@_phase
+def export_summary(run: Run, path: Path) -> PhaseResult:
+    """Write only a cleared aggregate of a current, complete private edition to a new path.
+
+    Raises disclosure_denied for missing policy, small cells or overlapping results, restricted_source for
+    changed restrictions and the errors of promotion. Binds the exact output to its inputs in the ledger.
+    """
+    run._aside = True
+    current = _current(run)
+    if (
+        current is None
+        or current["inputs"]["contract"] != run.state.contract_content_sha256
+        or run.store.get_pointer("latest") != current["outputs"]["edition"]
+        or os.path.lexists(path)
+    ):
+        raise PolicyDeniedError(
+            "only the current completed edition may be summarized at a new path",
+            code="disclosure_denied",
+            next_action="Check the edition and destination.",
+        )
+    edition = _edition(run, current)
+    _fresh(run, edition, event=current)
+    inputs = _signed_inputs(run, edition)
+    audit = run.store.get_asset(inputs["audit"])
+    summary = privacy.summary(audit, _events_of(run.ledger, run.contract["investigation"]))
+    run._then = partial(write_atomic, path, canonical_json_bytes(summary))
+    return PhaseResult(
+        "export_summary",
+        {"summary": digest_of(summary), "audit": inputs["audit"], "edition": current["outputs"]["edition"]},
+        summary,
+    )
+
+
+def export_kit(
+    run: Run, out_dir: Path, *, allow_private: bool = False, workers: int | None = None
+) -> dict[str, str]:
+    """Export the run's audited evidence and latest matching manifest to a new replay kit.
+
+    Check the ledger before staging and hold its verified head during the write. A restricted edition needs
+    allow_private and a private parent directory. Raises restricted_source, phase_out_of_order, ledger_moved,
+    attestation_outdated and the review and replay-kit errors. Returns the file digests.
+    """
+    from bettong.replaykit import _build_replay_kit
+
+    run.store.require_writer()
+    head = run.ledger.head() or {}
+    run.ledger.verify(run.state.ledger_head)
+    pins = run.state.digests
+    current = _current(run)
+    if not next(_proofs(run, "build_audit_report"), None):
+        raise PreconditionError(
+            "no audit for this run", code="phase_out_of_order", next_action="Build the audit first."
+        )
+    audit = _load(run, "audit")
+    if (audit["restricted"] and not allow_private) or _restrictions(run) != audit["restrictions"]:
+        raise _private()
+    manifest = attestation = None
+    if "edition" in pins:
+        if (
+            not current
+            or current["outputs"]["edition"] != pins["edition"]
+            or run.store.get_pointer("latest") != pins["edition"]
+        ):
+            raise BlockedError(
+                "the edition is incomplete or retired",
+                code="attestation_outdated",
+                next_action="Finish promotion and use the current edition.",
+            )
+        manifest = _edition(run, current)
+        _fresh(run, manifest, event=current)
+        attestation = _load(run, "attestation")
+    elif "manifest" in pins:
+        if not next(_proofs(run, "build_publication_candidate"), None):
+            raise PreconditionError(
+                "the candidate is unrecorded", code="phase_out_of_order", next_action="Rebuild the candidate."
+            )
+        manifest = _load(run, "attested" if "attested" in pins else "manifest")
+        _fresh(run, manifest)
+        if "attested" in pins:
+            attestation = _load(run, "attestation")
+    elif any(
+        event["phase"] in ("review_contradictions", "record_finding") and event["status"] == "ok"
+        for event in run.ledger.events()
+    ):
+        _reviews(run, audit)
+    if _cut_short(run):
+        raise BlockedError(
+            "the latest promotion is incomplete",
+            code="attestation_outdated",
+            next_action="Finish promotion before exporting its kit.",
+        )
+    return _build_replay_kit(
+        out_dir,
+        contract=run.contract,
+        audit=audit,
+        evidence=Packs(audit["packs"], run.store.get_pack),
+        manifest=manifest,
+        attestation=attestation,
+        workers=run.workers.count if workers is None else workers,
+        allow_private=allow_private,
+        guard=partial(run.ledger.unchanged, head),
     )

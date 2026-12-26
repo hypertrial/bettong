@@ -3,14 +3,115 @@
   "title": "Publication manifest",
   "type": "object",
   "additionalProperties": false,
-  "required": [
+  "required": ["restricted", "restrictions", "reviews",
     "schema", "investigation", "status", "contract_content_sha256", "subject", "result", "example", "figure_alt",
     "limitation", "sources", "files", "claim_digest", "attestation", "supersedes",
     "audit_content_sha256", "headline"
   ],
   "properties": {
+    "restricted": {
+      "type": "boolean"
+    },
+    "restrictions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sha256",
+          "licence"
+        ],
+        "properties": {
+          "sha256": {
+            "$ref": "#/$defs/sha256"
+          },
+          "licence": {
+            "type": "string",
+            "minLength": 1
+          },
+          "disclosure": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "min_cell"
+            ],
+            "properties": {
+              "min_cell": {
+                "type": "integer",
+                "minimum": 5
+              }
+            }
+          }
+        }
+      }
+    },
+    "reviews": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "counts",
+        "digest",
+        "history"
+      ],
+      "properties": {
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [],
+          "properties": {
+            "rule-holds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "undecided": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "source-changed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "our-reading": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "entry",
+              "finding",
+              "cleared"
+            ],
+            "properties": {
+              "entry": {
+                "$ref": "#/$defs/sha256"
+              },
+              "finding": {
+                "enum": [
+                  "rule-holds",
+                  "undecided",
+                  "source-changed",
+                  "our-reading"
+                ]
+              },
+              "cleared": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
     "headline": {"anyOf": [{"$ref": "#/$defs/headline"}, {"type": "null"}]},
-    "schema": {"const": "bettong.manifest/5"},
+    "schema": {"const": "bettong.manifest/6"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "status": {"enum": ["draft", "candidate", "preliminary", "attested", "promoted", "retired"]},
     "contract_content_sha256": {"$ref": "#/$defs/sha256"},
@@ -100,6 +201,89 @@
             "type": "object",
             "propertyNames": {"enum": ["SAT", "UNSAT", "UNKNOWN", "ERROR", "TIMEOUT", "UNAVAILABLE", "missing", "not_recorded"]},
             "additionalProperties": {"type": "integer", "minimum": 0}
+          }
+        },
+        "corrections": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "label",
+            "versions",
+            "replaces"
+          ],
+          "properties": {
+            "label": {
+              "const": "rule corrected after results"
+            },
+            "versions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "version",
+                  "headline"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "headline": {
+                    "anyOf": [
+                      {
+                        "const": "unfinished"
+                      },
+                      {
+                        "$ref": "#/$defs/headline"
+                      }
+                    ]
+                  }
+                }
+              }
+            },
+            "replaces": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "claim",
+                  "reading",
+                  "instead_of",
+                  "finding"
+                ],
+                "properties": {
+                  "claim": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "reading": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "instead_of": {
+                    "$ref": "#/$defs/sha256"
+                  },
+                  "finding": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "event",
+                      "entry"
+                    ],
+                    "properties": {
+                      "event": {
+                        "$ref": "#/$defs/sha256"
+                      },
+                      "entry": {
+                        "$ref": "#/$defs/sha256"
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         },
         "change_counts": {

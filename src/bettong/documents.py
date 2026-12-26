@@ -67,10 +67,27 @@ def _document_problem(entry: object, ids: set[str], paths: set[str]) -> str:
     keys = set(_DOCUMENT_KEYS)
     if any(name in entry and entry[name] is None for name in ("from", "to")):
         keys.add("open_because")
+    optional = {name for name in ("restricted", "licence", "disclosure") if name in entry}
+    if optional:
+        if (
+            entry.get("restricted") is not True
+            or not isinstance(entry.get("licence"), str)
+            or not entry["licence"].strip()
+        ):
+            return ": restricted documents require a non-empty licence"
+        disclosure = entry.get("disclosure")
+        if "disclosure" in entry and not (
+            isinstance(disclosure, Mapping)
+            and disclosure.keys() == {"min_cell"}
+            and type(disclosure["min_cell"]) is int
+            and disclosure["min_cell"] >= 5
+        ):
+            return ": invalid disclosure policy"
+        keys.update(optional)
     if entry.keys() != keys:
         listed = ", ".join(_DOCUMENT_KEYS)
         return f" does not have exactly {listed}, and open_because when and only when from or to is null"
-    texts = [name for name in keys if name not in ("from", "to")]
+    texts = [name for name in keys if name not in ("from", "to", "restricted", "disclosure")]
     if not all(isinstance(entry[name], str) and entry[name].strip() for name in texts):
         return ": a field that is not a text"
     if not _ID.fullmatch(entry["id"]):
@@ -178,6 +195,47 @@ def _citations(claim: Mapping[str, Any]) -> Iterator[tuple[str, str, Any, bool]]
 def _quoted(quote: str, text: str) -> bool:
     """Return True when text holds quote as whole words; both with single spaces. Nothing else is folded."""
     return re.search(rf"(?<!\S)[{_OPENING}]*{re.escape(quote)}[{_CLOSING}]*(?!\S)", text) is not None
+
+
+def reading_quotes(claim: Mapping[str, Any], name: str) -> set[str]:
+    """Collect placed and nested citations already used for this reading or the whole claim."""
+    return {
+        " ".join(citation["quote"].split())
+        for reading, _, cites, _ in _citations(claim)
+        if reading in ("", name)
+        for citation in cites or ()
+    }
+
+
+def word_count(text: str) -> int:
+    """Count whitespace-separated tokens with at least one letter or digit."""
+    return sum(any(map(str.isalnum, word)) for word in text.split())
+
+
+def check_citation(
+    citation: Mapping[str, Any], texts: Mapping[str, str | None], *, minimum_words: int = _MIN_WORDS
+) -> None:
+    """Check one placed citation against the supplied document texts.
+
+    Raises ValidationError (citation_not_found) if its shape, document or quotation is invalid.
+    """
+    if (
+        not isinstance(citation, Mapping)
+        or citation.keys() != {"document", "place", "quote"}
+        or not all(isinstance(value, str) and value.strip() for value in citation.values())
+        or citation["document"] not in texts
+    ):
+        raise ValidationError(
+            "invalid citation", code="citation_not_found", next_action="Provide a valid citation."
+        )
+    words = citation["quote"].split()
+    text = texts[citation["document"]]
+    if word_count(citation["quote"]) < minimum_words or (
+        text is not None and not _quoted(" ".join(words), " ".join(text.split()))
+    ):
+        raise ValidationError(
+            "citation not found", code="citation_not_found", next_action="Provide a valid citation."
+        )
 
 
 def check_citations(claims: Sequence[Mapping[str, Any]], texts: Mapping[str, str | None]) -> None:

@@ -197,7 +197,10 @@ def test_a_built_manifest_has_the_specified_form_and_validates() -> None:
     assert all(document == built[0] for document in built)
     assert sorted(map(digest_of, built[0]["sources"])) == sorted(map(digest_of, sources))
     assert {**built[0], "sources": []} == {
-        "schema": "bettong.manifest/5",
+        "schema": "bettong.manifest/6",
+        "restricted": False,
+        "restrictions": [],
+        "reviews": {"counts": {}, "history": [], "digest": digest_of([])},
         "headline": AUDIT["headline"],
         "investigation": "synthetic-widgets",
         "status": "candidate",

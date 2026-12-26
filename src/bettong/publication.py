@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from itertools import batched
@@ -236,6 +237,7 @@ def build_manifest(
     audit: Mapping[str, Any] | None = None,
     attestation: str | None = None,
     supersedes: str | None = None,
+    reviews: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return a manifest for contract that validate_manifest(manifest, contract=contract) accepts.
 
@@ -246,6 +248,7 @@ def build_manifest(
     Unless the status is draft, the headline precedes the lab text and result ends with the audit's sentence
     about the second reader (fields gives the
     text before it); attestation is the digest of the attestation; supersedes is the claim digest of the edition replaced.
+    reviews gives stable review outcomes, including those cleared. A restricted edition has no lab fields or files.
     Not checked: that the audit agrees with the evidence, as the pipeline and verify_replay_kit do.
     Raises ValidationError: field_unknown (fields has a name outside FIELDS), source_invalid, contract_mismatch
     (also for an audit of another contract), and the other codes of validate_manifest and validate_contract. No
@@ -260,10 +263,18 @@ def build_manifest(
     validate_contract(contract)
     contract_sha256 = contract_content_sha256(contract)
     audit_sha256 = None if audit is None else _audit_content_sha256(audit, contract_sha256)
+    restrictions = [] if audit is None else audit["restrictions"]
+    if restrictions and (files or any(v is not None for v in fields.values())):
+        raise _refused("restricted_source", "a private edition cannot include formatter output or files")
     manifest = {
+        "restricted": bool(restrictions),
+        "restrictions": restrictions,
+        "reviews": dict(reviews)
+        if reviews is not None
+        else {"counts": {}, "history": [], "digest": digest_of([])},
         **dict.fromkeys(FIELDS),
         **fields,
-        "schema": "bettong.manifest/5",
+        "schema": "bettong.manifest/6",
         "headline": None if audit is None or status == "draft" else audit["headline"],
         "investigation": contract.get("investigation"),
         "status": status,
@@ -296,8 +307,31 @@ def _with_second(text: str | None, audit: Mapping[str, Any]) -> str:
 
 
 def _headline_text(audit: Mapping[str, Any]) -> str:
+    prefix = ""
+    if correction := audit["headline"]["history"].get("corrections"):
+
+        def counts(headline: Mapping[str, Any]) -> str:
+            return ", ".join(
+                f"{name} {item['units']} units, {item['fits']} fits, {item['contradicts']} contradiction"
+                f"{'' if item['contradicts'] == 1 else 's'}, {item['undecided']} undecided, {item['unavailable']} unavailable"
+                for name, item in sorted(headline["claims"].items())
+            )
+
+        versions = [
+            f"Version {old['version']} · "
+            + ("unfinished" if old["headline"] == "unfinished" else counts(old["headline"]))
+            for old in correction["versions"]
+        ]
+        versions.append("Current version · " + counts(audit["headline"]))
+        prefix = "Rule corrected after results. " + ". ".join(versions) + ". "
+    if audit["restricted"]:
+        prefix = (
+            "Private edition. Individual verdicts can reveal values. Lab text, evidence rows and figures are withheld. "
+            + prefix
+        )
     return (
-        "Bettong headline: "
+        prefix
+        + "Bettong headline: "
         + json.dumps(audit["headline"], sort_keys=True, separators=(",", ":"))
         + ". Bettong knows only the runs in this ledger."
     )
@@ -375,7 +409,7 @@ def validate_manifest(
     Nothing is derived for a draft, which carries no claims. An attestation is not checked here.
 
     Raises ValidationError: schema_invalid, draft_has_claims, file_name_invalid, source_invalid,
-    claim_digest_mismatch, contract_mismatch, status_not_allowed, file_mismatch, audit_mismatch,
+    claim_digest_mismatch, review_mismatch, restricted_source, contract_mismatch, status_not_allowed, file_mismatch, audit_mismatch,
     csv_mismatch, derivation_mismatch, figure_mismatch, and the codes of validate_contract and checked_packs
     (evidence_mismatch among them). Raises PreconditionError (validation_input_missing) for formatter without evidence or
     evidence without contract and audit, and the errors of derive_publication. Exceptions from read_file pass through. No lasting side effects.
@@ -398,6 +432,20 @@ def validate_manifest(
     require_public_urls(manifest["sources"])
     if manifest["claim_digest"] != claim_digest_for(manifest):
         raise _refused("claim_digest_mismatch", "claim_digest does not match the manifest content")
+    reviews = manifest["reviews"]
+    if not manifest["restricted"] and (
+        reviews["digest"] != digest_of(reviews["history"])
+        or Counter(reviews["counts"]) != Counter(item["finding"] for item in reviews["history"])
+    ):
+        raise _refused("review_mismatch", "the published review history and its totals differ")
+    if manifest["restricted"] != bool(manifest["restrictions"]):
+        raise _refused("restricted_source", "the restriction list does not match the private status")
+    if manifest["restricted"] and (
+        files
+        or manifest["reviews"]["history"]
+        or any(manifest[k] is not None for k in FIELDS if k != "result")
+    ):
+        raise _refused("restricted_source", "the private manifest contains an individual disclosure")
     if contract is not None:
         validate_contract(contract)
         if (manifest["contract_content_sha256"], manifest["investigation"]) != (
@@ -423,13 +471,19 @@ def validate_manifest(
             raise _refused(
                 "audit_mismatch", "the manifest was made from an audit with another frame or counts"
             )
+        if (
+            manifest["restrictions"] != audit["restrictions"]
+            or manifest["restricted"] != audit["restricted"]
+            or (audit["restricted"] and manifest["result"] != _with_second(None, audit))
+        ):
+            raise _refused("restricted_source", "the manifest does not reflect the audit's restrictions")
         if manifest["headline"] != audit["headline"] or not (manifest["result"] or "").startswith(
             _headline_text(audit) + " "
         ):
             raise _refused("audit_mismatch", "headline does not match the audit")
         if not (manifest["result"] or "").endswith(_added(audit)):
             raise _refused("audit_mismatch", "result does not say what the audit says of the second methods")
-    if evidence is None or contract is None or audit is None:
+    if evidence is None or contract is None or audit is None or audit["restricted"]:
         return
     rows = evidence_rows(evidence, contract=contract, listed=audit["packs"])
     fields, digests = derive_publication(

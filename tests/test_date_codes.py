@@ -6,11 +6,12 @@ from pathlib import Path
 
 import pytest
 import test_before_freezing as study
-from test_before_freezing import EARLY, Lab, asset, dated, parcels, raw, records, slip
+from test_before_freezing import EARLY, Lab, dated, parcels, raw, records, slip
 
+from bettong import pipeline
 from bettong.canonical import file_sha256
 from bettong.documents import compile_contract, row_date, row_dates
-from bettong.replaykit import build_replay_kit, verify_replay_kit
+from bettong.replaykit import verify_replay_kit
 from bettong.solver import run_solver
 
 drafted, frozen = study.drafted, study.frozen
@@ -132,9 +133,8 @@ def test_missing_date_is_unknown_in_frozen_run_and_kit(
             assert json.loads(record["derivation"]["payload"])["reason"] == "no_date"
         else:
             assert "data:no_date" in [item["id"] for item in record["subclaims"]]
-    audit = asset(run, "audit")
-    packs = [run.store.get_pack(pack["sha256"]) for pack in asset(run, "evidence")["packs"]]
-    build_replay_kit(tmp_path / "kit", contract=run.contract, audit=audit, evidence=packs, workers=1)
+    with lab.open("session-kit") as current:
+        pipeline.export_kit(current, tmp_path / "kit", workers=1)
     result = verify_replay_kit(tmp_path / "kit", solver=run_solver, workers=1)
     assert result.blocking is None
     assert result.inconclusive

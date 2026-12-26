@@ -39,6 +39,7 @@ PHASES = [
     "check_population",
     "build_audit_report",
     "qualify_investigation",
+    "review_contradictions",
     "build_publication_candidate",
     "attest_publication",
     "promote_publication",

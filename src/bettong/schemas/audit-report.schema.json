@@ -3,13 +3,88 @@
   "title": "Audit report",
   "type": "object",
   "additionalProperties": false,
-  "required": [
+  "required": ["ledger_bound", "restricted", "restrictions", "verdict_totals",
     "schema", "investigation", "contract_content_sha256", "frame", "counts", "claims", "packs", "made_by", "inputs",
     "second_reader", "documents", "example", "headline"
   ],
   "properties": {
+    "ledger_bound": {"type": "boolean"},
+    "restricted": {
+      "type": "boolean"
+    },
+    "restrictions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sha256",
+          "licence"
+        ],
+        "properties": {
+          "sha256": {
+            "$ref": "#/$defs/sha256"
+          },
+          "licence": {
+            "type": "string",
+            "minLength": 1
+          },
+          "disclosure": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "min_cell"
+            ],
+            "properties": {
+              "min_cell": {
+                "type": "integer",
+                "minimum": 5
+              }
+            }
+          }
+        }
+      }
+    },
+    "verdict_totals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "SAT",
+        "UNSAT",
+        "UNKNOWN",
+        "TIMEOUT",
+        "ERROR",
+        "UNAVAILABLE"
+      ],
+      "properties": {
+        "SAT": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "UNSAT": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "UNKNOWN": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "TIMEOUT": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ERROR": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "UNAVAILABLE": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
     "headline": {"$ref": "#/$defs/headline"},
-    "schema": {"const": "bettong.audit-report/6"},
+    "schema": {"const": "bettong.audit-report/7"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "contract_content_sha256": {"$ref": "#/$defs/sha256"},
     "frame": {
@@ -164,6 +239,89 @@
             "type": "object",
             "propertyNames": {"enum": ["SAT", "UNSAT", "UNKNOWN", "ERROR", "TIMEOUT", "UNAVAILABLE", "missing", "not_recorded"]},
             "additionalProperties": {"type": "integer", "minimum": 0}
+          }
+        },
+        "corrections": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "label",
+            "versions",
+            "replaces"
+          ],
+          "properties": {
+            "label": {
+              "const": "rule corrected after results"
+            },
+            "versions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "version",
+                  "headline"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "headline": {
+                    "anyOf": [
+                      {
+                        "const": "unfinished"
+                      },
+                      {
+                        "$ref": "#/$defs/headline"
+                      }
+                    ]
+                  }
+                }
+              }
+            },
+            "replaces": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "claim",
+                  "reading",
+                  "instead_of",
+                  "finding"
+                ],
+                "properties": {
+                  "claim": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "reading": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "instead_of": {
+                    "$ref": "#/$defs/sha256"
+                  },
+                  "finding": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "event",
+                      "entry"
+                    ],
+                    "properties": {
+                      "event": {
+                        "$ref": "#/$defs/sha256"
+                      },
+                      "entry": {
+                        "$ref": "#/$defs/sha256"
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         },
         "change_counts": {

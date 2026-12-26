@@ -14,7 +14,15 @@
         "required": [
           "id", "owner", "endpoint_hosts", "terms_url", "attribution", "credentials", "freshness", "last_reviewed"
         ],
+        "dependentRequired": {"licence": ["restricted"], "disclosure": ["restricted"]},
+        "allOf": [{"if": {"required": ["restricted"]}, "then": {"required": ["licence"]}}],
         "properties": {
+          "restricted": {"const": true},
+          "licence": {"type": "string", "pattern": "\\S"},
+          "disclosure": {
+            "type": "object", "additionalProperties": false, "required": ["min_cell"],
+            "properties": {"min_cell": {"type": "integer", "minimum": 5}}
+          },
           "id": {"type": "string", "pattern": "^[A-Za-z0-9._-]+(?!\\n)$"},
           "owner": {"$ref": "#/$defs/text"},
           "endpoint_hosts": {"type": "array", "items": {"$ref": "#/$defs/text"}},

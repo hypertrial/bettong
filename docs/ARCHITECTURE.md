@@ -52,6 +52,10 @@ One line each, in `src/bettong/`:
 - `leanbridge`: runs a lab's external re-decider, and combines verdicts from several methods.
 - `headline`: streams the verdict-bearing counts used by the audit and replay kit.
 - `history`: matches readings and units against earlier ledger events.
+- `review`: selects contradiction entries and prepares private evidence sheets.
+- `findings`: validates independent submissions and derives their effect from ledger history.
+- `corrections`: checks declarations that replace previously exposed rules.
+- `privacy`: derives sticky restrictions and checks private destinations and aggregate disclosure.
 - `checker`: checks the pinned files of lab checkers.
 - `second`: runs the second reader on copies of its files and the raw files, sorts its output on disk, and compares
   it with our rows, pairs and verdicts.
@@ -91,8 +95,8 @@ a separate `results_started` marker before decisions.
    of rows and claim.
 8. `build_audit_report` (operator): counts the verdicts from the packs, compares those of `lab` claims with the
    second reader's, checks coverage and writes the audit.
-9. `qualify_investigation` (operator or falsifier): runs the gates that need no attestation.
-10. `build_publication_candidate` (operator): builds the candidate manifest, its CSV and its figure.
+9. `qualify_investigation` (operator or falsifier): runs the gates that need no attestation and selects review entries. Independent falsifier sessions review them before a candidate.
+10. `build_publication_candidate` (operator): checks current findings and builds the candidate manifest and permitted files.
 11. `attest_publication` (verifier): runs every check again in its own session, then signs the claim digest.
 12. `promote_publication` (operator or verifier): records the edition in the ledger, then writes the files.
 
@@ -351,3 +355,15 @@ Replay kits, publication and budgets:
   `pipeline`. A change to one of them changes the digest of an identical result.
 - `max_total_bytes` and `max_objects` count the acquired source files only, not assets or publication files.
 - `check` ignores hidden `.tmp` files left by a crash. Do not treat them as results.
+
+## Review and restricted material
+
+The selection contains hashes and metadata, with evidence supplied in private sheets. Findings are stored as assets
+and their ledger events bind their digests. Candidate, attestation, promotion, retry and export rederive the review
+decision and restrictions from history. Two independent falsifier sessions can clear a mistaken blocking finding.
+Changes in findings or restrictions require a fresh candidate and attestation. [REVIEW.md](REVIEW.md) specifies the
+selection, submission and correction rules. Kits cannot independently reconstruct ledger history.
+
+Restricted hashes remain restricted after later registry changes. A restricted candidate omits individual publication
+files and formatter output. Promotion and kits require private destinations and explicit consent to private output.
+Only a checked aggregate can be released publicly, under the disclosure and overlap rules in the review guide.

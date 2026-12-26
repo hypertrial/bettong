@@ -146,6 +146,7 @@ def build_audit(
     second_reader: Mapping[str, Any] | Callable[[], Mapping[str, Any]],
     example: Mapping[str, Any] | None = None,
     history: Mapping[str, Any] | None = None,
+    restrictions: Sequence[Mapping[str, Any]] = (),
     inspect_pack: Callable[[Sequence[Mapping[str, Any]]], None] | None = None,
 ) -> dict[str, Any]:
     """Return an audit report built from packs of sealed evidence records.
@@ -160,6 +161,7 @@ def build_audit(
     their files' names. example is what the ledger and compare_readers know of the worked example: {"sha256"} with
     cases, reviewers, no_near_miss and, for a pinned version, other_session and refused; None: what the contract
     says alone. gate_failures holds its sha256 or none_because against the contract.
+    restrictions lists the effective licences and disclosure rules. verdict_totals separates all six statuses.
     history supplies ledger-derived facts copied into the headline after counting; None gives an empty map.
     inspect_pack, if given, runs once for each fully checked pack as it is counted.
     The result is validated against the audit-report schema.
@@ -167,6 +169,7 @@ def build_audit(
     """
     entries: list[Mapping[str, Any]] = []
     headline = Headline(contract)
+    totals = dict.fromkeys(COUNT_FOR, 0)
 
     def listed() -> Checked:
         for entry, records in checked_packs(evidence, contract=contract, need="records"):
@@ -174,13 +177,18 @@ def build_audit(
             if inspect_pack is not None:
                 inspect_pack(records)
             for record in records:
+                totals[record["verdict"]] += 1
                 headline.add(entry["claim_id"], record)
             yield entry, records
 
     claims = recount_frame(contract, listed(), expected_refs)
     audit = {
-        "schema": "bettong.audit-report/6",
+        "schema": "bettong.audit-report/7",
         "headline": headline.result(history),
+        "ledger_bound": history is not None,
+        "restricted": bool(restrictions),
+        "restrictions": list(restrictions),
+        "verdict_totals": totals,
         "investigation": contract["investigation"],
         "contract_content_sha256": contract_content_sha256(contract),
         "frame": {**frame, "expected": {claim_id: counts["expected"] for claim_id, counts in claims.items()}},
