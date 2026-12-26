@@ -37,6 +37,7 @@ _MIN_WORDS = 5
 _TIMEOUT_SECONDS = 60  # for each solve; a case of an example is small
 _OUTCOMES = {"fits": "fits", "fails": "contradicts", "undecided": "unknown"}
 _NOT_EXACT = "sides_not_exact"
+_ADVICE = "move one of the two terms across the equation"
 # The keys the example schema names: only these go into the path of a problem, any other key may be data.
 _EXAMPLE_KEYS = frozenset(
     "schema made_from copies_confirmed cases id claim unit_ref files rows readings verdict outcome equations "
@@ -261,19 +262,17 @@ def effective(
     claim_id: str,
     dates: Iterable[date | None],
 ) -> list[str]:
-    """Return the ids of the readings of a "linear" claim that apply to a unit, in declared order.
+    """Return the ids of the readings of a claim that apply to a unit, in declared order.
 
     Params: claims and documents of a checked contract; dates holds row_date of every row of the unit. A reading
     applies when every date lies inside every document it cites, ends included. None among the dates, or no date
-    at all, and no reading applies.
-    Raises ValidationError: claim_unknown (no such "linear" claim) and contract_invalid. No side effects.
+    at all, and no reading applies. A "lab" claim counts as one reading, "lab", that cites what the claim cites.
+    Raises ValidationError: claim_unknown (no such claim) and contract_invalid. No side effects.
     """
-    claim = next((claim for claim in claims if claim["id"] == claim_id and claim["check"] == "linear"), None)
+    claim = next((claim for claim in claims if claim["id"] == claim_id), None)
     if claim is None:
         raise ValidationError(
-            f'no claim {_named(claim_id)} whose check is "linear"',
-            code="claim_unknown",
-            next_action='Name a declared claim whose check is "linear".',
+            f"no claim {_named(claim_id)}", code="claim_unknown", next_action="Name a declared claim."
         )
     spans = {
         entry["id"]: (
@@ -282,9 +281,13 @@ def effective(
         )
         for entry in documents
     }
-    cited: dict[str, set[str]] = {reading["id"]: set() for reading in claim["readings"]}
+    lab = claim["check"] == "lab"
+    names = ["lab"] if lab else [reading["id"] for reading in claim["readings"]]
+    cited: dict[str, set[str]] = {name: set() for name in names}
     quoted: set[str] = set()  # readings that cite for themselves
     for reading, _, cites, placed in _citations(claim):
+        if lab:
+            reading = "lab"
         if reading and cites:
             cited[reading].update(cite["document"] for cite in cites)
             if placed:
@@ -393,7 +396,7 @@ class Mismatch:
 
     expected is what the example says and found what Bettong finds; both may hold data. case is the case's id and
     position its place in "cases", "" and None for the example as a whole; reading and equation are "" and None
-    where none is meant; side is "left", "right" or "".
+    where none is meant; side is "left", "right" or "". advice says what the author can do, without data.
     """
 
     case: str
@@ -404,6 +407,7 @@ class Mismatch:
     name: str
     expected: str | None
     found: str | None
+    advice: str = ""
 
 
 def places(mismatches: Iterable[Mismatch]) -> list[str]:
@@ -417,7 +421,8 @@ def places(mismatches: Iterable[Mismatch]) -> list[str]:
             item.side,
             item.name,
         ]
-        found.append(" ".join(part for part in parts if part))
+        line = " ".join(part for part in parts if part)
+        found.append(f"{line}: {item.advice}" if item.advice else line)
     return found
 
 
@@ -481,7 +486,8 @@ def _case(rules: Rules, position: int, case: Mapping[str, Any]) -> Iterator[Mism
         equation: int | None = None,
         side: str = "",
     ) -> Mismatch:
-        return Mismatch(case["id"], position, reading, equation, side, name, expected, found)
+        advice = _ADVICE if found == _NOT_EXACT else ""
+        return Mismatch(case["id"], position, reading, equation, side, name, expected, found, advice)
 
     claim_id, rows = case["claim"], case["rows"]
     claim = rules.claims.get(claim_id)
@@ -554,18 +560,17 @@ def check_example(
 
 
 def _used_fields(rules: Rules, claim_id: str) -> list[tuple[str, str]]:
-    """Return (table, field) of each field a claim uses, those only tested for being there included, sorted."""
+    """Return (table, field) of each field a claim uses, those only filtered on included, sorted."""
     claim = rules.claims[claim_id]
-    present = {
+    filtered = {
         (item.table, name)
         for reading in claim.readings
         for _, terms in reading.equations
         for _, term in terms
         for item in (term, *term.times)
-        for name, keep, _ in item.where
-        if keep is None
+        for name, _, _ in item.where
     }
-    return sorted(present.union(claim.fields, *(reading.radius for reading in claim.readings)))
+    return sorted(filtered.union(claim.fields, *(reading.radius for reading in claim.readings)))
 
 
 def _fits_wider(
@@ -711,7 +716,13 @@ class _Words:
             line = f"  only the rows where {self.number(rule['field'])} is one of {_codes(rule['keep'])}"
             if dropped := [code for code in rule.get("drop", ()) if code not in field["missing"]]:
                 line += f"; a row where it is one of {_codes(dropped)} is left out"
-            lines.append(line + "; any other text there makes the reading UNKNOWN")
+            line += "; any other text there makes the reading UNKNOWN"
+            if field["missing"]:
+                line += (
+                    f"; a missing code there ({_codes(field['missing'])}) makes the reading UNKNOWN too, even "
+                    "one listed as kept, unless the row is left out for a text named as left out"
+                )
+            lines.append(line)
         if "weight" in term:
             lines.append(f"  each row's value multiplied by that row's {self.number(term['weight'])}")
         for item in term.get("times", ()):
@@ -810,12 +821,11 @@ def in_words(contract_part: Mapping[str, Any], rules: Rules) -> str:
             if table in claim.get("expect", {}):
                 line += f". Expected: {words.expected(table, claim['expect'][table])}"
             out.append(line)
-        out.append("Missing codes of the numbers used:")
+        out.append("Missing codes of the fields used:")
         for table, name in _used_fields(rules, claim["id"]):
-            field = words.fields[f"{table}.{name}"]
-            if field["kind"] == "number":
-                codes = "; ".join(f"{at}) {code!r}" for at, code in enumerate(sorted(field["missing"]), 1))
-                out.append(f"- {table}.{name}: {codes or 'none'}")
+            missing = sorted(words.fields[f"{table}.{name}"]["missing"])
+            codes = "; ".join(f"{at}) {code!r}" for at, code in enumerate(missing, 1))
+            out.append(f"- {table}.{name}: {codes or 'none'}")
         if not compiled.readings:
             out.append("The checker is given:")
             for ref in claim["fields"]:
