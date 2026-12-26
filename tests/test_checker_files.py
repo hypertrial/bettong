@@ -331,3 +331,21 @@ def test_repinned_standalone_function_helper(modules: Path, nested: bool, fresh:
         _check(document, checker)
     else:
         _refused("checker_changed", _check, document, checker)
+
+
+@pytest.mark.parametrize("use_instance", [False, True])
+def test_repinned_standalone_helper_class_is_refused_on_first_check(
+    modules: Path, use_instance: bool
+) -> None:
+    path = modules / "widget_standalone.py"
+    call = "helper" if use_instance else "Helper()"
+    source = (
+        "class Helper:\n    def calculate(self):\n        return 1\n"
+        "helper = Helper()\n"
+        f"class Checker:\n    def check(self):\n        return {call}.calculate()\n"
+    )
+    path.write_text(source, encoding="utf-8")
+    checker = importlib.import_module("widget_standalone").Checker()
+    path.write_text(source.replace("return 1", "return 222"), encoding="utf-8")
+    assert checker.check() == 1
+    _refused("checker_changed", _check, _document(modules, "widget_standalone.py"), checker)

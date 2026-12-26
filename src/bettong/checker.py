@@ -76,22 +76,23 @@ def _loaded_source(path: Path, sha: str, module: ModuleType | None, checker: obj
                 if inspect.isclass(value) and value.__module__ == module.__name__
             )
     seen: set[type] = set()
-    while classes:
-        cls = classes.pop()
-        if cls in seen:
-            continue
-        seen.add(cls)
-        for value in vars(cls).values():
-            if inspect.isclass(value) and value.__module__ == cls.__module__:
-                classes.append(value)
-            elif isinstance(value, (staticmethod, classmethod)):
-                functions.append(value.__func__)
-            elif isinstance(value, property):
-                functions.extend((value.fget, value.fset, value.fdel))
-            elif inspect.isfunction(value):
-                functions.append(value)
     seen_functions: set[int] = set()
-    while functions:
+    while functions or classes:
+        if classes:
+            cls = classes.pop()
+            if cls in seen:
+                continue
+            seen.add(cls)
+            for value in vars(cls).values():
+                if inspect.isclass(value) and value.__module__ == cls.__module__:
+                    classes.append(value)
+                elif isinstance(value, (staticmethod, classmethod)):
+                    functions.append(value.__func__)
+                elif isinstance(value, property):
+                    functions.extend((value.fget, value.fset, value.fdel))
+                elif inspect.isfunction(value):
+                    functions.append(value)
+            continue
         function = functions.pop()
         if inspect.ismethod(function):
             function = function.__func__
@@ -114,6 +115,10 @@ def _loaded_source(path: Path, sha: str, module: ModuleType | None, checker: obj
                     helper = function.__globals__.get(instruction.argval)
                     if inspect.isfunction(helper):
                         functions.append(helper)
+                    else:
+                        cls = helper if inspect.isclass(helper) else type(helper)
+                        if cls.__module__ == function.__module__:
+                            classes.extend(cls.__mro__)
 
 
 def check_checker(contract: Mapping[str, Any], checker: object | None) -> None:

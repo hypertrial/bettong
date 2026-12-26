@@ -946,7 +946,7 @@ def decide_record(
     else:
         rules = dated_rules(under.rules, claim_id, out)
         applicable_late = [name for name in late if name not in (out or ())]
-        timely_data = _timely_data(rules, claim_id, rows, data, late)
+        timely_data = _timely_data(under.rules, claim_id, rows, data, late)
         decision = decide(
             rules,
             claim_id,
@@ -1108,7 +1108,7 @@ def replay_declared(
     else:
         rules = dated_rules(under.rules, claim_id, out)
         applicable_late = [name for name in record["late"] if name not in (out or ())]
-        timely_data = _timely_data(rules, claim_id, rows, data, record["late"])
+        timely_data = _timely_data(under.rules, claim_id, rows, data, record["late"])
         status, reason = replay_decision(
             rules,
             claim_id,

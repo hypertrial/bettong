@@ -13,7 +13,8 @@ from bettong.testing import exploratory_contract
 
 
 @pytest.mark.parametrize(("total", "expected"), [("3.0", "SAT"), ("4.5", "UNSAT")])
-def test_out_of_period_late_missing_field_does_not_veto(total: str, expected: str) -> None:
+@pytest.mark.parametrize("new_extra", [True, False])
+def test_out_of_period_late_missing_field_does_not_veto(total: str, expected: str, new_extra: bool) -> None:
     tank = deepcopy(TANK)
     tank["fields"].extend(
         [_number("extra", "litres"), {"id": "day", "kind": "text", "meaning": "day", "missing": [""]}]
@@ -21,7 +22,7 @@ def test_out_of_period_late_missing_field_does_not_veto(total: str, expected: st
     late = flows("late", "1/2")
     late["uses"]["tank.extra"] = late["uses"].pop("tank.total")
     late["equations"][0]["left"] = [{"field": "tank.extra"}]
-    claim = linear(flows("half-hours", "1/2"), late)
+    claim = linear(flows("half-hours", "1/2"), late, flows("other", "1"))
     golden = {"golden_ref": "g", "golden_sha256": "0" * 64, "expected": {"total": {"g": "SAT"}}}
     under = replayer(exploratory_contract(tables=[tank, LOGS], claims=[claim], regression=golden))
     dates = {
@@ -30,6 +31,7 @@ def test_out_of_period_late_missing_field_does_not_veto(total: str, expected: st
             (
                 ("half-hours", date(2020, 1, 1).toordinal(), date(2020, 12, 31).toordinal()),
                 ("late", date(2021, 1, 1).toordinal(), date(2021, 12, 31).toordinal()),
+                ("other", date(2020, 1, 1).toordinal(), date(2020, 12, 31).toordinal()),
             ),
         )
     }
@@ -50,12 +52,20 @@ def test_out_of_period_late_missing_field_does_not_veto(total: str, expected: st
     }
     sources = {digest: {"id": "s", "url": "local:s", "sha256": digest}}
     record, _ = decide_record(
-        under, "total", "u", rows, sources, timeout_seconds=under.timeout, late=["late"]
+        under,
+        "total",
+        "u",
+        rows,
+        sources,
+        timeout_seconds=under.timeout,
+        late=["late", "other"] if new_extra else ["other"],
     )
     assert record["left_out"] == ["late"]
-    assert record["verdict"] == expected
     assert record["with_late"] == "UNAVAILABLE"
-    assert replay_declared(record, under, timeout_seconds=under.timeout).status == "verified"
+    # A missing field of a pre-existing reading still has its original effect when another reading is added.
+    assert record["verdict"] == (expected if new_extra else "UNAVAILABLE")
+    outcome = replay_declared(record, under, timeout_seconds=under.timeout)
+    assert outcome.status == ("verified" if new_extra else "inconclusive")
 
 
 @pytest.mark.parametrize("late_field", ["tank.extra", "logs.extra"])

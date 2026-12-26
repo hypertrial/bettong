@@ -11,7 +11,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from heapq import merge
-from itertools import groupby
+from itertools import batched, groupby
 from operator import itemgetter
 from typing import Any
 
@@ -123,9 +123,14 @@ class _Frame:
         pack = self.read(self.packs[at])
         return pack[bisect_right(pack, key) - 1] == key
 
-    def pairs(self) -> Iterator[tuple[str, str]]:
-        for sha in self.packs:
-            yield from self.read(sha)
+    def units(self, claim: str) -> Iterator[str]:
+        at = max(0, bisect_right(self.first, (claim, "")) - 1)
+        for index in range(at, len(self.packs)):
+            if self.first[index][0] > claim:
+                return
+            for key, unit in self.read(self.packs[index]):
+                if key == claim:
+                    yield unit
 
 
 @dataclass
@@ -395,9 +400,20 @@ class History:
                 names[old].append((i, claim))
 
         def former(i: int, claim: str) -> Iterator[tuple[str, int, str]]:
-            for key, unit in self.before[i].frame.pairs():
-                if key == claim:
-                    yield unit, i, claim
+            for unit in self.before[i].frame.units(claim):
+                yield unit, i, claim
+
+        def missing_units(
+            name: str, sources: Sequence[Iterator[tuple[str, int, str]]]
+        ) -> Iterator[tuple[int, str, str]]:
+            for unit, run in groupby(merge(*sources), key=itemgetter(0)):
+                if name in present and self.now.frame.has(present[name], unit):
+                    continue
+                latest = (-1, "", unit)
+                for _, i, claim in run:
+                    if self.before[i].evidence:
+                        latest = (i, claim, unit)
+                yield latest
 
         results: dict[str, dict[str, int]] = {}
         for name, identities in names.items():
@@ -410,14 +426,11 @@ class History:
                 if prior.evidence or key not in distinct:
                     distinct[key] = i, claim
             sources = [former(i, claim) for i, claim in distinct.values()]
-            for unit, run in groupby(merge(*sources), key=itemgetter(0)):
-                if name in present and self.now.frame.has(present[name], unit):
-                    continue
-                latest = None
-                for _, i, claim in run:
-                    if self.before[i].evidence:
-                        latest = self.before[i], claim
-                counts[self.verdict(*latest, unit) if latest else "not_recorded"] += 1
+            # Visits to any one prior claim are sequential within a batch, even when the frames interleave.
+            for batch in batched(missing_units(name, sources), 4096):
+                for i, claim, unit in sorted(batch):
+                    verdict = "not_recorded" if i < 0 else self.verdict(self.before[i], claim, unit)
+                    counts[verdict] += 1
             if counts:
                 results[name] = dict(counts)
         return results

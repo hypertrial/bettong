@@ -185,3 +185,66 @@ def test_changed_description_survives_audit_storage_and_qualification(tmp_path: 
         headline = asset(run, "manifest")["headline"]
         assert headline["history"]["change_counts"]["descriptions"] == 1
         assert headline["claims"]["total"]["late_changes"] == 1
+
+
+def test_removed_units_in_interleaved_frames_read_each_evidence_pack_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bettong.canonical import canonical_json_bytes, digest_of
+    from bettong.contracts import contract_content_sha256
+    from bettong.history import marker_outputs
+    from bettong.store import Store
+
+    lab = study(tmp_path / "lab")
+    contract = load_contract(lab.contract_path)
+    store = Store(tmp_path / "store")
+    events = []
+    evidence_packs = set()
+    for i in range(4):
+        units = [f"u{j:03}" for j in range(i, 90, 3)] if i < 3 else ["new"]
+        frame = [["total", key] for key in units]
+        pack = store.put_pack(canonical_json_bytes([*pair, True]) for pair in frame)
+        inputs = {
+            "frame": store.put_asset(frame),
+            "units": store.put_asset({"packs": [pack]}),
+            "observations": store.put_asset({"packs": []}),
+        }
+        if i == 3:
+            break
+        records = store.put_pack(
+            canonical_json_bytes({"subject": {"ref": key}, "verdict": "UNSAT"}) for key in units
+        )
+        evidence_packs.add(records)
+        index = store.put_asset({"packs": [{"claim_id": "total", "first": units[0], "sha256": records}]})
+        started = store.put_asset({"contract": contract, "version": "synthetic"})
+        header = {"actor": {"session_id": str(i)}, "status": "ok"}
+        marker = {
+            **header,
+            "seq": i * 2,
+            "hash": digest_of(i),
+            "phase": "results_started",
+            "inputs": {"contract": contract_content_sha256(contract)},
+            "outputs": marker_outputs(contract, inputs, started),
+        }
+        events += [
+            marker,
+            {
+                **header,
+                "seq": i * 2 + 1,
+                "phase": "check_population",
+                "inputs": {**marker["inputs"], **inputs, "results_started": marker["hash"]},
+                "outputs": {"evidence": index},
+            },
+        ]
+    reads = []
+    original = store.get_pack
+
+    def read(sha: str) -> Any:
+        if sha in evidence_packs:
+            reads.append(sha)
+        return original(sha)
+
+    monkeypatch.setattr(store, "get_pack", read)
+    report = History(store, events, contract, inputs).report()
+    assert report["no_longer_expected"] == {"total": {"UNSAT": 90}}
+    assert sorted(reads) == sorted(evidence_packs)
