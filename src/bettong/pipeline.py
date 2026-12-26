@@ -2147,6 +2147,7 @@ def _decide_linear(
             )  # checked by the store; the worker reads it too
             marks = None
             if claim_id is not None and not attempt.history.uniform:
+                attempt.history.prepare(units)
                 marks = [attempt.history.marks(claim_id, unit) for unit in units]
             seconds = _time_left(run)
             _charge_solver(run, need)
@@ -2370,6 +2371,8 @@ def _records(
     """Yield each unit with the line of its record, checking one unit at a time, and count the verdicts."""
     unit_refs = list(unit_refs)
     _require_effective(rules, claim_id, unit_refs, units, sha256)  # before the first decision of the pack
+    if run._attempt is not None:
+        run._attempt.history.prepare(unit_refs)
     for unit in unit_refs:
         _time_left(run)
         record = _check_unit(run, rules, claim_id, unit, _unpacked(rules, units[unit]), sources)
@@ -2881,7 +2884,7 @@ def _audit(run: Run, window: str, verdicts: str | None = None, *, verify: bool =
     audit = build_audit(
         contract=run.contract,
         history=report,
-        inspect_record=partial(history.inspect, report, verify),
+        inspect_pack=partial(history.inspect_pack, report, verify),
         frame={"kind": FRAME_KIND[run.contract["mode"]], "window": window},
         evidence=_evidence(run, index),
         expected_refs=_frame_pairs(run),
@@ -3037,7 +3040,7 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
         "controls": controls,
     }
     packs = _evidence(run, audit)
-    failures: list[dict[str, str]] = []
+    failures: list[dict[str, str]] | None = None
     replayed = 0
     unproven = {claim_id: 0 for claim_id, count in sorted(readings.items()) if count}
     try:
@@ -3061,10 +3064,11 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
     except (BettongError, KeyboardInterrupt) as error:
         code = error.code if isinstance(error, BettongError) else "interrupted"
         # Without what the gate had collected: what needs no pack is judged again.
-        failures = failures or [
-            *gate_failures(audit, run.contract, audit["claims"]),
-            *qualify(golden=golden, controls=controls).failures,
-        ]
+        if failures is None:
+            failures = [
+                *gate_failures(audit, run.contract, audit["claims"], readers_checked=False),
+                *qualify(golden=golden, controls=controls).failures,
+            ]
         if code not in NOT_JUDGED or not failures:
             raise
         # The error alone would look harmless, and hide the failures already found.

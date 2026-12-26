@@ -99,11 +99,11 @@ def _best(
 class _Frame:
     """Search the sorted pair packs with a bounded cache of their contents."""
 
-    def __init__(self, store: Store, digest: str, claims: int) -> None:
+    def __init__(self, store: Store, digest: str) -> None:
         self.store = store
         self.packs = store.get_asset(digest)["packs"]
-        # Scan one current pack per claim without evicting the other claims between consecutive units.
-        self.read = lru_cache(maxsize=max(4, 2 * claims))(self._read)
+        # Never keep an entire frame just because it has many claims.
+        self.read = lru_cache(maxsize=8)(self._read)
 
     def _read(self, sha: str) -> list[tuple[str, str]]:
         try:
@@ -171,13 +171,13 @@ class History:
         self.before: list[_Snapshot] = []
         frames: dict[str, _Frame] = {}
 
-        def frame(pins: Document, contract: Document) -> _Frame:
+        def frame(pins: Document) -> _Frame:
             key = pins["units"]
             if key not in frames:
-                frames[key] = _Frame(store, key, len(contract["claims"]))
+                frames[key] = _Frame(store, key)
             return frames[key]
 
-        self.now = _Snapshot(current, inputs, frame(inputs, current), None)
+        self.now = _Snapshot(current, inputs, frame(inputs), None)
         checked: set[str] = set()
         try:
             for marker, evidence in _earlier(events, store):
@@ -191,7 +191,7 @@ class History:
                     "contract"
                 ] or pins != marker_outputs(contract, pins, pins["started"]):
                     raise _missing()
-                self.before.append(_Snapshot(contract, pins, frame(pins, contract), evidence))
+                self.before.append(_Snapshot(contract, pins, frame(pins), evidence))
         except (BettongError, KeyError, TypeError, ValueError):
             raise _missing() from None
         # Repeated attempts share the lookup only when both the frame and the golden units match.
@@ -208,6 +208,7 @@ class History:
                 lookups[name] = len(self._distinct)
                 self._distinct.append(snapshot)
             self._slots.append(lookups[name])
+        self._batch: dict[str, list[tuple[str, ...]]] = {}
         self.match = lru_cache(maxsize=2048)(self._match)
         self._by_pack = lru_cache(maxsize=2)(self._records)
         self._rows_in = lru_cache(maxsize=2)(self._rows)
@@ -247,10 +248,28 @@ class History:
             for previous in self.before
         )
 
+    def prepare(self, units: Sequence[str]) -> None:
+        """Scan each claim in unit order once per batch, bounding memory independently of the frame size."""
+        self._batch = {}
+        if self.uniform or all(len(snapshot.bases) <= 8 for snapshot in self._distinct):
+            return
+        grouped: dict[str, list[tuple[str, ...]]] = {unit: [] for unit in units}
+        for snapshot in self._distinct:
+            golden = snapshot.contract["regression"]["expected"]
+            found: dict[str, list[str]] = {unit: [] for unit in units}
+            for key in snapshot.bases:
+                prior = golden.get(key, {})
+                for unit in units:
+                    if unit in prior or snapshot.frame.has(key, unit):
+                        found[unit].append(key)
+            for unit, names in found.items():
+                grouped[unit].append(tuple(names))
+        self._batch = grouped
+
     def for_unit(self, claim: str, unit: str) -> Match:
         if self.uniform:
             return Match([], [])
-        candidates = tuple(snapshot.candidates(unit) for snapshot in self._distinct)
+        candidates = self._batch.get(unit) or [snapshot.candidates(unit) for snapshot in self._distinct]
         return self.match(claim, tuple(candidates[i] for i in self._slots[:-1]), candidates[self._slots[-1]])
 
     def _match(self, claim: str, candidates: tuple[tuple[str, ...], ...], current: tuple[str, ...]) -> Match:
@@ -407,8 +426,8 @@ class History:
         def words(value: Any) -> Any:
             if isinstance(value, dict):
                 return sorted(
-                    [(k, v) for k, v in value.items() if k in ("description", "meaning")]
-                    + [(k, found) for k, v in value.items() if (found := words(v))]
+                    [[k, v] for k, v in value.items() if k in ("description", "meaning")]
+                    + [[k, found] for k, v in value.items() if (found := words(v))]
                 )
             if isinstance(value, list):
                 return sorted(
@@ -467,16 +486,36 @@ class History:
             "change_counts": dict(Counter(change["field"] for change in changes)),
         }
 
-    def inspect(self, report: dict[str, Any], verify: bool, record: Document) -> None:
+    def inspect_pack(self, report: dict[str, Any], verify: bool, records: Sequence[Document]) -> None:
+        """Group previous-row lookups by exposure within one evidence pack, even for interleaved histories."""
+        if self.uniform:
+            for record in records:
+                self.inspect(report, verify, record)
+            return
+        self.prepare([record["subject"]["ref"] for record in records])
+        groups: defaultdict[int, list[tuple[Document, Match]]] = defaultdict(list)
+        for record in records:
+            claim, unit = record["subject"]["grain"]["claim_id"], record["subject"]["ref"]
+            if claim in self.now.bases and self.now.frame.has(claim, unit):
+                match = self.for_unit(claim, unit)
+                groups[match.earlier].append((record, match))
+        for group in groups.values():
+            for record, match in group:
+                self.inspect(report, verify, record, match)
+
+    def inspect(
+        self, report: dict[str, Any], verify: bool, record: Document, match: Match | None = None
+    ) -> None:
         """Check the sealed sets at every gate and count changed pairs once, even with multiple changed rows."""
         claim, unit = record["subject"]["grain"]["claim_id"], record["subject"]["ref"]
         if self.uniform:
             if verify and (record["late"] or record["dropped"]):
                 raise mismatch()
             return
-        if claim not in self.now.bases or not self.now.frame.has(claim, unit):
-            return  # recount_frame owns the out_of_frame refusal
-        match = self.for_unit(claim, unit)
+        if match is None:
+            if claim not in self.now.bases or not self.now.frame.has(claim, unit):
+                return  # recount_frame owns the out_of_frame refusal
+            match = self.for_unit(claim, unit)
         if verify and (record["late"], record["dropped"]) != (match.late, match.dropped):
             raise mismatch()
         if match.earlier < 0:

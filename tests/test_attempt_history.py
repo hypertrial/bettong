@@ -133,12 +133,19 @@ def test_swapped_claim_names_remove_the_old_contradiction_not_the_old_fit(tmp_pa
 def test_interleaved_lookups_read_each_claim_pack_a_bounded_number_of_times(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from bettong.canonical import canonical_json_bytes
-    from bettong.history import _Frame
+    from test_declared import make
+
+    from bettong.canonical import canonical_json_bytes, digest_of
+    from bettong.contracts import contract_content_sha256
+    from bettong.history import marker_outputs
     from bettong.store import Store
 
     store = Store(tmp_path / "store")
-    claims = ["a", "b", "c", "d", "e", "f"]
+    claims = [f"claim-{i:02}" for i in range(12)]
+    lab = make(
+        tmp_path / "lab", claims=tuple(linear(flows("half", "1/2"), id=key) for key in claims), freeze=False
+    )
+    contract = load_contract(lab.contract_path)
     units = [f"u{n:03}" for n in range(100)]
     packs = [store.put_pack(canonical_json_bytes([name, unit, True]) for unit in units) for name in claims]
     reads = []
@@ -149,6 +156,32 @@ def test_interleaved_lookups_read_each_claim_pack_a_bounded_number_of_times(
         return original(sha)
 
     monkeypatch.setattr(store, "get_pack", read)
-    frame = _Frame(store, store.put_asset({"packs": packs}), len(claims))
-    assert all(frame.has(claim, unit) for unit in units for claim in claims)
+    inputs = {
+        "frame": store.put_asset([[key, unit] for key in claims for unit in units]),
+        "units": store.put_asset({"packs": packs}),
+        "observations": store.put_asset({"packs": []}),
+    }
+    started = store.put_asset({"contract": contract, "version": "synthetic"})
+    marker = {
+        "hash": digest_of("attempt"),
+        "phase": "results_started",
+        "status": "ok",
+        "inputs": {"contract": contract_content_sha256(contract)},
+        "outputs": marker_outputs(contract, inputs, started),
+    }
+    history = History(store, [marker], {**contract, "version": 2}, inputs)
+    history.prepare(units)
+    assert all(history.marks(claim, unit) == ([], []) for unit in units for claim in claims)
     assert len(reads) <= 2 * len(packs)
+
+
+def test_changed_description_survives_audit_storage_and_qualification(tmp_path: Path) -> None:
+    lab = study(tmp_path / "lab")
+    checked(lab)
+    edition(lab, linear(flows("first", "1/2"), flows("second", "3/4")))
+    lab.freeze()
+    with opened(lab, session="session-2") as run:
+        lab.advance(run, "build_publication_candidate")
+        headline = asset(run, "manifest")["headline"]
+        assert headline["history"]["change_counts"]["descriptions"] == 1
+        assert headline["claims"]["total"]["late_changes"] == 1

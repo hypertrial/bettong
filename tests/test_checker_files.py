@@ -307,3 +307,27 @@ def test_repinned_standalone_class_helper_is_refused(modules: Path) -> None:
         encoding="utf-8",
     )
     _refused("checker_changed", _check, _document(modules, "widget_standalone.py"), checker)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("fresh", [False, True])
+def test_repinned_standalone_function_helper(modules: Path, nested: bool, fresh: bool) -> None:
+    path = modules / "widget_standalone.py"
+
+    def source(value: int) -> str:
+        middle = "def middle():\n    return helper()\n" if nested else ""
+        called = "middle" if nested else "helper"
+        return f"def helper():\n    return {value}\n{middle}class Checker:\n    def check(self):\n        return {called}()\n"
+
+    path.write_text(source(1), encoding="utf-8")
+    checker = importlib.import_module("widget_standalone").Checker()
+    _check(_document(modules, "widget_standalone.py"), checker)
+    path.write_text(source(222), encoding="utf-8")
+    document = _document(modules, "widget_standalone.py")
+    if fresh:
+        sys.modules.pop("widget_standalone")
+        importlib.invalidate_caches()
+        checker = importlib.import_module("widget_standalone").Checker()
+        _check(document, checker)
+    else:
+        _refused("checker_changed", _check, document, checker)

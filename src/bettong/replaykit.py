@@ -3,14 +3,13 @@
 import re
 import stat
 import tempfile
-from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from bettong.audit import Checked, gate_failures, recount
+from bettong.audit import Checked, ReaderCounts, gate_failures, recount
 from bettong.canonical import (
     canonical_json_bytes,
     digest_of,
@@ -430,8 +429,8 @@ def _check_content(
             yield entry, records
 
     try:
-        lab_decisions: Counter[str] = Counter()
-        claims = recount(contract, checked(), audit["frame"]["expected"], lab_decisions=lab_decisions)
+        reader_counts = ReaderCounts(contract)
+        claims = recount(contract, checked(), audit["frame"]["expected"], reader_counts=reader_counts)
     except ValidationError as error:
         if error.code not in ("evidence_mismatch", "out_of_frame"):
             raise
@@ -439,7 +438,7 @@ def _check_content(
     if headline.claims != audit["headline"]["claims"]:
         raise _refused("kit_audit_mismatch", "the audit headline does not match its packs")
     failed = sorted(
-        {failure["code"] for failure in gate_failures(audit, contract, claims, lab_decisions=lab_decisions)}
+        {failure["code"] for failure in gate_failures(audit, contract, claims, reader_counts=reader_counts)}
     )
     if contract["mode"] == "exploratory":
         failed.append("exploratory_not_promotable")

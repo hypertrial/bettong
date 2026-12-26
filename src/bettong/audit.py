@@ -42,19 +42,43 @@ COUNT_NAMES = (
 )
 
 
+class ReaderCounts:
+    """Recount the raw lab verdicts and rows required for each timely decision, independently of coverage."""
+
+    def __init__(self, contract: Mapping[str, Any]):
+        self.rules = compile_contract(contract)
+        self.lab: Counter[str] = Counter()
+        self.excluded: Counter[tuple[str, str]] = Counter()
+
+    def add(self, key: str, record: Mapping[str, Any]) -> None:
+        claim = self.rules.claims[key]
+        if not claim.readings:
+            self.lab[key] += int(record["with_late"] in ("SAT", "UNSAT"))
+        elif record["late"] and record["verdict"] in ("SAT", "UNSAT"):
+            required = {
+                table
+                for reading in claim.readings
+                if reading.id not in record["late"]
+                for table in reading.tables
+            }
+            for table in claim.tables:
+                if table not in required:
+                    self.excluded[key, table] += 1
+
+
 def recount(
     contract: Mapping[str, Any],
     packs: Checked,
     expected: Mapping[str, int],
     *,
-    lab_decisions: Counter[str] | None = None,
+    reader_counts: ReaderCounts | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return the eight counts of each claim of contract, in the contract's order, counted from the packs.
 
     packs are those of checked_packs, and expected the number of pairs each claim has to cover. Each record counts
     once under COUNT_FOR. missing is expected less the records, negative when there are more records than that.
     Each claim also has "check", the contract's "linear" or "lab": whose word its verdicts are.
-    If supplied, lab_decisions counts decisive lab outputs before filtering out late readings.
+    If supplied, reader_counts counts decisive lab outputs before filtering out late readings.
     Raises ValidationError (out_of_frame: a pack of a claim that the contract does not have) and the errors of
     checked_packs. No side effects.
     """
@@ -67,8 +91,8 @@ def recount(
         if counts is None:
             raise _out_of_frame("a record is for a claim that the contract does not have")
         for record in records:
-            if lab_decisions is not None and counts["check"] == "lab":
-                lab_decisions[entry["claim_id"]] += int(record["with_late"] in ("SAT", "UNSAT"))
+            if reader_counts is not None:
+                reader_counts.add(entry["claim_id"], record)
             counts[COUNT_FOR[record["verdict"]]] += 1
             counts["processed"] += 1
     for claim_id, counts in claims.items():
@@ -122,7 +146,7 @@ def build_audit(
     second_reader: Mapping[str, Any] | Callable[[], Mapping[str, Any]],
     example: Mapping[str, Any] | None = None,
     history: Mapping[str, Any] | None = None,
-    inspect_record: Callable[[Mapping[str, Any]], None] | None = None,
+    inspect_pack: Callable[[Sequence[Mapping[str, Any]]], None] | None = None,
 ) -> dict[str, Any]:
     """Return an audit report built from packs of sealed evidence records.
 
@@ -137,7 +161,7 @@ def build_audit(
     cases, reviewers, no_near_miss and, for a pinned version, other_session and refused; None: what the contract
     says alone. gate_failures holds its sha256 or none_because against the contract.
     history supplies ledger-derived facts copied into the headline after counting; None gives an empty map.
-    inspect_record, if given, runs once for each fully checked record as it is counted.
+    inspect_pack, if given, runs once for each fully checked pack as it is counted.
     The result is validated against the audit-report schema.
     Raises ValidationError: the errors of recount_frame and schema_invalid. No side effects.
     """
@@ -147,9 +171,9 @@ def build_audit(
     def listed() -> Checked:
         for entry, records in checked_packs(evidence, contract=contract, need="records"):
             entries.append(entry)
+            if inspect_pack is not None:
+                inspect_pack(records)
             for record in records:
-                if inspect_record is not None:
-                    inspect_record(record)
                 headline.add(entry["claim_id"], record)
             yield entry, records
 
@@ -218,13 +242,13 @@ def audit_failures(
     """
     try:
         packs = checked_packs(evidence, contract=contract, listed=audit["packs"], need="counts")
-        lab_decisions: Counter[str] = Counter()
-        claims = recount(contract, packs, audit["frame"]["expected"], lab_decisions=lab_decisions)
+        reader_counts = ReaderCounts(contract)
+        claims = recount(contract, packs, audit["frame"]["expected"], reader_counts=reader_counts)
     except ValidationError as error:
         if error.code == "object_corrupt":  # a damaged store is no finding about the evidence
             raise
         return [failure_from(error)]
-    return gate_failures(audit, contract, claims, lab_decisions=lab_decisions)
+    return gate_failures(audit, contract, claims, reader_counts=reader_counts)
 
 
 def gate_failures(
@@ -232,7 +256,8 @@ def gate_failures(
     contract: Mapping[str, Any],
     claims: Mapping[str, Mapping[str, int]],
     *,
-    lab_decisions: Mapping[str, int] | None = None,
+    reader_counts: ReaderCounts | None = None,
+    readers_checked: bool = True,
 ) -> list[dict[str, str]]:
     """Return what audit_failures returns, given claims as recount counted them from the audit's packs.
 
@@ -264,7 +289,7 @@ def gate_failures(
         action = "Rebuild the audit with the contract's documents and worked example."
         failures.append({"code": "contract_mismatch", "next_action": action})
     if all(failure["code"] != "count_mismatch" for failure in failures):  # else its pairs say nothing
-        failures += _second_failures(audit["second_reader"], contract, claims, lab_decisions)
+        failures += _second_failures(audit["second_reader"], contract, claims, reader_counts, readers_checked)
     if any(found["missing"] > 0 for found in claims.values()) or not counts["processed"]:
         failures.append(
             {
@@ -299,7 +324,8 @@ def _second_failures(
     found: Mapping[str, Any],
     contract: Mapping[str, Any],
     claims: Mapping[str, Mapping[str, Any]],
-    lab_decisions: Mapping[str, int] | None = None,
+    reader_counts: ReaderCounts | None = None,
+    readers_checked: bool = True,
 ) -> list[dict[str, str]]:
     """Return the gates that the audit's second_reader fails: contract_mismatch (not the contract's), audit_mismatch
     (counts that the claims cannot have) and, unless the contract is exploratory, second_reader_undecided (a "lab"
@@ -325,16 +351,17 @@ def _second_failures(
         ]
     if "none_because" in declared:
         return []
-    rules = compile_contract(contract)
+    rules = reader_counts.rules if reader_counts is not None else compile_contract(contract)
     decided = {
         claim_id: counts["compatible"] + counts["contradictory"] for claim_id, counts in claims.items()
     }
-    # Reader agreement compares all lab decisions, including those excluded from coverage as late.
-    if lab_decisions is not None:
-        decided.update(lab_decisions)
-    # A decided pair has a row in every table of its claim, and each of ours is agreed or decided by us alone.
+    excluded: Counter[tuple[str, str]] = Counter()
+    if reader_counts is not None:
+        decided.update(reader_counts.lab)
+        excluded = reader_counts.excluded
+
     impossible = any(
-        found["rows"][table] < decided[claim_id]
+        found["rows"][table] < decided[claim_id] - excluded[claim_id, table]
         for claim_id in claims
         for table in rules.claim_tables(claim_id)
     ) or any(
@@ -342,7 +369,7 @@ def _second_failures(
         or said["second_decides"] > claims[claim_id]["expected"] - decided[claim_id]
         for claim_id, said in found["verdicts"].items()
     )
-    if impossible:
+    if readers_checked and impossible:
         action = "Rebuild the audit: its second reader's counts do not fit its claims."
         return [{"code": "audit_mismatch", "next_action": action}]
     alone = sorted(

@@ -1,6 +1,7 @@
 """Check the files of the lab's checker, including helpers loaded within its package."""
 
 import ast
+import dis
 import inspect
 import sys
 from collections.abc import Mapping
@@ -89,10 +90,30 @@ def _loaded_source(path: Path, sha: str, module: ModuleType | None, checker: obj
                 functions.extend((value.fget, value.fset, value.fdel))
             elif inspect.isfunction(value):
                 functions.append(value)
-    for function in functions:
-        code = getattr(function, "__code__", None)
-        if isinstance(code, CodeType) and Path(code.co_filename).absolute() == path and code not in codes:
+    seen_functions: set[int] = set()
+    while functions:
+        function = functions.pop()
+        if inspect.ismethod(function):
+            function = function.__func__
+        if not inspect.isfunction(function) or id(function) in seen_functions:
+            continue
+        seen_functions.add(id(function))
+        code = function.__code__
+        if Path(code.co_filename).absolute() != path:
+            continue
+        if code not in codes:
             raise _changed()
+        # Follow only globals referenced by this code, including nested code objects.
+        # Scanning the whole module would also inspect unrelated instrumented functions.
+        pending = [code]
+        while pending:
+            part = pending.pop()
+            pending.extend(child for child in part.co_consts if isinstance(child, CodeType))
+            for instruction in dis.get_instructions(part):
+                if instruction.opname in {"LOAD_GLOBAL", "LOAD_NAME"}:
+                    helper = function.__globals__.get(instruction.argval)
+                    if inspect.isfunction(helper):
+                        functions.append(helper)
 
 
 def check_checker(contract: Mapping[str, Any], checker: object | None) -> None:
@@ -100,7 +121,7 @@ def check_checker(contract: Mapping[str, Any], checker: object | None) -> None:
 
     Raises BlockedError (checker_missing) or ValidationError (checker_file_unlisted, checker_changed).
     Reads local files and the loaded modules of the checker's package. No imports or execution. Detects
-    stale checker methods, package functions and classes, and simple module constants. Does not attest the entire
+    stale checker methods, referenced functions, package classes, and simple module constants. Does not attest the entire
     runtime, dependencies or arguments.
     """
     claims = [claim for claim in contract["claims"] if claim["check"] == "lab"]
