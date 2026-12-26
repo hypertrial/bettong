@@ -22,7 +22,7 @@ import bettong
 from bettong.canonical import digest_of, file_sha256, load_json, read_failure, utc_now
 from bettong.contracts import contract_content_sha256, load_contract, load_registry
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
-from bettong.evidence import check_evidence, replay_evidence
+from bettong.evidence import check_evidence, replay_evidence, replayer
 from bettong.ledger import ROLES, Actor, Ledger, RunState
 from bettong.pipeline import (
     Adapters,
@@ -579,7 +579,7 @@ def _validate_kit_manifest(path: Path, formatter: str) -> None:
     validate_manifest(
         load_json(path),
         contract=contract,
-        evidence=kit_packs(kit, audit),
+        evidence=kit_packs(kit, audit, under=replayer(contract)),
         audit=audit,
         formatter=_formatter(formatter),
     )

@@ -73,6 +73,9 @@ MAX_CLAIM_ROWS = 100_000  # one unit's rows in all the tables of a claim
 # Rows, times the sums and such over them with their weights and filters, twice for wider radii.
 _MAX_ROW_WALKS = 500_000
 _MAX_PASS_BITS = 150_000_000  # the same passes, times the bits of the longest number that one of them handles
+# One unit's cells of number fields, listed or keys, in the tables of a claim. More are not read: a hostile record
+# holds enough of them to cost gigabytes and half a minute.
+MAX_CLAIM_CELLS = 300_000
 _ONE_CELL = ("constant", "unknown", "field")  # the terms that go over no rows
 _MAX_CERTIFICATE_BITS = 4000  # the bits of the common denominator of one certificate's numbers
 _MAX_CHECK_WORK = 2_000_000  # the units that check_answer counts, over all the certificates of one decision
@@ -830,7 +833,32 @@ def _entry(field: _Field, text: str) -> dict[str, str | None]:
     return {"raw": text, "value": format_rational(number), "status": "ok", "reason": ""}
 
 
-def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, Any]]]) -> UnitData:
+def _wanted(rules: Rules, claim: _Claim) -> dict[str, list[str]]:
+    """Return by table the fields that are read for a claim: the listed ones and the keys, in declared order."""
+    listed = set(claim.fields)  # a claim may list tens of thousands
+    return {
+        table_id: [
+            name
+            for name in rules.tables[table_id].fields
+            if name in rules.tables[table_id].key or (table_id, name) in listed
+        ]
+        for table_id in claim.tables
+    }
+
+
+def claim_cells(rules: Rules, claim_id: str, rows: Mapping[str, int]) -> int:
+    """Return the cells of number fields that read_unit reads for a declared claim, given each table's number of
+    rows. More than MAX_CLAIM_CELLS are refused there.
+    """
+    return sum(
+        rows.get(table_id, 0) * sum(rules.tables[table_id].fields[name].number for name in names)
+        for table_id, names in _wanted(rules, rules.claims[claim_id]).items()
+    )
+
+
+def read_unit(
+    rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, Any]]], *, entries: bool = True
+) -> UnitData:
     """Read one unit's text rows for one claim.
 
     Params: rows maps table ids to rows {"ref", "values"}, where values holds every declared field of the table
@@ -845,7 +873,11 @@ def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[s
     row, or a record table has no row. reason: a reported table without exactly one row, keys that do not tell
     rows apart, or a listed number that breaks its field's whole, min or max.
 
-    Raises ValidationError (claim_unknown, rows_invalid). No side effects.
+    With entries False, only what judges a record is read: rows is {} and null_fields empty, and the other
+    values are the same, in much less memory.
+
+    Raises ValidationError (claim_unknown, rows_invalid, and unit_too_large for more than MAX_CLAIM_CELLS
+    number cells, before any is read). No side effects.
     """
     claim = rules.claims.get(claim_id)
     if claim is None:
@@ -868,16 +900,15 @@ def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[s
     )
     data = _checked_rows(rules, values if wrapped else None)  # type: ignore[arg-type]  # None is refused
 
-    wanted = {
-        table_id: [
-            name
-            for name in rules.tables[table_id].fields
-            if name in rules.tables[table_id].key or (table_id, name) in claim.fields
-        ]
-        for table_id in claim.tables
-    }
+    if claim_cells(rules, claim_id, {table: len(found) for table, found in data.items()}) > MAX_CLAIM_CELLS:
+        raise ValidationError(
+            f"the unit holds more than {MAX_CLAIM_CELLS} number cells for the claim",
+            code="unit_too_large",
+            next_action="Have the reader name smaller units.",
+        )
+    wanted = _wanted(rules, claim)
     read: dict[str, list[dict[str, Any]]] = {}
-    for table_id in claim.tables:
+    for table_id in claim.tables if entries else ():
         table = rules.tables[table_id]
         ordered = sorted(
             rows.get(table_id, ()),
@@ -903,21 +934,30 @@ def read_unit(rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[s
     broken: set[str] = set()
     for table_id, name in claim.fields:
         field = rules.tables[table_id].fields[name]
-        entries = [row["values"][name] for row in read[table_id]]
-        good = [entry["status"] == "ok" for entry in entries]
-        if rules.tables[table_id].reported:
-            ok = bool(good) and all(good)
-            reported[f"{table_id}.{name}"] = entries[0]["value"] if ok and len(entries) == 1 else None
-        else:
-            ok = any(good)
+        published = rules.tables[table_id].reported
+        limited = field.number and (field.low is not None or field.high is not None or field.whole)
+        every, some = True, False
+        for record in data[table_id]:
+            text = record[name]
+            value: object = None
+            if text not in field.missing:
+                value = _parse(text) if field.number else text
+            every, some = every and value is not None, some or value is not None
+            if limited:
+                if value is not None:
+                    broken.add(_limit_reason(field, value, Fraction()))  # type: ignore[arg-type]
+            elif some and not published:
+                break  # nothing that is left to read says more
+        ok = bool(data[table_id]) and every if published else some
+        if published:
+            single = ok and len(data[table_id]) == 1
+            reported[f"{table_id}.{name}"] = (
+                _entry(field, data[table_id][0][name])["value"] if single else None
+            )
         if field.number:
             unavailable = unavailable or not ok
-            numbers = [_parse(entry["value"]) for entry in entries if entry["value"] is not None]
-            broken.update(
-                _limit_reason(field, number, Fraction()) for number in numbers if number is not None
-            )
 
-    cells = {(table, name) for table in records for name in wanted[table]}
+    cells = {(table, name) for table in records if entries for name in wanted[table]}
     null = {
         (table, name)
         for table, name in cells
@@ -1550,7 +1590,12 @@ def _solvers_word(result: object, reason: object) -> bool:
     return result == "undecided" and reason in _SOLVER_REASONS
 
 
-def _results(decision: dict[str, Any]) -> list[tuple[str, str] | None]:
+def rests_on_a_solver(decision: Mapping[str, Any]) -> bool:
+    """Return True when some result in a decision that check_decision accepts is only a solver's word."""
+    return any(part and _solvers_word(*part) for part in _results(decision))
+
+
+def _results(decision: Mapping[str, Any]) -> list[tuple[str, str] | None]:
     """Return (result, reason) of every reading and of its wider run, None where there is none."""
     return [
         None if part is None else (part["result"], part["reason"])
@@ -1566,6 +1611,7 @@ def replay_decision(
     decision: object,
     *,
     timeout_seconds: float | None,
+    redone: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Return what a decision someone else made is worth: (status, reason).
 
@@ -1583,6 +1629,8 @@ def replay_decision(
     ("verified", "unproven"): SAT or UNSAT, but deciding again did not come to the same word.
     ("verified", ""), ("inconclusive", the reason that deciding again gave): otherwise.
 
+    redone, a list, receives the decision that was made anew, when one was.
+
     Raises ValidationError (claim_unknown, rows_invalid, invalid_timeout), and the errors of decide when it
     decides again. Nothing else in decision or rows raises. Side effects: those of decide, when it decides again.
     """
@@ -1595,11 +1643,13 @@ def replay_decision(
     if decision["verdict"] == "UNKNOWN":
         status, reason = "inconclusive", decision["reason"]
     said = _results(decision)
-    if not any(part and _solvers_word(*part) for part in said):
+    if not rests_on_a_solver(decision):
         return status, reason
     if timeout_seconds is None:
         return status, "unproven"
     again = decide(rules, claim_id, rows, timeout_seconds=timeout_seconds)
+    if redone is not None:
+        redone.append(again)
     found = _results(again)
     both = [(a, b) for a, b in zip(said, found, strict=True) if a and b]
     if any(a != b and not _solvers_word(*b) for a, b in both):

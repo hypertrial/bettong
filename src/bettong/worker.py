@@ -89,13 +89,14 @@ class _PlainUnpickler(pickle.Unpickler):
         raise _internal("a job or a result holds a class that is not Bettong's")
 
 
-def _loads(data: bytes | bytearray) -> Any:
+def loads_plain(data: bytes | bytearray) -> Any:
+    """Unpickle what Bettong itself pickled: built-in types, Counter, Fraction and its own classes, and no other."""
     return _PlainUnpickler(io.BytesIO(data)).load()
 
 
 def _call(request: bytes, state: Any) -> tuple[bool, Any]:
     try:
-        target, argument = _loads(request)
+        target, argument = loads_plain(request)
         module, _, name = target.partition(":")
         return True, getattr(importlib.import_module(module), name)(state, argument)
     except KeyboardInterrupt:
@@ -338,7 +339,7 @@ class Pool:
                 if isinstance(outcome, BaseException):
                     raise outcome
                 try:
-                    ok, value = _loads(outcome)
+                    ok, value = loads_plain(outcome)
                 except Exception as error:
                     raise _internal(f"a result could not be read ({type(error).__name__})") from None
                 if not ok:

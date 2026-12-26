@@ -48,6 +48,8 @@ from bettong.testing import (
     claim_result,
     exploratory_contract,
     frozen_contract,
+    observations,
+    unit_rows,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -179,6 +181,15 @@ def strict_json(text: str) -> Any:
 # Building blocks: evidence records, replay kits and a scaffolded repository.
 
 
+def _rows(unit: str) -> dict[str, list[dict[str, Any]]]:
+    """What a record holds of the rows of a unit."""
+    tables = unit_rows(observations(*UNITS[unit], unit_ref=unit))
+    return {
+        table: [{**row, "source_sha256": "a" * 64} for row in tables.get(table, ())]
+        for table in ("published", "readings")
+    }
+
+
 def _evidence(unit: str, contract: dict[str, Any] | None = None) -> dict[str, Any]:
     return build_evidence(
         contract=contract or frozen_contract(),
@@ -186,6 +197,7 @@ def _evidence(unit: str, contract: dict[str, Any] | None = None) -> dict[str, An
         reported={"published.mean": UNITS[unit][0]},
         source={"id": unit, "url": f"https://widgets.example/{unit}", "sha256": "a" * 64, "ref": "row 1"},
         subject={"ref": unit, "grain": {}},
+        rows=_rows(unit),
     )
 
 
@@ -1558,6 +1570,7 @@ def _record_file(base: Path, record: dict[str, Any]) -> str:
                         "ref": "row 1",
                     },
                     subject={"ref": "widget-1", "grain": {}},
+                    rows=_rows("widget-1"),
                 ),
             ),
             None,

@@ -532,18 +532,29 @@ recorded one; for a `declared` record also when `UNSAT` or `SAT` follows from it
 `inconclusive`: the record is not decisive, the solver or adapter is absent, or the re-derivation is not decisive.
 The `detail` of a `declared` record is `unproven` when some result in it is only the solver's word, which only a new
 decision could check (such a record can be `verified`); else empty when verified, and `missing_data` or why the rows
-prove `UNKNOWN` when inconclusive. `declared` records also raise `contract_mismatch` (another contract than the record's), `rows_invalid` and
-`verdict_mismatch` when anything stored does not follow from the rows. Raises `ValidationError` `invalid_timeout`, `schema_invalid`,
+prove `UNKNOWN` when inconclusive. The result's `unproven` says that some result is only the solver's word, also when
+`detail` is `missing_data`. With `contract`, a record of any kind made under another contract is
+`contract_mismatch`, and a `lab` record must follow from its rows too: they are of exactly the claim's tables,
+`reported` is what they say, the source is that of the published row, and missing or unclear data allow no verdict
+beyond `UNAVAILABLE` or `UNKNOWN` (`rows_invalid`, `evidence_inconsistent`, `verdict_mismatch`). `declared` records
+also raise `rows_invalid` and `verdict_mismatch` when anything stored does not follow from the rows. A record alone, or
+a bare kit, cannot tell whether `source`, `subject.ref` and each row's `ref` and `source_sha256` are those of the
+source: a run compares them with its sources and rows, and a kit with a manifest pins them and cites the sources. Raises `ValidationError` `invalid_timeout`, `schema_invalid`,
 `not_canonical`, `seal_mismatch`, `payload_mismatch`, `evidence_inconsistent` or `verdict_mismatch`. A
 `BettongError` from the solver or the adapter passes through; any other exception gives `inconclusive`. No side effects of its own.
 
 ### `ReplayResult`
 
 ```python
-ReplayResult(status: Literal['verified', 'inconclusive'], verdict: Verdict, detail: str) -> None
+ReplayResult(
+    status: Literal['verified', 'inconclusive'],
+    verdict: Verdict,
+    detail: str,
+    unproven: bool = False,
+) -> None
 ```
 
-The outcome of `replay_evidence`.
+The outcome of `replay_evidence`. `unproven`: some result in a `declared` record is only a solver's word.
 
 ## bettong.audit
 
@@ -552,6 +563,11 @@ claim, and the records of all packs together are strictly increasing in `(claim_
 reads packs checks this, each record's seal and that all records are under one contract, and reads one pack at a
 time. It refuses them with the codes of `check_evidence`, `contract_mismatch`, `duplicate_unit` (a pair twice in a
 row) or `evidence_mismatch` (no records, two claims in one pack, out of order, or not the packs the audit lists).
+Packs that a `Run` or a replay kit reads also hold every `lab` record against its own rows: the grain names the claim
+and nothing else, the rows are of exactly the claim's tables with a row of a reported one, `reported` is what they say,
+`source` is that of the published row, and missing or unclear data allow no verdict beyond `UNAVAILABLE` or `UNKNOWN`
+(`rows_invalid`, `evidence_inconsistent`, `verdict_mismatch`, `unit_too_large`). A `declared` record is held to the
+same by its replay. Packs given as objects are not: their rows are held only by `replay_evidence` with a contract.
 Packs given as objects are checked in full on every pass. Packs that Bettong reads itself, from a store or a kit, are
 checked in full once for a `Run` or a call and afterwards by the SHA-256 of their bytes (see the architecture).
 
@@ -823,10 +839,13 @@ run_negative_controls(
     checker: Callable[[str, str, dict[str, list[dict[str, Any]]], Mapping[str, Any]], ClaimResult] | None,
     controls: Sequence[NegativeControl],
     contract: Mapping[str, Any],
+    *,
+    spent: list[int] | None = None,
 ) -> list[dict[str, Any]]
 ```
 
-Runs `checker` on each control and returns `{"name", "claim_id", "expected", "actual", "passed"}` for each. The checker gets
+Runs `checker` on each control and returns `{"name", "claim_id", "expected", "actual", "passed"}` for each. `spent`
+receives the problems that each control of a `linear` claim gave the solver. The checker gets
 deep copies, so it cannot change the controls or the contract. A checker that raises a non-Bettong exception fails
 its control with actual `ERROR`, as does one that returns no `ClaimResult`. `actual` is the verdict after the rules
 of `check_population`, without a second method: a control whose rows the data rules forbid cannot reach `SAT` or
@@ -1184,8 +1203,9 @@ folder, so only a bounded number of them is in memory.
 
 Raises `ValidationError` `observation_invalid` for a row of the wrong shape, of an unknown table, or without exactly
 the table's fields as text, `duplicate_record` (the same unit, table, source file and `ref` twice) or `unit_too_large`
-(a unit with more than 1,000,000 rows), naming positions and field numbers only, and the errors of the reader, the
-store and every phase.
+(a unit with more than 1,000,000 rows, or whose rows of one claim would take more than 8 MiB of an evidence record or
+hold more than 300,000 cells of number fields), naming positions and field numbers only, and the errors of the reader,
+the store and every phase.
 
 ### `validate_population`
 
@@ -1296,14 +1316,16 @@ here and in every later phase. The gates are those of `can_promote`, applied to 
 plus a replay of every decisive record and of every `declared` record. A `declared` record in which some result
 rests on the solver's word is decided again, and a different result is `verdict_mismatch`. The rows of every record,
 `lab` or `declared`, must be exactly the unit's rows of the claim's tables in the packs of rows
-(`evidence_mismatch`). The asset's `unproven` counts, per `linear` claim, the verified records in which deciding again
-did not come to the solver's every word, such as a second time-out. When `solver.independent.engine` is `lean` or
-`both`, every certificate of every `declared` record, and of every golden unit of a `linear` claim, also goes to the
-program that `solver.independent.command` names. It reads one JSON line for each and answers `true` or `false`, as
-`lean/` (`bettong-check`) does: no adapter, one process for a pack of records, within the command's `timeout_seconds`.
-`solver_calls` is charged one for each such record before the first call. A certificate it does not accept is
-`verdict_mismatch`, a program that cannot start `redecider_missing`, and another exit status, a time-out or anything but
-one answer for each line `redecider_failed`. The golden run checks exactly the pairs of `regression.expected`: a unit of the
+(`evidence_mismatch`). The asset's `unproven` counts, per `linear` claim, what a replay kit counts: the records in
+which some result rests on the solver's word, whatever deciding them again found. A solver that times out after less
+than the contract's time, because the runtime budget is nearly spent, is `budget_exceeded`, never `UNKNOWN`: in every
+phase that solves. When `solver.independent.engine` is `lean` or `both`, every certificate of every `declared` record,
+and of every golden unit of a `linear` claim, also goes to the program that `solver.independent.command` names. It
+reads one JSON line for each and answers `true` or `false`, as `lean/` (`bettong-check`) does: no adapter, one process
+for a pack of records, within the command's `timeout_seconds`. `solver_calls` is charged one for each such record
+before the first call. A certificate it does not accept is `verdict_mismatch`, a program that cannot start
+`redecider_missing`, and another exit status, a time-out or anything but one answer for each line `redecider_failed`.
+The golden run checks exactly the pairs of `regression.expected`: a unit of the
 golden file that no claim lists is `unexpected_unit`. The same gates apply again in `attest_publication` and, except
 the replay, in `promote_publication`. The golden file must be decodable by the reader. Raises `BlockedError`
 `not_qualified`, naming every failed code. That is also the code when the budget or an interrupt cuts the replay short

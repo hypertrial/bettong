@@ -1,6 +1,7 @@
 """Evidence records and packs: building sealed records from a checker's result, reading them, replaying them."""
 
 import hashlib
+import pickle
 import re
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -18,7 +19,7 @@ from bettong.canonical import (
     verify_seal,
 )
 from bettong.contracts import contract_content_sha256, validate_contract
-from bettong.errors import BettongError, BlockedError, ValidationError
+from bettong.errors import BettongError, BlockedError, PolicyDeniedError, ValidationError
 from bettong.leanbridge import check_lines
 from bettong.rules import (
     MAX_DECISION_BYTES,
@@ -30,11 +31,13 @@ from bettong.rules import (
     decide,
     read_unit,
     replay_decision,
+    rests_on_a_solver,
+    solver_work,
 )
 from bettong.schemas import raise_problems, validate_instance
 from bettong.solver import DECISIVE, Solver, Verdict, check_timeout
 from bettong.store import pack_values
-from bettong.worker import Workers
+from bettong.worker import Workers, loads_plain
 
 
 class ClaimResult(TypedDict):
@@ -75,11 +78,13 @@ class ReplayResult:
 
     verdict is the re-derived verdict, or the recorded one when the record is not decisive. It is
     UNAVAILABLE when no solver or adapter was supplied. An inconclusive result never holds SAT or UNSAT.
+    unproven: some result in a declared record is only a solver's word, whatever the status and the detail.
     """
 
     status: Literal["verified", "inconclusive"]
     verdict: Verdict
     detail: str
+    unproven: bool = False
 
 
 ReplayAdapter = Callable[[Mapping[str, Any]], Verdict]
@@ -107,6 +112,8 @@ class Packs:
     Store.get_pack_bytes does, and path the file of a digest. kit marks the packs of a replay kit. acquired maps
     the sha256 of each source the records may name to its (id, url); None means any. tick is called as workers'
     results are taken. With path, cited collects the source_sha256 of every row in the records that were read.
+    under, with path, is replayer(contract): every record of a "lab" claim must then follow from its rows
+    (check_held).
     """
 
     entries: Sequence[Mapping[str, Any]]
@@ -117,6 +124,7 @@ class Packs:
     tick: Callable[[], object] = lambda: None
     workers: Workers = field(default_factory=Workers)
     cited: set[str] = field(default_factory=set)
+    under: "Replayer | None" = None
 
     def __iter__(self) -> Iterator[list[Any]]:
         for entry in self.entries:
@@ -131,7 +139,7 @@ def checked_packs(
     contract: Mapping[str, Any] | None = None,
     listed: Sequence[Mapping[str, Any]] | None = None,
     need: Literal["records", "counts", "rows", "replay"] = "records",
-    replay: tuple["Replayer", bool] | None = None,
+    again: bool = False,
     population: Iterator[tuple[str, str, int]] | None = None,
 ) -> Iterator[tuple[dict[str, Any], Sequence[Any]]]:
     """Yield (entry, records) for each pack of evidence, in order, after checking it. Nothing else reads evidence.
@@ -145,11 +153,12 @@ def checked_packs(
     in one of them, and remembered there by the SHA-256 of its bytes: a later pass reads and hashes the bytes
     again and compares entry, contract, sources, listed and the order across packs. Its records hold only what
     need names: "counts" verdict, subject and source; "rows" also reported and recomputed; "records" everything.
-    "replay", only for packs read from disk, also replays offline every declared record and every record of a
-    "linear" claim under replay[0], and gives each as (unit_ref, digest, recorded verdict, ReplayResult or the
-    BettongError of its replay, or of replay[0].second, the contract's checker, which one process asks about the
-    pack's declared records when it is set). Any other record is given whole, for the caller to replay; with replay[1], so is
-    one whose replay rests on a solver's word. population, with replay, gives for each pack in turn the pack of
+    With packs.under, the full check also holds every "lab" record against its rows (check_held).
+    "replay", only for such packs, also replays offline every declared record and every record of a "linear"
+    claim, and gives each as (unit_ref, digest, recorded verdict, ReplayResult or the BettongError of its
+    replay, or of packs.under.second, the contract's checker, which one process asks about the pack's declared
+    records when it is set). Any other record is given whole, for the caller to replay; with again, so is one
+    whose replay rests on a solver's word. population, with "replay", gives for each pack in turn the pack of
     rows that its records come from, as (path, sha256, bytes): every record's rows must be exactly the unit's
     rows of its claim's tables there, also for a "lab" claim; else its outcome is that error (evidence_mismatch),
     unless its own replay already gave one.
@@ -168,7 +177,7 @@ def checked_packs(
     number = 0
     found: Iterator[tuple[Any, Any, BettongError | None, Any]]
     if isinstance(packs, Packs) and packs.path is not None:
-        found = _read_packs(packs, packs.path, identity, need, replay, population)
+        found = _read_packs(packs, packs.path, identity, need, again, population)
     elif isinstance(packs, Iterable):
         # identity is read when each pack is taken: by then the first record may have set it.
         found = (
@@ -202,13 +211,19 @@ def checked_packs(
 
 
 def _check_pack(
-    records: Any, number: int, identity: tuple[Any, ...] | None, *, schema: bool
+    records: Any,
+    number: int,
+    identity: tuple[Any, ...] | None,
+    *,
+    schema: bool,
+    held: "Replayer | None" = None,
 ) -> tuple[tuple[tuple[Any, ...], tuple[str, str]] | None, dict[str, Any] | None, BettongError | None]:
     """The full check of one pack by itself: return (first, entry, error).
 
     first is (contract, (claim_id, unit_ref)) of record 0 once that passed, so that the caller can hold it
     against the pack before even when a later record is refused. error is returned rather than raised for that
-    reason. schema False only for records that were just checked against it.
+    reason. schema False only for records that were just checked against it. held, the contract's replayer, holds
+    every "lab" record against its rows.
     """
     if not isinstance(records, list | tuple):
         return None, None, _refused("evidence_mismatch", f"pack {number} is not a list of records")
@@ -223,10 +238,9 @@ def _check_pack(
         for at, record in enumerate(records):
             _check_record(record, schema=schema)
             pair = (record["subject"]["grain"]["claim_id"], record["subject"]["ref"])
-            under = record["contract"]
-            made_under = (record["investigation"], under["version"], under["content_sha256"])
-            identity = identity or made_under
-            if made_under != identity:
+            made = made_under(record)
+            identity = identity or made
+            if made != identity:
                 raise _refused(
                     "contract_mismatch", f"pack {number}, record {at}: made under another contract"
                 )
@@ -237,7 +251,10 @@ def _check_pack(
                     "evidence_mismatch", f"pack {number}, record {at}: out of order, or of another claim"
                 )
             previous, claim_id = pair, pair[0]
-            first = first or (made_under, pair)
+            first = first or (made, pair)
+            # A claim the contract lacks is refused by what holds the records against the frame.
+            if held is not None and claim_id in held.rules.claims and not _is_declared(record, held):
+                check_lab(record, held.rules)
         if previous is None:
             raise _refused("evidence_mismatch", f"pack {number} has no records")
     except BettongError as error:
@@ -257,7 +274,7 @@ def _read_packs(
     file_of: Callable[[str], Path],
     identity: tuple[Any, ...] | None,
     need: str,
-    replay: tuple["Replayer", bool] | None,
+    again: bool,
     population: Iterator[tuple[str, str, int]] | None,
 ) -> Iterator[tuple[Any, Any, BettongError | None, Any]]:
     """Yield (first, entry, error, records) for each of packs, as _check_pack and checked_packs take them.
@@ -266,10 +283,12 @@ def _read_packs(
     packs.workers.remembered. A worker reads the file again and refuses other bytes.
 
     What is remembered of a pack that passed the full check depends only on those bytes: the entry, the contract
-    (investigation, version, content hash), each source with the first record that names it, and the same for the
-    sources of the rows. Never stored.
+    (investigation, version, content hash), each source with the first record that names it, the same for the
+    sources of the rows, and whether the rows were held against the records. Never stored.
     """
     keys, remembered = _NEEDED[need], packs.workers.remembered
+    under = None if packs.under is None else packs.under.sent()
+    replay = again if need == "replay" else None
     asked: deque[tuple[str, str, Any]] = deque()  # (stated digest, digest of the bytes, what was remembered)
 
     def jobs() -> Iterator[Any]:
@@ -277,6 +296,8 @@ def _read_packs(
             data = packs.load(entry["sha256"])
             digest = sha256_hex(data)
             known = remembered.get(digest)
+            if known is not None and under is not None and not known[4]:
+                known = None  # checked without the rules: once more, with them
             if known is not None and packs.acquired is not None:
                 _require_acquired(known[2], known[3], packs.acquired)
             asked.append((entry["sha256"], digest, known))
@@ -285,7 +306,7 @@ def _read_packs(
             else:
                 path = str(file_of(entry["sha256"]))
                 yield (path, digest, len(data), packs.kit, known is not None, keys, number, identity,
-                       packs.acquired, replay, population and next(population))  # fmt: skip
+                       packs.acquired, under, replay, population and next(population))  # fmt: skip
 
     # When only records are wanted, a remembered pack is no work for a worker. The stated digests decide only how
     # many processes are started.
@@ -297,15 +318,15 @@ def _read_packs(
         checked: Any
         checked, records, replayed = found or (None, None, None)
         if known is not None:
-            entry, under, _, cited = known
-            first, error = (under, (entry["claim_id"], entry["first"])), None
+            entry, made, _, cited, _ = known
+            first, error = (made, (entry["claim_id"], entry["first"])), None
         else:
             first, entry, error, sources, cited = checked
             # Bytes that are not the canonical lines of their records are never remembered.
             if error is None and entry["sha256"] == digest:
                 if len(remembered) >= MAX_CHECKED:
                     del remembered[next(iter(remembered))]
-                remembered[digest] = (entry, first[0], sources, cited)
+                remembered[digest] = (entry, first[0], sources, cited, under is not None)
         packs.cited.update(cited)
         # The records stay in this process: parsed here, and not sent.
         if not keys and error is None and (replayed is None or None in replayed):
@@ -331,7 +352,8 @@ def _check_pack_task(state: Any, job: Any) -> Any:
     """
     if job is None:
         return None
-    path, digest, size, kit, checked, keys, number, identity, acquired, replay, population = job
+    path, digest, size, kit, checked, keys, number, identity, acquired, sent, replay, population = job
+    under = None if sent is None else received(sent)
     try:
         with open(path, "rb") as handle:
             data = handle.read(size + 1)
@@ -348,7 +370,7 @@ def _check_pack_task(state: Any, job: Any) -> Any:
                 _cited(records),
                 acquired,
             )
-        first, entry, error = _check_pack(records, number, identity, schema=not kit)
+        first, entry, error = _check_pack(records, number, identity, schema=not kit, held=under)
         sources: dict[tuple[str, str, str], int] = {}
         if error is None:
             for at, record in enumerate(records):
@@ -359,8 +381,8 @@ def _check_pack_task(state: Any, job: Any) -> Any:
         if error is not None:
             return found, None, None
     if replay is not None:
-        under = replay[0]
-        outcomes = [_replay_here(record, *replay) for record in records]
+        assert under is not None  # checked_packs replays only packs that have it
+        outcomes = [_replay_here(record, under, replay) for record in records]
         if under.second is not None:
             passed = {
                 at: record
@@ -372,7 +394,7 @@ def _check_pack_task(state: Any, job: Any) -> Any:
             for at, error in ask_second(passed, under).items():
                 outcomes[at] = _outcome(records[at], error)
         if population is not None:
-            for at in _other_rows(records, replay[0].rules, *population):
+            for at in _other_rows(records, under.rules, *population):
                 # What a record's own replay already refuses is said first.
                 if (own := outcomes[at]) is None or not isinstance(own[3], BettongError):
                     outcomes[at] = _outcome(records[at], _rows_not_read(at))
@@ -389,7 +411,7 @@ def _replay_here(record: Mapping[str, Any], under: "Replayer", again: bool) -> t
         result = replay_declared(record, under, timeout_seconds=None)
     except BettongError as error:
         result = error
-    if again and isinstance(result, ReplayResult) and result.detail == "unproven":
+    if again and isinstance(result, ReplayResult) and result.unproven:
         return None
     return _outcome(record, result)
 
@@ -516,6 +538,17 @@ def _after_counts(verdict: Verdict, population: Mapping[str, int]) -> Verdict:
     return Verdict.UNKNOWN if differ and verdict in (*DECISIVE, Verdict.TIMEOUT) else verdict
 
 
+def data_verdict(verdict: Verdict, data: UnitData) -> Verdict:
+    """Return what the data leave of a "lab" verdict: ERROR stays; else UNAVAILABLE when a number is not there,
+    else UNKNOWN when the data give a reason.
+    """
+    if verdict == Verdict.ERROR:
+        return verdict
+    if data.unavailable:
+        return Verdict.UNAVAILABLE
+    return Verdict.UNKNOWN if data.reason else verdict
+
+
 def after_rules(claim: Mapping[str, Any], data: UnitData) -> Verdict:
     """Return what a checker's verdict becomes under the rules, in their order.
 
@@ -523,13 +556,9 @@ def after_rules(claim: Mapping[str, Any], data: UnitData) -> Verdict:
     UNAVAILABLE by the data; then UNKNOWN by the data; then the population counts; then a SAT or UNSAT without
     any recomputed value is UNAVAILABLE. Raises KeyError or ValueError on a claim that is no ClaimResult.
     """
-    verdict = Verdict(claim["verdict"])
-    if verdict == Verdict.ERROR:
+    verdict = data_verdict(Verdict(claim["verdict"]), data)
+    if data.unavailable or data.reason:
         return verdict
-    if data.unavailable:
-        return Verdict.UNAVAILABLE
-    if data.reason:
-        return Verdict.UNKNOWN
     verdict = _after_counts(verdict, claim["population"])
     if verdict in DECISIVE and not any(claim["recomputed"].values()):
         return Verdict.UNAVAILABLE  # only a decision needs values to show
@@ -663,26 +692,55 @@ def _check_record(record: Mapping[str, Any], *, schema: bool) -> None:
         )
 
 
+def made_under(record: Mapping[str, Any]) -> tuple[str, int, str]:
+    """Return the investigation, version and content hash of the contract that a record was made under."""
+    contract = record["contract"]
+    return record["investigation"], contract["version"], contract["content_sha256"]
+
+
 class Replayer(NamedTuple):
     """A contract as the replay of its declared records needs it. Made by replayer, once per session."""
 
     rules: Rules
     made_under: tuple[str, int, str]  # investigation, version and content hash of the contract
     linear: frozenset[str]  # the ids of the claims whose check is "linear"
+    timeout: float  # solver.timeout_seconds of the contract
+    packed: bytes  # rules pickled, once, for the workers
     # command and timeout of the checker that a pack's replay asks too, when qualification or attestation set it
     second: tuple[tuple[str, ...], float] | None = None
+
+    def sent(self) -> tuple[Any, ...]:
+        """Return what a job holds of this, for received in a worker."""
+        return self.made_under, self.linear, self.timeout, self.packed, self.second
+
+
+_KEPT: dict[tuple[str, int, str], Rules] = {}  # in a process that has taken jobs: rules by contract, a few
+
+
+def received(sent: tuple[Any, ...]) -> Replayer:
+    """Return the Replayer of a job, loading each contract's rules once in this process."""
+    made_under, linear, timeout, packed, second = sent
+    rules = _KEPT.get(made_under)
+    if rules is None:
+        if len(_KEPT) >= 4:
+            del _KEPT[next(iter(_KEPT))]
+        rules = _KEPT[made_under] = loads_plain(packed)
+    return Replayer(rules, made_under, linear, timeout, packed, second)
 
 
 def replayer(contract: Mapping[str, Any]) -> Replayer:
     """Compile a contract that has passed validate_contract for replay. No side effects."""
+    rules = compile_rules(contract["tables"], contract["claims"])
     return Replayer(
-        compile_rules(contract["tables"], contract["claims"]),
+        rules,
         (contract["investigation"], contract["version"], contract_content_sha256(contract)),
         frozenset(claim["id"] for claim in contract["claims"] if claim["check"] == "linear"),
+        contract["solver"]["timeout_seconds"],
+        pickle.dumps(rules, pickle.HIGHEST_PROTOCOL),
     )
 
 
-def read_rows(rules: Rules, claim_id: str, rows: Rows) -> UnitData:
+def read_rows(rules: Rules, claim_id: str, rows: Rows, *, entries: bool = True) -> UnitData:
     """Return what rules.read_unit makes of rows as a record holds them. Raises what read_unit raises."""
     return read_unit(
         rules,
@@ -691,6 +749,51 @@ def read_rows(rules: Rules, claim_id: str, rows: Rows) -> UnitData:
             table: [{"ref": row["ref"], "values": row["values"]} for row in found]
             for table, found in rows.items()
         },
+        entries=entries,
+    )
+
+
+def check_held(record: Mapping[str, Any], rules: Rules) -> UnitData:
+    """Refuse a record that does not follow from the rows it holds, and return what those rows say.
+
+    The grain names the claim and nothing else, the rows are of exactly the claim's tables, one of them holds a
+    row of a reported table, reported is what they say, and the source is that of the published row. What the data allow a verdict to be is data_verdict's for a "lab" record, and declared_verdict's
+    for a declared one: the caller's to compare.
+
+    Raises ValidationError: rows_invalid, evidence_inconsistent (grain, published row, source), verdict_mismatch
+    (reported), claim_unknown and unit_too_large.
+    """
+    claim_id, rows = record["subject"]["grain"]["claim_id"], record["rows"]
+    if record["subject"]["grain"] != {"claim_id": claim_id}:  # nobody checks what else it might say
+        raise _refused("evidence_inconsistent", "the grain holds more than the claim")
+    if set(rows) != set(rules.claim_tables(claim_id)):
+        raise _refused("rows_invalid", "the rows are not of the tables that the claim uses")
+    if not any(found and rules.tables[table].reported for table, found in rows.items()):
+        raise _refused("evidence_inconsistent", "no reported table has a row, so nothing was published")
+    data = read_rows(rules, claim_id, rows, entries=False)
+    published = published_row(rules, rows)
+    assert published is not None  # there is a row
+    source = record["source"]
+    if (source["sha256"], source["ref"]) != (published["source_sha256"], published["ref"]):
+        raise _refused("evidence_inconsistent", "the source is not that of the record's rows")
+    if record["reported"] != data.reported:
+        raise _refused("verdict_mismatch", "the record does not follow from its rows")
+    return data
+
+
+def check_lab(record: Mapping[str, Any], rules: Rules) -> None:
+    """check_held for a record of a "lab" claim, and its verdict, which the data bound (verdict_mismatch)."""
+    data, verdict = check_held(record, rules), Verdict(record["verdict"])
+    if data_verdict(verdict, data) != verdict:
+        raise _refused("verdict_mismatch", "the record does not follow from its rows")
+
+
+def out_of_time() -> PolicyDeniedError:
+    """The refusal of work that the runtime budget cut short: what is left undone is not UNKNOWN."""
+    return PolicyDeniedError(
+        "the runtime budget ran out while units were decided",
+        code="budget_exceeded",
+        next_action="Stop, or raise budgets.max_runtime_seconds in a new contract version.",
     )
 
 
@@ -725,11 +828,14 @@ def decide_record(
     """Decide one "linear" claim for one unit and return (its sealed evidence record, the decision).
 
     rows holds the rows of each table of the claim, one of them at least, and sources the id, url and sha256 of
-    each source they name. No lab code runs. Raises the errors of rules.decide and read_unit, and BettongError
-    (internal) when check_decision refuses the decision, which is a defect.
+    each source they name. No lab code runs. timeout_seconds below the contract's is what the runtime budget
+    leaves: a solver that times out then is budget_exceeded. Raises the errors of rules.decide and read_unit, and
+    BettongError (internal) when check_decision refuses the decision, which is a defect.
     """
-    data = read_rows(under.rules, claim_id, rows)
+    data = read_rows(under.rules, claim_id, rows, entries=False)
     decision = decide(under.rules, claim_id, _values(rows), timeout_seconds=timeout_seconds)
+    if timeout_seconds < under.timeout and solver_work(decision)[1]:
+        raise out_of_time()
     if not check_decision(under.rules, claim_id, _values(rows), decision):
         raise BettongError(
             "a decision did not pass its own check", code="internal", next_action="Report this as a fault."
@@ -817,7 +923,11 @@ def _is_declared(record: Mapping[str, Any], under: Replayer | None) -> bool:
 
 
 def replay_declared(
-    record: Mapping[str, Any], under: Replayer, *, timeout_seconds: float | None
+    record: Mapping[str, Any],
+    under: Replayer,
+    *,
+    timeout_seconds: float | None,
+    spent: list[int] | None = None,
 ) -> ReplayResult:
     """Replay a record that has passed check_evidence and is declared, or of a "linear" claim.
 
@@ -825,58 +935,60 @@ def replay_declared(
     (rules.replay_decision, which with timeout_seconds decides again what rests on a solver's word, and without it
     imports no solver), and the verdict, the reported values and the source must be what the rows say.
     "verified" only for SAT and UNSAT. The detail is "" or "unproven" (some result is only a solver's word) for a
-    verified one, and for an inconclusive one the reason of an UNKNOWN, "unproven" or "missing_data".
+    verified one, and for an inconclusive one the reason of an UNKNOWN, "unproven" or "missing_data"; the result's
+    unproven says whether some result is only a solver's word, also where the detail says something else.
 
     Raises ValidationError: contract_mismatch (made under another contract), evidence_inconsistent (not declared,
     not a "linear" claim, or a source that is not that of its rows), rows_invalid (not the tables and fields of
     the claim) and verdict_mismatch (verdict, reported values, decision or a list that a declared record leaves
-    empty do not follow from the rows). Raises the errors of rules.decide when it decides again.
+    empty do not follow from the rows, or a payload that is not the canonical JSON of its decision). Raises the
+    errors of rules.decide when it decides again, and PolicyDeniedError (budget_exceeded) as decide_record does.
+    spent, a list, receives the number of problems that deciding again gave the solver.
     """
-    claim_id, made = record["subject"]["grain"]["claim_id"], record["contract"]
-    if (record["investigation"], made["version"], made["content_sha256"]) != under.made_under:
+    claim_id = record["subject"]["grain"]["claim_id"]
+    if made_under(record) != under.made_under:
         raise _refused("contract_mismatch", "the record was made under another contract")
     if record["derivation"]["kind"] != "declared" or claim_id not in under.linear:
         raise _refused(
             "evidence_inconsistent",
             'a claim whose check is "linear" has declared records, and no other claim has them',
         )
-    rows = record["rows"]
-    if set(rows) != set(under.rules.claim_tables(claim_id)):
-        raise _refused("rows_invalid", "the rows are not of the tables that the claim uses")
-    data = read_rows(under.rules, claim_id, rows)
-    published = published_row(under.rules, rows)
-    source = record["source"]
-    if published is None or (source["sha256"], source["ref"]) != (
-        published["source_sha256"],
-        published["ref"],
-    ):
-        raise _refused("evidence_inconsistent", "the source is not that of the record's rows")
+    data, rows = check_held(record, under.rules), record["rows"]
     payload, decision = record["derivation"]["payload"], None
     if len(payload) <= MAX_DECISION_BYTES:  # before it is parsed
         try:
             decision = loads_strict(payload)
         except ValidationError:
             pass  # no decision at all, which the check below refuses
+    redone: list[dict[str, Any]] = []
     status, reason = replay_decision(
-        under.rules, claim_id, _values(rows), decision, timeout_seconds=timeout_seconds
+        under.rules, claim_id, _values(rows), decision, timeout_seconds=timeout_seconds, redone=redone
     )
+    if redone:
+        calls, slow = solver_work(redone[0])
+        if spent is not None:
+            spent.append(calls)
+        assert timeout_seconds is not None
+        if slow and timeout_seconds < under.timeout:
+            raise out_of_time()
     unfounded = _refused("verdict_mismatch", "the record does not follow from its rows")
     if status == "mismatch":
         raise unfounded
     assert isinstance(decision, dict)  # nothing else passes the check
+    if canonical_json_bytes(decision).decode("utf-8") != payload:
+        raise unfounded
     if (
         record["verdict"] != declared_verdict(data, decision).value
-        or record["reported"] != data.reported
         or record["recomputed"]
         or record["subclaims"]
         or record["assumptions"]
     ):
         raise unfounded
+    word = rests_on_a_solver(decision)
     if data.unavailable:  # shown by the data, whatever the decision rests on
-        return ReplayResult("inconclusive", Verdict.UNAVAILABLE, "missing_data")
-    return ReplayResult(
-        "verified" if status == "verified" else "inconclusive", Verdict(record["verdict"]), reason
-    )
+        return ReplayResult("inconclusive", Verdict.UNAVAILABLE, "missing_data", word)
+    outcome: Literal["verified", "inconclusive"] = "verified" if status == "verified" else "inconclusive"
+    return ReplayResult(outcome, Verdict(record["verdict"]), reason, word)
 
 
 def replay_evidence(
@@ -892,8 +1004,10 @@ def replay_evidence(
     Params: solver re-runs "smtlib" payloads, with timeout_seconds; adapter is the lab's re-decider for
     "lean-input" and "exact" payloads and receives a copy of the whole record. contract is the record's contract,
     which a "declared" record needs: without it the result is inconclusive. Such a record is checked against its
-    own rows (replay_declared), with no solver and no adapter; contract also refuses a record of a "linear" claim
-    that is not declared.
+    own rows (replay_declared), with no solver and no adapter. With contract, a record made under another contract
+    is refused, a record of a "linear" claim that is not declared too, and a "lab" record must follow from its rows
+    (check_held). Whether source, subject.ref and each row's ref and source_sha256 are those of the source, a record
+    alone cannot tell: a run compares them with its sources and rows.
 
     Returns "verified" only when a decisive verdict was derived again and equals the recorded one. The
     result is "inconclusive" when the record is not decisive, the needed solver or adapter is absent, it
@@ -902,7 +1016,8 @@ def replay_evidence(
     Raises ValidationError: invalid_timeout, schema_invalid, not_canonical, seal_mismatch, payload_mismatch,
     evidence_inconsistent (no claim_id in the grain, or a decisive record with a population mismatch or no
     payload) and verdict_mismatch; for a declared record, those of replay_declared; with contract, those of
-    validate_contract. Bettong errors from the solver or adapter pass through. No side effects of its own.
+    validate_contract, contract_mismatch and check_held. Bettong errors from the solver or adapter pass through.
+    No side effects of its own.
     """
     check_timeout(timeout_seconds)
     check_evidence(record)
@@ -910,6 +1025,10 @@ def replay_evidence(
     if contract is not None:
         validate_contract(contract)
         under = replayer(contract)
+        if made_under(record) != under.made_under:
+            raise _refused("contract_mismatch", "the record was made under another contract")
+        if not _is_declared(record, under):
+            check_lab(record, under.rules)
     return replay_checked(
         record, solver=solver, adapter=adapter, timeout_seconds=timeout_seconds, under=under
     )
@@ -923,14 +1042,17 @@ def replay_checked(
     timeout_seconds: float = 30,
     under: Replayer | None = None,
     again: bool = False,
+    spent: list[int] | None = None,
 ) -> ReplayResult:
     """replay_evidence for a record that has just passed check_evidence, as those of checked_packs have. under is
-    replayer(contract). again decides once more what a declared record takes on a solver's word.
+    replayer(contract). again decides once more what a declared record takes on a solver's word, and spent is
+    replay_declared's. A "lab" record is not held against its rows here: checked_packs and replay_evidence do.
     """
     if _is_declared(record, under):
         if under is None:
             return ReplayResult("inconclusive", Verdict.UNAVAILABLE, "declared replay needs the contract")
-        return replay_declared(record, under, timeout_seconds=timeout_seconds if again else None)
+        limit = timeout_seconds if again else None
+        return replay_declared(record, under, timeout_seconds=limit, spent=spent)
     derivation = record["derivation"]
     kind, payload = derivation["kind"], derivation["payload"]
     recorded = Verdict(record["verdict"])

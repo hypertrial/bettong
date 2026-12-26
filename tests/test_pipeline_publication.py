@@ -2074,9 +2074,9 @@ def test_a_pack_damaged_between_the_audit_and_the_gate_is_no_gate_failure(
         sha256 = asset(run, "evidence")["packs"][0]["sha256"]
         path = lab.data_root / "assets" / f"{sha256}.jsonl"
 
-        def damaging(*args: Any) -> Any:
+        def damaging(*args: Any, **options: Any) -> Any:
             damage(path) if how == "changed" else path.unlink()
-            return controls(*args)
+            return controls(*args, **options)
 
         monkeypatch.setattr(pipeline, "run_negative_controls", damaging)
         code = "object_corrupt" if how == "changed" else "object_missing"
@@ -2099,7 +2099,9 @@ def test_a_replay_found_inconclusive_before_the_budget_runs_out_stays_a_finding(
 
     monkeypatch.setattr(time, "monotonic", clock)
     monkeypatch.setattr(
-        pipeline, "run_negative_controls", lambda *args: judged.append(True) or controls(*args)
+        pipeline,
+        "run_negative_controls",
+        lambda *args, **options: judged.append(True) or controls(*args, **options),
     )
     with lab.open(solver=solver) as run:
         refused("not_qualified", lab.phase, run, QUALIFY)
@@ -2276,15 +2278,15 @@ def test_qualification_compares_the_rows_with_the_packs_of_rows(
 def test_a_verdict_that_was_not_confirmed_word_for_word_is_counted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """As when a solver runs out of time again: the verdict is proven, and the asset says how often."""
+    """As a replay kit counts them: the records that rest on a solver's word, whatever deciding again found."""
     replayed = pipeline._replayed
 
     def timed_out_again(*args: Any, **options: Any) -> Any:
         for *item, replay in replayed(*args, **options):
-            yield (*item, lambda replay=replay: replace(replay(), detail="unproven"))
+            yield (*item, lambda replay=replay: replace(replay(), unproven=True))
 
     monkeypatch.setattr(pipeline, "_replayed", timed_out_again)
     lab = publishable(tmp_path, claims=[MEAN_AS_ROWS])
     lab.reach("qualify_investigation")
     with lab.open() as run:
-        assert asset(run, "qualification")["unproven"] == {"mean": 2}
+        assert asset(run, "qualification")["unproven"] == {"mean": 3}

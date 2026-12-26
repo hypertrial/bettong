@@ -63,12 +63,16 @@ from bettong.evidence import (
     ask_second,
     build_checked_evidence,
     check_evidence,
+    check_lab,
     checked_packs,
     checker_missing,
     decide_record,
+    made_under,
+    out_of_time,
     public_url,
     published_row,
     read_rows,
+    received,
     replay_checked,
     replayer,
 )
@@ -94,7 +98,7 @@ from bettong.publication import (
     validate_manifest,
 )
 from bettong.regression import NegativeControl, check_golden, qualify, run_negative_controls
-from bettong.rules import Rules, compile_rules, solver_work
+from bettong.rules import MAX_CLAIM_CELLS, Rules, claim_cells, compile_rules, solver_work
 from bettong.schemas import raise_problems, validate_instance
 from bettong.solver import DECISIVE, Solver, SolverResult, Verdict, run_solver
 from bettong.store import Store, pack_values, sort_key
@@ -128,6 +132,9 @@ PACK_ROWS = 200_000  # a pack of rows also closes after the unit that brings it 
 # what the store takes.
 PACK_BYTES = 1 << 28
 MAX_UNIT_ROWS = 1_000_000  # a unit is never split, so one with more could not be read back safely
+# What the rows of one claim of one unit may take in a record. The other half of MAX_RECORD_BYTES is for the rest:
+# a decision (under 2 MiB as text in the record), the published values once more and what a checker adds.
+MAX_UNIT_BYTES = MAX_RECORD_BYTES // 2
 _UNVERIFIED = 20  # records that a replay of all of them lists
 
 _ROW_KEYS = {"unit_ref", "table", "ref", "values"}
@@ -833,13 +840,14 @@ def decode_population(run: Run) -> PhaseResult:
 
     Raises ValidationError: observation_invalid (a row of the wrong shape, of an unknown table, or without exactly
     the table's fields as text), duplicate_record (two rows of a unit and table with the same source and ref) and
-    unit_too_large (a unit with more than MAX_UNIT_ROWS rows). Raises the errors of the reader, Store and every
-    phase.
+    unit_too_large (a unit with more than MAX_UNIT_ROWS rows, or whose rows of one claim take over
+    MAX_UNIT_BYTES bytes of a record or hold over rules.MAX_CLAIM_CELLS number cells). Raises the errors of the
+    reader, Store and every phase.
     """
     rules = _rules(run)
     merged = run.store.sorted_lines(_population_lines(run, rules))
     with closing(cast(Generator[tuple[bytes, bytes]], merged)):  # removes its scratch files, on failure too
-        packs = _write_packs(run, merged)
+        packs = _write_packs(run, rules, merged)
     outputs = {"observations": run.store.put_asset({"packs": packs})}
     return PhaseResult("decode_population", outputs, {"observations": sum(pack["rows"] for pack in packs)})
 
@@ -867,14 +875,14 @@ def _population_lines(run: Run, rules: Rules) -> Iterator[tuple[bytes, bytes]]:
             yield sort_key(unit, table, *key, source["sha256"], row["ref"]), line
 
 
-def _write_packs(run: Run, merged: Iterable[tuple[bytes, bytes]]) -> list[dict[str, Any]]:
+def _write_packs(run: Run, rules: Rules, merged: Iterable[tuple[bytes, bytes]]) -> list[dict[str, Any]]:
     """Store the sorted rows in packs and return their entries in the asset "observations"."""
     packs: list[dict[str, Any]] = []
     repeats = _Problems()
     units = groupby(merged, key=lambda item: item[0].split(b"\0\0", 1)[0])  # sort_key ends each part so
     while (first := next(units, None)) is not None:  # None only once the sort has ended, and checked its runs
         found: list[tuple[str, list[str], int]] = []  # per unit: its name, its tables and its number of rows
-        sha256 = run.store.put_pack(_unit_lines(chain([first], units), len(packs), found, repeats))
+        sha256 = run.store.put_pack(_unit_lines(rules, chain([first], units), len(packs), found, repeats))
         names = run.store.put_pack(canonical_json_bytes([unit, tables]) for unit, tables, _ in found)
         packs.append(
             {
@@ -889,18 +897,25 @@ def _write_packs(run: Run, merged: Iterable[tuple[bytes, bytes]]) -> list[dict[s
 
 
 def _unit_lines(
+    rules: Rules,
     units: Iterable[tuple[bytes, Iterator[tuple[bytes, bytes]]]],
     number: int,
     found: list[tuple[str, list[str], int]],
     repeats: "_Problems",
 ) -> Iterator[bytes]:
     """Yield the lines of one pack, taking units until it is full. Note each unit in found, and each row that
-    repeats a place in repeats.
+    repeats a place in repeats. A unit that no record could hold is refused here, before anything is decided.
     """
+    # What a row adds to its line's bytes in a record: the keys, and the name of every value.
+    named = {
+        table.encode(): 48 + sum(len(canonical_json_bytes(name)) + 1 for name in rules.tables[table].fields)
+        for table in rules.tables
+    }
     before = size = 0  # rows of the pack before this unit, and bytes of its lines
     for unit, items in units:
         places: set[tuple[bytes, ...]] = set()  # (table, source, ref)
         rows = 0
+        held: dict[bytes, list[int]] = {}  # by table: rows, and the bytes they take in a record
         for key, line in items:
             if rows == MAX_UNIT_ROWS:
                 raise ValidationError(
@@ -915,11 +930,37 @@ def _unit_lines(
             places.add(place)
             rows += 1
             size += len(line) + 1
+            taken = held.setdefault(place[0], [0, 0])
+            taken[0] += 1
+            taken[1] += len(line) + named[place[0]]
             yield line
+        _require_fits(rules, {_part(table): found for table, found in held.items()}, number, len(found))
         before += rows
         found.append((_part(unit), sorted({_part(table) for table, _, _ in places}), rows))
         if len(found) >= PACK_UNITS or before >= PACK_ROWS or size >= PACK_BYTES:
             return  # the next unit is still in units
+
+
+def _require_fits(rules: Rules, held: Mapping[str, Sequence[int]], pack: int, unit: int) -> None:
+    """Refuse a unit (unit_too_large) whose rows of one claim are too much to read or to record. held gives by
+    table its rows and their bytes in a record.
+    """
+    for claim_id in rules.claims:
+        tables = [table for table in rules.claim_tables(claim_id) if table in held]
+        published = [table for table in tables if rules.tables[table].reported]
+        if not published:
+            continue  # the pair is missing: no record
+        # shortcut: a published row is counted twice, for the reported values. A claim with thousands of published
+        # numbers written with large exponents can still be record_too_large later; count their digits then.
+        size = sum(held[table][1] for table in tables)
+        size += sum(held[table][1] for table in published if held[table][0] == 1)
+        cells = claim_cells(rules, claim_id, {table: held[table][0] for table in tables})
+        if size > MAX_UNIT_BYTES or cells > MAX_CLAIM_CELLS:
+            raise ValidationError(
+                f"population is invalid: pack {pack}, unit {unit}: its rows are more than a record can hold",
+                code="unit_too_large",
+                next_action="Have the reader name smaller units, then run the phase again.",
+            )
 
 
 def _part(encoded: bytes) -> str:
@@ -1310,7 +1351,8 @@ def _decide_linear(
     job = next(pending, None)
     held: deque[tuple[str | None, list[str]]] = deque()
     entries: list[dict[str, Any]] = []
-    again: list[tuple[int, set[str]]] = []  # entries with units whose decision says timeout
+    # The entries of each job with units whose decision says timeout, as (start, number, claim, units).
+    again: list[tuple[int, int, str, set[str]]] = []
     count = len(_load(run, "observations")["packs"]) * len(claims)
 
     def admitted() -> Iterator[tuple[Any, ...]]:
@@ -1332,36 +1374,61 @@ def _decide_linear(
                 (path, pack["sha256"], size, pack["names"]),
                 claim_id,
                 units,
-                under,
+                under.sent(),
                 sources,
                 timeout,
                 _time_left(run),
             )
             job = next(pending, None)
 
-    while job is not None:
-        for lines, counts, calls, timed_out in run.workers.run("decide_pack", admitted(), packs=count):
-            claim_id, units = held.popleft()
-            run.usage.solver_calls += calls - most(claim_id, units)
-            _time_left(run)
-            verdicts.update(counts)
-            if claim_id is None:
-                continue
-            for entry in _put_records(run, claim_id, zip(units, lines, strict=True)):
-                if slow := {unit for unit in timed_out if entry["first"] <= unit <= entry["last"]}:
-                    again.append((len(entries), slow))
-                entries.append(entry)
-    for at, slow in again:  # alone now: a unit may have run out of time only because the others were running
-        entry = entries[at]
-        records = run.store.get_pack(entry["sha256"])
-        for number, record in enumerate(records):
+    try:
+        while job is not None:
+            for lines, counts, calls, timed_out in run.workers.run("decide_pack", admitted(), packs=count):
+                claim_id, units = held.popleft()
+                run.usage.solver_calls += calls - most(claim_id, units)
+                _time_left(run)
+                verdicts.update(counts)
+                if claim_id is None:
+                    continue
+                made = _put_records(run, claim_id, zip(units, lines, strict=True))
+                if timed_out:
+                    again.append((len(entries), len(made), claim_id, set(timed_out)))
+                entries += made
+    except BaseException:
+        # What was reserved for jobs whose results were not taken is released, so that a failed run is charged the
+        # same for any number of workers. Only a kill leaves it charged.
+        run.usage.solver_calls -= sum(most(claim_id, units) for claim_id, units in held)
+        raise
+    shift = 0
+    for at, number, claim_id, slow in again:  # alone now: a unit may have run out of time only for the others
+        at += shift
+        records = _decided_again(run, under, claim_id, entries[at : at + number], slow, sources, verdicts)
+        new = _put_records(
+            run, claim_id, records
+        )  # cut anew, as if the final decisions had been there at once
+        entries[at : at + number] = new
+        shift += len(new) - number
+    return entries
+
+
+def _decided_again(
+    run: Run,
+    under: Replayer,
+    claim_id: str,
+    entries: Sequence[Mapping[str, Any]],
+    slow: set[str],
+    sources: Mapping[str, dict[str, str]],
+    verdicts: Counter[str],
+) -> Iterator[tuple[str, bytes]]:
+    """Yield each unit of the packs of entries with the line of its record, deciding the units of slow once more."""
+    for entry in entries:
+        for record in run.store.get_pack(entry["sha256"]):
             unit = record["subject"]["ref"]
             if unit in slow:
                 verdicts[record["verdict"]] -= 1
-                records[number] = _decide_here(run, under, entry["claim_id"], unit, record["rows"], sources)
-                verdicts[records[number]["verdict"]] += 1
-        entries[at] = {**entry, "sha256": run.store.put_pack(map(canonical_json_bytes, records))}
-    return entries
+                record = _decide_here(run, under, claim_id, unit, record["rows"], sources)
+                verdicts[record["verdict"]] += 1
+            yield unit, _record_line(record, claim_id)
 
 
 def _decide_pack_task(state: Any, job: Any) -> tuple[list[bytes], Counter[str], int, list[str]]:
@@ -1370,7 +1437,8 @@ def _decide_pack_task(state: Any, job: Any) -> tuple[list[bytes], Counter[str], 
     Returns the lines of their records, their verdicts counted, the problems that went to the solver and the units
     whose decision says timeout. Writes nothing.
     """
-    (path, sha256, size, names), claim_id, unit_refs, under, sources, timeout, seconds = job
+    (path, sha256, size, names), claim_id, unit_refs, sent, sources, timeout, seconds = job
+    under = received(sent)
     deadline = time.monotonic() + seconds
     try:
         with open(path, "rb") as handle:
@@ -1396,11 +1464,7 @@ def _decide_pack_task(state: Any, job: Any) -> tuple[list[bytes], Counter[str], 
     for unit in unit_refs:
         left = deadline - time.monotonic()
         if left <= 0:
-            raise PolicyDeniedError(
-                "the runtime budget ran out while units were decided",
-                code="budget_exceeded",
-                next_action="Stop, or raise budgets.max_runtime_seconds in a new contract version.",
-            )
+            raise out_of_time()
         rows = _claim_rows(under.rules, claim_id, _unpacked(under.rules, units[unit]))
         record, decision = decide_record(
             under, claim_id, unit, rows, sources, timeout_seconds=min(timeout, left)
@@ -1728,6 +1792,8 @@ def _solve(run: Run, payload: str, timeout_seconds: float) -> SolverResult:
             code="engine_mismatch",
             next_action=f"Supply a solver that runs {engine} and says so in SolverResult.engine.",
         )
+    if found.verdict == Verdict.TIMEOUT and timeout_seconds < run.contract["solver"]["timeout_seconds"]:
+        raise out_of_time()
     return found
 
 
@@ -1811,6 +1877,7 @@ def _evidence(run: Run, index: Mapping[str, Any]) -> Packs:
         acquired=acquired,
         tick=partial(_time_left, run),
         workers=run.workers,
+        under=replayer(run.contract),
     )
 
 
@@ -1852,11 +1919,11 @@ def _replayed(
     """
     index = _index(run)
     packs = checked_packs(
-        _evidence(run, index),
+        replace(_evidence(run, index), under=under),
         contract=run.contract,
         listed=index["packs"],
         need="replay",
-        replay=(under, True),
+        again=True,
         population=_population_of(run, index["packs"]) if against_population else None,
     )
     for entry, items in packs:
@@ -2005,20 +2072,30 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
     if checker is None and not all(readings.values()):
         raise checker_missing()
     golden = check_golden(run.contract, golden_path, partial(_golden_outcomes, run))
-    # A control of a "linear" claim is decided by Bettong: its calls are charged at their most, two a reading.
-    _charge_solver(run, sum(2 * readings.get(control.claim_id, 0) for control in run.adapters.controls))
-    controls = call_adapter(
-        "set of negative controls",
-        lambda: run_negative_controls(
-            None
-            if checker is None
-            else lambda claim_id, unit_ref, rows, contract: checker.check(
-                claim_id, unit_ref, rows, dict(contract)
-            ),
-            run.adapters.controls,
-            run.contract,
-        ),
+    # A control of a "linear" claim is decided by Bettong: its calls are reserved at their most, two a reading,
+    # and settled with what was made.
+    name_of_set = "set of negative controls"
+    most = call_adapter(
+        name_of_set, lambda: sum(2 * readings.get(item.claim_id, 0) for item in run.adapters.controls)
     )
+    _charge_solver(run, most)
+    spent: list[int] = []
+    try:
+        controls = call_adapter(
+            name_of_set,
+            lambda: run_negative_controls(
+                None
+                if checker is None
+                else lambda claim_id, unit_ref, rows, contract: checker.check(
+                    claim_id, unit_ref, rows, dict(contract)
+                ),
+                run.adapters.controls,
+                run.contract,
+                spent=spent,
+            ),
+        )
+    finally:
+        run.usage.solver_calls += sum(spent) - most
     results: dict[str, Any] = {
         "golden": [asdict(case) for case in golden],
         "controls": controls,
@@ -2039,8 +2116,8 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
             if ours or recorded in DECISIVE:
                 found = replay()
                 replayed += 1
-                # Proven, but deciding again did not come to every word of it: it ran out of time again.
-                if claim_id in unproven and (found.status, found.detail) == ("verified", "unproven"):
+                # As a replay kit counts it: decided again, but not something anybody can check from the record.
+                if claim_id in unproven and found.unproven:
                     unproven[claim_id] += 1
                 if recorded in DECISIVE and found.status != "verified":
                     action = f"Make {digest} replay: {found.detail}"
@@ -2135,10 +2212,15 @@ def _replay(run: Run, record: Mapping[str, Any], under: Replayer) -> ReplayResul
     result = judge()
     claim_id = record["subject"]["grain"]["claim_id"]
     if claim_id in under.linear:
-        if result.detail != "unproven":
+        if not result.unproven:
             return result
-        _charge_solver(run, 2 * len(under.rules.claims[claim_id].readings))
-        return judge(again=True)
+        most = 2 * len(under.rules.claims[claim_id].readings)
+        spent: list[int] = []
+        _charge_solver(run, most)  # reserved, then settled with what deciding again took
+        try:
+            return judge(again=True, spent=spent)
+        finally:
+            run.usage.solver_calls += sum(spent) - most if spent else 0
     needs_lean = run.contract["solver"]["independent"]["engine"] in ("lean", "both") or any(
         item["id"] == "method:lean" for item in record["subclaims"]
     )
@@ -2585,7 +2667,14 @@ def replay_evidence_record(run: Run, digest: str) -> PhaseResult:
     record = _find_record(run, digest)
     check_evidence(record)
     run._aside, run._kept = True, {"replayed": digest}
-    result = _replay(run, record, _replayer(run))
+    under = _replayer(run)
+    # One of an earlier contract version is decided again as before: its rows were held against that version.
+    claim_id = record["subject"]["grain"]["claim_id"]
+    if (
+        made_under(record) == under.made_under and claim_id not in under.linear
+    ):  # a declared one does it itself
+        check_lab(record, under.rules)
+    result = _replay(run, record, under)
     run._action = f"replay {result.status}"
     data = {"status": result.status, "verdict": result.verdict.value, "detail": result.detail}
     return PhaseResult("replay_evidence_record", {"replayed": digest}, data)

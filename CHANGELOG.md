@@ -19,6 +19,14 @@
 - The scaffold starts with a `linear` claim, a mean, and writes no `checker.py`; `BETTONG_AGENT.md` says how to add a
   `lab` claim. The synthetic example's `mean` claim is `linear`, beside its `lab` claim. `docs/RULES.md` says how to
   write a rule.
+- A record is held to its own rows wherever it is checked, for `lab` claims too (`rows_invalid`,
+  `evidence_inconsistent`, `verdict_mismatch`): rows of exactly the claim's tables with a published row, `reported` and
+  `source` as the rows give them, no verdict beyond what missing or unclear data allow, and a grain that names the claim
+  alone. A `declared` payload must be canonical JSON. `replay_evidence` with `contract` refuses a record of any kind made
+  under another contract. A unit whose rows no record could hold (8 MiB a claim, or 300,000 number cells) is
+  `unit_too_large` when the population is read. A time-out in less than the contract's time is `budget_exceeded`. A
+  failed `check_population` releases the solver calls it had only reserved. `unproven` counts the same records in
+  qualification, attestation and a kit, and `ReplayResult` has `unproven`. `run_negative_controls` takes `spent`.
 - Packs of evidence are checked in several processes, and in full once for a session: a later pass reads and hashes
   the bytes again and compares. Records given as objects are checked in full every time, and attestation and kit
   verification do their own full check. New: `Run.open`, `verify_replay_kit` and `build_replay_kit` take `workers`,

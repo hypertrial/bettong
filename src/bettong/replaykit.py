@@ -24,6 +24,7 @@ from bettong.evidence import (
     MAX_RECORD_BYTES,
     Packs,
     ReplayAdapter,
+    Replayer,
     checked_packs,
     replay_checked,
     replayer,
@@ -222,11 +223,10 @@ def _verify(
     under = replayer(contract)
     unproven = {claim["id"]: 0 for claim in contract["claims"] if claim["id"] in under.linear}
     packs = checked_packs(
-        kit_packs(kit_dir, audit, workers),
+        kit_packs(kit_dir, audit, workers, under),
         contract=contract,
         listed=audit["packs"],
         need="replay",
-        replay=(under, False),
     )
     for entry, items in packs:
         claim_id = entry["claim_id"]
@@ -244,7 +244,7 @@ def _verify(
                 unit, digest, recorded, result = found
                 if isinstance(result, BettongError):
                     raise result
-            if claim_id in unproven and result.detail == "unproven":
+            if claim_id in unproven and result.unproven:
                 unproven[claim_id] += 1
             if result.status == "verified":
                 verified += 1
@@ -275,7 +275,12 @@ def _verify(
     )
 
 
-def kit_packs(kit_dir: Path, audit: Mapping[str, Any], workers: Workers | None = None) -> Packs:
+def kit_packs(
+    kit_dir: Path,
+    audit: Mapping[str, Any],
+    workers: Workers | None = None,
+    under: Replayer | None = None,
+) -> Packs:
     """Return the packs that a kit's audit, which passes validate_instance, lists, for checked_packs to read from
     the kit one at a time, checking them in workers (None: in this process). Reading them raises ValidationError
     (kit_too_large, kit_path_unsafe, kit_digest_mismatch, kit_audit_mismatch for a file that is no pack,
@@ -283,7 +288,7 @@ def kit_packs(kit_dir: Path, audit: Mapping[str, Any], workers: Workers | None =
     """
     path = partial(_pack_path, kit_dir)
     read = partial(_pack_data, kit_dir)
-    return Packs(audit["packs"], read, path, kit=True, workers=workers or Workers())
+    return Packs(audit["packs"], read, path, kit=True, workers=workers or Workers(), under=under)
 
 
 def _pack_path(folder: Path, digest: str) -> Path:
@@ -390,7 +395,7 @@ def _check_content(
     if held != sorted(f"evidence/{entry['sha256']}.jsonl" for entry in audit["packs"]):
         raise _refused("kit_audit_mismatch", "the kit does not hold exactly the packs that the audit lists")
 
-    packs = kit_packs(folder, audit, workers)
+    packs = kit_packs(folder, audit, workers, replayer(contract))
     cited: set[tuple[str, str, str]] = set()  # the sources the records use
 
     def checked() -> Checked:

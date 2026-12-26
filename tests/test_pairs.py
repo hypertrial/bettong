@@ -311,9 +311,16 @@ def entry(pack: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def relabel(record: Mapping[str, Any], claim_id: str) -> dict[str, Any]:
-    """The record as evidence of another claim, sealed again."""
+    """The record as evidence of another claim, sealed again. It reports that claim's value of its own rows, so that
+    nothing in it says otherwise.
+    """
     subject = {**record["subject"], "grain": {"claim_id": claim_id}}
-    return seal_record({**record, "subject": subject})
+    reported = record["reported"]
+    if claim_id in FIELD:
+        text = record["rows"]["published"][0]["values"][FIELD[claim_id]]
+        value = format_rational(parse_rational(text)) if text else None
+        reported = {f"published.{FIELD[claim_id]}": value}
+    return seal_record({**record, "subject": subject, "reported": reported})
 
 
 @pytest.fixture(scope="module", autouse=True)

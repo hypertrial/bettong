@@ -10,7 +10,7 @@ from bettong.canonical import file_sha256
 from bettong.errors import BettongError, PreconditionError, ValidationError
 from bettong.evidence import ClaimResult, after_rules, check_claim, checker_missing, declared_verdict
 from bettong.policy import GateResult
-from bettong.rules import compile_rules, decide, read_unit
+from bettong.rules import compile_rules, decide, read_unit, solver_work
 from bettong.solver import Verdict
 
 _MISSING = "MISSING"  # a pair the golden evaluation did not report; it never passes, whatever was expected
@@ -88,6 +88,8 @@ def run_negative_controls(
     checker: Callable[[str, str, dict[str, list[dict[str, Any]]], Mapping[str, Any]], ClaimResult] | None,
     controls: Sequence[NegativeControl],
     contract: Mapping[str, Any],
+    *,
+    spent: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Run checker on each control and return {"name", "claim_id", "expected", "actual", "passed"} for each.
 
@@ -101,7 +103,8 @@ def run_negative_controls(
     and unit), fails its control with actual "ERROR"; a BettongError that the checker raises propagates. Raises
     PreconditionError (no_negative_controls) when no control expects UNSAT, since then the harness cannot show
     that it catches a contradiction, BlockedError (checker_missing), and the errors of read_unit (claim_unknown,
-    rows_invalid), compile_rules and decide. No side effects, but those of decide.
+    rows_invalid), compile_rules and decide. spent, a list, receives the number of problems that each "linear"
+    control gave the solver. No side effects, but those of decide and on spent.
     """
     if not any(control.expected == Verdict.UNSAT for control in controls):
         raise PreconditionError(
@@ -117,6 +120,8 @@ def run_negative_controls(
             values = {table: [row["values"] for row in found] for table, found in control.rows.items()}
             timeout = contract["solver"]["timeout_seconds"]
             decision = decide(rules, control.claim_id, values, timeout_seconds=timeout)
+            if spent is not None:
+                spent.append(solver_work(decision)[0])
             actual = declared_verdict(data, decision).value
             passed = actual == control.expected
         else:
