@@ -154,11 +154,15 @@ def test_clean_run_with_the_real_solver(lab: Lab) -> None:
         state = saved(run)
 
     assert [(event["phase"], event["status"], event["error"]) for event in events] == [
-        (name, "ok", None) for name in ["freeze_contract", *HERE]
+        (name, "ok", None) for name in ["freeze_contract", *HERE[:-1], "results_started", HERE[-1]]
     ]
     sha256 = contract_content_sha256(load_contract(lab.contract_path))
     known = {"contract": sha256}
-    for result, event in zip(results, events[1:], strict=True):
+    marker = events[-2]
+    assert marker["inputs"] == known
+    for result, event in zip(results, [*events[1:-2], events[-1]], strict=True):
+        if result.phase == "check_population":
+            known["results_started"] = marker["hash"]
         assert result.phase == event["phase"]
         also = {"validate_population": ["frame"], "compare_readers": ["second_reader_program"]}.get(
             result.phase, []
@@ -187,7 +191,7 @@ def test_exploratory_run_needs_no_freeze_and_is_tagged(tmp_path: Path) -> None:
     lab = Lab(tmp_path, freeze=False)
     assert checked(lab) == VERDICTS
     events = lab.ledger.events()
-    assert [event["phase"] for event in events] == HERE
+    assert [event["phase"] for event in events] == [*HERE[:-1], "results_started", HERE[-1]]
     assert all("exploratory" in event["action"] for event in events)
 
 
@@ -411,7 +415,7 @@ def test_a_state_from_another_contract_is_refused(lab: Lab) -> None:
 def test_a_frozen_version_cannot_run_as_exploratory(lab: Lab, changes: dict[str, Any]) -> None:
     write_json(lab.contract_path, exploratory_contract(**changes))
     assert isinstance(refused("contract_version_frozen", lab.open), PolicyDeniedError)
-    write_json(lab.contract_path, exploratory_contract(version=2, **changes))
+    write_json(lab.contract_path, sourced(lab.root, exploratory_contract(version=2, **changes)))
     assert checked(lab) == VERDICTS
 
 
@@ -502,7 +506,7 @@ def test_each_phase_in_another_session(lab: Lab) -> None:
         assert verdicts(run) == VERDICTS
         assert run.state.phase == "check_population"
     sessions = [event["actor"]["session_id"] for event in lab.ledger.events()]
-    assert sessions == ["session-freeze", *(f"session-{name}" for name in HERE)]
+    assert sessions == ["session-freeze", *(f"session-{name}" for name in HERE), "session-check_population"]
 
 
 @pytest.mark.parametrize(("owner", "name", "events"), [(Ledger, "append", 0), (RunState, "save", 1)])

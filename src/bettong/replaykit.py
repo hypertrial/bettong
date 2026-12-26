@@ -29,6 +29,7 @@ from bettong.evidence import (
     replay_checked,
     replayer,
 )
+from bettong.headline import Headline
 from bettong.ledger import verify_attestation
 from bettong.publication import require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
@@ -60,6 +61,7 @@ class KitResult:
     A kit is fully replayed only when at least one record is "verified" and every record with a recorded SAT or
     UNSAT is. The other recorded verdicts decide nothing and are always inconclusive.
 
+    headline is recounted from the records; its history is as stated, not checked (history_checked is False).
     second_reader is the audit's: what the second reader agreed on, checked against the contract and the manifest,
     or why there was none. The kit holds the hashes of the program's files (in contract.json), not the program,
     and nothing here runs it.
@@ -78,6 +80,8 @@ class KitResult:
     blocking: dict[str, str] | None
     unproven: dict[str, int]
     second_reader: dict[str, Any]
+    headline: dict[str, Any]
+    history_checked: bool
 
     @property
     def fully_replayed(self) -> bool:
@@ -279,6 +283,8 @@ def _verify(
         blocking=blocking,
         unproven=unproven,
         second_reader=audit["second_reader"],
+        headline=audit["headline"],
+        history_checked=False,
     )
 
 
@@ -403,10 +409,13 @@ def _check_content(
         raise _refused("kit_audit_mismatch", "the kit does not hold exactly the packs that the audit lists")
 
     packs = kit_packs(folder, audit, workers, replayer(contract))
+    headline = Headline(contract)
     cited: set[tuple[str, str, str]] = set()  # the sources the records use
 
     def checked() -> Checked:
-        for entry, records in checked_packs(packs, contract=contract, listed=audit["packs"], need="counts"):
+        for entry, records in checked_packs(packs, contract=contract, listed=audit["packs"], need="records"):
+            for record in records:
+                headline.add(entry["claim_id"], record)
             require_public_urls([record["source"] for record in records])
             cited.update(_source_key(record["source"]) for record in records)
             yield entry, records
@@ -417,6 +426,8 @@ def _check_content(
         if error.code not in ("evidence_mismatch", "out_of_frame"):
             raise
         raise _refused("kit_audit_mismatch", f"the audit and the packs differ: {error.message}") from None
+    if headline.claims != audit["headline"]["claims"]:
+        raise _refused("kit_audit_mismatch", "the audit headline does not match its packs")
     failed = sorted({failure["code"] for failure in gate_failures(audit, contract, claims)})
     if contract["mode"] == "exploratory":
         failed.append("exploratory_not_promotable")

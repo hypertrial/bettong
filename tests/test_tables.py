@@ -94,7 +94,7 @@ def contract(tables: list[Row] = TABLES, claims: list[Row] = CLAIMS, **changes: 
         {f"reported.{n}" for c in claims for n in c.get("fields", []) if n.split(".")[0] in published}
     )
     base |= {
-        "schema": "bettong.contract/3",
+        "schema": "bettong.contract/4",
         "tables": tables,
         "claims": claims,
         "regression": {
@@ -104,7 +104,11 @@ def contract(tables: list[Row] = TABLES, claims: list[Row] = CLAIMS, **changes: 
         },
         "publication": {"csv_columns": columns, "allow_preliminary": True},
     }
-    return deepcopy(base | changes)
+    made = deepcopy(base | changes)
+    for claim in made["claims"]:
+        if claim.get("check") == "lab":
+            claim.setdefault("checker_files", exploratory_contract()["claims"][0]["checker_files"])
+    return made
 
 
 def row(unit: str, name: str, ref: str, **values: Any) -> Row:
@@ -648,7 +652,7 @@ def test_published_text_from_reader_to_sealed_evidence(tmp_path: Path) -> None:
         raw: ({"days.mean": value}, "UNAVAILABLE" if value is None else "SAT")
         for raw, (_, value) in TEXTS.items()
     }
-    assert {record["schema"] for record in records.values()} == {"bettong.evidence/5"}
+    assert {record["schema"] for record in records.values()} == {"bettong.evidence/6"}
     assert_clean(study.ledger.read_text())
 
 

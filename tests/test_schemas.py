@@ -57,12 +57,16 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "recomputed",
         "verdict",
         "subclaims",
+        "late",
+        "dropped",
+        "with_late",
         "assumptions",
         "derivation",
         "rows",
     ),
     "audit-report": (
         "schema",
+        "headline",
         "investigation",
         "contract_content_sha256",
         "frame",
@@ -74,6 +78,7 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
     ),
     "manifest": (
         "schema",
+        "headline",
         "investigation",
         "status",
         "contract_content_sha256",
@@ -309,10 +314,10 @@ def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
     schema = load_schema(kind)
     Draft202012Validator.check_schema(schema)
     version = {
-        "manifest": 4,
-        "audit-report": 5,
-        "evidence": 5,
-        "contract": 3,
+        "manifest": 5,
+        "audit-report": 6,
+        "evidence": 6,
+        "contract": 4,
         "rules": 2,
         "attestation": 2,
     }.get(kind, 1)
@@ -816,4 +821,51 @@ def test_documents_examples_and_dates(kind: str, path: tuple[str, ...], value: A
     if valid:
         validate_instance(kind, document)
     else:
+        _assert_code(document, kind)
+
+
+@pytest.mark.parametrize("files", [None, [], [{"path": "x.py"}], [{"path": "x.py", "sha256": "bad"}]])
+def test_checker_files_are_a_nonempty_list_of_pins(files: Any) -> None:
+    document = BUILDERS["contract"]()
+    document["claims"][0]["checker_files"] = files
+    _assert_code(document, "contract")
+
+
+def test_only_a_lab_claim_has_checker_files() -> None:
+    document = BUILDERS["contract"]()
+    claim = document["claims"][0]
+    claim["checker_files"] = [{"path": "x.py", "sha256": DIGEST_A}]
+    validate_instance("contract", document)
+    claim["check"] = "linear"
+    _assert_code(document, "contract")
+
+
+@pytest.mark.parametrize(("name", "value"), [("late", [""]), ("dropped", ["bad"]), ("with_late", "invalid")])
+def test_reading_history_fields_are_checked(name: str, value: Any) -> None:
+    document = BUILDERS["evidence"]()
+    document[name] = value
+    _assert_code(document, "evidence")
+
+
+@pytest.mark.parametrize("kind", ["audit-report", "manifest"])
+def test_a_headline_has_a_nonnegative_count_of_firm_contradictions(kind: str) -> None:
+    document = claiming_manifest("candidate") if kind == "manifest" else BUILDERS[kind]()
+    validate_instance(kind, document)
+    document["headline"]["claims"]["count"]["firm"] = -1
+    _assert_code(document, kind)
+
+
+@pytest.mark.parametrize("kind", ["audit-report", "manifest"])
+def test_history_refuses_negative_counts_and_unrecognised_categories(kind: str) -> None:
+    document = claiming_manifest("candidate") if kind == "manifest" else BUILDERS[kind]()
+    history = {
+        "claims": {},
+        "no_longer_expected": {"count": {"UNSAT": 1}},
+        "changes": [],
+        "change_counts": {},
+    }
+    document["headline"]["history"] = history
+    validate_instance(kind, document)
+    for entry in ({"UNSAT": -1}, {"other": 1}):
+        history["no_longer_expected"]["count"] = entry
         _assert_code(document, kind)

@@ -11,6 +11,7 @@ from bettong.documents import compile_contract
 from bettong.errors import BettongError, ValidationError
 from bettong.evidence import checked_packs
 from bettong.exact import parse_rational
+from bettong.headline import Headline
 from bettong.schemas import validate_instance
 from bettong.second import listed_sha256
 
@@ -113,6 +114,8 @@ def build_audit(
     made_by: Mapping[str, Any],
     second_reader: Mapping[str, Any] | Callable[[], Mapping[str, Any]],
     example: Mapping[str, Any] | None = None,
+    history: Mapping[str, Any] | None = None,
+    inspect_record: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Return an audit report built from packs of sealed evidence records.
 
@@ -126,19 +129,27 @@ def build_audit(
     their files' names. example is what the ledger and compare_readers know of the worked example: {"sha256"} with
     cases, reviewers, no_near_miss and, for a pinned version, other_session and refused; None: what the contract
     says alone. gate_failures holds its sha256 or none_because against the contract.
+    history supplies ledger-derived facts copied into the headline after counting; None gives an empty map.
+    inspect_record, if given, runs once for each fully checked record as it is counted.
     The result is validated against the audit-report schema.
     Raises ValidationError: the errors of recount_frame and schema_invalid. No side effects.
     """
     entries: list[Mapping[str, Any]] = []
+    headline = Headline(contract)
 
     def listed() -> Checked:
-        for entry, records in checked_packs(evidence, contract=contract, need="counts"):
+        for entry, records in checked_packs(evidence, contract=contract, need="records"):
             entries.append(entry)
+            for record in records:
+                if inspect_record is not None:
+                    inspect_record(record)
+                headline.add(entry["claim_id"], record)
             yield entry, records
 
     claims = recount_frame(contract, listed(), expected_refs)
     audit = {
-        "schema": "bettong.audit-report/5",
+        "schema": "bettong.audit-report/6",
+        "headline": headline.result(history),
         "investigation": contract["investigation"],
         "contract_content_sha256": contract_content_sha256(contract),
         "frame": {**frame, "expected": {claim_id: counts["expected"] for claim_id, counts in claims.items()}},

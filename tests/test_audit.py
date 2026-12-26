@@ -572,3 +572,32 @@ def test_only_an_exploratory_contract_may_leave_a_pair_to_one_reader(mode: str, 
     report = {**report, "second_reader": {**block, "verdicts": {**block["verdicts"], "count": one_less}}}
     found = {failure["code"] for failure in audit.gate_failures(report, doc, report["claims"])}
     assert found & {"second_reader_undecided", "audit_mismatch"} == codes
+
+
+def test_headline_counts_late_changes_separately_from_dropped_readings() -> None:
+    from json import dumps
+
+    from bettong.headline import Headline
+
+    claim = {"id": "claim", "readings": [{"id": "old"}, {"id": "new"}]}
+    projection = Headline({"claims": [claim]})
+    decision = {
+        "readings": [{"id": "old", "result": "fails"}, {"id": "new", "result": "fails"}],
+        "review": [],
+    }
+    record = {
+        "verdict": "UNKNOWN",
+        "with_late": "UNSAT",
+        "late": ["new"],
+        "dropped": ["a"],
+        "reported": {},
+        "recomputed": {},
+        "derivation": {"kind": "declared", "payload": dumps(decision)},
+    }
+    projection.add("claim", record)
+    assert projection.claims["claim"]["late_changes"] == 0
+    decision["readings"][1]["result"] = "fits"
+    record["derivation"]["payload"] = dumps(decision)
+    record["with_late"] = "SAT"
+    projection.add("claim", record)
+    assert projection.claims["claim"]["late_changes"] == 1

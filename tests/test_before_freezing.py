@@ -134,6 +134,7 @@ CLAIMS = [
         "description": "The heaviest parcel is the largest one.",
         "population_id": "crates",
         "check": "lab",
+        "checker_files": [{"path": Path(__file__).name, "sha256": file_sha256(Path(__file__))}],
         "fields": ["slip.top", "parcel.weight"],
         "cites": [cite("general", "general")],
     },
@@ -232,6 +233,7 @@ def authored_rule() -> Row:
     for claim in claims:
         del claim["description"], claim["population_id"]
         claim.pop("cites", None)
+        claim.pop("checker_files", None)
         for reading in claim.get("readings", ()):
             del reading["cites"], reading["description"]
     claims[0]["readings"][1]["equations"][0]["right"][1]["unit"] = "grams"
@@ -290,7 +292,7 @@ with open(job["output"], "w", encoding="utf-8") as output:
                 write("rows", item["unit_ref"], item["table"], source["sha256"], [values])
     for claim in job["claims"]:
         write("pairs", claim["id"], sorted(crates))
-        if claim["check"] != "lab":
+        if claim["check"] != "lab" or not job["verdicts"]:
             continue
         words = {}
         for unit, tables in crates.items():
@@ -967,7 +969,7 @@ def test_the_command_shows_no_number_of_the_contract(
         slug=SLUG,
         data_env="CRATES_DATA",
         repo=lab.root,
-        adapters=Adapters(reader=Reader([])),
+        adapters=Adapters(reader=Reader([]), checker=lab.checker),
     )
     out = capsys.readouterr()
     assert code != 0 and "worked_example_mismatch" in out.out

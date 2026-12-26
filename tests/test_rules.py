@@ -2811,3 +2811,29 @@ def test_the_examples_of_the_rules_page_load_and_decide_as_it_says() -> None:
     reasons = (*bettong.rules._VALUE_REASONS, *bettong.rules._TABLE_REASONS, *bettong.rules._SOLVER_REASONS)
     reasons += ("no_row", "repeated_row", "no_records", "value_not_tested", "too_many_cases")
     assert [reason for reason in reasons if f"`{reason}`" not in page] == []
+
+
+def test_late_and_dropped_readings_are_checked_and_replayed() -> None:
+    tables = [reported(num("top")), record(num("x"), word("flag"))]
+    uses = {"tank.top": EXACT, "logs.x": EXACT}
+    rules = rules_for(
+        tables,
+        reading(uses, eq(f("tank.top"), over("max")), id="old"),
+        reading(uses, eq(f("tank.top"), over("sum")), id="new"),
+    )
+    rows = {"tank": [{"top": "4"}], "logs": logs("2", "2", flag=["ok", "ok"])}
+    decision = decide(rules, "total", rows, timeout_seconds=30, late=["new"])
+    assert (decision["verdict"], [r["result"] for r in decision["readings"]]) == ("UNSAT", ["fails", "fits"])
+    assert decision["readings"][1]["wider"] is None
+    assert check_decision(rules, "total", rows, decision, late=["new"])
+    assert not check_decision(rules, "total", rows, decision)
+    assert (
+        replay_decision(rules, "total", rows, decision, timeout_seconds=None, late=["new"])[0] == "verified"
+    )
+    dropped = decide(rules, "total", rows, timeout_seconds=30, late=["new"], dropped=["a" * 64])
+    assert (dropped["verdict"], dropped["reason"]) == ("UNKNOWN", "reading_dropped")
+    assert check_decision(rules, "total", rows, dropped, late=["new"], dropped=["a" * 64])
+    assert not check_decision(rules, "total", rows, dropped, late=["new"])
+    all_late = decide(rules, "total", rows, timeout_seconds=30, late=["new", "old"])
+    assert (all_late["verdict"], all_late["reason"]) == ("UNKNOWN", "declared_late")
+    assert check_decision(rules, "total", rows, all_late, late=["new", "old"])

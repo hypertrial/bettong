@@ -287,18 +287,19 @@ def test_check_with_reader_skips_an_exploratory_contract_without_an_example(
         ("nothing_here_for_bettong:Reader", "reader_unavailable"),
     ],
 )
-def test_check_refuses_an_invalid_explicit_reader(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], spec: str, error: str
+@pytest.mark.parametrize("kind", ["reader", "checker"])
+def test_check_refuses_an_invalid_explicit_adapter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], spec: str, error: str, kind: str
 ) -> None:
     repo, data = tmp_path / "repo", tmp_path / "data"
     repo.mkdir()
     data.mkdir()
     assert _call(capsys, "init", "widgets", "--into", str(repo), "--json")[0] == 0
     code, output = _call(
-        capsys, "check", "--repo", str(repo), "--data-dir", str(data), "--reader", spec, "--json"
+        capsys, "check", "--repo", str(repo), "--data-dir", str(data), f"--{kind}", spec, "--json"
     )
     assert code != 0
-    assert error in {item["code"] for item in json.loads(output)["errors"]}
+    assert error.replace("reader", kind) in {item["code"] for item in json.loads(output)["errors"]}
 
 
 class _PathReader(_JsonReader):

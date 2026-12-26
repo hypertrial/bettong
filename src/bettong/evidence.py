@@ -94,7 +94,7 @@ ReplayAdapter = Callable[[Mapping[str, Any]], Verdict]
 
 MAX_RECORD_BYTES = 1 << 24  # the line of one record: a replay kit refuses a longer one
 # What of a record a pass needs: "records" is all of it.
-_NEEDED = {"counts": ("verdict", "subject", "source"), "records": ()}
+_NEEDED = {"counts": ("verdict", "with_late", "subject", "source"), "records": ()}
 _NEEDED["rows"] = (*_NEEDED["counts"], "reported", "recomputed")
 _NEEDED["replay"] = ()  # outcomes, and records only where the caller has to replay them itself
 _ROW = ("ref", "source_sha256", "values")  # what a record holds of a row
@@ -618,6 +618,8 @@ def build_checked_evidence(
     rows: Rows | None = None,
     validate: bool = True,
     out: list[str] | None = None,
+    late: Sequence[str] = (),
+    dropped: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Return what build_evidence returns, for a contract that has passed validate_contract and has
     content_sha256 as its contract_content_sha256. Both are taken as given, so that a run validates once.
@@ -639,10 +641,12 @@ def build_checked_evidence(
         detail = f"expected {population['expected']}, observed {population['observed']}"
         subclaims = [*subclaims, {"id": "population", "verdict": Verdict.UNKNOWN.value, "detail": detail}]
         verdict = _after_counts(Verdict(verdict), population).value
+    with_late = verdict
+    verdict = _lab_headline(verdict, late, dropped)
     payload = claim["derivation"]["payload"]
     record = seal_record(
         {
-            "schema": "bettong.evidence/5",
+            "schema": "bettong.evidence/6",
             "investigation": contract["investigation"],
             "contract": {
                 "version": contract["version"],
@@ -653,6 +657,9 @@ def build_checked_evidence(
             "reported": reported,
             "recomputed": claim["recomputed"],
             "verdict": verdict,
+            "with_late": with_late,
+            "late": sorted(late),
+            "dropped": sorted(dropped),
             "subclaims": subclaims,
             "assumptions": claim["assumptions"],
             "derivation": {**claim["derivation"], "payload_ref": sha256_hex(payload.encode("utf-8"))},
@@ -687,7 +694,7 @@ def _check_record(record: Mapping[str, Any], *, schema: bool) -> None:
         raise _refused("payload_mismatch", "derivation.payload_ref does not match the payload")
     if not record["subject"]["grain"].get("claim_id"):
         raise _refused("evidence_inconsistent", "subject.grain does not name the claim")
-    if Verdict(record["verdict"]) in DECISIVE and (
+    if any(Verdict(record[key]) in DECISIVE for key in ("verdict", "with_late")) and (
         not payload.strip() or any(item["id"] == "population" for item in record["subclaims"])
     ):
         raise _refused(
@@ -832,20 +839,37 @@ def check_held(record: Mapping[str, Any], rules: Rules) -> UnitData:
     if record["reported"] != data.reported:
         raise _refused("verdict_mismatch", "the record does not follow from its rows")
     out, undated = left_out(rules, claim_id, rows)
+    allowed = {r.id for r in rules.claims[claim_id].readings} or {"lab"}
+    if (
+        record["late"] != sorted(set(record["late"]))
+        or record["dropped"] != sorted(set(record["dropped"]))
+        or not set(record["late"]) <= allowed
+    ):
+        raise _refused("evidence_inconsistent", "invalid lateness sets")
     if record.get("left_out") != out:
         raise _refused("evidence_inconsistent", "left_out is not what the dates of the record's rows say")
     return replace(data, reason=data.reason or "no_date") if undated else data
+
+
+def _lab_headline(verdict: str, late: Sequence[str], dropped: Sequence[str]) -> str:
+    if late and verdict in ("SAT", "UNSAT", "TIMEOUT"):
+        return "UNKNOWN"
+    if dropped and verdict == "UNSAT":
+        return "UNKNOWN"
+    return verdict
 
 
 def check_lab(record: Mapping[str, Any], rules: Rules) -> None:
     """check_held for a record of a "lab" claim, and its verdict, which the rules must leave as it is
     (verdict_mismatch).
     """
-    data, verdict = check_held(record, rules), Verdict(record["verdict"])
+    data, verdict = check_held(record, rules), Verdict(record["with_late"])
     # The same rules as the check's. A record holds no population: a mismatch is in its subclaims, which
     # check_evidence does not let stand beside a decisive verdict.
-    claim = {**record, "population": {"expected": 0, "observed": 0}}
-    if after_rules(claim, data) != verdict:
+    claim = {**record, "verdict": record["with_late"], "population": {"expected": 0, "observed": 0}}
+    if after_rules(claim, data) != verdict or record["verdict"] != _lab_headline(
+        record["with_late"], record["late"], record["dropped"]
+    ):
         raise _refused("verdict_mismatch", "the record does not follow from its rows")
 
 
@@ -877,6 +901,15 @@ def _values(rows: Rows) -> dict[str, list[Mapping[str, str]]]:
     return {table: [row["values"] for row in found] for table, found in rows.items()}
 
 
+def _overall_decision(decision: Mapping[str, Any]) -> str:
+    entries = decision["readings"]
+    if any(entry["result"] == "fits" for entry in entries):
+        return "SAT"
+    if any(entry["result"] == "undecided" for entry in entries):
+        return "UNKNOWN"
+    return "UNSAT"
+
+
 def decide_record(
     under: Replayer,
     claim_id: str,
@@ -885,6 +918,8 @@ def decide_record(
     sources: Mapping[str, Mapping[str, str]],
     *,
     timeout_seconds: float,
+    late: Sequence[str] = (),
+    dropped: Sequence[str] = (),
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Decide one "linear" claim for one unit and return (its sealed evidence record, the decision).
 
@@ -899,10 +934,20 @@ def decide_record(
         decision = dict(NO_DATE)
     else:
         rules = dated_rules(under.rules, claim_id, out)
-        decision = decide(rules, claim_id, _values(rows), timeout_seconds=timeout_seconds)
+        applicable_late = [name for name in late if name not in (out or ())]
+        decision = decide(
+            rules,
+            claim_id,
+            _values(rows),
+            timeout_seconds=timeout_seconds,
+            late=applicable_late,
+            dropped=dropped,
+        )
         if timeout_seconds < under.timeout and solver_work(decision)[1]:
             raise out_of_time()
-        if not check_decision(rules, claim_id, _values(rows), decision):
+        if not check_decision(
+            rules, claim_id, _values(rows), decision, late=applicable_late, dropped=dropped
+        ):
             raise BettongError(
                 "a decision did not pass its own check",
                 code="internal",
@@ -915,7 +960,7 @@ def decide_record(
     payload = canonical_json_bytes(decision).decode("utf-8")
     record = seal_record(
         {
-            "schema": "bettong.evidence/5",
+            "schema": "bettong.evidence/6",
             "investigation": investigation,
             "contract": {"version": version, "content_sha256": content_sha256},
             "source": {**source, "url": public_url(source["url"]), "ref": published["ref"]},
@@ -923,6 +968,13 @@ def decide_record(
             "reported": data.reported,
             "recomputed": {},
             "verdict": declared_verdict(data, decision).value,
+            "with_late": (
+                "UNAVAILABLE"
+                if data.unavailable
+                else (_overall_decision(decision) if not undated else "UNKNOWN")
+            ),
+            "late": sorted(late),
+            "dropped": sorted(dropped),
             "subclaims": [],
             "assumptions": [],
             "derivation": {
@@ -1048,6 +1100,8 @@ def replay_declared(
             decision,
             timeout_seconds=timeout_seconds,
             redone=redone,
+            late=[name for name in record["late"] if name not in (out or ())],
+            dropped=record["dropped"],
         )
     if redone:
         calls, slow = solver_work(redone[0])
@@ -1064,6 +1118,12 @@ def replay_declared(
         raise unfounded
     if (
         record["verdict"] != declared_verdict(data, decision).value
+        or record["with_late"]
+        != (
+            "UNAVAILABLE"
+            if data.unavailable
+            else ("UNKNOWN" if decision == NO_DATE else _overall_decision(decision))
+        )
         or record["recomputed"]
         or record["subclaims"]
         or record["assumptions"]
@@ -1140,9 +1200,12 @@ def replay_checked(
         return replay_declared(record, under, timeout_seconds=limit, spent=spent)
     derivation = record["derivation"]
     kind, payload = derivation["kind"], derivation["payload"]
-    recorded = Verdict(record["verdict"])
+    if record["verdict"] != _lab_headline(record["with_late"], record["late"], record["dropped"]):
+        raise _refused("verdict_mismatch", "the headline does not follow from lateness")
+    headline = Verdict(record["verdict"])
+    recorded = Verdict(record["with_late"])
     if recorded not in DECISIVE:
-        return ReplayResult("inconclusive", recorded, "the record holds no decisive verdict")
+        return ReplayResult("inconclusive", headline, "the record holds no decisive verdict")
 
     detail = ""
     try:
@@ -1167,6 +1230,8 @@ def replay_checked(
         return ReplayResult("inconclusive", verdict, detail)
     if verdict != recorded:
         raise _refused("verdict_mismatch", f"record says {recorded}, but replay derived {verdict}")
+    if headline not in DECISIVE:
+        return ReplayResult("inconclusive", headline, "the headline holds no decisive verdict")
     return ReplayResult("verified", verdict, detail)
 
 

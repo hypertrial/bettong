@@ -17,7 +17,14 @@ from instances import DIGEST_A, DIGEST_B, DIGEST_C, FEED_URL, contract, evidence
 from bettong.canonical import canonical_json_bytes, loads_strict, seal_record, sha256_hex, verify_seal
 from bettong.contracts import contract_content_sha256
 from bettong.errors import BettongError, PreconditionError
-from bettong.evidence import build_evidence, check_evidence, checked_packs, public_url, replay_evidence
+from bettong.evidence import (
+    build_checked_evidence,
+    build_evidence,
+    check_evidence,
+    checked_packs,
+    public_url,
+    replay_evidence,
+)
 from bettong.solver import DECISIVE, FakeSolver, SolverResult, Verdict, run_solver
 
 SECRET = "hunter2"
@@ -89,7 +96,10 @@ def test_record_carries_the_claim_and_is_stamped_from_the_contract() -> None:
     record = build_evidence(**arguments(contract=document))
     assert verify_seal(record)
     assert record == {
-        "schema": "bettong.evidence/5",
+        "schema": "bettong.evidence/6",
+        "late": [],
+        "dropped": [],
+        "with_late": "SAT",
         "digest": record["digest"],
         "investigation": document["investigation"],
         "contract": {"version": 3, "content_sha256": document["content_sha256"]},
@@ -196,6 +206,9 @@ ALTERATIONS: list[tuple[tuple[str | int, ...], Any]] = [
     (("reported", "count"), "3"),
     (("recomputed", "count"), None),
     (("verdict",), "UNSAT"),
+    (("with_late",), "UNSAT"),
+    (("late",), ["lab"]),
+    (("dropped",), [DIGEST_A]),
     (("subclaims", 0, "verdict"), "UNSAT"),
     (("assumptions",), []),
     (("derivation", "payload"), CONTRADICTORY),
@@ -491,3 +504,16 @@ def test_a_pack_that_passed_does_not_let_a_changed_one_skip_the_schema() -> None
     refusal(lambda: list(checked_packs([[unknown]])), "schema_invalid")
     altered = {**record, "verdict": "UNSAT"}
     refusal(lambda: list(checked_packs([[altered]])), "seal_mismatch")
+
+
+def test_late_lab_replay_checks_the_suppressed_verdict() -> None:
+    args = arguments()
+    record = build_checked_evidence(
+        **args, content_sha256=contract_content_sha256(args["contract"]), late=["lab"]
+    )
+    assert (record["verdict"], record["with_late"], record["late"]) == ("UNKNOWN", "SAT", ["lab"])
+    assert replay_evidence(record, solver=run_solver).verdict == Verdict.UNKNOWN
+    forged = seal_record({**record, "with_late": "UNSAT"})
+    refusal(lambda: replay_evidence(forged, solver=run_solver), "verdict_mismatch")
+    forged = seal_record({**record, "verdict": "UNSAT"})
+    refusal(lambda: replay_evidence(forged, solver=run_solver), "verdict_mismatch")

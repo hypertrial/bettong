@@ -196,7 +196,9 @@ def forge(run: Run, phase: str, **outputs: str) -> dict[str, Any]:
 def test_clean_run_to_a_promoted_edition(at: At) -> None:
     lab = at(PROMOTE)
     events = lab.ledger.events()
-    assert [(event["phase"], event["status"]) for event in events] == [(name, "ok") for name in PHASES]
+    expected = list(PHASES)
+    expected.insert(expected.index("check_population"), "results_started")
+    assert [(event["phase"], event["status"]) for event in events] == [(name, "ok") for name in expected]
     by_phase = {event["phase"]: event for event in events}
     assert by_phase[ATTEST]["actor"]["session_id"] == VERIFIER["session"]
     assert {event["actor"]["session_id"] for event in events if event["phase"] != ATTEST} == {
@@ -246,7 +248,9 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     assert (manifest["status"], manifest["supersedes"]) == ("promoted", None)
     assert manifest["attestation"] == digest_of(attestation)
     rows = sum(compared["rows"].values())
+    assert manifest["headline"] == audit["headline"]
     assert manifest["result"] == (
+        f"Bettong headline: {canonical_json_bytes(audit['headline']).decode()}. Bettong knows only the runs in this ledger. "
         f"1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. A second reader read the raw files again and agreed on {rows} rows, 3 "
         "pairs and 2 verdicts."
     )

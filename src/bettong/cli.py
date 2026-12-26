@@ -22,6 +22,7 @@ from typing import Any, NoReturn
 
 import bettong
 from bettong.canonical import digest_of, file_sha256, load_json, read_failure, utc_now
+from bettong.checker import check_checker
 from bettong.contracts import contract_content_sha256, load_contract, load_registry
 from bettong.documents import compile_contract
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
@@ -671,12 +672,14 @@ def _replay(args: argparse.Namespace) -> CommandResult:
             "inconclusive": kit.inconclusive,
             "fully_replayed": kit.fully_replayed,
             "claims": kit.claims,
+            "headline": kit.headline,
+            "history_checked": kit.history_checked,
             "unverified": list(kit.unverified),
             "unproven": kit.unproven,
             "second_reader": kit.second_reader,
             "second_reader_note": "The kit holds no second reader: its files are only named by their hashes in "
             "contract.json, and this replay did not run it.",
-            "unchecked_note": "Nothing here checks the quotes, the text copies, the sessions or the worked example: "
+            "unchecked_note": "Late, dropped, added and removed readings or units, changed data and previous counts are as stated, not checked. Nothing here checks the quotes, the text copies, the sessions or the worked example: "
             "the kit holds the quotes (contract.json) and no document.",
         }
         if kit.fully_replayed:
@@ -865,8 +868,11 @@ def _check(args: argparse.Namespace) -> CommandResult:
                 f"{name}: pin", partial(_pinned, contract, events, ledgers), "pinned as its version requires"
             )
     lab = {"reader", *(path.stem for path in listed("src", repo / "src", "*", kind="any"))}
-    reader = step("reader", partial(_reader, args.reader)) if args.reader else None
+    reader = step("reader", partial(_adapter, args.reader, "reader", "decode")) if args.reader else None
+    checker = step("checker", partial(_adapter, args.checker, "checker", "check")) if args.checker else None
     for name, contract in contracts.items():
+        if checker is not None:
+            step(f"{name}: checker", partial(check_checker, contract, checker))
         example = contract.get("example", {})
         if reader is not None and "file" in example and ((repo / name).parent / example["file"]).exists():
             step(
@@ -1009,29 +1015,31 @@ def _check(args: argparse.Namespace) -> CommandResult:
     return CommandResult({"checks": checks, "words": words}, errors=errors)
 
 
-def _reader(spec: str) -> Any:
-    """Load the explicitly named trusted reader class or instance."""
+def _adapter(spec: str, kind: str, method: str) -> Any:
+    """Load an explicitly named trusted adapter class or instance."""
     module, _, attribute = spec.partition(":")
     if not module or not attribute:
         raise ValidationError(
-            "the reader is not module:attribute",
-            code="reader_invalid",
-            next_action="Name a reader as module:attribute.",
+            f"the {kind} is not module:attribute",
+            code=f"{kind}_invalid",
+            next_action=f"Name a {kind} as module:attribute.",
         )
     try:
         target = getattr(importlib.import_module(module), attribute)
-        reader = target() if inspect.isclass(target) else target
+        adapter = target() if inspect.isclass(target) else target
     except (Exception, SystemExit) as error:
         raise PreconditionError(
-            f"the reader could not be loaded ({type(error).__name__})",
-            code="reader_unavailable",
-            next_action="Make the trusted reader importable and check module:attribute.",
+            f"the {kind} could not be loaded ({type(error).__name__})",
+            code=f"{kind}_unavailable",
+            next_action=f"Make the trusted {kind} importable and check module:attribute.",
         ) from None
-    if not callable(getattr(reader, "decode", None)):
+    if not callable(getattr(adapter, method, None)):
         raise ValidationError(
-            "the reader has no decode method", code="reader_invalid", next_action="Name the lab's reader."
+            f"the {kind} has no {method} method",
+            code=f"{kind}_invalid",
+            next_action=f"Name the lab's {kind}.",
         )
-    return reader
+    return adapter
 
 
 def _check_example_reader(folder: Path, contract: Mapping[str, Any], reader: Any) -> None:
@@ -1500,6 +1508,9 @@ def _lab_freeze(lab: _Lab, args: argparse.Namespace) -> CommandResult:
     _require(args, "agent_id", "session_id")
     ledger = Ledger(lab.repo / "investigations" / lab.slug / "ledger.jsonl")
     contract = _lab_contract(lab, args)
+    draft = load_json(contract)
+    validate_instance("contract", draft)
+    check_checker(draft, lab.adapters.checker)
     return _finish([partial(freeze_contract, contract, ledger=ledger, actor=_actor(args, "operator"))])
 
 
@@ -1829,6 +1840,10 @@ COMMANDS: dict[str, _Command] = {
                 {"metavar": "MODULE:ATTRIBUTE", "help": "trusted lab reader for the example's raw files"},
             ),
             (
+                ("--checker",),
+                {"metavar": "MODULE:ATTRIBUTE", "help": "trusted lab checker whose files must be pinned"},
+            ),
+            (
                 ("--words",),
                 {
                     "action": "store_true",
@@ -1882,6 +1897,8 @@ COMMANDS: dict[str, _Command] = {
             "verdict",
             "fully_replayed",
             "claims",
+            "headline",
+            "history_checked",
             "unverified",
             "unproven",
             "second_reader",

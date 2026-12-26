@@ -170,6 +170,7 @@ def run_second(
     store: Store,
     tick: Callable[[], object] = lambda: None,
     pinned: str | None = None,
+    verdicts: bool = True,
 ) -> Second:
     """Run the second reader over the raw files, and return what it wrote, sorted on disk.
 
@@ -183,9 +184,10 @@ def run_second(
 
     The program runs in a private copy of its files in the store's scratch folder, with the path of job.json as its last argument, only PATH,
     HOME, TMPDIR and LANG, and no standard input or output. job.json holds sources (each with the "path" of a
-    read-only copy), tables, claims and "output", the file of JSON lines it must write:
+    read-only copy), tables, claims, "verdicts" (whether verdicts are requested) and "output", the file of JSON lines it must write:
     {"rows": [unit_ref, table, source_sha256, [{field: text}, ...]]}, {"pairs": [claim_id, [unit_ref, ...]]}
-    and, for "lab" claims, {"verdicts": [claim_id, {unit_ref: SAT, UNSAT, UNKNOWN or UNAVAILABLE}]}.
+    and, when verdicts is true, for "lab" claims, {"verdicts": [claim_id, {unit_ref: SAT, UNSAT, UNKNOWN or UNAVAILABLE}]}.
+    When verdicts is false, any verdict line is invalid.
 
     Raises ValidationError: command_changed, contract_invalid, invalid_timeout, second_reader_changed and
     second_reader_invalid
@@ -214,6 +216,7 @@ def run_second(
                 "sources": [{**source, "path": copies[source["sha256"]]} for source in sources],
                 "tables": list(tables),
                 "claims": list(claims),
+                "verdicts": verdicts,
                 "output": str(output),
             }
             (root / "job.json").write_bytes(canonical_json_bytes(job))
@@ -229,7 +232,7 @@ def run_second(
         fields = {table["id"]: tuple(item["id"] for item in table["fields"]) for table in tables}
         checks = {claim["id"]: claim["check"] for claim in claims}
         with _open_output(output) as handle:
-            found_output = _sorted_output(handle, digest, fields, checks, set(hashes), store, tick)
+            found_output = _sorted_output(handle, digest, fields, checks, set(hashes), store, tick, verdicts)
         return replace(found_output, started_sha256=started)
 
 
@@ -560,8 +563,10 @@ class _Reader:
         checks: Mapping[str, str],
         sources: set[str],
         tick: Callable[[], object],
+        verdicts: bool,
     ):
         self.tick = tick
+        self.verdicts = verdicts
         self.fields = {table: dict.fromkeys(names) for table, names in fields.items()}
         self.checks = checks
         self.sources = sources
@@ -621,6 +626,8 @@ class _Reader:
                     for unit in units
                 ]
             case "verdicts", [str() as claim_id, dict() as words]:
+                if not self.verdicts:
+                    raise ValueError("has verdicts when none were requested")
                 if self.checks.get(claim_id) != "lab":
                     raise ValueError('has verdicts for a claim that is unknown or not checked by "lab"')
                 if not all(type(word) is str and word in _WORDS for word in words.values()):
@@ -674,10 +681,11 @@ def _sorted_output(
     sources: set[str],
     store: Store,
     tick: Callable[[], object],
+    want_verdicts: bool,
 ) -> Second:
     """Sort the lines of the output, check the pairs against each other and the verdicts, and store them."""
     paced = _paced(tick)
-    reader = _Reader(fields, checks, sources, paced)
+    reader = _Reader(fields, checks, sources, paced, want_verdicts)
     rows, pairs, verdicts = _Packs(store), _Packs(store), _Packs(store)
     counts = dict.fromkeys(checks, 0)
     lab = {claim_id.encode() for claim_id, check in checks.items() if check == "lab"}
@@ -698,7 +706,7 @@ def _sorted_output(
                     raise _invalid(f"line {wanted} lists a pair of a lab claim that has no verdict")
                 current = pair
                 claim = pair.split(b"\0\0", 1)[0]
-                wanted = number if claim in lab else 0
+                wanted = number if want_verdicts and claim in lab else 0
                 counts[claim.decode()] += 1
                 pairs.add(line)
             else:

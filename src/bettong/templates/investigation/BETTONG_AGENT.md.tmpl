@@ -233,8 +233,9 @@ A program of your own that reads the raw files again, in any language, without t
 command, its files with their SHA-256 and its timeout under `second_reader`, with paths relative to the contract's
 folder; the comment in the stub says what it must write. Write it from the description of the raw format, not from the
 reader. `compare_readers` compares its rows, as text, and its (claim, unit) pairs with ours, and stops the run on any
-difference (`readers_disagree`). For a `lab` claim it also gives its own verdicts, which `build_audit_report`
-compares after every claim is checked (`verdicts_disagree`). Qualification needs both to decide the same pairs
+difference (`readers_disagree`). On this pass `job.json` has `verdicts: false` and a verdict line is invalid.
+For `lab` claims `build_audit_report` runs it again with `verdicts: true`, compares rows and pairs again, and
+compares its verdicts after every claim is checked (`verdicts_disagree`). Qualification needs both to decide the same pairs
 (`second_reader_undecided`). Write at most 1,000 units or verdicts on a line. The command is a listed file, or an
 interpreter and then a listed file, with no option between them; after that file no absolute path and no `..`. `attest`
 runs it again, with the same interpreter or not at all (`command_changed`). On a difference, find out which
@@ -332,11 +333,21 @@ Run them from the repo root with `make`. With one investigation, `SLUG` is found
 - The Makefile holds one line for the shared targets: `include bettong.mk`. Merge `.gitignore.bettong-snippet` into
   `.gitignore`.
 
+For each `lab` claim, list the checker and loaded package helpers in `checker_files`, with SHA-256 hashes and
+paths relative to the folder holding its top-level package or module. Use `bettong check --checker MODULE:ATTRIBUTE`
+with the trusted checker. The pins do not cover arguments, environment, interpreter, external packages or in-memory
+changes. A changed file is `checker_changed`; an unlisted loaded helper is `checker_file_unlisted`.
+
+A new question on units whose results were seen needs a new investigation. Keep the same ledger and store across
+versions and sessions. Late readings are excluded from headline verdicts; dropping an earlier reading can turn a
+contradiction into UNKNOWN.
+
 ## Limits, to repeat in every report
 - The second reader finds what the two programs read differently: it checks the reading of the data, not the rule.
   Verdicts of `linear` claims are not compared. A misunderstanding that both share, of the format or of the rules,
   passes. It guards against accidents, not against an author who means to cheat it.
-- A replay kit holds the second reader's file hashes, not the program, and a replay does not run it.
+- A replay kit holds the second reader's file hashes, not the program, and a replay does not run it. Ledger history
+  is as stated, not checked. Another ledger or folder, renamed units, or a direct `rules.decide` call can hide exposure.
 - The golden file is judged at `qualify` and `attest`, not again at `promote`.
 - Nothing checks that a `lab` checker's recomputed values and population counts match its rows.
 - A data root belongs to one investigation. If it is lost, no other root can correct the edition.

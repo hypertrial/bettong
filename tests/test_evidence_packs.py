@@ -38,10 +38,17 @@ import bettong.store
 from bettong import contracts, evidence, pipeline, replaykit
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.cli import main
+from bettong.headline import Headline
 from bettong.ledger import STATEMENTS, Actor, build_attestation
 from bettong.pipeline import Run
 from bettong.policy import can_promote
-from bettong.publication import build_evidence_csv, build_manifest, claim_digest_for, evidence_rows
+from bettong.publication import (
+    build_evidence_csv,
+    build_manifest,
+    claim_digest_for,
+    evidence_rows,
+    lab_result,
+)
 from bettong.replaykit import build_replay_kit, verify_replay_kit
 from bettong.solver import Verdict
 from bettong.testing import EMPTY, FEASIBLE, INFEASIBLE, exploratory_contract, observations
@@ -228,7 +235,7 @@ def test_the_index_the_records_and_the_audit_say_what_the_text_says(at: At) -> N
         assert "validator" not in record
         assert seal_record(record) == record
         assert "session" not in json.dumps(record)
-    assert audit["schema"] == "bettong.audit-report/5"
+    assert audit["schema"] == "bettong.audit-report/6"
     assert "rows" not in audit
     assert (audit["packs"], audit["made_by"]) == (index["packs"], index["made_by"])
     assert audit["frame"]["expected"] == {"mean": 7, "other": 6}
@@ -454,7 +461,7 @@ def test_a_flipped_verdict_resealed_does_not_replay(tmp_path: Path, verdict: str
         first, second = loaded(run, found[0])  # units 0 (SAT) and 1 (UNSAT)
         records = [first, second]
         at_ = 0 if first["verdict"] != verdict else 1
-        records[at_] = seal_record({**records[at_], "verdict": verdict})
+        records[at_] = seal_record({**records[at_], "verdict": verdict, "with_late": verdict})
         fake = [entry_of(run, records), *found[1:]]
         forge(run, CHECK, evidence=run.store.put_asset({**asset(run, "evidence"), "packs": fake}))
         lab.advance(run, AUDIT)
@@ -916,6 +923,7 @@ def add_pack(folder: Path, data: bytes) -> str:
 def rewrite(folder: Path, at_: int, records: list[Record]) -> None:
     """Replace the records of one pack, and make the audit, the manifest and the sums fit, without attestation."""
     audit, manifest = read(folder, "audit"), read(folder, "manifest")
+    result = lab_result(manifest["result"], audit)
     entry = audit["packs"][at_]
     old = {r["subject"]["ref"]: r["verdict"] for r in kit_pack(folder, entry)}
     (folder / "evidence" / f"{entry['sha256']}.jsonl").unlink()
@@ -933,10 +941,24 @@ def rewrite(folder: Path, at_: int, records: list[Record]) -> None:
         "packs": audit["packs"],
     }
     audit["inputs"]["evidence"] = digest_of(index)  # a careful forger redoes this too
+    headline = Headline(read(folder, "contract"))
+    for pack_entry in audit["packs"]:
+        for record in kit_pack(folder, pack_entry):
+            headline.add(pack_entry["claim_id"], record)
+    audit["headline"]["claims"] = headline.claims
     write(folder, "audit", audit)
-    claimed = {k: v for k, v in audit.items() if k not in ("made_by", "inputs")}
-    manifest |= {"audit_content_sha256": digest_of(claimed), "status": "candidate", "attestation": None}
-    manifest["claim_digest"] = claim_digest_for(manifest)
+    manifest = build_manifest(
+        contract=read(folder, "contract"),
+        status="candidate",
+        fields={
+            **{name: manifest[name] for name in ("subject", "example", "figure_alt", "limitation")},
+            "result": result,
+        },
+        sources=manifest["sources"],
+        files=manifest["files"],
+        audit=audit,
+        supersedes=manifest["supersedes"],
+    )
     write(folder, "manifest", manifest)
     (folder / "attestation.json").unlink()
     write_sums(folder)
@@ -1028,7 +1050,7 @@ def test_a_resealed_kit_is_not_the_published_claim_and_a_flipped_verdict_does_no
 
 def test_a_flipped_verdict_in_a_resealed_kit_does_not_replay(kit: Kit, parts: dict[str, Any]) -> None:
     records = kit_pack(kit, read(kit, "audit")["packs"][0])
-    records[0] = seal_record({**records[0], "verdict": "UNSAT"})
+    records[0] = seal_record({**records[0], "verdict": "UNSAT", "with_late": "UNSAT"})
     rewrite(kit, 0, records)
     manifest = read(kit, "manifest")
     rows = evidence_rows([kit_pack(kit, e) for e in read(kit, "audit")["packs"]])

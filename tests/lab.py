@@ -208,6 +208,22 @@ pipeline._worked_facts = lambda run: (
 )
 
 
+# The synthetic labs exercise several checker implementations, including replacements that fail on purpose.
+CHECKERS = [
+    {"path": name, "sha256": sha256_hex(Path(__file__).with_name(name).read_bytes())}
+    for name in (
+        "lab.py",
+        "test_declared.py",
+        "test_tables.py",
+        "test_pairs.py",
+        "test_evidence_packs.py",
+        "test_streaming.py",
+        "test_lab_cli.py",
+        "test_pipeline_population.py",
+    )
+]
+
+
 def sourced(folder: Path, contract: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of a draft contract with what a freeze needs beside its rule: a manual written to folder, a
     quote of it on every reading and lab claim, which are undated, and STAND_IN for the worked example.
@@ -222,6 +238,8 @@ def sourced(folder: Path, contract: dict[str, Any]) -> dict[str, Any]:
     made = copy.deepcopy(contract) | {"documents": [manual], "example": dict(STAND_IN)}
     cite = {"document": "manual", "quote": " ".join(MANUAL.split()[:8]), "place": "1"}
     for claim in made["claims"]:
+        if claim["check"] == "lab" and claim.get("checker_files", [{}])[0].get("sha256") in (None, "0" * 64):
+            claim["checker_files"] = copy.deepcopy(CHECKERS)
         claim.setdefault("undated_because", "the lab's records carry no date")
         for part in claim.get("readings", [claim]):
             part.setdefault("cites", [dict(cite)])

@@ -35,7 +35,7 @@ def _verifier() -> dict[str, str]:
 def contract() -> dict[str, Any]:
     """Exploratory contract: unsealed, one population, claim, tolerance, rule and allowed host."""
     return {
-        "schema": "bettong.contract/3",
+        "schema": "bettong.contract/4",
         "investigation": INVESTIGATION,
         "version": 1,
         "question": "Do the published widget counts agree with the widget records?",
@@ -62,6 +62,7 @@ def contract() -> dict[str, Any]:
                 "description": "Published count matches records.",
                 "population_id": "widgets",
                 "check": "lab",
+                "checker_files": [{"path": "checker.py", "sha256": "0" * 64}],
                 "fields": ["published.count", "records.kind"],
                 "undated_because": "Widgets carry no date.",
                 "cites": [{"document": "manual", "quote": "A widget is what its records say.", "place": "1"}],
@@ -185,7 +186,10 @@ def evidence() -> dict[str, Any]:
     """Sealed evidence record with one SAT subclaim and an smtlib derivation."""
     payload = "(assert true)"
     record = {
-        "schema": "bettong.evidence/5",
+        "schema": "bettong.evidence/6",
+        "late": [],
+        "dropped": [],
+        "with_late": "SAT",
         "investigation": INVESTIGATION,
         "contract": {"version": 1, "content_sha256": DIGEST_A},
         "source": {"id": "feed", "url": FEED_URL, "sha256": DIGEST_B, "ref": "row 1"},
@@ -208,7 +212,30 @@ def evidence() -> dict[str, Any]:
 def audit_report() -> dict[str, Any]:
     """Audit of one pack, consistent with its counts (one compatible unit of one expected)."""
     return {
-        "schema": "bettong.audit-report/5",
+        "schema": "bettong.audit-report/6",
+        "headline": {
+            "claims": {
+                "count": {
+                    "units": 1,
+                    "fits": 1,
+                    "contradicts": 0,
+                    "undecided": 0,
+                    "unavailable": 0,
+                    "fits_by_reading": {"lab": 1},
+                    "best_single": 1,
+                    "depends_on_reading": 0,
+                    "late": 0,
+                    "late_changes": 0,
+                    "dropped": 0,
+                    "firm": 0,
+                    "fits_wider": 0,
+                    "wider_undecided": 0,
+                    "wider_not_checked": 0,
+                    "decided_with_gaps": 0,
+                }
+            },
+            "history": {},
+        },
         "investigation": INVESTIGATION,
         "contract_content_sha256": DIGEST_A,
         "frame": {"kind": "confirmation", "expected": {"count": 1}, "window": "synthetic window"},
@@ -260,7 +287,8 @@ def audit_report() -> dict[str, Any]:
 def manifest() -> dict[str, Any]:
     """Draft manifest: no claim fields, no attestation."""
     return {
-        "schema": "bettong.manifest/4",
+        "schema": "bettong.manifest/5",
+        "headline": None,
         "investigation": INVESTIGATION,
         "status": "draft",
         "contract_content_sha256": DIGEST_A,
@@ -282,6 +310,7 @@ def claiming_manifest(status: str) -> dict[str, Any]:
     """The manifest in a status other than draft, which must name the audit it is about."""
     return {
         **manifest(),
+        "headline": audit_report()["headline"],
         "status": status,
         "audit_content_sha256": DIGEST_C,
     }

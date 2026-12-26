@@ -1,0 +1,462 @@
+"""Which readings were known before each unit's first exposure to results.
+
+An attempt is identified by its marker in the ledger. Only events before that marker enter its history, so a
+later investigation phase cannot retrospectively change an edition. The row and frame indexes hold pack
+boundaries, never one entry per pair.
+"""
+
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cached_property, lru_cache
+from heapq import merge
+from itertools import groupby
+from operator import itemgetter
+from typing import Any
+
+from bettong.canonical import digest_of
+from bettong.contracts import contract_content_sha256, reading_bases, reading_fields
+from bettong.errors import BettongError, BlockedError, ValidationError
+from bettong.store import Store
+
+type Document = Mapping[str, Any]
+type Marks = tuple[list[str], list[str]]
+
+
+def mismatch() -> ValidationError:
+    return ValidationError(
+        "the readings or the start of the decisions differ from the ledger",
+        code="lateness_mismatch",
+        next_action="Restore the original results and ledger, then run check_population and later phases again.",
+    )
+
+
+def _missing() -> BlockedError:
+    return BlockedError(
+        "this investigation is missing an earlier result or its inputs",
+        code="earlier_results_missing",
+        next_action="Restore the original store, including earlier frames, observations and checked records.",
+    )
+
+
+def marker_outputs(contract: Document, inputs: Mapping[str, str], started: str) -> dict[str, str]:
+    """The immutable inputs to a decision, shared across identical attempts."""
+    return {
+        "started": started,
+        **{key: inputs[key] for key in ("frame", "observations", "units")},
+        **{
+            f"{claim}/{name}": sha
+            for claim, readings in reading_bases(contract).items()
+            for name, sha in readings.items()
+        },
+    }
+
+
+def _earlier(events: Sequence[Document], store: Store) -> Iterator[tuple[Document, str | None]]:
+    """Only a matching, unique terminal with proof of zero completed decisions exempts an attempt."""
+    terminals: defaultdict[str, list[Document]] = defaultdict(list)
+    for event in events:
+        if event["phase"] == "check_population" and (start := event["inputs"].get("results_started")):
+            terminals[start].append(event)
+    for marker in events:
+        if marker["phase"] != "results_started" or marker["status"] != "ok":
+            continue
+        records = terminals[marker["hash"]]
+        evidence = None
+        if len(records) == 1:
+            end = records[0]
+            linked = (
+                end["seq"] > marker["seq"]
+                and end["actor"] == marker["actor"]
+                and end["inputs"].get("contract") == marker["inputs"].get("contract")
+                and all(
+                    end["inputs"].get(key) == marker["outputs"].get(key)
+                    for key in ("frame", "units", "observations")
+                )
+            )
+            if linked and end["status"] == "ok":
+                evidence = end["outputs"].get("evidence")
+            elif linked and end["outputs"].get("decided") == digest_of({"decided": 0}):
+                store.check_asset(end["outputs"]["decided"])
+                continue
+        yield marker, evidence
+
+
+def _best(
+    claim: str, bases: Mapping[str, str], available: Sequence[str], earlier: Mapping[str, dict[str, str]]
+) -> str:
+    """Match one claim, preferring the greatest number of shared readings, the same id, then lexical order."""
+    current = Counter(bases.values())
+
+    def rank(other: str) -> tuple[int, bool, str]:
+        common = (current & Counter(earlier[other].values())).total()
+        return -common, claim != other, other
+
+    return min(available, key=rank)
+
+
+class _Frame:
+    """Search the sorted pair packs with a bounded cache of their contents."""
+
+    def __init__(self, store: Store, digest: str) -> None:
+        self.store = store
+        self.packs = store.get_asset(digest)["packs"]
+        self.read = lru_cache(maxsize=4)(self._read)
+
+    def _read(self, sha: str) -> list[tuple[str, str]]:
+        try:
+            return [(claim, unit) for claim, unit, _ in self.store.get_pack(sha)]
+        except BettongError:
+            raise _missing() from None
+
+    @cached_property
+    def first(self) -> list[tuple[str, str]]:
+        return [self.read(sha)[0] for sha in self.packs]
+
+    def has(self, claim: str, unit: str) -> bool:
+        key = (claim, unit)
+        at = bisect_right(self.first, key) - 1
+        if at < 0:
+            return False
+        pack = self.read(self.packs[at])
+        return pack[bisect_right(pack, key) - 1] == key
+
+    def pairs(self) -> Iterator[tuple[str, str]]:
+        for sha in self.packs:
+            yield from self.read(sha)
+
+
+@dataclass
+class _Snapshot:
+    contract: Document
+    pins: Document
+    frame: _Frame
+    evidence: str | None
+
+    @cached_property
+    def bases(self) -> dict[str, dict[str, str]]:
+        return reading_bases(self.contract)
+
+    @cached_property
+    def fields(self) -> dict[str, dict[str, set[str]]]:
+        return {key: reading_fields(self.contract, key) for key in self.bases}
+
+    @property
+    def timeout(self) -> int:
+        return int(self.contract["solver"]["timeout_seconds"])
+
+    def candidates(self, unit: str) -> tuple[str, ...]:
+        golden = self.contract["regression"]["expected"]
+        return tuple(key for key in self.bases if unit in golden.get(key, {}) or self.frame.has(key, unit))
+
+
+@dataclass(frozen=True)
+class Match:
+    late: list[str]
+    dropped: list[str]
+    earlier: int = -1
+    claim: str = ""
+    added: bool = False
+
+
+class History:
+    """The ledger prefix for one check, with one index per distinct frame. There is no cross-phase cache."""
+
+    def __init__(
+        self, store: Store, events: Sequence[Document], current: Document, inputs: Mapping[str, str]
+    ):
+        self.store = store
+        self.before: list[_Snapshot] = []
+        frames: dict[str, _Frame] = {}
+
+        def frame(pins: Document) -> _Frame:
+            key = pins["units"]
+            if key not in frames:
+                frames[key] = _Frame(store, key)
+            return frames[key]
+
+        self.now = _Snapshot(current, inputs, frame(inputs), None)
+        checked: set[str] = set()
+        try:
+            for marker, evidence in _earlier(events, store):
+                pins = marker["outputs"]
+                for key in ("frame", "observations"):
+                    if pins[key] not in checked:
+                        store.check_asset(pins[key])
+                        checked.add(pins[key])
+                contract = store.get_asset(pins["started"])["contract"]
+                if contract_content_sha256(contract) != marker["inputs"][
+                    "contract"
+                ] or pins != marker_outputs(contract, pins, pins["started"]):
+                    raise _missing()
+                self.before.append(_Snapshot(contract, pins, frame(pins), evidence))
+        except (BettongError, KeyError, TypeError, ValueError):
+            raise _missing() from None
+        self.match = lru_cache(maxsize=2048)(self._match)
+        self._by_pack = lru_cache(maxsize=2)(self._records)
+        self._rows_in = lru_cache(maxsize=2)(self._rows)
+        self._previous = lru_cache(maxsize=32)(self._record_index)
+        self._observed = lru_cache(maxsize=32)(self._row_index)
+
+    @classmethod
+    def at(
+        cls, store: Store, events: Sequence[Document], current: Document, inputs: Mapping[str, str]
+    ) -> "History":
+        for position, event in enumerate(events):
+            if event["hash"] == inputs.get("results_started"):
+                if (
+                    event["phase"] != "results_started"
+                    or event["status"] != "ok"
+                    or event["inputs"].get("contract") != contract_content_sha256(current)
+                    or event["outputs"]
+                    != marker_outputs(current, inputs, event["outputs"].get("started", ""))
+                ):
+                    raise mismatch()
+                try:
+                    if store.get_asset(event["outputs"]["started"])["contract"] != current:
+                        raise mismatch()
+                except BettongError as exc:
+                    if exc.code == "lateness_mismatch":
+                        raise
+                    raise _missing() from None
+                return cls(store, events[:position], current, inputs)
+        raise mismatch()
+
+    @cached_property
+    def uniform(self) -> bool:
+        """Identical repetitions carry no new information into the headline or claim digest."""
+        return all(
+            previous.contract == self.now.contract
+            and all(previous.pins[key] == self.now.pins[key] for key in ("frame", "observations", "units"))
+            for previous in self.before
+        )
+
+    def for_unit(self, claim: str, unit: str) -> Match:
+        if self.uniform:
+            return Match([], [])
+        return self.match(
+            claim, tuple(snapshot.candidates(unit) for snapshot in self.before), self.now.candidates(unit)
+        )
+
+    def _match(self, claim: str, candidates: tuple[tuple[str, ...], ...], current: tuple[str, ...]) -> Match:
+        now = self.now.bases[claim]
+        prior = next((i for i, names in enumerate(candidates) if names), -1)
+        if prior < 0:
+            return Match([], [])
+        first = self.before[prior]
+        previous = _best(claim, now, candidates[prior], first.bases)
+        earlier = first.bases[previous]
+        shared = set(earlier.values()) & set(now.values())
+        # A renamed claim keeps its place. A second copy must not count as another prediction.
+        owner = _best(previous, earlier, current, self.now.bases)
+        added = owner != claim or (not shared and claim not in candidates[prior])
+        highest = max(s.timeout for s, names in zip(self.before, candidates, strict=True) if names)
+        remaining = Counter(earlier.values())
+        late = []
+        for name, base in sorted(now.items()):
+            if remaining[base]:
+                remaining[base] -= 1
+                if not added and self.now.timeout >= highest:
+                    continue
+            late.append(name)
+        return Match(late, sorted(+remaining), prior, previous, added)
+
+    def marks(self, claim: str, unit: str) -> Marks:
+        match = self.for_unit(claim, unit)
+        return match.late, match.dropped
+
+    def _record_index(self, digest: str) -> dict[str, list[tuple[str, str]]]:
+        index: defaultdict[str, list[tuple[str, str]]] = defaultdict(list)
+        for pack in self.store.get_asset(digest)["packs"]:
+            index[pack["claim_id"]].append((pack["first"], pack["sha256"]))
+        return index
+
+    def _records(self, digest: str) -> dict[str, str]:
+        return {record["subject"]["ref"]: record["verdict"] for record in self.store.get_pack(digest)}
+
+    def verdict(self, snapshot: _Snapshot, claim: str, unit: str) -> str:
+        if not snapshot.evidence:
+            return "not_recorded"
+        packs = self._previous(snapshot.evidence).get(claim, [])
+        at = bisect_right(packs, unit, key=itemgetter(0)) - 1
+        return self._by_pack(packs[at][1]).get(unit, "missing") if at >= 0 else "missing"
+
+    def _row_index(self, digest: str) -> list[tuple[str, str]]:
+        return [
+            (self.store.get_pack(p["names"])[0][0], p["sha256"])
+            for p in self.store.get_asset(digest)["packs"]
+        ]
+
+    def _rows(self, digest: str) -> dict[str, list[Any]]:
+        return {key: list(group) for key, group in groupby(self.store.get_pack(digest), key=itemgetter(0))}
+
+    def changed(self, record: Document, claim: str, unit: str, match: Match) -> bool:
+        earlier = self.before[match.earlier]
+        digest = earlier.pins["observations"]
+        if digest == self.now.pins["observations"]:
+            # When the table order changed the same positional bytes can denote different fields.
+            if earlier.contract["tables"] == self.now.contract["tables"]:
+                return False
+        fields = self.now.fields[claim]
+        shared = {
+            key: sorted(names & fields.get(key, set())) for key, names in earlier.fields[match.claim].items()
+        }
+        packs = self._observed(digest)
+        at = bisect_right(packs, unit, key=itemgetter(0)) - 1
+        rows = self._rows_in(packs[at][1]).get(unit, []) if at >= 0 else []
+        names = {t["id"]: [f["id"] for f in t["fields"]] for t in earlier.contract["tables"]}
+        old = [
+            (table, tuple(values[names[table].index(name)] for name in shared[table]))
+            for _, table, _, _, values in rows
+            if shared.get(table)
+        ]
+        new = [
+            (table, tuple(row["values"][name] for name in shared[table]))
+            for table, entries in record["rows"].items()
+            if shared.get(table)
+            for row in entries
+        ]
+        return sorted(old) != sorted(new)
+
+    def _aliases(self) -> list[dict[str, str]]:
+        """Consolidate renames for the report. Two concurrent claims cannot use the same prior slot."""
+        known: dict[str, dict[str, str]] = {}
+        result = []
+        for study in [*self.before, self.now]:
+            bases = study.bases
+            aliases = {key: key for key in bases if key in known}
+            for key in sorted(bases.keys() - aliases.keys()):
+                available = sorted(set(known) - set(aliases.values()))
+                if available:
+                    best = _best(key, bases[key], available, known)
+                    if set(known[best].values()) & set(bases[key].values()):
+                        aliases[key] = best
+                        continue
+                aliases[key] = key
+            known.update({aliases[key]: values for key, values in bases.items()})
+            result.append(aliases)
+        return result
+
+    def _removed(self) -> dict[str, dict[str, int]]:
+        if all(s.pins["frame"] == self.now.pins["frame"] for s in self.before):
+            return {}
+        aliases = self._aliases()
+        present = {old: new for new, old in aliases[-1].items()}
+        names: defaultdict[str, list[tuple[int, str]]] = defaultdict(list)
+        for i, mapping in enumerate(aliases[:-1]):
+            for claim, old in mapping.items():
+                names[old].append((i, claim))
+
+        def former(i: int, claim: str) -> Iterator[tuple[str, int, str]]:
+            for key, unit in self.before[i].frame.pairs():
+                if key == claim:
+                    yield unit, i, claim
+
+        results: dict[str, dict[str, int]] = {}
+        for name, identities in names.items():
+            counts: Counter[str] = Counter()
+            sources = [former(i, claim) for i, claim in identities]
+            for unit, run in groupby(merge(*sources), key=itemgetter(0)):
+                if name in present and self.now.frame.has(present[name], unit):
+                    continue
+                verdict = "not_recorded"
+                for _, i, claim in run:
+                    if self.before[i].evidence:
+                        verdict = self.verdict(self.before[i], claim, unit)
+                counts[verdict] += 1
+            if counts:
+                results[name] = dict(counts)
+        return results
+
+    def _changes(self) -> list[dict[str, Any]]:
+        def words(value: Any) -> Any:
+            if isinstance(value, dict):
+                return sorted(
+                    [(k, v) for k, v in value.items() if k in ("description", "meaning")]
+                    + [(k, found) for k, v in value.items() if (found := words(v))]
+                )
+            if isinstance(value, list):
+                return sorted(
+                    [[v.get("id", ""), found] for v in value if isinstance(v, dict) and (found := words(v))]
+                )
+            return None
+
+        def settings(study: _Snapshot) -> dict[str, Any]:
+            contract = study.contract
+            return {
+                "promotion": contract["promotion"],
+                "golden": contract["regression"]["expected"],
+                "descriptions": words(contract["claims"]),
+                "meanings": words(contract["tables"]),
+            }
+
+        changes = []
+        previous: dict[str, Any] | None = None
+        for study in [*self.before, self.now]:
+            now = settings(study)
+            if previous is not None:
+                for key in now:
+                    if previous[key] != now[key]:
+                        changes.append(
+                            {
+                                "version": study.contract["version"],
+                                "field": key,
+                                "before": previous[key],
+                                "after": now[key],
+                            }
+                        )
+            previous = now
+        return changes
+
+    def report(self) -> dict[str, Any]:
+        """Initialize the audit's historical counts before streaming this edition's evidence."""
+        if self.uniform:
+            return {}
+        try:
+            removed = self._removed()
+        except BettongError as error:
+            raise _missing() from error
+        changes = self._changes()
+        return {
+            "claims": {
+                claim: {
+                    "added_after_results": 0,
+                    "data_changed": 0,
+                    "verdict_changed": 0,
+                    "verdict_not_recorded": 0,
+                }
+                for claim in self.now.bases
+            },
+            "no_longer_expected": removed,
+            "changes": changes,
+            "change_counts": dict(Counter(change["field"] for change in changes)),
+        }
+
+    def inspect(self, report: dict[str, Any], verify: bool, record: Document) -> None:
+        """Check the sealed sets at every gate and count changed pairs once, even with multiple changed rows."""
+        claim, unit = record["subject"]["grain"]["claim_id"], record["subject"]["ref"]
+        if self.uniform:
+            if verify and (record["late"] or record["dropped"]):
+                raise mismatch()
+            return
+        if claim not in self.now.bases or not self.now.frame.has(claim, unit):
+            return  # recount_frame owns the out_of_frame refusal
+        match = self.for_unit(claim, unit)
+        if verify and (record["late"], record["dropped"]) != (match.late, match.dropped):
+            raise mismatch()
+        if match.earlier < 0:
+            return
+        counts = report["claims"][claim]
+        counts["added_after_results"] += int(match.added)
+        earlier = self.before[match.earlier]
+        try:
+            if earlier.frame.has(match.claim, unit) and self.changed(record, claim, unit, match):
+                counts["data_changed"] += 1
+                previous = self.verdict(earlier, match.claim, unit)
+                if previous == "not_recorded":
+                    counts["verdict_not_recorded"] += 1
+                else:
+                    counts["verdict_changed"] += int(previous != record["verdict"])
+        except BettongError as error:
+            raise _missing() from error

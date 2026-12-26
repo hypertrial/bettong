@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Breaking, with no conversion: contracts use `bettong.contract/4`, evidence `bettong.evidence/6`, audits
+  `bettong.audit-report/6` and manifests `bettong.manifest/5`. Each `lab` claim pins `checker_files`;
+  `bettong check --checker` and checker-running phases verify them. Each population-check attempt fsyncs a
+  `results_started` event before decisions. Records seal late and dropped readings; headline verdicts exclude late
+  readings and qualification, attestation and promotion recheck the marks against ledger history. Audits, manifests
+  and replay kits report the headline; kits cannot independently check historical claims. The second reader emits
+  no verdicts during the first comparison; the audit requests and compares them in a separate pass.
+
 - Contracts now use `bettong.contract/3`. Declare missing codes for each date field. A missing or malformed
   date makes an available pair `UNKNOWN` during both investigation and replay. Worked examples must cover
   these codes. The freeze pins an independent author's record. Attestation repeats the rule and case checks

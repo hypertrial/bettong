@@ -126,11 +126,14 @@ class Bench:
         command: list[str] | None = None,
         timeout: float = 30,
         sources: list[dict[str, Any]] | None = None,
+        verdicts: bool = True,
     ) -> second.Second:
         files = self.script(body) if files is None else files
         command = command or [sys.executable, "-S", "reader.py", str(self.record)]
         sources = [ENTRY] if sources is None else sources
-        return second.run_second(self.folder, files, command, timeout, sources, TABLES, CLAIMS, self.store)
+        return second.run_second(
+            self.folder, files, command, timeout, sources, TABLES, CLAIMS, self.store, verdicts=verdicts
+        )
 
     def reading(self, lines: Iterable[str | bytes], end: bytes = b"\n") -> second.Second:
         """Run a reader that writes exactly these lines."""
@@ -316,7 +319,8 @@ def test_what_the_program_gets(bench: Bench, monkeypatch: pytest.MonkeyPatch, ty
     result = bench.run(files=files, command=command)
     found = bench.found()
 
-    assert set(found["job"]) == {"sources", "tables", "claims", "output"}
+    assert set(found["job"]) == {"sources", "tables", "claims", "output", "verdicts"}
+    assert found["job"]["verdicts"] is True
     assert found["job"]["tables"] == TABLES
     assert found["job"]["claims"] == CLAIMS
     (entry,) = found["job"]["sources"]
@@ -961,3 +965,15 @@ def test_what_is_read_is_stored_in_packs_of_a_bounded_size(
     sizes = [len(bench.store.get_pack_bytes(digest)) for digest in found.pair_packs]
     assert max(sizes) < 300  # the cap, and the one line that reaches it
     assert not second.compare_pairs(found, (("line", unit) for unit in units))
+
+
+def test_no_verdicts_requested_accepts_pairs_and_rejects_verdict_lines(bench: Bench) -> None:
+    bench.record.write_text(pairs("mean", "u1") + "\n", encoding="utf-8")
+    result = bench.run(REPLAY, verdicts=False)
+    assert result.pairs["mean"] == 1
+    assert result.verdict_packs == ()
+
+    bench.record.write_text("\n".join(GOOD) + "\n", encoding="utf-8")
+    with pytest.raises(ValidationError) as error:
+        bench.run(REPLAY, verdicts=False)
+    assert error.value.code == "second_reader_invalid"
