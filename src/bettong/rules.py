@@ -9,7 +9,7 @@ it is loaded.
 import math
 import re
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
@@ -1703,3 +1703,16 @@ def reading_forms(
         if type(index) is int
     }
     return equations, tuple(numbers.values), tuple(Extreme(*key) for key in numbers.extremes), printed
+
+
+def only_readings(rules: Rules, claim_id: str, reading_ids: Collection[str]) -> Rules:
+    """Return rules in which a "linear" claim has only the named readings, such as those that apply on some dates.
+
+    Raises ValidationError: claim_unknown, and reading_unknown when none of the claim's readings is named. No side
+    effects.
+    """
+    claim = _claim_of(rules, claim_id)
+    kept = tuple(reading for reading in claim.readings if reading.id in reading_ids)
+    if not kept:  # a claim without readings is a "lab" claim
+        raise _not_declared("reading", ", ".join(sorted(reading_ids)))
+    return replace(rules, claims={**rules.claims, claim_id: replace(claim, readings=kept)})

@@ -4,6 +4,7 @@ invented form and must be found. All data is invented.
 """
 
 import copy
+import dataclasses
 import hashlib
 import json
 import math
@@ -27,10 +28,13 @@ from bettong.example import (
     check_documents,
     check_example,
     effective,
+    example_files,
+    for_author,
     in_words,
     missing_cases,
     places,
     row_date,
+    row_dates,
     sides,
 )
 from bettong.rules import Rules, build_problem, compile_rules, decide
@@ -371,30 +375,30 @@ def test_a_document_nobody_cites_and_an_unknown_one() -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "format", "day"),
+    ("text", "day"),
     [
-        ("2024-03-05", "YYYY-MM-DD", date(2024, 3, 5)),
-        ("2024-03-05T23:30:00", "YYYY-MM-DD", date(2024, 3, 5)),
-        ("20240305", "YYYYMMDD", date(2024, 3, 5)),
-        ("20240305 23:30", "YYYYMMDD", date(2024, 3, 5)),
-        ("2024-02-29", "YYYY-MM-DD", date(2024, 2, 29)),
-        ("2023-02-29", "YYYY-MM-DD", None),
-        ("2024-02-30", "YYYY-MM-DD", None),
-        ("20240230", "YYYYMMDD", None),
-        ("20241301", "YYYYMMDD", None),
-        ("2024-00-01", "YYYY-MM-DD", None),
-        ("0000-01-01", "YYYY-MM-DD", None),
-        ("20240305", "YYYY-MM-DD", None),
-        ("2024-03-05", "YYYYMMDD", None),
-        ("2024-3-5", "YYYY-MM-DD", None),
-        ("05-03-2024", "YYYY-MM-DD", None),
-        (" 2024-03-05", "YYYY-MM-DD", None),
-        ("\u0662\u0660\u0662\u0664-03-05", "YYYY-MM-DD", None),
-        ("", "YYYYMMDD", None),
+        ("2024-03-05", date(2024, 3, 5)),
+        ("2024-03-05T23:30:00", date(2024, 3, 5)),
+        ("20240305", date(2024, 3, 5)),
+        ("20240305 23:30", date(2024, 3, 5)),
+        ("2024-02-29", date(2024, 2, 29)),
+        ("2023-02-29", None),
+        ("2024-02-30", None),
+        ("20240230", None),
+        ("20241301", None),
+        ("2024-00-01", None),
+        ("0000-01-01", None),
+        ("2024-0305", None),
+        ("202403-05", None),
+        ("2024-3-5", None),
+        ("05-03-2024", None),
+        (" 2024-03-05", None),
+        ("\u0662\u0660\u0662\u0664-03-05", None),
+        ("", None),
     ],
 )
-def test_a_date_of_a_row(text: str, format: str, day: date | None) -> None:
-    assert row_date(text, format) == day
+def test_a_date_of_a_row(text: str, day: date | None) -> None:
+    assert row_date(text) == day
 
 
 DOCUMENTS = [
@@ -423,11 +427,13 @@ def applies(claim: dict, *days: Any) -> list[str]:
         (["1900-01-01"], ["r2"]),
         (["2024-03-16", "2024-04-01"], ["r1"]),  # every row, not some row
         (["2024-02-29", "2024-03-16"], ["r2"]),
-        (["2024-03-16", None], []),
-        ([None], []),
+        (["2024-03-16", None], None),  # "no_date", which is not "no reading applies"
+        ([None], None),
+        ([], None),
+        (["1900-01-01", "2124-04-01"], []),
     ],
 )
-def test_the_readings_that_apply(days: list, readings: list) -> None:
+def test_the_readings_that_apply(days: list, readings: list | None) -> None:
     claim = linear_claim(
         [cite(document="old")],
         [cite(document="new")],
@@ -455,6 +461,48 @@ def test_dates_of_an_unknown_claim_or_document() -> None:
     claim = linear_claim([cite(document="old")])
     refused("claim_unknown", effective, [claim], DOCUMENTS, "other", [date(2024, 3, 5)])
     refused("contract_invalid", applies, linear_claim([cite(document="gone")]), date(2024, 3, 5))
+
+
+def test_an_undated_claim_has_all_its_readings() -> None:
+    claim = linear_claim([cite(document="old")], [cite(document="new")]) | {"undated_because": "a plate"}
+    assert applies(claim) == applies(claim, None) == applies(claim, date(1900, 1, 1)) == ["r0", "r1"]
+
+
+def test_documents_of_a_reading_that_share_no_day() -> None:
+    documents = [*DOCUMENTS, {"id": "late", "from": "2024-04-01", "to": None}]
+    claim = linear_claim([cite(document="old"), cite(document="late")])
+    for undated in ({}, {"undated_because": "a plate"}):
+        refused("contract_invalid", effective, [claim | undated], documents, "total", [date(2024, 3, 5)])
+
+
+def test_the_dates_of_a_units_rows() -> None:
+    claim = linear(reading("r", {}, eq({"field": "tank.total"}, {"sum": "logs.x"})))
+    tables = [table("tank", num("total")), table("logs", num("x"), word("day"), rows="rows")]
+    rules = compile_rules(
+        tables,
+        [
+            linear(
+                reading(
+                    "r",
+                    {"tank.total": constant("0"), "logs.x": constant("0")},
+                    eq({"field": "tank.total"}, {"sum": "logs.x"}),
+                )
+            )
+        ],
+    )
+    rows = {"tank": [{"total": "1"}], "logs": [{"day": "20240305"}, {"day": "2024-03-06"}, {"day": "soon"}]}
+
+    def dates(tank: dict, logs: dict, **extra: str) -> list:
+        both = [tables[0] | tank, tables[1] | logs]
+        return row_dates(rules, {"tables": both, "claims": [claim | extra]}, "total", rows)
+
+    plate, dated = {"undated_because": "a plate"}, {"date_field": "day"}
+    assert dates(plate, dated) == [date(2024, 3, 5), date(2024, 3, 6), None]
+    assert dates({}, {}, undated_because="a plate") == []
+    refused("contract_invalid", dates, {}, dated)  # a table with neither
+    refused("contract_invalid", dates, plate, plate)  # a dated claim without a date
+    refused("contract_invalid", dates, plate, {"date_field": "x"})  # not a text field
+    refused("contract_invalid", dates, plate, {"date_field": "gone"})
 
 
 # --- the two sides ----------------------------------------------------------------------------------------
@@ -1089,6 +1137,10 @@ PEAK = both(numbers("20", "20", "20"), numbers("20", "39/2", "41/2"))
 PEAK_21 = both(numbers("21", "21", "21"), numbers("20", "39/2", "41/2"))
 
 
+def raw_file(name: str, origin: str = "cut from a source") -> dict:
+    return {"name": name, "sha256": "c" * 64, "origin": origin}
+
+
 def case(
     id: str,
     verdict: str,
@@ -1103,7 +1155,7 @@ def case(
         "id": id,
         "claim": "day",
         "unit_ref": f"unit-{id}",
-        "files": [f"{id}.csv"],
+        "files": [raw_file(f"{id}.csv")],
         "rows": {"meter": [{"energy": energy, "peak": peak}], "half": halves},
         "verdict": verdict,
     }
@@ -1137,24 +1189,75 @@ def gap_cases() -> list[dict]:
     return cases
 
 
-def example(*cases: dict) -> dict:
+def dropped_case(energy: str = "5.0", sides_of: list | None = None, outcome: str = "fits") -> dict:
+    """The filter keeps the first half hour and leaves the second out."""
+    sides_of = sides_of or both(numbers("5", "99/20", "101/20"), numbers("5", "19/4", "21/4"))
+    readings = {"energy": judged(outcome, sides_of), "peak": judged("fits", PEAK)}
+    return case("dropped", "SAT", readings, energy=energy, status=("A", "B"))
+
+
+SHEETS = [
+    {"id": "tank", "from": "2024-01-01", "to": "2024-12-31"},
+    {"id": "pump", "from": None, "to": None},
+]
+
+
+def part(tables: list, claims: list, documents: list = SHEETS, *, dated: bool = False) -> dict:
+    """A contract as check_example takes it: claims that cite the sheet "tank" and are, unless dated, undated."""
+    claims = copy.deepcopy(claims)
+    for claim in claims:
+        if not dated:
+            claim["undated_because"] = "the sheets give no dates"
+        for item in claim.get("readings", [claim]):
+            item.setdefault("cites", [cite()])
+    return {"tables": tables, "claims": claims, "documents": documents}
+
+
+def meter_part() -> dict:
+    return part(meter_tables(), [meter_claim()])
+
+
+def rules_of(contract: dict) -> Rules:
+    return compile_rules(bare(contract["tables"]), bare(contract["claims"]))
+
+
+def example(*cases: dict, of: dict | None = None) -> dict:
+    """An example whose author read the documents, codes and readings as the contract "of" has them."""
+    of = of or meter_part()
+    place = {"document": "tank", "place": "section 3"}
     return {
         "schema": "bettong.example/1",
-        "made_from": ["a" * 64, "b" * 64],
+        "author": {"agent_id": "author", "session_id": "one"},
+        "documents": {entry["id"]: {"from": entry["from"], "to": entry["to"]} for entry in of["documents"]},
         "copies_confirmed": ["pump", "tank"],
+        "missing_codes": {
+            f"{found['id']}.{field['id']}": list(field["missing"])
+            for found in of["tables"]
+            for field in found["fields"]
+            if field["kind"] == "number"
+        },
+        "readings_confirmed": {
+            claim["id"]: {item["id"]: dict(place) for item in claim.get("readings", [{"id": "lab"}])}
+            for claim in of["claims"]
+        },
         "cases": list(cases),
     }
 
 
-SHEETS = [{"id": "tank", "text_sha256": "a" * 64}, {"id": "pump", "text_sha256": "b" * 64}]
+def checked(of: dict, *cases: dict) -> list[Mismatch]:
+    return check_example(rules_of(of), example(*cases, of=of), of)
+
+
+def uncovered(of: dict, *cases: dict) -> list[str]:
+    return missing_cases(rules_of(of), example(*cases, of=of), of)
 
 
 def check(*cases: dict) -> list[Mismatch]:
-    return check_example(meter_rules(), example(*cases), SHEETS)
+    return checked(meter_part(), *cases)
 
 
 def test_a_right_example_has_no_mismatch() -> None:
-    assert check(fits_case(), near_case(), *gap_cases()) == []
+    assert check(fits_case(), near_case(), *gap_cases(), dropped_case()) == []
 
 
 def test_numbers_are_compared_by_value() -> None:
@@ -1174,7 +1277,10 @@ def test_each_wrong_number_is_named(name: str, side: str) -> None:
     where = (found.case, found.position, found.reading, found.equation, found.side, found.name)
     assert where == ("fits", 1, "peak", 0, side, name)
     assert Fraction(found.expected) == Fraction("1234/7")
-    assert Fraction(found.found) == Fraction(PEAK[0][side][name])
+    # Nothing that Bettong worked out is kept, so nothing can print it.
+    kept = {"case", "position", "reading", "equation", "side", "name", "expected", "advice"}
+    assert {item.name for item in dataclasses.fields(found)} == kept
+    assert PEAK[0][side][name] not in (found.expected, found.advice)
 
 
 @pytest.mark.parametrize(
@@ -1197,17 +1303,12 @@ def test_a_wrong_outcome_and_a_wrong_verdict() -> None:
     wrong = near_case()
     wrong["readings"]["energy"]["outcome"] = "fits"
     (found,) = check(wrong)
-    assert (found.reading, found.name, found.expected, found.found) == (
-        "energy",
-        "outcome",
-        "fits",
-        "contradicts",
-    )
+    assert (found.reading, found.name, found.expected) == ("energy", "outcome", "fits")
     for verdict in ("SAT", "UNKNOWN", "UNAVAILABLE"):
         (found,) = check(near_case() | {"verdict": verdict})
-        assert (found.name, found.expected, found.found) == ("verdict", verdict, "UNSAT")
+        assert (found.name, found.expected) == ("verdict", verdict)
     (found,) = check(gap_cases()[0] | {"verdict": "SAT"})
-    assert (found.name, found.found) == ("verdict", "UNAVAILABLE")
+    assert (found.name, found.expected) == ("verdict", "SAT")
 
 
 def test_a_reading_missing_or_too_many() -> None:
@@ -1261,10 +1362,10 @@ def test_rows_of_a_table_of_another_claim() -> None:
         "check": "lab",
         "fields": ["spare.x"],
     }
-    rules = compile_rules([*meter_tables(), table("spare", num("x"))], [meter_claim(), other])
+    of = part([*meter_tables(), table("spare", num("x"))], [meter_claim(), other])
     wrong = fits_case()
     wrong["rows"]["spare"] = [{"x": "1"}]
-    assert [item.name for item in check_example(rules, example(wrong), SHEETS)] == ["rows"]
+    assert [item.name for item in checked(of, wrong)] == ["rows"]
 
 
 def test_a_case_of_an_unknown_claim() -> None:
@@ -1286,20 +1387,29 @@ def test_all_mismatches_come_in_one_fixed_order() -> None:
 
 
 @pytest.mark.parametrize(
-    ("key", "value"),
+    ("key", "value", "name"),
     [
-        ("made_from", ["a" * 64]),
-        ("made_from", []),
-        ("made_from", ["a" * 64, "c" * 64]),
-        ("made_from", ["a" * 64, "b" * 64, "c" * 64]),
-        ("copies_confirmed", ["tank"]),
-        ("copies_confirmed", []),
-        ("copies_confirmed", ["pump", "tank", "valve"]),
+        ("copies_confirmed", ["tank"], "copies_confirmed"),
+        ("copies_confirmed", [], "copies_confirmed"),
+        ("copies_confirmed", ["pump", "tank", "valve"], "copies_confirmed"),
+        ("documents", {"pump": {"from": None, "to": None}}, "document 'tank'"),
+        ("documents", {"tank": {"from": "2024-01-01", "to": "2024-12-31"}}, "document 'pump'"),
+        ("documents.valve", {"from": None, "to": None}, "document 'valve'"),
+        ("documents.tank", {"from": "2024-01-02", "to": "2024-12-31"}, "document 'tank' from"),
+        ("documents.tank", {"from": None, "to": "2024-12-31"}, "document 'tank' from"),
+        ("documents.tank", {"from": "2024-01-01", "to": None}, "document 'tank' to"),
+        ("documents.pump", {"from": None, "to": "2024-12-31"}, "document 'pump' to"),
     ],
 )
-def test_made_from_and_copies_confirmed_name_all_documents(key: str, value: list) -> None:
-    (found,) = check_example(meter_rules(), example(fits_case()) | {key: value}, SHEETS)
-    assert (found.name, found.position, found.case) == (key, None, "")
+def test_the_documents_and_their_copies_are_all_confirmed(key: str, value: Any, name: str) -> None:
+    given = example(fits_case())
+    top, _, inner = key.partition(".")
+    if inner:
+        given[top][inner] = value
+    else:
+        given[top] = value
+    (found,) = check_example(meter_rules(), given, meter_part())
+    assert (found.name, found.position, found.case) == (name, None, "")
 
 
 @pytest.mark.parametrize(
@@ -1307,12 +1417,30 @@ def test_made_from_and_copies_confirmed_name_all_documents(key: str, value: list
     [
         lambda e: e.update(schema="bettong.example/2"),
         lambda e: e.update(extra=1),
-        lambda e: e.pop("made_from"),
+        lambda e: e.update(made_from=[]),
+        lambda e: e.pop("author"),
+        lambda e: e.pop("documents"),
+        lambda e: e.pop("copies_confirmed"),
+        lambda e: e.pop("missing_codes"),
+        lambda e: e.pop("readings_confirmed"),
+        lambda e: e["author"].pop("session_id"),
+        lambda e: e["author"].update(agent_id=""),
+        lambda e: e["author"].update(role="author"),
+        lambda e: e["documents"]["tank"].pop("to"),
+        lambda e: e["documents"]["tank"].update({"from": "20240101"}),
+        lambda e: e["missing_codes"].update(energy=[]),
+        lambda e: e["missing_codes"].update({"meter.energy": [-999]}),
+        lambda e: e["readings_confirmed"]["day"].update(peak="found"),
+        lambda e: e["readings_confirmed"]["day"]["peak"].pop("place"),
         lambda e: e["cases"][0].update(extra=1),
         lambda e: e["cases"][0].update(verdict="TIMEOUT"),
         lambda e: e["cases"][0].pop("files"),
         lambda e: e["cases"][0].update(files=[]),
-        lambda e: e["cases"][0].update(files=["sub/x.csv"]),
+        lambda e: e["cases"][0].update(files=["x.csv"]),
+        lambda e: e["cases"][0]["files"][0].update(name="sub/x.csv"),
+        lambda e: e["cases"][0]["files"][0].update(origin="found"),
+        lambda e: e["cases"][0]["files"][0].pop("sha256"),
+        lambda e: e["cases"][0]["files"].append(raw_file("FITS.csv", "invented")),
         lambda e: e["cases"][0]["rows"]["half"][0].update(power=10),
         lambda e: e["cases"][0]["readings"]["peak"].update(outcome="fails"),
         lambda e: e["cases"][0]["readings"]["peak"].update(extra=1),
@@ -1328,7 +1456,8 @@ def test_an_example_of_a_wrong_shape(damage: Any) -> None:
     wrong = example(fits_case())
     wrong["cases"] = copy.deepcopy(wrong["cases"])
     damage(wrong)
-    refused("schema_invalid", check_example, meter_rules(), wrong, SHEETS)
+    refused("schema_invalid", check_example, meter_rules(), wrong, meter_part())
+    refused("schema_invalid", example_files, wrong)
 
 
 def test_places_hold_no_data() -> None:
@@ -1336,7 +1465,7 @@ def test_places_hold_no_data() -> None:
     wrong["readings"]["peak"]["equations"][0]["left"] = numbers("98761", "98762", "98763")
     wrong["rows"]["meter"][0]["energy"] = "98764.5"
     found = check_example(
-        meter_rules(), example(fits_case(), wrong) | {"copies_confirmed": ["zyxcopy"]}, SHEETS
+        meter_rules(), example(fits_case(), wrong) | {"copies_confirmed": ["zyxcopy"]}, meter_part()
     )
     text = places(found)
     assert len(text) == len(found) > 4
@@ -1357,11 +1486,10 @@ def test_a_reading_without_exact_sides_is_refused_with_advice() -> None:
             eq({"field": "meter.peak"}, spread),
         )
     ]
-    rules = compile_rules(meter_tables(), [declared])
     wrong = case("spread", "SAT", {"spread": judged("fits")}, peak="10")
-    found = check_example(rules, example(wrong), SHEETS)
-    assert [(item.reading, item.found) for item in found if item.name == "equations"] == [
-        ("spread", "sides_not_exact")
+    found = checked(part(meter_tables(), [declared]), wrong)
+    assert [(item.reading, "across" in item.advice) for item in found if item.name == "equations"] == [
+        ("spread", True)
     ]
     # The text of part A: the reading is refused with the advice to move the term across the equation.
     assert "across" in repr(found), "no message says to move the term across the equation"
@@ -1371,11 +1499,11 @@ def test_a_reading_without_exact_sides_is_refused_with_advice() -> None:
 
 
 def gaps(*cases: dict) -> list[str]:
-    return missing_cases(meter_rules(), example(*cases))
+    return uncovered(meter_part(), *cases)
 
 
 def full() -> list[dict]:
-    return [fits_case(), near_case(), *gap_cases()]
+    return [fits_case(), near_case(), *gap_cases(), dropped_case()]
 
 
 def test_full_cases_leave_nothing_missing() -> None:
@@ -1384,9 +1512,9 @@ def test_full_cases_leave_nothing_missing() -> None:
 
 def test_without_cases_every_gap_is_listed() -> None:
     found = gaps()
-    # two readings, each fits and just outside; codes: energy 2, peak 1, power 2 (status is not a number)
-    numbers_only = 4 + 5
-    assert len(found) == numbers_only, found
+    # two readings, each fits and just outside; codes: energy 2, peak 1, power 2 (status is not a number); the
+    # filter of the energy reading, and two values of status
+    assert len(found) == 4 + 5 + 1 + 1, found
     assert len(set(found)) == len(found)
     for code in ("-999", "n/a"):
         assert code not in "\n".join(found)
@@ -1404,6 +1532,8 @@ def test_each_missing_code_is_needed(left_out: str) -> None:
 
 def test_a_reading_needs_one_that_fits() -> None:
     cases = [near_case()] + [item for item in gap_cases() if item["id"].startswith(("energy", "power"))]
+    six = both(numbers("6", "119/20", "121/20"), numbers("5", "19/4", "21/4"))
+    cases.append(dropped_case("6.0", six, "contradicts"))  # for the filter and the two values of status
     # peak fits in the energy cases, energy in none of these; peak's own missing code is left out too
     found = gaps(*cases)
     assert len(found) == 2 and any("'energy'" in item and "fits" in item for item in found), found
@@ -1438,19 +1568,21 @@ def test_a_reading_needs_one_just_outside(energy: str, ends: tuple, covers: bool
         peak="21",
     )
     cases = [fits_case(), peak_near, outside(energy, energy_sides(*ends), "contradicts", "SAT"), *gap_cases()]
+    cases.append(dropped_case())
     assert check(*cases) == []
     assert len(gaps(*cases)) == (0 if covers else 1), gaps(*cases)
 
 
-@pytest.mark.parametrize("position", range(9))
+@pytest.mark.parametrize("position", range(10))
 def test_a_case_with_a_mismatch_does_not_count(position: int) -> None:
     cases = full()
     cases[position] = cases[position] | {
         "verdict": "UNKNOWN" if cases[position]["verdict"] != "UNKNOWN" else "SAT"
     }
     # Without "fits" each reading still has a case that fits; without "near" neither is just outside; the status
-    # field is text, so its codes are no gap. Every other case is the only one with its code.
-    assert len(gaps(*cases)) == [0, 2, 1, 1, 1, 1, 1, 0, 0][position], gaps(*cases)
+    # field is text, so its codes are no gap. Every other case is the only one with its code, and the last the only
+    # one that shows the filter and two values of status.
+    assert len(gaps(*cases)) == [0, 2, 1, 1, 1, 1, 1, 0, 0, 2][position], gaps(*cases)
 
 
 def test_a_reading_with_no_limit_needs_only_a_contradiction() -> None:
@@ -1462,7 +1594,7 @@ def test_a_reading_with_no_limit_needs_only_a_contradiction() -> None:
             eq({"field": "tank.total"}, {"sum": "logs.x"}),
         )
     )
-    rules = compile_rules(tables, [claim])
+    of = part(tables, [claim])
 
     def exact(id: str, total: str, verdict: str) -> dict:
         outcome = "fits" if verdict == "SAT" else "contradicts"
@@ -1471,16 +1603,16 @@ def test_a_reading_with_no_limit_needs_only_a_contradiction() -> None:
             "id": id,
             "claim": "total",
             "unit_ref": id,
-            "files": ["a.csv"],
+            "files": [raw_file("a.csv")],
             "rows": {"tank": [{"total": total}], "logs": log_rows("1", "2")},
             "readings": {"r": judged(outcome, sides_of)},
             "verdict": verdict,
         }
 
     codes = 2  # "" of tank.total and of logs.x
-    assert len(missing_cases(rules, example(exact("a", "3", "SAT")))) == codes + 1
-    assert len(missing_cases(rules, example(exact("a", "3", "SAT"), exact("b", "900", "UNSAT")))) == codes
-    assert len(missing_cases(rules, example(exact("b", "900", "UNSAT")))) == codes + 1
+    assert len(uncovered(of, exact("a", "3", "SAT"))) == codes + 1
+    assert len(uncovered(of, exact("a", "3", "SAT"), exact("b", "900", "UNSAT"))) == codes
+    assert len(uncovered(of, exact("b", "900", "UNSAT"))) == codes + 1
 
 
 def test_a_field_only_tested_for_being_there_needs_its_missing_code() -> None:
@@ -1488,9 +1620,8 @@ def test_a_field_only_tested_for_being_there_needs_its_missing_code() -> None:
     total = {"sum": "logs.x", "where": [{"field": "logs.z", "present": True}]}
     uses = {"tank.total": constant("0"), "logs.x": constant("0")}
     claim = linear(reading("r", uses, eq({"field": "tank.total"}, total)))
-    rules = compile_rules([table("tank", num("total")), log], [claim])
-    found = missing_cases(rules, example())
-    assert len(found) == 5, found  # fits, contradicts, and a code of total, x and z
+    found = uncovered(part([table("tank", num("total")), log], [claim]))
+    assert len(found) == 6, found  # fits, contradicts, the filter, and a code of total, x and z
     assert any("logs.z" in item for item in found)
 
 
@@ -1510,31 +1641,31 @@ def test_the_same_code_in_two_fields_counts_for_each() -> None:
         "check": "lab",
         "fields": ["pit.depth", "pit.width", "pit.note"],
     }
-    rules = compile_rules(tables, [claim])
+    of = part(tables, [claim])
 
     def pit(id: str, verdict: str, depth: str = "2", width: str = "3", **extra: Any) -> dict:
         row = {"depth": depth, "width": width, "note": "x"}
-        head = {"id": id, "claim": "seal", "unit_ref": id, "files": ["a.csv"]}
+        head = {"id": id, "claim": "seal", "unit_ref": id, "files": [raw_file("a.csv")]}
         return head | {"rows": {"pit": [row]}, "verdict": verdict} | extra
 
     cases = [
         pit("a", "SAT"),
-        pit("b", "UNSAT"),
+        pit("b", "UNSAT", depth="3"),
         pit("c", "UNAVAILABLE", depth="-1"),
         pit("d", "UNAVAILABLE", width="-1"),
         pit("e", "UNAVAILABLE", width=""),
     ]
-    assert check_example(rules, example(*cases), SHEETS) == []
-    assert missing_cases(rules, example(*cases)) == []
-    assert len(missing_cases(rules, example())) == 2 + 3  # SAT, UNSAT, and the codes of the number fields
+    assert checked(of, *cases) == []
+    assert uncovered(of, *cases) == []
+    assert len(uncovered(of)) == 2 + 3  # SAT, UNSAT, and the codes of the number fields
     for left_out in range(5):
-        assert len(missing_cases(rules, example(*cases[:left_out], *cases[left_out + 1 :]))) == 1
+        assert len(uncovered(of, *cases[:left_out], *cases[left_out + 1 :])) == 1
     broken = pit("a", "SAT")
     del broken["rows"]["pit"][0]["note"]
     judged_by_reading = pit("b", "UNSAT", readings={"r": judged("contradicts")})
     for at, wrong in enumerate((broken, judged_by_reading)):
-        assert check_example(rules, example(wrong), SHEETS)
-        assert len(missing_cases(rules, example(*cases[:at], wrong, *cases[at + 1 :]))) == 1
+        assert checked(of, wrong)
+        assert len(uncovered(of, *cases[:at], wrong, *cases[at + 1 :])) == 1
 
 
 # --- the contract in words --------------------------------------------------------------------------------
@@ -1631,14 +1762,15 @@ def cited(quote: str) -> dict:
 
 
 def bare(value: Any) -> Any:
-    """The claims without their citations, which compile_rules does not take."""
+    """Tables or claims without their citations and dates, which compile_rules does not take."""
     if isinstance(value, dict):
-        return {key: bare(item) for key, item in value.items() if key != "cites"}
+        skipped = ("cites", "date_field", "undated_because")
+        return {key: bare(item) for key, item in value.items() if key not in skipped}
     return [bare(item) for item in value] if isinstance(value, list) else value
 
 
 def told(contract: dict) -> str:
-    return in_words(contract, compile_rules(contract["tables"], bare(contract["claims"])))
+    return in_words(contract, rules_of(contract))
 
 
 def test_the_words_hold_everything_the_contract_says() -> None:
@@ -1771,3 +1903,332 @@ def test_the_same_contract_gives_the_same_words() -> None:
             check=True,
         ).stdout
         assert other.decode() == text
+
+
+# --- what the author is told ------------------------------------------------------------------------------
+
+
+def told_author(contract: dict) -> str:
+    return for_author(contract, rules_of(contract))
+
+
+def test_the_author_is_told_the_structure() -> None:
+    contract = words_contract()
+    contract["documents"][0] |= {"file": "docs/guide.pdf", "text": "docs/guide.txt"}
+    text = told_author(contract)
+    for shown_part in (
+        *("Gate Metering Guide", "docs/guide.pdf", "docs/guide.txt"),
+        *("the monthly plant sheet", "the dispatch log", "one row is: half hours", "told apart by: n"),
+        *("plant.energy", "half.power", "unit MW*h", "power at the gate", "state of the unit"),
+        *("the total claim", "the r reading", "the s reading", "the sump holds", "plant.depth"),
+        "work this out from the documents",
+    ):
+        assert shown_part in text, shown_part
+
+
+SHOWN = {"row unit", "lab unit", "temp unit"}  # units of fields and of rows are structure
+
+
+def test_the_text_for_the_author_is_the_same_whatever_the_rule_is() -> None:
+    text = told_author(words_contract())
+    for name, change in CHANGES.items():
+        contract = words_contract()
+        change(contract)
+        assert (told_author(contract) == text) != (name in SHOWN), name
+
+
+def test_nothing_of_a_rule_reaches_the_author() -> None:
+    unit = "zyxunit*zyxunit^-1"
+    total = {
+        "sum": "half.power",
+        "weight": "half.w",
+        "where": [{"field": "half.flag", "keep": ["zyxkeep"], "drop": ["zyxdrop"]}],
+        "times": [{"constant": "90001", "unit": unit}],
+    }
+    added = {"constant": "90002", "unit": "kg"}
+    equation = eq({"field": "tank.total"}, [total, added, {"unknown": "loss"}], "<=")
+    uses = {
+        "tank.total": {"radius": {"printed": 3}},
+        "half.power": constant("90003"),
+        "half.w": {"radius": {"constant": "0"}, "exact_because": "zyxbecause", "cites": [cited("zyxsecond")]},
+    }
+    loss = {"meaning": "what is lost", "unit": "kg", "whole": False, "min": "90004", "max": "90005"}
+    first = reading("r", uses, equation, unknowns={"loss": loss})
+    first["cites"] = [cite("zyxquote", "sheet", place="zyxplace")]
+    claim = linear(first, expect={"half": {"keys": [["zyxrow"]]}}) | {"undated_because": "zyxundated"}
+    claim["population_id"] = "zyxpopulation"
+    seal = {"id": "seal", "description": "sealed", "population_id": "zyxother", "check": "lab"}
+    seal |= {"fields": ["tank.total"], "cites": [cite("zyxlab", "sheet", place="zyxannex")]}
+    missing = ("zyxmissing",)
+    tables = [
+        table("tank", num("total", missing=missing, min="90006", max="90007")),
+        table("half", num("power", missing=missing), num("w", "1"), word("flag", "zyxblank"), rows="rows")
+        | {"undated_because": "zyxtable"},
+    ]
+    sheet = {"id": "sheet", "title": "Guide", "file": "a.pdf", "text": "a.txt", "from": "1901-02-03"}
+    sheet |= {"to": None, "open_because": "zyxopen", "sha256": "d" * 64, "text_sha256": "e" * 64}
+    contract = {"tables": tables, "claims": [claim, seal], "documents": [sheet]}
+    for silent in ({"unstated": "zyxunstated", "cites": [cited("zyxthird")]}, {"count": 90008}):
+        claim["expect"] = {"half": silent}
+        out = told_author(contract)
+        for marker in ("zyx", "9000", "1901", "dddd", "eeee", "1/2000", "<="):
+            assert marker not in out, marker
+    assert "what is lost" in out
+
+
+def test_dates_are_said_to_the_reviewers() -> None:
+    contract = words_contract()
+    contract["tables"][1]["date_field"] = "status"
+    contract["tables"][0]["undated_because"] = "one sheet a month"
+    contract["claims"][1]["undated_because"] = "a sump has no days"
+    words = told(contract)
+    assert "dated by status" in words and "one sheet a month" in words and "a sump has no days" in words
+    assert "Rows are dated by: status" in told_author(contract)
+
+
+# --- contracts with a wrong rule that agree with a careless example ---------------------------------------
+
+
+def gauge(*, rate_missing: tuple = ("",)) -> dict:
+    """A contract whose total is the sum of the half-hour rates: no half-hour factor and no filter."""
+    tables = [
+        table("tank", num("total", "mm", missing=())),
+        table("logs", num("x", "mm", missing=rate_missing, min="0"), word("q"), rows="half hours"),
+    ]
+    uses = {"tank.total": constant("1/20"), "logs.x": constant("0") | {"exact_because": "as printed"}}
+    return part(tables, [linear(reading("r", uses, eq({"field": "tank.total"}, {"sum": "logs.x"})))])
+
+
+def gauged(id: str, total: str, rates: list, verdict: str, sides_of: list | None, flags: tuple = ()) -> dict:
+    outcome = {"SAT": "fits", "UNSAT": "contradicts"}.get(verdict, "unknown")
+    return {
+        "id": id,
+        "claim": "total",
+        "unit_ref": id,
+        "files": [raw_file("a.csv")],
+        "rows": {"tank": [{"total": total}], "logs": log_rows(*rates, q=list(flags) or ["G"] * len(rates))},
+        "readings": {"r": judged(outcome, sides_of)},
+        "verdict": verdict,
+    }
+
+
+def measured(total: str, low: str, high: str, sum_of_rates: str) -> list:
+    return both(numbers(total, low, high), numbers(sum_of_rates, sum_of_rates, sum_of_rates))
+
+
+def test_a_missing_factor_is_not_hidden_by_zeros() -> None:
+    cases = [
+        gauged("a", "0.0", ["0", "0"], "SAT", measured("0", "-1/20", "1/20", "0")),
+        gauged("b", "0.1", ["0", "0"], "UNSAT", measured("1/10", "1/20", "3/20", "0")),
+    ]
+    assert checked(gauge(), *cases) == []
+    assert any("other than zero" in gap for gap in uncovered(gauge(), *cases))
+
+
+@pytest.mark.parametrize(
+    ("rates", "total", "ends", "shows"),
+    [
+        (["1", "2"], "3.0", ("3", "59/20", "61/20"), True),
+        (["2", "2"], "4.0", ("4", "79/20", "81/20"), False),  # not two different values
+        (["3", "0"], "3.0", ("3", "59/20", "61/20"), False),  # not two other than zero
+        (["3"], "3.0", ("3", "59/20", "61/20"), False),
+    ],
+)
+def test_a_sum_needs_two_different_numbers(rates: list, total: str, ends: tuple, shows: bool) -> None:
+    fits = gauged("a", total, rates, "SAT", measured(*ends, str(sum(map(int, rates)))))
+    assert checked(gauge(), fits) == []
+    assert any("other than zero" in gap for gap in uncovered(gauge(), fits)) is not shows
+
+
+def test_a_forgotten_filter_is_not_hidden_by_rows_that_are_alike() -> None:
+    three = measured("3", "59/20", "61/20", "3")
+    alike = [gauged("a", "3.0", ["1", "2"], "SAT", three)]
+    assert checked(gauge(), *alike) == []
+    assert any("two values of logs.q" in gap for gap in uncovered(gauge(), *alike))
+    # With two values the author, who leaves out the rows marked "B", no longer agrees.
+    mixed_rows = gauged("a", "1.0", ["1", "2"], "SAT", measured("1", "19/20", "21/20", "1"), ("G", "B"))
+    assert checked(gauge(), mixed_rows)
+
+
+def test_a_missing_code_that_is_not_declared_is_refused() -> None:
+    given = example(of=gauge())
+    assert check_example(rules_of(gauge()), given, gauge()) == []
+    given["missing_codes"]["logs.x"] = ["", "9999"]  # as the manual has it
+    (found,) = check_example(rules_of(gauge()), given, gauge())
+    assert (found.name, found.expected) == ("missing_codes logs.x", None)
+    assert "9999" not in repr(found)
+
+
+@pytest.mark.parametrize(
+    ("ref", "codes"),
+    [("meter.energy", [""]), ("meter.peak", ["-999", "x"]), ("meter.peak", None), ("half.status", ["", "X"])],
+)
+def test_the_missing_codes_of_every_number_field_are_compared(ref: str, codes: list | None) -> None:
+    given = example()
+    given["missing_codes"].pop(ref, None)
+    if codes is not None:
+        given["missing_codes"][ref] = codes
+    (found,) = check_example(meter_rules(), given, meter_part())
+    assert found.name == f"missing_codes {ref}"
+
+
+# --- readings, dates, lab pairs and files -----------------------------------------------------------------
+
+
+def test_a_reading_the_author_does_not_find() -> None:
+    given = example()
+    given["readings_confirmed"]["day"]["peak"] = "not_found"
+    error = refused("reading_not_supported", check_example, meter_rules(), given, meter_part())
+    assert "peak" in str(error) and "energy" not in str(error)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda found: found["day"].pop("peak"),
+        lambda found: found.pop("day"),
+        lambda found: found["day"].update(mean={"document": "tank", "place": "p"}),
+        lambda found: found.update(other={"r": {"document": "tank", "place": "p"}}),
+        lambda found: found["day"]["peak"].update(document="valve"),
+    ],
+)
+def test_every_reading_is_confirmed_in_a_document(damage: Any) -> None:
+    given = example()
+    damage(given["readings_confirmed"])
+    found = check_example(meter_rules(), given, meter_part())
+    assert found and all(item.name.startswith("readings_confirmed") for item in found)
+
+
+def dated_gauge(**extra: Any) -> dict:
+    """Two readings of the same sum, one of a sheet of 2024 and one of the sheet that follows it."""
+    tables = [
+        table("tank", num("total")) | {"undated_because": "one total a day"},
+        table("logs", num("x"), word("day", ""), rows="rows") | {"date_field": "day"},
+    ]
+    uses = {"tank.total": constant("0"), "logs.x": constant("0")}
+    old = reading("old", uses, eq({"field": "tank.total"}, {"sum": "logs.x"}))
+    new = reading("new", uses, eq({"field": "tank.total"}, {"max": "logs.x"}))
+    old["cites"], new["cites"] = [cite(document="tank")], [cite(document="pump")]
+    documents = [SHEETS[0], {"id": "pump", "from": "2025-01-01", "to": None}]
+    return part(tables, [linear(old, new) | extra], documents, dated=True)
+
+
+def dated_case(days: tuple, verdict: str, old: dict, new: dict, x: tuple = ("1", "2")) -> dict:
+    return {
+        "id": "d",
+        "claim": "total",
+        "unit_ref": "d",
+        "files": [raw_file("a.csv")],
+        "rows": {"tank": [{"total": "3"}], "logs": log_rows(*x, day=list(days))},
+        "readings": {"old": old, "new": new},
+        "verdict": verdict,
+    }
+
+
+THREE = both(numbers("3", "3", "3"), numbers("3", "3", "3"))
+LARGEST = both(numbers("3", "3", "3"), numbers("2", "2", "2"))
+
+
+def test_only_the_readings_in_force_are_decided() -> None:
+    aside = judged("not_effective")
+    in_2024 = dated_case(("2024-05-01", "20240502"), "SAT", judged("fits", THREE), aside)
+    in_2025 = dated_case(("2025-05-01", "2025-05-02"), "UNSAT", aside, judged("contradicts", LARGEST))
+    for right in (in_2024, in_2025):
+        assert checked(dated_gauge(), right) == []
+    wrong = dated_case(
+        ("2024-05-01", "2024-05-02"), "SAT", judged("fits", THREE), judged("contradicts", LARGEST)
+    )
+    assert {(item.reading, item.name) for item in checked(dated_gauge(), wrong)} == {
+        ("new", "equations"),
+        ("new", "outcome"),
+    }
+    # A reading that is not in force covers nothing.
+    gaps_of_new = [gap for gap in uncovered(dated_gauge(), in_2024) if "'new'" in gap]
+    assert len(gaps_of_new) == 2, gaps_of_new  # no case that fits, none that contradicts
+
+
+@pytest.mark.parametrize("days", [("2024-05-01", ""), ("2024-05-01", "soon")])
+def test_a_row_without_a_date_leaves_every_reading_unknown(days: tuple) -> None:
+    unknown = judged("unknown")
+    assert checked(dated_gauge(), dated_case(days, "UNKNOWN", unknown, unknown)) == []
+    assert checked(dated_gauge(), dated_case(days, "SAT", judged("fits", THREE), unknown))
+    assert checked(dated_gauge(), dated_case(days, "UNAVAILABLE", unknown, unknown, ("", ""))) == []
+    assert checked(dated_gauge(), dated_case(days, "UNKNOWN", unknown, unknown, ("", "")))
+
+
+def test_a_case_with_dates_outside_every_reading() -> None:
+    aside = judged("not_effective")
+    early = dated_case(("2023-05-01", "2023-05-02"), "UNKNOWN", aside, aside)
+    assert [item.name for item in checked(dated_gauge(), early)] == ["rule_not_effective"]
+
+
+def seal_part(**extra: Any) -> dict:
+    tables = [
+        table("pit", num("depth", "m", missing=()), num("width", "m", missing=())),
+        table("logs", num("x", "m", missing=()), rows="rows"),
+    ]
+    claim = {"id": "seal", "description": "sealed", "population_id": "units", "check": "lab"}
+    return part(tables, [claim | {"fields": ["pit.depth", "pit.width", "logs.x"]} | extra])
+
+
+def sealed(id: str, verdict: str, depth: str, width: str = "4", x: tuple = ("1", "2")) -> dict:
+    rows = {"pit": [{"depth": depth, "width": width}], "logs": log_rows(*x)}
+    return {
+        "id": id,
+        "claim": "seal",
+        "unit_ref": id,
+        "files": [raw_file("a.csv")],
+        "rows": rows,
+        "verdict": verdict,
+    }
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "pair"),
+    [
+        ({"depth": "10.0"}, {"depth": "10.1"}, True),
+        ({"depth": "10.0"}, {"depth": "9.9"}, True),
+        ({"depth": "19"}, {"depth": "20"}, True),
+        ({"depth": "10.0"}, {"depth": "10.2"}, False),  # two units
+        ({"depth": "10.00"}, {"depth": "10.1"}, False),  # not the same last place
+        ({"depth": "10"}, {"depth": "10"}, False),
+        ({"depth": "10"}, {"depth": "11", "width": "5"}, False),  # two numbers differ
+        ({"depth": "10"}, {"depth": "11", "x": ("1", "3")}, False),  # other records
+        ({"depth": "10"}, {"depth": "11", "x": ("2", "1")}, False),  # the same keys with other numbers
+    ],
+)
+def test_a_lab_claim_needs_two_units_one_step_apart(first: dict, second: dict, pair: bool) -> None:
+    cases = [sealed("a", "SAT", **first), sealed("b", "UNSAT", **second)]
+    assert checked(seal_part(), *cases) == []
+    assert any("last printed place" in gap for gap in uncovered(seal_part(), *cases)) is not pair
+
+
+def test_the_verdict_of_a_lab_case_without_a_date() -> None:
+    of = seal_part()
+    del of["claims"][0]["undated_because"]
+    of["tables"][0]["undated_because"] = "a plate"
+    of["tables"][1] = table("logs", num("x", "m", missing=()), word("day"), rows="rows") | {
+        "date_field": "day"
+    }
+    one = sealed("a", "UNKNOWN", "1")
+    for row in one["rows"]["logs"]:
+        row["day"] = "soon"
+    assert checked(of, one) == []
+    assert [item.name for item in checked(of, one | {"verdict": "SAT"})] == ["verdict"]
+
+
+def test_one_file_of_each_format_is_cut_from_a_source() -> None:
+    invented = [case | {"files": [raw_file(f"{case['id']}.csv", "invented")]} for case in full()]
+    assert check(*invented) == []
+    assert len(gaps(*invented)) == 1 and ".csv" in gaps(*invented)[0]
+    one_cut = [fits_case(), *invented[1:]]
+    assert gaps(*one_cut) == []
+    other = invented[-1] | {"files": [raw_file("x.bin", "invented")]}
+    (found,) = gaps(*one_cut[:-1], other)
+    assert ".bin" in found
+
+
+def test_the_files_of_an_example() -> None:
+    assert example_files(example(fits_case(), near_case())) == {"fits.csv": "c" * 64, "near.csv": "c" * 64}
+    twice = near_case() | {"files": [raw_file("fits.csv") | {"sha256": "d" * 64}]}
+    refused("schema_invalid", example_files, example(fits_case(), twice))

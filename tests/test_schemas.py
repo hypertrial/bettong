@@ -127,7 +127,15 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "ledger_head",
     ),
     "rules": ("schema", "tables", "claims"),
-    "example": ("schema", "made_from", "copies_confirmed", "cases"),
+    "example": (
+        "schema",
+        "author",
+        "documents",
+        "copies_confirmed",
+        "missing_codes",
+        "readings_confirmed",
+        "cases",
+    ),
 }
 
 # Paths to required fields inside nested closed objects.
@@ -757,7 +765,8 @@ def test_a_bad_rules_instance_fails(path: tuple[str | int, ...], value: Any) -> 
 def test_a_full_example_holds_its_numbers_as_text(low: object, valid: bool) -> None:
     side = {"value": "1", "low": low, "high": "3"}
     equation = {"left": side, "right": side, "unknowns": ["loss"]}
-    case = {"id": "one", "claim": "total", "unit_ref": "u1", "files": ["u1.csv"], "verdict": "SAT"}
+    file = {"name": "u1.csv", "sha256": DIGEST_A, "origin": "invented"}
+    case = {"id": "one", "claim": "total", "unit_ref": "u1", "files": [file], "verdict": "SAT"}
     case |= {"rows": {"tank": [{"total": "1"}]}}
     case |= {"readings": {"plain": {"outcome": "fits", "equations": [equation]}}}
     document = with_value(BUILDERS["example"](), ("cases",), [case])

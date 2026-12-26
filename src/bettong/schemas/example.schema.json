@@ -3,11 +3,42 @@
   "title": "Bettong worked example",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "made_from", "copies_confirmed", "cases"],
+  "required": [
+    "schema", "author", "documents", "copies_confirmed", "missing_codes", "readings_confirmed", "cases"
+  ],
   "properties": {
     "schema": {"const": "bettong.example/1"},
-    "made_from": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/sha256"}},
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent_id", "session_id"],
+      "properties": {"agent_id": {"$ref": "#/$defs/text"}, "session_id": {"$ref": "#/$defs/text"}}
+    },
+    "documents": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/slug"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to"],
+        "properties": {"from": {"$ref": "#/$defs/day"}, "to": {"$ref": "#/$defs/day"}}
+      }
+    },
     "copies_confirmed": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/slug"}},
+    "missing_codes": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/ref"},
+      "additionalProperties": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+    },
+    "readings_confirmed": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/slug"},
+      "additionalProperties": {
+        "type": "object",
+        "propertyNames": {"$ref": "#/$defs/slug"},
+        "additionalProperties": {"anyOf": [{"const": "not_found"}, {"$ref": "#/$defs/place"}]}
+      }
+    },
     "cases": {"type": "array", "items": {"$ref": "#/$defs/case"}}
   },
   "$defs": {
@@ -16,7 +47,24 @@
     "slug": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}(?!\\n)$"},
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
     "number": {"type": "string", "maxLength": 1000, "pattern": "^-?[0-9]+(/0*[1-9][0-9]*|\\.[0-9]+)?(?!\\n)$"},
-    "file": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,254}(?!\\n)$"},
+    "ref": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}\\.[a-z][a-z0-9_]{0,63}(?!\\n)$"},
+    "day": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}(?!\\n)$"},
+    "place": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["document", "place"],
+      "properties": {"document": {"$ref": "#/$defs/slug"}, "place": {"$ref": "#/$defs/text"}}
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "sha256", "origin"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,254}(?!\\n)$"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "origin": {"enum": ["invented", "cut from a source"]}
+      }
+    },
     "case": {
       "type": "object",
       "additionalProperties": false,
@@ -49,7 +97,7 @@
       "additionalProperties": false,
       "required": ["outcome", "equations"],
       "properties": {
-        "outcome": {"enum": ["fits", "contradicts", "unknown"]},
+        "outcome": {"enum": ["fits", "contradicts", "unknown", "not_effective"]},
         "equations": {"type": "array", "items": {"$ref": "#/$defs/equation"}}
       }
     },

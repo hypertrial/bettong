@@ -348,7 +348,15 @@ def rules() -> dict[str, Any]:
 
 
 def example() -> dict[str, Any]:
-    return {"schema": "bettong.example/1", "made_from": [], "copies_confirmed": [], "cases": []}
+    return {
+        "schema": "bettong.example/1",
+        "author": {"agent_id": "author", "session_id": "session"},
+        "documents": {},
+        "copies_confirmed": [],
+        "missing_codes": {},
+        "readings_confirmed": {},
+        "cases": [],
+    }
 
 
 BUILDERS: dict[str, Callable[[], dict[str, Any]]] = {
