@@ -312,9 +312,11 @@ def test_concurrent_processes_build_one_chain(tmp_path: Path) -> None:
         worker.start()
     for worker in workers:
         worker.join(timeout=60)
-    # multiprocessing leaves a helper running, which other tests would take for a worker that Bettong left.
-    resource_tracker._resource_tracker._stop()  # type: ignore[attr-defined]
     assert [worker.exitcode for worker in workers] == [0] * 4
+    # multiprocessing leaves a helper running, which other tests would take for a worker that Bettong left. The
+    # semaphores of the barrier go first, because the helper would remove them too.
+    del worker, workers, start
+    resource_tracker._resource_tracker._stop()  # type: ignore[attr-defined]
     events = Ledger(path).events()  # verifies the chain
     sessions = [record["actor"]["session_id"] for record in events]
     assert sorted(sessions.count(name) for name in set(sessions)) == [15] * 4
