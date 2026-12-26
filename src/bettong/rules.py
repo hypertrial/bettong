@@ -45,6 +45,25 @@ _SOLVER_REASONS = (
 )
 _MAX_CASES = 1000  # solve_problem's default
 
+# What a rule set may declare. Reading a unit costs in proportion to these, whoever wrote the rules.
+_MAX_READINGS = 16  # in a claim
+_MAX_TERMS = 100  # in the equations of a reading, factors aside
+_MAX_FACTORS = 8  # in a term
+_MAX_KEY_COLUMNS = 8  # of a table
+_MAX_NUMBER_CHARS = 200  # of a number written in a rule
+# Of the common denominator of the numbers written in one reading; and of that of the numbers it reads, together
+# with their longest numerator. About 300 digits: sums over longer ones take time that grows with the square.
+_MAX_NUMBER_BITS = 1024
+# What the keys or the expectation of a record table can say against it, the first one first.
+_TABLE_REASONS = (
+    "missing_key",
+    "not_a_number",
+    "not_whole",
+    "outside_range",
+    "repeated_key",
+    "unexpected_records",
+)
+
 # What a check will take on. Honest units stay far below each; together they bound the work on a stranger's record.
 MAX_DECISION_BYTES = 1 << 20  # one decision as canonical JSON
 MAX_CLAIM_ROWS = 100_000  # one unit's rows in all the tables of a claim
@@ -483,6 +502,50 @@ def _lab_claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, proble
     return _Claim({}, (), tuple(table for table in tables if table in used), tuple(cells))
 
 
+def _over_caps(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) -> set[str]:
+    """Return where rules of a valid shape declare more than the caps allow."""
+    problems: set[str] = set()
+
+    def numbers(where: str, holder: dict[str, Any], *names: str) -> None:
+        if any(len(holder.get(name, "")) > _MAX_NUMBER_CHARS for name in names):
+            problems.add(f"{where}: a number of more than {_MAX_NUMBER_CHARS} characters")
+
+    for index, table in enumerate(tables):
+        at = f"$.tables[{index}]: table {table['id']!r}"
+        if len(table["key"]) > _MAX_KEY_COLUMNS:
+            problems.add(f"{at}: more than {_MAX_KEY_COLUMNS} key columns")
+        for field in table["fields"]:
+            numbers(f"{at}, field {field['id']!r}", field, "min", "max")
+    for index, claim in enumerate(claims):
+        readings = claim.get("readings", ())
+        if len(readings) > _MAX_READINGS:
+            problems.add(f"$.claims[{index}]: claim {claim['id']!r}: more than {_MAX_READINGS} readings")
+        for number, reading in enumerate(readings):
+            at = f"$.claims[{index}].readings[{number}]: claim {claim['id']!r}, reading {reading['id']!r}"
+            terms = [
+                term for equation in reading["equations"] for term in (*equation["left"], *equation["right"])
+            ]
+            if len(terms) > _MAX_TERMS:
+                problems.add(f"{at}: more than {_MAX_TERMS} terms")
+            if any(len(term.get("times", ())) > _MAX_FACTORS for term in terms):
+                problems.add(f"{at}: more than {_MAX_FACTORS} factors in a term")
+            written = [item for term in terms for item in (term, *term.get("times", ()))]
+            written += [use["radius"] for use in reading["uses"].values()]
+            for item in written:
+                numbers(at, item, "constant")
+            for unknown in reading["unknowns"].values():
+                numbers(at, unknown, "min", "max")
+            common = 1
+            for text in {item.get("constant", "0") for item in written}:
+                if len(text) <= _MAX_NUMBER_CHARS and common.bit_length() <= _MAX_NUMBER_BITS:
+                    common = math.lcm(common, parse_rational(text).denominator)
+            if common.bit_length() > _MAX_NUMBER_BITS:
+                problems.add(
+                    f"{at}: its constants have a common denominator of more than {_MAX_NUMBER_BITS} bits"
+                )
+    return problems
+
+
 def _claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: set[str]) -> _Claim:
     if raw["check"] == "lab":
         return _lab_claim(tables, raw, path, problems)
@@ -521,12 +584,15 @@ def _claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: 
 def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) -> Rules:
     """Check the declared tables and claims once, and return them ready to apply to any number of units.
 
-    A table that no claim uses is a problem, as is a "lab" claim without a number field of a reported table.
+    A table that no claim uses is a problem, as is a "lab" claim without a number field of a reported table. Caps:
+    16 readings in a claim, 100 terms in a reading, 8 factors in a term, 8 key columns in a table, 200 characters in
+    a number written in a rule, and 1024 bits for the common denominator of those written in one reading.
     Raises ValidationError: schema_invalid when the rules break the rules schema, else rules_invalid, listing each
-    problem by its path, at most 20. No side effects.
+    problem by its path, at most 20; rules over a cap are refused with only the caps listed. No side effects.
     """
     validate_instance("rules", {"schema": "bettong.rules/2", "tables": tables, "claims": claims})
-    problems: set[str] = set()
+    problems = _over_caps(tables, claims)  # first: nothing larger than the caps is compiled
+    raise_problems("rule set", problems, code="rules_invalid", next_action="Correct the listed rules.")
     _unique(tables, "$.tables", problems)
     _unique(claims, "$.claims", problems)
     compiled = {
@@ -640,17 +706,6 @@ def _sorted_rows(rules: Rules, rows: Mapping[str, Sequence[Mapping[str, str]]]) 
     }
 
 
-def _repeated(table: _Table, keys: list[tuple[str, ...]]) -> bool:
-    """Return True when two keys are the same, the parts of number fields compared by value."""
-    numbers = [table.fields[name].number for name in table.key]
-    # A value is held as its text: a stranger can choose numbers whose hashes all collide, not texts.
-    values = {
-        tuple(str(_parse(part)) if number else part for part, number in zip(key, numbers, strict=True))
-        for key in keys
-    }
-    return len(values) != len(keys)
-
-
 def _as_expected(rules: Rules, data: _Data, expect: tuple[str, Any], keys: list[tuple[str, ...]]) -> bool:
     kind, argument = expect
     if kind == "keys":
@@ -686,37 +741,55 @@ def _record_keys(rules: Rules, tables: tuple[str, ...], data: _Data) -> dict[str
 
 
 def _key_reason(rules: Rules, keys: dict[str, list[tuple[str, ...]]]) -> str:
-    """Return why the keys cannot tell the rows of their tables apart, or break their limits, or ""."""
-    columns = [
-        (rules.tables[table].fields[name], [key[at] for key in found])
+    """Return why the keys cannot tell the rows of their tables apart, or break their limits, or "".
+
+    The parts of number fields are compared by value.
+    """
+    tables = [
+        [
+            (rules.tables[table].fields[name], [key[at] for key in found])
+            for at, name in enumerate(rules.tables[table].key)
+        ]
         for table, found in keys.items()
-        for at, name in enumerate(rules.tables[table].key)
     ]
-    if any(not field.missing.isdisjoint(parts) for field, parts in columns):
+    if any(not field.missing.isdisjoint(parts) for columns in tables for field, parts in columns):
         return "missing_key"
-    numbers = [(field, _parse(part)) for field, parts in columns if field.number for part in parts]
+    # Each part of a number field is read here once, for all that is asked of it.
+    read = [
+        [(field, [_parse(part) for part in parts] if field.number else parts) for field, parts in columns]
+        for columns in tables
+    ]
+    numbers: list[tuple[_Field, Any]] = [
+        (field, value) for columns in read for field, values in columns if field.number for value in values
+    ]
     if any(number is None for _, number in numbers):
         return "not_a_number"
-    broken = {_limit_reason(field, number, Fraction()) for field, number in numbers if number is not None}
+    broken = {_limit_reason(field, number, Fraction()) for field, number in numbers}
     if broken - {""}:
         return min(broken - {""}, key=_VALUE_REASONS.index)
-    if any(_repeated(rules.tables[table], found) for table, found in keys.items()):
-        return "repeated_key"
+    for found, columns in zip(keys.values(), read, strict=True):
+        # A value is held as its text: a stranger can choose numbers whose hashes all collide, not texts.
+        if len(set(zip(*(map(str, values) for _, values in columns), strict=True))) != len(found):
+            return "repeated_key"
     return ""
 
 
-def _shape(rules: Rules, claim: _Claim, reading: _Reading, data: _Data) -> str:
-    """Return why the rows a reading needs are not as declared, or "" when they are."""
+def _shape(rules: Rules, claim: _Claim, reading: _Reading, data: _Data, seen: dict[str, str]) -> str:
+    """Return why the rows a reading needs are not as declared, or "" when they are.
+
+    seen keeps what is wrong with each record table, so that its keys are read once for all readings of a claim.
+    """
     if reason := _reported_reason(rules, reading.tables, data):
         return reason
-    keys = _record_keys(rules, reading.tables, data)
-    if not all(keys.values()):
+    records = [table for table in reading.tables if not rules.tables[table].reported]
+    if not all(data[table] for table in records):
         return "no_records"
-    if reason := _key_reason(rules, keys):
-        return reason
-    if not all(_as_expected(rules, data, claim.expect[table], keys[table]) for table in keys):
-        return "unexpected_records"
-    return ""
+    for table in records:
+        if table not in seen:
+            keys = _record_keys(rules, (table,), data)
+            expected = _key_reason(rules, keys) or _as_expected(rules, data, claim.expect[table], keys[table])
+            seen[table] = "" if expected is True else expected or "unexpected_records"
+    return min((seen[table] for table in records if seen[table]), key=_TABLE_REASONS.index, default="")
 
 
 def solver_work(decision: Mapping[str, Any]) -> tuple[int, bool]:
@@ -999,7 +1072,8 @@ class _Numbers:
             if self.common % part.denominator:
                 self.common = math.lcm(self.common, part.denominator)
             self.longest = max(self.longest, part.numerator.bit_length())
-        if (self.common.bit_length() + self.longest) * self.rows > _MAX_ROW_BITS:
+        bits = self.common.bit_length() + self.longest
+        if bits > _MAX_NUMBER_BITS or bits * self.rows > _MAX_ROW_BITS:
             self.reasons.add("problem_too_large")
             return None
         if reason := _limit_reason(field, number, radius):
@@ -1032,13 +1106,21 @@ def _claim_of(rules: Rules, claim_id: str) -> _Claim:
 
 
 def _problem(
-    rules: Rules, claim: _Claim, reading: _Reading, data: _Data, widen: int
+    rules: Rules,
+    claim: _Claim,
+    reading: _Reading,
+    data: _Data,
+    widen: int,
+    seen: dict[str, str],
 ) -> tuple[Problem | str, bool]:
-    """Return a reading's Problem, or the reason there is none, and whether "fits" may be said of it."""
+    """Return a reading's Problem, or the reason there is none, and whether "fits" may be said of it.
+
+    seen is _shape's, for this claim and this data: its caller starts with {}.
+    """
     rows = sum(len(data[table]) for table in claim.tables)
     if rows > MAX_CLAIM_ROWS or rows * claim.walks > _MAX_ROW_WALKS:  # before any row is read
         return "problem_too_large", False
-    if reason := _shape(rules, claim, reading, data):
+    if reason := _shape(rules, claim, reading, data, seen):
         return reason, False
     numbers = _Numbers(rules, reading, data, widen)
     built = numbers.problem()
@@ -1065,7 +1147,7 @@ def build_problem(
     reading = next((reading for reading in claim.readings if reading.id == reading_id), None)
     if reading is None:
         raise _not_declared("reading", reading_id)
-    return _problem(rules, claim, reading, _sorted_rows(rules, rows), widen)[0]
+    return _problem(rules, claim, reading, _sorted_rows(rules, rows), widen, {})[0]
 
 
 def _undecided(reason: str) -> dict[str, Any]:
@@ -1245,16 +1327,17 @@ def decide(
     """
     claim = _claim_of(rules, claim_id)
     data = _sorted_rows(rules, rows)
+    seen: dict[str, str] = {}
     readings, work, wider_work = [], 0, 0
     for reading in claim.readings:
-        found, used = _result(*_problem(rules, claim, reading, data, 1), timeout_seconds)
+        found, used = _result(*_problem(rules, claim, reading, data, 1, seen), timeout_seconds)
         readings.append({"id": reading.id, **found, "wider": None})
         work += used
     verdict, reason = _overall(readings)
     review: list[str] = []
     if verdict == "UNSAT":
         for reading, entry in zip(claim.readings, readings, strict=True):
-            entry["wider"], used = _result(*_problem(rules, claim, reading, data, 2), timeout_seconds)
+            entry["wider"], used = _result(*_problem(rules, claim, reading, data, 2, seen), timeout_seconds)
             wider_work += used
         review = _review(claim, [entry["wider"]["result"] for entry in readings])
     decision = {"verdict": verdict, "reason": reason, "review": review, "readings": readings}
@@ -1325,6 +1408,7 @@ def check_decision(
     """
     claim = _claim_of(rules, claim_id)
     data, work = _sorted_rows(rules, rows), [_MAX_CHECK_WORK]
+    seen: dict[str, str] = {}
     if not (_within_bytes(decision) and _has_keys(decision, "verdict", "reason", "review", "readings")):
         return False
     assert type(decision) is dict  # _has_keys said so
@@ -1335,7 +1419,7 @@ def check_decision(
         if not (
             _has_keys(entry, "id", "result", "reason", "certificate", "wider")
             and _is(entry["id"], reading.id)
-            and _holds(*_problem(rules, claim, reading, data, 1), entry, work)
+            and _holds(*_problem(rules, claim, reading, data, 1, seen), entry, work)
         ):
             return False
     verdict, reason = _overall(entries)
@@ -1345,7 +1429,7 @@ def check_decision(
             wider = entry["wider"]
             if not (
                 _has_keys(wider, "result", "reason", "certificate")
-                and _holds(*_problem(rules, claim, reading, data, 2), wider, work)
+                and _holds(*_problem(rules, claim, reading, data, 2, seen), wider, work)
             ):
                 return False
         review = _review(claim, [entry["wider"]["result"] for entry in entries])
@@ -1418,7 +1502,7 @@ def replay_decision(
     ("mismatch", "decided_otherwise"): some result differs, and not because deciding again ended for a solver's
     reason there.
     ("verified", "unproven"): SAT or UNSAT, but deciding again did not come to the same word.
-    ("verified", ""), ("inconclusive", its reason): otherwise.
+    ("verified", ""), ("inconclusive", the reason that deciding again gave): otherwise.
 
     Raises ValidationError (claim_unknown, rows_invalid, invalid_timeout), and the errors of decide when it
     decides again. Nothing else in decision or rows raises. Side effects: those of decide, when it decides again.
@@ -1448,4 +1532,4 @@ def replay_decision(
         a and _solvers_word(*a) and a != b for a, b in zip(said, found, strict=True)
     ):
         return status, "unproven"
-    return status, reason
+    return status, again["reason"] if status == "inconclusive" else reason

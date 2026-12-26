@@ -71,6 +71,10 @@
   them out), so that a month of hourly records is decided. A decision too large keeps its verdict and gives up the
   certificates of the wider run first. `replay_decision` decides again wherever a result is somebody's word, and
   compares every result.
+- Rules have caps, so that a rule set cannot make reading a unit slow: 16 readings in a claim, 100 terms in a reading,
+  8 factors in a term, 8 key columns in a table, and 200 characters in a number written in a rule; the constants of a
+  reading, and the numbers it reads, have at most 1024 bits of common denominator. Keys are read once for all
+  readings.
 - `lean/` holds a second checker of `bettong.linear` answers, with a proof that it accepts no wrong one. `make lean` builds it and
   compares the two checkers. CI runs that only when one of them changed, and a release needs it.
 - `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.

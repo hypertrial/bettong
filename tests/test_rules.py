@@ -2470,6 +2470,11 @@ def test_replay_says_what_a_decision_is_worth(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(bettong.rules, "solve_problem", give_up)
     assert replay(rules, FAILS, said, timeout=30) == ("inconclusive", "timeout")
+    # another word for the same: the reason given is what deciding again came to, not what the record says
+    stub_solver(
+        monkeypatch, build_problem(rules, "total", "by-sum", FAILS), Verdict.UNKNOWN, "solver_gave_up"
+    )
+    assert replay(rules, FAILS, said, timeout=30) == ("inconclusive", "solver_gave_up")
 
 
 # --- limits on the work of a check ------------------------------------------------------------------------
@@ -2680,3 +2685,80 @@ def test_what_is_read_of_a_number_follows_the_digit_limit() -> None:
         assert bettong.rules._parse("1e700") is None  # not remembered from before
     finally:
         sys.set_int_max_str_digits(before)
+
+
+# --- caps on what a rule set may declare -------------------------------------------------------------------
+
+
+def capped(
+    readings: int = 1,
+    terms: int = 2,
+    factors: int = 0,
+    keys: int = 1,
+    chars: int = 1,
+    radius: str = "0",
+    limit: str = "0",
+    constants: tuple = (),
+) -> Any:
+    """Rules in which one thing is as large as asked: a = a number, plus more numbers on the left."""
+    log = record(num("x")) | {"key": [f"k{i}" for i in range(keys)]}
+    log["fields"] = [word(f"k{i}") for i in range(keys)] + [num("x", min=limit)]
+    extra = [number(text) for text in constants] + [
+        number(str(i + 100)) for i in range(terms - 2 - len(constants))
+    ]
+    a = f("tank.a", times=[number("1", "1")] * factors) if factors else f("tank.a")
+    built = [
+        reading(
+            {"tank.a": const(radius), "logs.x": EXACT},
+            eq([a, *extra], number(str(i + 1).zfill(chars))),
+            eq(f("tank.a"), over("sum"), ">="),
+            id=f"r{i}",
+        )
+        for i in range(readings)
+    ]
+    return compile_rules([reported(num("a")), log], [claim(*built, expect=ANY)])
+
+
+# the second equation adds two terms
+AT_CAPS = {
+    "readings": ({"readings": 16}, {"readings": 17}, "$.claims[0]:"),
+    "terms": ({"terms": 98}, {"terms": 99}, "reading 'r0'"),
+    "factors": ({"factors": 8}, {"factors": 9}, "reading 'r0'"),
+    "key columns": ({"keys": 8}, {"keys": 9}, "table 'logs'"),
+    "a constant": ({"chars": 200}, {"chars": 201}, "reading 'r0'"),
+    "a radius": ({"radius": "0." + "0" * 198}, {"radius": "0." + "0" * 199}, "reading 'r0'"),
+    "a limit": ({"limit": "-" + "1" * 199}, {"limit": "-" + "1" * 200}, "field 'x'"),
+    "constants together": (
+        {"terms": 4, "constants": (f"1/{10**150 + 1}",)},
+        {"terms": 5, "constants": (f"1/{10**190 + 1}", f"1/{10**190 + 3}")},
+        "reading 'r0'",
+    ),
+}
+
+
+@pytest.mark.parametrize(("within", "over_it", "where"), AT_CAPS.values(), ids=AT_CAPS)
+def test_rules_over_a_cap_are_refused(within: dict, over_it: dict, where: str) -> None:
+    capped(**within)
+    with pytest.raises(ValidationError) as info:
+        capped(**over_it)
+    assert info.value.code == "rules_invalid"
+    assert where in info.value.message
+
+
+def test_long_numbers_together_make_a_problem_too_large() -> None:
+    rules = equal_pair()
+    short, long = str(10**300), str(10**320)
+    assert outcome(rules, {"tank": [{"a": f"1/{short}", "b": f"1/{short}"}]}) == SAT
+    for a, b in [(f"1/{long}", "1"), (long, "1"), (f"1/{10**200 + 1}", f"1/{10**200 + 3}")]:
+        assert outcome(rules, {"tank": [{"a": a, "b": b}]}) == unknown("problem_too_large"), (a, b)
+
+
+def test_each_table_is_judged_once_and_each_reading_by_its_own_tables() -> None:
+    logs_table, gauges = record(num("x")), record(num("z"), id="gauges", key="m")
+    narrow = reading({"tank.a": EXACT, "logs.x": EXACT}, eq(f("tank.a"), over("sum")), id="narrow")
+    uses = {"tank.a": EXACT, "logs.x": EXACT, "gauges.z": EXACT}
+    wide = reading(uses, eq(f("tank.a"), [over("sum"), over("sum", "gauges.z")]), id="wide")
+    rules = rules_for([reported(num("a")), logs_table, gauges], narrow, wide)
+    rows = {"tank": [{"a": "4"}], "logs": [{"n": "0", "x": "2"}] * 2, "gauges": [{"m": "", "z": "0"}]}
+    decision = run(rules, rows)
+    assert [entry["reason"] for entry in decision["readings"]] == ["repeated_key", "missing_key"]

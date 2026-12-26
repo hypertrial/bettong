@@ -151,7 +151,11 @@ Reads a contract file, validates it and returns it. Raises `PreconditionError` `
 source holds and what is checked, and have the shapes of the `rules` schema. A claim with `check` `lab` lists in
 `fields` the `table.field` references it uses, each once, at least one of them a number field of a reported table.
 The tables of a claim follow from its fields, or, for a `linear` claim, which gives no `fields`, from its readings.
-An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. Unless its mode is exploratory, a contract whose
+An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. So is a rule over a cap: 16
+readings in a claim, 100 terms in a reading, 8 factors in a term, 8 key columns in a table, 200 characters in a number
+written in a rule, and 1024 bits (about 300 digits) for the common denominator of the numbers written in one reading.
+Reading a unit's numbers has the last limit too, over their common denominator and longest numerator, and gives
+`UNKNOWN`, `problem_too_large`. Unless its mode is exploratory, a contract whose
 `regression.expected` misses one of its claims is `contract_invalid`. `regression.expected` is
 `{claim_id: {unit_ref: verdict}}`, with at least one unit for each claim it names, and more than 10,000 pairs in all
 are `golden_too_large`. `publication.csv_columns` without
