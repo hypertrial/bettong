@@ -42,7 +42,7 @@ from test_declared import with_second
 from test_lab_cli import OPERATOR, WINDOW, make_lab, phases, verb
 
 from bettong import pipeline, second, worker
-from bettong.canonical import digest_of, load_json, sha256_hex
+from bettong.canonical import canonical_json_bytes, digest_of, load_json, sha256_hex
 from bettong.contracts import load_contract
 from bettong.leanbridge import LeanBridge
 from bettong.ledger import STATEMENTS, Actor
@@ -562,7 +562,8 @@ def test_without_a_second_reader_nothing_is_ever_promoted(tmp_path: Path) -> Non
     assert manifest["status"] == "preliminary"
     assert (
         manifest["result"]
-        == f"1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. No second reader: {reason}"
+        == f"Bettong headline: {canonical_json_bytes(manifest['headline']).decode()}. Bettong knows only the runs in this ledger. "
+        f"1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. No second reader: {reason}"
     )
     with lab.open(**VERIFIER) as run:
         refused("exploratory_not_promotable", lab.phase, run, ATTEST)
@@ -649,6 +650,7 @@ def test_the_audit_and_the_headline_say_what_the_second_reader_agreed_on(tmp_pat
     with told.open() as run:
         manifest = asset(run, "manifest")
     assert manifest["result"] == (
+        f"Bettong headline: {canonical_json_bytes(manifest['headline']).decode()}. Bettong knows only the runs in this ledger. "
         "1 of 3 published means disagree The worked example covers 1 case. The ledger records 0 refused freezes. A second reader read the raw files again and agreed on 6 rows, 3 pairs "
         "and 2 verdicts."
     )

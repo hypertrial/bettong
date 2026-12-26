@@ -380,3 +380,27 @@ def test_check_reader_cannot_change_original_raw_file_even_on_failure(
     assert code != 0
     assert "adapter_failed" in {error["code"] for error in json.loads(output)["errors"]}
     assert source.read_bytes() == original
+
+
+def test_checker_is_scoped_to_latest_contract_per_investigation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bettong.cli as cli
+
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    data.mkdir()
+    assert _call(capsys, "init", "widgets", "--into", str(repo), "--json")[0] == 0
+    old_path = repo / "contracts" / "widgets-contract-v1.json"
+    old = json.loads(old_path.read_text(encoding="utf-8"))
+    newer = old | {"version": 2}
+    (old_path.parent / "widgets-contract-v2.json").write_text(json.dumps(newer), encoding="utf-8")
+    seen = []
+    monkeypatch.setattr(cli, "_adapter", lambda *args: object())
+    monkeypatch.setattr(cli, "check_checker", lambda contract, checker: seen.append(contract["version"]))
+    _, output = _call(
+        capsys, "check", "--repo", str(repo), "--data-dir", str(data), "--checker", "x:y", "--json"
+    )
+    checks = json.loads(output)["data"]["checks"]
+    assert seen == [2]
+    assert any(item["name"] == "contracts/widgets-contract-v1.json: pin" for item in checks)

@@ -4,7 +4,9 @@ from collections.abc import Mapping
 from typing import Any
 
 from bettong.canonical import loads_strict
+from bettong.documents import rules_of
 from bettong.errors import ValidationError
+from bettong.rules import missing_cell, used_fields
 
 
 class Headline:
@@ -12,6 +14,17 @@ class Headline:
 
     def __init__(self, contract: Mapping[str, Any]) -> None:
         self.claims: dict[str, dict[str, Any]] = {}
+        self.inputs: dict[str, list[tuple[str, str, Any]]] = {}
+        if "tables" in contract:
+            rules = rules_of(contract["tables"], contract["claims"])
+            self.inputs = {
+                key: [
+                    (table, field, rules.tables[table].fields[field])
+                    for table, field in used_fields(rules, key)
+                    if not rules.tables[table].reported
+                ]
+                for key in rules.claims
+            }
         for claim in contract["claims"]:
             self.claims[claim["id"]] = {
                 **dict.fromkeys(
@@ -52,10 +65,15 @@ class Headline:
         claim[key] += 1
         claim["late"] += len(record["late"])
         claim["dropped"] += len(record["dropped"])
-        if verdict in ("SAT", "UNSAT") and any(
-            value is None for side in ("reported", "recomputed") for value in record[side].values()
-        ):
-            claim["decided_with_gaps"] += 1
+        if verdict in ("SAT", "UNSAT"):
+            # A filtered sum may still be decisive even when some of its input cells were missing.
+            gaps = any(
+                missing_cell(field, row["values"][name])
+                for table, name, field in self.inputs.get(claim_id, ())
+                for row in record["rows"].get(table, ())
+                if name in row["values"]
+            )
+            claim["decided_with_gaps"] += int(gaps)
         if record["derivation"]["kind"] != "declared":
             claim["late_changes"] += int(bool(record["late"]) and record["with_late"] != verdict)
             if verdict == "UNSAT":

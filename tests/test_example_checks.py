@@ -55,12 +55,13 @@ def test_example_sources_have_the_registry_metadata_expected_by_a_second_reader(
     original = pipeline._start_second
     observed = []
 
-    def inspect(run: pipeline.Run, sources: list, pinned: str | None) -> Any:
+    def inspect(run: pipeline.Run, sources: list, pinned: str | None, *, verdicts: bool) -> Any:
         if sources[0]["id"].startswith("example-"):
             entries = [{k: v for k, v in source.items() if k not in ("sha256", "url")} for source in sources]
             validate_registry({"schema": "bettong.data-sources/1", "sources": entries})
             observed.extend(entries)
-        return original(run, sources, pinned)
+        assert not verdicts
+        return original(run, sources, pinned, verdicts=verdicts)
 
     monkeypatch.setattr(pipeline, "_start_second", inspect)
     frozen.copy(tmp_path / "study").go("compare_readers")

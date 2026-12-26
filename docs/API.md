@@ -1402,8 +1402,11 @@ itself: `{"table.field": value or null}` for every reported field the claim list
 one row for the unit and its text is readable. Published columns are named after these, such as `reported.days.mean`.
 
 Each sealed record has `late` reading IDs and `dropped` earlier bases. All readings are decided, but `verdict`
-uses only those in time; `with_late` gives the result including late readings. No timely reading gives `UNKNOWN`
-with `declared_late`; a dropped earlier reading prevents an `UNSAT` and gives `UNKNOWN` with `reading_dropped`.
+uses only those in time. Missing values needed only by a late reading do not remove a timely decision.
+`with_late` gives the result using all readings. With no timely reading the result is `UNKNOWN` with
+`declared_late`. A dropped earlier reading prevents an `UNSAT` and gives `UNKNOWN` with `reading_dropped`.
+The second reader compares the raw lab decisions. A decisive lab result must replay even when it was late.
+The audit counts a decision with a missing or invalid listed record cell once under `decided_with_gaps`.
 Qualification, attestation and promotion derive the marks from the ledger again and refuse a mismatch
 (`lateness_mismatch`). Coverage and published CSV use the headline verdict.
 
@@ -1696,8 +1699,9 @@ because its pipe is closed or it was closed at start, the log line has the code 
   (`file_exists` when FILE is there); `--example` is `record_example`, with `--role` `scaffolder` by default and the
   ledger of the investigation beside the contract's folder unless `--ledger` names one.
 - `check --repo PATH --data-dir PATH [--words] [--reader MODULE:ATTRIBUTE] [--checker MODULE:ATTRIBUTE]` checks the repository and one
-  data root. Supply a trusted checker instance or no-argument class with `--checker` to check each lab claim's pinned
-  files. Supply a trusted reader instance or a class with a no-argument constructor to compare raw
+  data root. Supply a trusted checker instance or no-argument class with `--checker` to check the pinned
+  files of lab claims in the latest valid contract version per investigation. Older contracts and their frozen pins
+  are still validated; they may have used a different checker. Supply a trusted reader instance or a class with a no-argument constructor to compare raw
   example files with the cases before freezing. It runs that code locally on temporary copies named by
   SHA-256, once per distinct file content as in the pipeline, and removes the temporary store. A missing import gives
   `reader_unavailable`, a bad interface `reader_invalid`, and different rows `worked_example_mismatch`.

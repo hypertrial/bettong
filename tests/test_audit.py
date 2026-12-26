@@ -69,6 +69,7 @@ def sealed(unit: str, verdict: Any, contract_hash: str) -> dict[str, Any]:
     record = without(evidence(), ["digest"])
     record = with_value(record, ["subject", "ref"], unit)
     record = with_value(record, ["verdict"], verdict)
+    record = with_value(record, ["with_late"], verdict)
     record = with_value(record, ["contract", "content_sha256"], contract_hash)
     return seal_record(record)
 

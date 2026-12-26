@@ -99,10 +99,11 @@ def _best(
 class _Frame:
     """Search the sorted pair packs with a bounded cache of their contents."""
 
-    def __init__(self, store: Store, digest: str) -> None:
+    def __init__(self, store: Store, digest: str, claims: int) -> None:
         self.store = store
         self.packs = store.get_asset(digest)["packs"]
-        self.read = lru_cache(maxsize=4)(self._read)
+        # Scan one current pack per claim without evicting the other claims between consecutive units.
+        self.read = lru_cache(maxsize=max(4, 2 * claims))(self._read)
 
     def _read(self, sha: str) -> list[tuple[str, str]]:
         try:
@@ -170,13 +171,13 @@ class History:
         self.before: list[_Snapshot] = []
         frames: dict[str, _Frame] = {}
 
-        def frame(pins: Document) -> _Frame:
+        def frame(pins: Document, contract: Document) -> _Frame:
             key = pins["units"]
             if key not in frames:
-                frames[key] = _Frame(store, key)
+                frames[key] = _Frame(store, key, len(contract["claims"]))
             return frames[key]
 
-        self.now = _Snapshot(current, inputs, frame(inputs), None)
+        self.now = _Snapshot(current, inputs, frame(inputs, current), None)
         checked: set[str] = set()
         try:
             for marker, evidence in _earlier(events, store):
@@ -190,9 +191,23 @@ class History:
                     "contract"
                 ] or pins != marker_outputs(contract, pins, pins["started"]):
                     raise _missing()
-                self.before.append(_Snapshot(contract, pins, frame(pins), evidence))
+                self.before.append(_Snapshot(contract, pins, frame(pins, contract), evidence))
         except (BettongError, KeyError, TypeError, ValueError):
             raise _missing() from None
+        # Repeated attempts share the lookup only when both the frame and the golden units match.
+        self._distinct: list[_Snapshot] = []
+        self._slots: list[int] = []
+        lookups: dict[tuple[str, str, tuple[str, ...]], int] = {}
+        for snapshot in [*self.before, self.now]:
+            name = (
+                snapshot.pins["units"],
+                digest_of(snapshot.contract["regression"]["expected"]),
+                tuple(snapshot.bases),
+            )
+            if name not in lookups:
+                lookups[name] = len(self._distinct)
+                self._distinct.append(snapshot)
+            self._slots.append(lookups[name])
         self.match = lru_cache(maxsize=2048)(self._match)
         self._by_pack = lru_cache(maxsize=2)(self._records)
         self._rows_in = lru_cache(maxsize=2)(self._rows)
@@ -235,9 +250,8 @@ class History:
     def for_unit(self, claim: str, unit: str) -> Match:
         if self.uniform:
             return Match([], [])
-        return self.match(
-            claim, tuple(snapshot.candidates(unit) for snapshot in self.before), self.now.candidates(unit)
-        )
+        candidates = tuple(snapshot.candidates(unit) for snapshot in self._distinct)
+        return self.match(claim, tuple(candidates[i] for i in self._slots[:-1]), candidates[self._slots[-1]])
 
     def _match(self, claim: str, candidates: tuple[tuple[str, ...], ...], current: tuple[str, ...]) -> Match:
         now = self.now.bases[claim]
@@ -325,23 +339,36 @@ class History:
         result = []
         for study in [*self.before, self.now]:
             bases = study.bases
-            aliases = {key: key for key in bases if key in known}
+            aliases: dict[str, str] = {}
+            # Resolve by overlap first, including where two claim ids have been exchanged.
+            eligible = [
+                (-(Counter(values.values()) & Counter(prior.values())).total(), key != old, old, key)
+                for key, values in bases.items()
+                for old, prior in known.items()
+            ]
+            taken: set[str] = set()
+            for overlap, renamed, old, key in sorted(eligible):
+                if key in aliases or old in taken or (not overlap and renamed):
+                    continue
+                aliases[key] = old
+                taken.add(old)
             for key in sorted(bases.keys() - aliases.keys()):
-                available = sorted(set(known) - set(aliases.values()))
-                if available:
-                    best = _best(key, bases[key], available, known)
-                    if set(known[best].values()) & set(bases[key].values()):
-                        aliases[key] = best
-                        continue
-                aliases[key] = key
+                slot = key
+                while slot in taken or slot in known:
+                    slot += "-new"
+                aliases[key] = slot
+                taken.add(slot)
             known.update({aliases[key]: values for key, values in bases.items()})
             result.append(aliases)
         return result
 
     def _removed(self) -> dict[str, dict[str, int]]:
-        if all(s.pins["frame"] == self.now.pins["frame"] for s in self.before):
-            return {}
         aliases = self._aliases()
+        if all(
+            s.pins["frame"] == self.now.pins["frame"] and old == aliases[-1]
+            for s, old in zip(self.before, aliases[:-1], strict=True)
+        ):
+            return {}
         present = {old: new for new, old in aliases[-1].items()}
         names: defaultdict[str, list[tuple[int, str]]] = defaultdict(list)
         for i, mapping in enumerate(aliases[:-1]):
@@ -356,15 +383,22 @@ class History:
         results: dict[str, dict[str, int]] = {}
         for name, identities in names.items():
             counts: Counter[str] = Counter()
-            sources = [former(i, claim) for i, claim in identities]
+            # Repeated attempts over the same frame need just its latest recorded verdict.
+            distinct: dict[tuple[str, str], tuple[int, str]] = {}
+            for i, claim in identities:
+                prior = self.before[i]
+                key = prior.pins["units"], claim
+                if prior.evidence or key not in distinct:
+                    distinct[key] = i, claim
+            sources = [former(i, claim) for i, claim in distinct.values()]
             for unit, run in groupby(merge(*sources), key=itemgetter(0)):
                 if name in present and self.now.frame.has(present[name], unit):
                     continue
-                verdict = "not_recorded"
+                latest = None
                 for _, i, claim in run:
                     if self.before[i].evidence:
-                        verdict = self.verdict(self.before[i], claim, unit)
-                counts[verdict] += 1
+                        latest = self.before[i], claim
+                counts[self.verdict(*latest, unit) if latest else "not_recorded"] += 1
             if counts:
                 results[name] = dict(counts)
         return results

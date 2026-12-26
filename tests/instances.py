@@ -149,7 +149,9 @@ def second_reader(
         return dict(declared)
     pairs = Counter(claim_id for claim_id, _ in refs)
     decided = Counter(
-        record["subject"]["grain"]["claim_id"] for record in records if record["verdict"] in ("SAT", "UNSAT")
+        record["subject"]["grain"]["claim_id"]
+        for record in records
+        if record["with_late"] in ("SAT", "UNSAT")
     )
     lab = [claim["id"] for claim in contract["claims"] if claim["check"] == "lab"]
     return {

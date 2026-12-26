@@ -74,3 +74,29 @@ def test_lab_contradictions_are_never_counted_as_firm(tmp_path: Path) -> None:
     assert claim["wider_not_checked"] == 3
     assert claim["fits_wider"] == 0
     assert claim["wider_undecided"] == 0
+
+
+@pytest.mark.parametrize("values", [("2", "-999", "4"), ("2", "bad", "4"), ("2", "3", "4")])
+def test_decided_with_gaps_uses_raw_record_cells(values: tuple[str, ...]) -> None:
+    from test_declared import LOGS, ONE, TANK
+
+    from bettong.headline import Headline
+
+    headline = Headline({"tables": [TANK, LOGS], "claims": [ONE]})
+    headline.add(
+        "total",
+        {
+            "rows": {"logs": [{"values": {"rate": value}} for value in values]},
+            "verdict": "SAT",
+            "with_late": "SAT",
+            "late": [],
+            "dropped": [],
+            "reported": {"tank.total": "3"},
+            "recomputed": {},
+            "derivation": {
+                "kind": "declared",
+                "payload": '{"readings":[{"id":"half-hours","result":"fits"}],"review":[]}',
+            },
+        },
+    )
+    assert headline.claims["total"]["decided_with_gaps"] == int(values[1] != "3")

@@ -2790,7 +2790,8 @@ def _replayed(
 ) -> Iterator[tuple[str, str, str, str, bool, Callable[[], ReplayResult]]]:
     """Yield (claim_id, unit_ref, digest, recorded verdict, ours, replay) of every record of the state's
     evidence, one checked pack at a time. ours tells a declared record, or one of a "linear" claim, which is to be
-    replayed whatever its verdict. Those are replayed in the run's workers, and what rests on a solver's word once
+    replayed whatever its verdict. When checking against the population, a lab verdict is the one before
+    the headline drops late results so every reported decision has to replay. Declared records are replayed in the run's workers, and what rests on a solver's word once
     more in this process; replay() returns the result, or raises the error of the replay. With
     against_population, the rows of every record must be the unit's rows in the packs of rows (evidence_mismatch).
     """
@@ -2806,13 +2807,14 @@ def _replayed(
     for entry, items in packs:
         for item in items:
             if isinstance(item, dict):
+                raw_lab = against_population and entry["claim_id"] not in under.linear
                 yield (
                     entry["claim_id"],
                     item["subject"]["ref"],
                     item["digest"],
-                    item["verdict"],
+                    item["with_late"] if raw_lab else item["verdict"],
                     entry["claim_id"] in under.linear,
-                    partial(_replay, run, item, under),
+                    partial(_replay, run, item, under, raw_lab=raw_lab),
                 )
             else:
                 unit, digest, recorded, found = item
@@ -3130,7 +3132,7 @@ def _check_certificates(run: Run, under: Replayer, declared: list[dict[str, Any]
             raise refused
 
 
-def _replay(run: Run, record: Mapping[str, Any], under: Replayer) -> ReplayResult:
+def _replay(run: Run, record: Mapping[str, Any], under: Replayer, *, raw_lab: bool = False) -> ReplayResult:
     """Replay a record that has passed check_evidence, and run the re-decider too when it decided the record or
     the contract's engine is lean. A declared record is replayed against its rows alone, and decided once
     more, charged to solver_calls, when something in it rests on a solver's word. The checker that qualification and
@@ -3149,6 +3151,7 @@ def _replay(run: Run, record: Mapping[str, Any], under: Replayer) -> ReplayResul
         adapter=replay and (lambda copy: call_adapter("replay", partial(replay, copy))),
         timeout_seconds=timeout,
         under=under,
+        raw_lab=raw_lab,
     )
     result = judge()
     claim_id = record["subject"]["grain"]["claim_id"]

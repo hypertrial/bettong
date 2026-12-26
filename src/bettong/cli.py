@@ -754,7 +754,8 @@ def _check(args: argparse.Namespace) -> CommandResult:
 
     A description or meaning of a contract that holds a digit is a warning too, digits_in_text: it would reach the
     author of the worked example. With --words, data["words"] holds each contract in words. With --reader,
-    the named trusted reader checks the rows of each existing worked example's raw files against its cases.
+    the named trusted reader checks the rows of each existing worked example's raw files against its cases. With
+    --checker, the named checker checks the latest valid contract version of each investigation.
 
     Returns data.checks [{name, status: ok|warn|fail, detail}], and one error per failed check, with its code and
     next_action. No file contents appear in an error or a check. Raises nothing itself. With --reader, runs the trusted
@@ -870,8 +871,12 @@ def _check(args: argparse.Namespace) -> CommandResult:
     lab = {"reader", *(path.stem for path in listed("src", repo / "src", "*", kind="any"))}
     reader = step("reader", partial(_adapter, args.reader, "reader", "decode")) if args.reader else None
     checker = step("checker", partial(_adapter, args.checker, "checker", "check")) if args.checker else None
+    latest: dict[str, int] = {}
+    for contract in contracts.values():
+        slug = contract["investigation"]
+        latest[slug] = max(latest.get(slug, 0), contract["version"])
     for name, contract in contracts.items():
-        if checker is not None:
+        if checker is not None and contract["version"] == latest[contract["investigation"]]:
             step(f"{name}: checker", partial(check_checker, contract, checker))
         example = contract.get("example", {})
         if reader is not None and "file" in example and ((repo / name).parent / example["file"]).exists():

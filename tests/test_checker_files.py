@@ -247,3 +247,63 @@ def test_check_population_pins_before_and_after_decisions(modules: Path, moment:
         assert [event["phase"] for event in lab.ledger.events()].count("results_started") == int(
             moment == "during"
         )
+
+
+@pytest.mark.parametrize("member", ["method", "static", "class", "property", "package_class"])
+@pytest.mark.parametrize("fresh", [False, True])
+def test_repinned_class_helpers_match_loaded_code(modules: Path, member: str, fresh: bool) -> None:
+    package = modules / "widget_checker_pkg"
+    target = package / ("helper.py" if member == "package_class" else "checker.py")
+    decorators = {
+        "method": "",
+        "static": "    @staticmethod\n",
+        "class": "    @classmethod\n",
+        "property": "    @property\n",
+        "package_class": "",
+    }
+    argument = "" if member == "static" else "cls" if member == "class" else "self"
+
+    def source(value: int) -> str:
+        return f"class Checker:\n{decorators[member]}    def helper({argument}):\n        return {value}\n    def check(self):\n        return self.helper\n"
+
+    target.write_text(source(1), encoding="utf-8")
+    if member == "package_class":
+        (package / "checker.py").write_text(
+            "from .helper import Checker as Helper\n"
+            "class Checker:\n"
+            "    def check(self):\n"
+            "        return Helper().helper()\n",
+            encoding="utf-8",
+        )
+    checker = importlib.import_module("widget_checker_pkg.checker").Checker()
+    paths = (
+        "widget_checker_pkg/__init__.py",
+        "widget_checker_pkg/checker.py",
+        "widget_checker_pkg/helper.py",
+    )
+    _check(_document(modules, *paths), checker)
+    target.write_text(source(222), encoding="utf-8")
+    if fresh:
+        for name in list(sys.modules):
+            if name == "widget_checker_pkg" or name.startswith("widget_checker_pkg."):
+                sys.modules.pop(name)
+        importlib.invalidate_caches()
+        checker = importlib.import_module("widget_checker_pkg.checker").Checker()
+        _check(_document(modules, *paths), checker)
+    else:
+        _refused("checker_changed", _check, _document(modules, *paths), checker)
+
+
+def test_repinned_standalone_class_helper_is_refused(modules: Path) -> None:
+    path = modules / "widget_standalone.py"
+    path.write_text(
+        "class Checker:\n    def helper(self):\n        return 1\n    def check(self):\n        return self.helper()\n",
+        encoding="utf-8",
+    )
+    checker = importlib.import_module("widget_standalone").Checker()
+    _check(_document(modules, "widget_standalone.py"), checker)
+    path.write_text(
+        "class Checker:\n    def helper(self):\n        return 222\n    def check(self):\n        return self.helper()\n",
+        encoding="utf-8",
+    )
+    _refused("checker_changed", _check, _document(modules, "widget_standalone.py"), checker)

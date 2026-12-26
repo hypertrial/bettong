@@ -3,6 +3,7 @@
 import re
 import stat
 import tempfile
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -25,6 +26,7 @@ from bettong.evidence import (
     Packs,
     ReplayAdapter,
     Replayer,
+    ReplayResult,
     checked_packs,
     replay_checked,
     replayer,
@@ -33,7 +35,7 @@ from bettong.headline import Headline
 from bettong.ledger import verify_attestation
 from bettong.publication import require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
-from bettong.solver import DECISIVE, Solver, check_timeout
+from bettong.solver import DECISIVE, Solver, Verdict, check_timeout
 from bettong.worker import Workers, worker_count
 
 _SUMS = "SHA256SUMS"
@@ -241,6 +243,7 @@ def _verify(
     for entry, items in packs:
         claim_id = entry["claim_id"]
         for found in items:
+            unchecked_lab = False
             if isinstance(found, dict):  # a lab record: its solver and adapter run here
                 result = replay_checked(
                     found,
@@ -248,7 +251,13 @@ def _verify(
                     adapter=adapter,
                     timeout_seconds=timeout,
                     under=under,
+                    raw_lab=True,
                 )
+                unchecked_lab = found["with_late"] in DECISIVE and result.status != "verified"
+                if result.status == "verified" and found["verdict"] not in DECISIVE:
+                    result = ReplayResult(
+                        "inconclusive", Verdict(found["verdict"]), "only a late lab result was verified"
+                    )
                 unit, digest, recorded = found["subject"]["ref"], found["digest"], found["verdict"]
             else:
                 unit, digest, recorded, result = found
@@ -271,7 +280,7 @@ def _verify(
             }
             if len(unverified) < _UNVERIFIED:
                 unverified.append(item)
-            if blocking is None and recorded in DECISIVE:
+            if blocking is None and (recorded in DECISIVE or unchecked_lab):
                 blocking = item
     return KitResult(
         claim_digest=None if manifest is None else manifest["claim_digest"],
@@ -421,14 +430,17 @@ def _check_content(
             yield entry, records
 
     try:
-        claims = recount(contract, checked(), audit["frame"]["expected"])
+        lab_decisions: Counter[str] = Counter()
+        claims = recount(contract, checked(), audit["frame"]["expected"], lab_decisions=lab_decisions)
     except ValidationError as error:
         if error.code not in ("evidence_mismatch", "out_of_frame"):
             raise
         raise _refused("kit_audit_mismatch", f"the audit and the packs differ: {error.message}") from None
     if headline.claims != audit["headline"]["claims"]:
         raise _refused("kit_audit_mismatch", "the audit headline does not match its packs")
-    failed = sorted({failure["code"] for failure in gate_failures(audit, contract, claims)})
+    failed = sorted(
+        {failure["code"] for failure in gate_failures(audit, contract, claims, lab_decisions=lab_decisions)}
+    )
     if contract["mode"] == "exploratory":
         failed.append("exploratory_not_promotable")
     if "count_mismatch" in failed:

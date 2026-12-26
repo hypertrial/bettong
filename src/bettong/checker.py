@@ -56,18 +56,39 @@ def _source(path: Path, sha: str) -> tuple[set[CodeType], dict[str, Any]]:
     return codes, constants
 
 
-def _loaded_source(path: Path, sha: str, module: ModuleType | None, check: Any, package: bool) -> None:
+def _loaded_source(path: Path, sha: str, module: ModuleType | None, checker: object, package: bool) -> None:
     """Catch stale imports after editing and repinning a file in a running interpreter."""
     if path.suffix != ".py":
         return
     codes, constants = _source(path, sha)
-    functions = [check]
+    functions = [getattr(checker, "check", None)]
+    classes = list(type(checker).__mro__)
     if module is not None:
         namespace = vars(module)
         if any(namespace.get(key, ...) != value for key, value in constants.items()):
             raise _changed()
         if package:
             functions.extend(value for value in namespace.values() if inspect.isfunction(value))
+            classes.extend(
+                value
+                for value in namespace.values()
+                if inspect.isclass(value) and value.__module__ == module.__name__
+            )
+    seen: set[type] = set()
+    while classes:
+        cls = classes.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        for value in vars(cls).values():
+            if inspect.isclass(value) and value.__module__ == cls.__module__:
+                classes.append(value)
+            elif isinstance(value, (staticmethod, classmethod)):
+                functions.append(value.__func__)
+            elif isinstance(value, property):
+                functions.extend((value.fget, value.fset, value.fdel))
+            elif inspect.isfunction(value):
+                functions.append(value)
     for function in functions:
         code = getattr(function, "__code__", None)
         if isinstance(code, CodeType) and Path(code.co_filename).absolute() == path and code not in codes:
@@ -79,7 +100,8 @@ def check_checker(contract: Mapping[str, Any], checker: object | None) -> None:
 
     Raises BlockedError (checker_missing) or ValidationError (checker_file_unlisted, checker_changed).
     Reads local files and the loaded modules of the checker's package. No imports or execution. Detects
-    stale check bodies and simple module constants. Does not attest the entire runtime, dependencies or arguments.
+    stale checker methods, package functions and classes, and simple module constants. Does not attest the entire
+    runtime, dependencies or arguments.
     """
     claims = [claim for claim in contract["claims"] if claim["check"] == "lab"]
     if not claims:
@@ -119,4 +141,4 @@ def check_checker(contract: Mapping[str, Any], checker: object | None) -> None:
         if not loaded.keys() <= listed.keys():
             raise _unlisted()
     for origin, loaded_module in loaded.items():
-        _loaded_source(origin, listed[origin], loaded_module, getattr(checker, "check", None), package)
+        _loaded_source(origin, listed[origin], loaded_module, checker, package)

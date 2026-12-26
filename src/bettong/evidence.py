@@ -36,6 +36,7 @@ from bettong.rules import (
     replay_decision,
     rests_on_a_solver,
     solver_work,
+    timely_rules,
 )
 from bettong.schemas import raise_problems, validate_instance
 from bettong.solver import DECISIVE, Solver, Verdict, check_timeout
@@ -910,6 +911,15 @@ def _overall_decision(decision: Mapping[str, Any]) -> str:
     return "UNSAT"
 
 
+def _timely_data(rules: Rules, claim_id: str, rows: Rows, data: UnitData, late: Sequence[str]) -> UnitData:
+    if not late:
+        return data
+    subset = timely_rules(rules, claim_id, late)
+    if subset is None:
+        return replace(data, unavailable=False)
+    return read_rows(subset, claim_id, rows, entries=False)
+
+
 def decide_record(
     under: Replayer,
     claim_id: str,
@@ -932,9 +942,11 @@ def decide_record(
     out, undated = left_out(under.rules, claim_id, rows)
     if undated:
         decision = dict(NO_DATE)
+        timely_data = data
     else:
         rules = dated_rules(under.rules, claim_id, out)
         applicable_late = [name for name in late if name not in (out or ())]
+        timely_data = _timely_data(rules, claim_id, rows, data, applicable_late)
         decision = decide(
             rules,
             claim_id,
@@ -967,7 +979,7 @@ def decide_record(
             "subject": {"ref": unit_ref, "grain": {"claim_id": claim_id}},
             "reported": data.reported,
             "recomputed": {},
-            "verdict": declared_verdict(data, decision).value,
+            "verdict": declared_verdict(timely_data, decision).value,
             "with_late": (
                 "UNAVAILABLE"
                 if data.unavailable
@@ -1092,15 +1104,19 @@ def replay_declared(
     out = record.get("left_out")  # check_held has held it against the rows
     if out is not None and len(out) == len(under.rules.dates[claim_id][1]):  # no date: nothing is decided
         status, reason = ("inconclusive", "no_date") if decision == NO_DATE else ("mismatch", "")
+        timely_data = data
     else:
+        rules = dated_rules(under.rules, claim_id, out)
+        applicable_late = [name for name in record["late"] if name not in (out or ())]
+        timely_data = _timely_data(rules, claim_id, rows, data, applicable_late)
         status, reason = replay_decision(
-            dated_rules(under.rules, claim_id, out),
+            rules,
             claim_id,
             _values(rows),
             decision,
             timeout_seconds=timeout_seconds,
             redone=redone,
-            late=[name for name in record["late"] if name not in (out or ())],
+            late=applicable_late,
             dropped=record["dropped"],
         )
     if redone:
@@ -1117,7 +1133,7 @@ def replay_declared(
     if canonical_json_bytes(decision).decode("utf-8") != payload:
         raise unfounded
     if (
-        record["verdict"] != declared_verdict(data, decision).value
+        record["verdict"] != declared_verdict(timely_data, decision).value
         or record["with_late"]
         != (
             "UNAVAILABLE"
@@ -1130,7 +1146,7 @@ def replay_declared(
     ):
         raise unfounded
     word = rests_on_a_solver(decision)
-    if data.unavailable:  # shown by the data, whatever the decision rests on
+    if timely_data.unavailable:  # shown by the timely data, whatever the decision rests on
         return ReplayResult("inconclusive", Verdict.UNAVAILABLE, "missing_data", word)
     outcome: Literal["verified", "inconclusive"] = "verified" if status == "verified" else "inconclusive"
     return ReplayResult(outcome, Verdict(record["verdict"]), reason, word)
@@ -1188,10 +1204,12 @@ def replay_checked(
     under: Replayer | None = None,
     again: bool = False,
     spent: list[int] | None = None,
+    raw_lab: bool = False,
 ) -> ReplayResult:
     """replay_evidence for a record that has just passed check_evidence, as those of checked_packs have. under is
     replayer(contract). again decides once more what a declared record takes on a solver's word, and spent is
     replay_declared's. A "lab" record is not held against its rows here: checked_packs and replay_evidence do.
+    raw_lab returns a verified with_late verdict for lab records, for internal gates only.
     """
     if _is_declared(record, under):
         if under is None:
@@ -1230,7 +1248,7 @@ def replay_checked(
         return ReplayResult("inconclusive", verdict, detail)
     if verdict != recorded:
         raise _refused("verdict_mismatch", f"record says {recorded}, but replay derived {verdict}")
-    if headline not in DECISIVE:
+    if headline not in DECISIVE and not raw_lab:
         return ReplayResult("inconclusive", headline, "the headline holds no decisive verdict")
     return ReplayResult("verified", verdict, detail)
 

@@ -43,13 +43,18 @@ COUNT_NAMES = (
 
 
 def recount(
-    contract: Mapping[str, Any], packs: Checked, expected: Mapping[str, int]
+    contract: Mapping[str, Any],
+    packs: Checked,
+    expected: Mapping[str, int],
+    *,
+    lab_decisions: Counter[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return the eight counts of each claim of contract, in the contract's order, counted from the packs.
 
     packs are those of checked_packs, and expected the number of pairs each claim has to cover. Each record counts
     once under COUNT_FOR. missing is expected less the records, negative when there are more records than that.
     Each claim also has "check", the contract's "linear" or "lab": whose word its verdicts are.
+    If supplied, lab_decisions counts decisive lab outputs before filtering out late readings.
     Raises ValidationError (out_of_frame: a pack of a claim that the contract does not have) and the errors of
     checked_packs. No side effects.
     """
@@ -62,6 +67,8 @@ def recount(
         if counts is None:
             raise _out_of_frame("a record is for a claim that the contract does not have")
         for record in records:
+            if lab_decisions is not None and counts["check"] == "lab":
+                lab_decisions[entry["claim_id"]] += int(record["with_late"] in ("SAT", "UNSAT"))
             counts[COUNT_FOR[record["verdict"]]] += 1
             counts["processed"] += 1
     for claim_id, counts in claims.items():
@@ -211,16 +218,21 @@ def audit_failures(
     """
     try:
         packs = checked_packs(evidence, contract=contract, listed=audit["packs"], need="counts")
-        claims = recount(contract, packs, audit["frame"]["expected"])
+        lab_decisions: Counter[str] = Counter()
+        claims = recount(contract, packs, audit["frame"]["expected"], lab_decisions=lab_decisions)
     except ValidationError as error:
         if error.code == "object_corrupt":  # a damaged store is no finding about the evidence
             raise
         return [failure_from(error)]
-    return gate_failures(audit, contract, claims)
+    return gate_failures(audit, contract, claims, lab_decisions=lab_decisions)
 
 
 def gate_failures(
-    audit: Mapping[str, Any], contract: Mapping[str, Any], claims: Mapping[str, Mapping[str, int]]
+    audit: Mapping[str, Any],
+    contract: Mapping[str, Any],
+    claims: Mapping[str, Mapping[str, int]],
+    *,
+    lab_decisions: Mapping[str, int] | None = None,
 ) -> list[dict[str, str]]:
     """Return what audit_failures returns, given claims as recount counted them from the audit's packs.
 
@@ -252,7 +264,7 @@ def gate_failures(
         action = "Rebuild the audit with the contract's documents and worked example."
         failures.append({"code": "contract_mismatch", "next_action": action})
     if all(failure["code"] != "count_mismatch" for failure in failures):  # else its pairs say nothing
-        failures += _second_failures(audit["second_reader"], contract, claims)
+        failures += _second_failures(audit["second_reader"], contract, claims, lab_decisions)
     if any(found["missing"] > 0 for found in claims.values()) or not counts["processed"]:
         failures.append(
             {
@@ -284,7 +296,10 @@ def failure_from(error: BettongError) -> dict[str, str]:
 
 
 def _second_failures(
-    found: Mapping[str, Any], contract: Mapping[str, Any], claims: Mapping[str, Mapping[str, Any]]
+    found: Mapping[str, Any],
+    contract: Mapping[str, Any],
+    claims: Mapping[str, Mapping[str, Any]],
+    lab_decisions: Mapping[str, int] | None = None,
 ) -> list[dict[str, str]]:
     """Return the gates that the audit's second_reader fails: contract_mismatch (not the contract's), audit_mismatch
     (counts that the claims cannot have) and, unless the contract is exploratory, second_reader_undecided (a "lab"
@@ -314,6 +329,9 @@ def _second_failures(
     decided = {
         claim_id: counts["compatible"] + counts["contradictory"] for claim_id, counts in claims.items()
     }
+    # Reader agreement compares all lab decisions, including those excluded from coverage as late.
+    if lab_decisions is not None:
+        decided.update(lab_decisions)
     # A decided pair has a row in every table of its claim, and each of ours is agreed or decided by us alone.
     impossible = any(
         found["rows"][table] < decided[claim_id]

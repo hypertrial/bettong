@@ -842,6 +842,11 @@ def _entry(field: _Field, text: str) -> dict[str, str | None]:
     return {"raw": text, "value": format_rational(number), "status": "ok", "reason": ""}
 
 
+def missing_cell(field: _Field, text: str) -> bool:
+    """Return whether a cell is missing or invalid under its declared field."""
+    return _entry(field, text)["status"] != "ok"
+
+
 def _wanted(rules: Rules, claim: _Claim) -> dict[str, list[str]]:
     """Return by table the fields that are read for a claim: the listed ones and the keys, in declared order."""
     listed = set(claim.fields)  # a claim may list tens of thousands
@@ -1757,6 +1762,28 @@ def only_readings(rules: Rules, claim_id: str, reading_ids: Collection[str]) -> 
     if not kept:  # a claim without readings is a "lab" claim
         raise _not_declared("reading", ", ".join(sorted(reading_ids)))
     return replace(rules, claims={**rules.claims, claim_id: replace(claim, readings=kept)})
+
+
+def timely_rules(rules: Rules, claim_id: str, late: Collection[str]) -> Rules | None:
+    """Return rules restricted to timely readings and their data, or None when all are late."""
+    claim = _claim_of(rules, claim_id)
+    kept = tuple(reading for reading in claim.readings if reading.id not in late)
+    if not kept:
+        return None
+    tables = {table for reading in kept for table in reading.tables}
+    fields = {cell for reading in kept for cell in reading.radius}
+    fields.update(
+        argument
+        for table, (kind, argument) in claim.expect.items()
+        if table in tables and kind == "count_field" and argument
+    )
+    subset = replace(
+        claim,
+        readings=kept,
+        tables=tuple(table for table in claim.tables if table in tables),
+        fields=dict.fromkeys(sorted(fields)),
+    )
+    return replace(rules, claims={**rules.claims, claim_id: subset})
 
 
 def used_fields(rules: Rules, claim_id: str) -> list[tuple[str, str]]:

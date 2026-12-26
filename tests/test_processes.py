@@ -637,7 +637,8 @@ def test_a_pack_checked_in_another_run_is_judged_again_in_this_one(
         kept = index["packs"]
         listed = [*kept[:3], entry, *kept[3:]] if "units" in changes else [entry, *kept[1:]]
         fake = run.store.put_asset({**index, "packs": listed})
-    seen = [audit_of(second, fake, workers) for workers in (1, 1, 2)]
+    with amiss(first, skip=[unit(changes["units"])]) if "units" in changes else nullcontext():
+        seen = [audit_of(second, fake, workers) for workers in (1, 1, 2)]
     assert seen[0]["code"] == code, seen[0]
     assert seen.count(seen[0]) == len(seen), seen
 
@@ -965,6 +966,7 @@ def test_walks_of_the_rows_at_once_give_the_same_with_workers(at: Stage, tmp_pat
             manifest = asset(run, "manifest")
             found.append((result.outputs, manifest["result"]))
     assert found[0] == found[1] and found[0][1].startswith(
+        f"Bettong headline: {canonical_json_bytes(manifest['headline']).decode()}. Bettong knows only the runs in this ledger. "
         "13 rows, twice The worked example covers 1 case. The ledger records 0 refused freezes. A second reader "
     )
 

@@ -101,3 +101,54 @@ def test_one_prior_claim_cannot_be_reused_by_two_claims(tmp_path: Path, split: b
     assert copied["late"] == (["whole-hours"] if split else ["half-hours", "whole-hours"])
     assert copied["verdict"] == "UNKNOWN"
     assert history["claims"]["copy"]["added_after_results"] == 2
+
+
+def test_swapped_claim_names_remove_the_old_contradiction_not_the_old_fit(tmp_path: Path) -> None:
+    from test_declared import UNITS, make
+
+    from bettong.canonical import canonical_json_bytes
+
+    a = linear(flows("half", "1/2"), id="original")
+    b = linear(flows("three", "3/4"), id="other")
+    lab = make(tmp_path / "lab", {"u1": UNITS["u1"], "u2": UNITS["u2"]}, claims=(a, b), freeze=False)
+    with opened(lab) as run:
+        lab.advance(run, "check_population")
+        records = every(run)
+        assert by_unit(records, "original")["u2"]["verdict"] == "UNSAT"
+        assert by_unit(records, "other")["u2"]["verdict"] == "SAT"
+        new = deepcopy(run.contract)
+        new["version"] += 1
+        new["claims"][0]["id"], new["claims"][1]["id"] = "other", "original"
+        pairs = [["original", "u1"], ["original", "u2"], ["other", "u1"]]
+        pack = run.store.put_pack(canonical_json_bytes([*pair, True]) for pair in pairs)
+        inputs = {
+            **run.state.digests,
+            "frame": run.store.put_asset(pairs),
+            "units": run.store.put_asset({"packs": [pack]}),
+        }
+        history = History(run.store, lab.ledger.events(), new, inputs)
+        assert history.report()["no_longer_expected"] == {"original": {"UNSAT": 1}}
+
+
+def test_interleaved_lookups_read_each_claim_pack_a_bounded_number_of_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bettong.canonical import canonical_json_bytes
+    from bettong.history import _Frame
+    from bettong.store import Store
+
+    store = Store(tmp_path / "store")
+    claims = ["a", "b", "c", "d", "e", "f"]
+    units = [f"u{n:03}" for n in range(100)]
+    packs = [store.put_pack(canonical_json_bytes([name, unit, True]) for unit in units) for name in claims]
+    reads = []
+    original = store.get_pack
+
+    def read(sha: str) -> Any:
+        reads.append(sha)
+        return original(sha)
+
+    monkeypatch.setattr(store, "get_pack", read)
+    frame = _Frame(store, store.put_asset({"packs": packs}), len(claims))
+    assert all(frame.has(claim, unit) for unit in units for claim in claims)
+    assert len(reads) <= 2 * len(packs)
