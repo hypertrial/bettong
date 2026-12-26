@@ -28,11 +28,10 @@ from bettong.wording import frame
 _TEMPLATES: tuple[tuple[str, str], ...] = (
     ("BETTONG_AGENT.md.tmpl", "BETTONG_AGENT.md"),
     ("contract.json.tmpl", "contracts/__SLUG__-contract-v1.json"),
-    ("manual.txt.tmpl", "contracts/__SLUG__/manual.md"),  # an invented manual and its text copy
-    ("manual.txt.tmpl", "contracts/__SLUG__/manual.txt"),
+    ("manual.txt.tmpl", "contracts/__SLUG__/documents/manual.md"),  # an invented manual and its text copy
+    ("manual.txt.tmpl", "contracts/__SLUG__/documents/manual.txt"),
     ("second_reader.py.tmpl", "contracts/__SLUG__/second_reader.py"),
     ("data-sources.json.tmpl", "contracts/data-sources.json"),
-    ("exceptions.json.tmpl", "config/exceptions.json"),
     ("REPORT.md.tmpl", "investigations/__SLUG__/REPORT.md"),
     ("replay.md.tmpl", "investigations/__SLUG__/replay.md"),
     ("init.py.tmpl", "src/__MODULE__/__init__.py"),
@@ -48,7 +47,6 @@ _TEMPLATES: tuple[tuple[str, str], ...] = (
 # Text must contain its marker, "bettong-scaffold: <file name>/1".
 _SHARED_JSON: dict[str, str] = {
     "contracts/data-sources.json": "data-sources",
-    "config/exceptions.json": "exceptions",
 }
 _SHARED_TEXT = frozenset(
     {"BETTONG_AGENT.md", "publication/README.md", "bettong.mk", ".gitignore.bettong-snippet"}

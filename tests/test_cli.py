@@ -726,7 +726,17 @@ def test_the_capability_manifest_validates_against_its_schema(capsys: pytest.Cap
 
 def test_the_manifest_lists_the_parser_commands_in_order(capsys: pytest.CaptureFixture[str]) -> None:
     names = [command["name"] for command in capability_manifest()["commands"]]
-    assert names == ["review", "capabilities", "doctor", "init", "validate", "check", "example", "replay"]
+    assert names == [
+        "review",
+        "kit",
+        "capabilities",
+        "doctor",
+        "init",
+        "validate",
+        "check",
+        "example",
+        "replay",
+    ]
     assert re.findall(r"^    ([a-z]+)  ", _help(capsys), re.MULTILINE) == names
 
 
@@ -990,7 +1000,7 @@ def test_init_reports_each_artifact_with_its_digest(
     assert run.code == 0
     env = run.envelope
     written = sorted(path.relative_to(repo).as_posix() for path in repo.rglob("*") if path.is_file())
-    assert len(written) == 19
+    assert len(written) == 18
     assert sorted(Path(item["path"]).relative_to(repo).as_posix() for item in env["artifacts"]) == written
     for item in env["artifacts"]:
         assert item["name"] == Path(item["path"]).name
@@ -1351,10 +1361,6 @@ def _registry_not_json(repo: Path, data: Path) -> None:
     (repo / "contracts/data-sources.json").write_text("{", encoding="utf-8")
 
 
-def _exceptions_wrong_schema(repo: Path, data: Path) -> None:
-    (repo / "config/exceptions.json").write_text('{"schema": "bettong.exceptions/1"}', encoding="utf-8")
-
-
 def _host_not_registered(repo: Path, data: Path) -> None:
     _edit_contract(
         repo, lambda contract: contract["policy"].update(allowed_hosts=["unregistered.example"]), restamp=True
@@ -1415,7 +1421,6 @@ DAMAGE = [
         id="contract-edited-after-freeze",
     ),
     pytest.param(_registry_not_json, 2, {"invalid_json"}, id="registry-not-json"),
-    pytest.param(_exceptions_wrong_schema, 2, {"schema_invalid"}, id="exceptions-wrong-schema"),
     # The restamped contract has a new hash, so the pin of version 1 no longer matches its ledger.
     pytest.param(
         _host_not_registered,

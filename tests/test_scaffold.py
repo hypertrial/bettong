@@ -39,7 +39,6 @@ from bettong.errors import (
 from bettong.ledger import Actor, Ledger
 from bettong.pipeline import PHASES, Adapters, freeze_contract
 from bettong.scaffold import InitResult, init_investigation
-from bettong.schemas import validate_instance
 from bettong.wording import frame
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,7 +47,6 @@ HYPHEN = "widget-audit"
 SHARED = (
     "BETTONG_AGENT.md",
     "contracts/data-sources.json",
-    "config/exceptions.json",
     "publication/README.md",
     "bettong.mk",
     ".gitignore.bettong-snippet",
@@ -86,13 +84,12 @@ def expected_files(slug: str) -> set[str]:
         "BETTONG_AGENT.md",
         "bettong.mk",
         ".gitignore.bettong-snippet",
-        "config/exceptions.json",
         "contracts/data-sources.json",
         "publication/README.md",
         f"contracts/{slug}-contract-v1.json",
         f"contracts/{slug}/second_reader.py",
-        f"contracts/{slug}/manual.md",
-        f"contracts/{slug}/manual.txt",
+        f"contracts/{slug}/documents/manual.md",
+        f"contracts/{slug}/documents/manual.txt",
         f"contracts/{slug}/example/frame.json",
         f"investigations/{slug}/REPORT.md",
         f"investigations/{slug}/replay.md",
@@ -226,7 +223,7 @@ def test_no_unfilled_token_or_parent_reference(scaffolded: Scaffolded) -> None:
     assert failures == []
 
 
-# 2. The contract, registry, exceptions and ledger.
+# 2. The contract, registry and ledger.
 
 
 def test_contract_is_exploratory_with_zero_budgets_and_no_hosts(scaffolded: Scaffolded) -> None:
@@ -278,13 +275,10 @@ def test_freeze_refuses_until_another_session_has_worked_the_example(tmp_path: P
     assert caught.value.code == "example_changed"
 
 
-def test_registry_and_exceptions_are_valid_and_empty(scaffolded: Scaffolded) -> None:
+def test_registry_is_valid_and_empty(scaffolded: Scaffolded) -> None:
     registry = load_json(scaffolded.repo / "contracts/data-sources.json")
     validate_registry(registry)
     assert registry["sources"] == []
-    exceptions = load_json(scaffolded.repo / "config/exceptions.json")
-    validate_instance("exceptions", exceptions)
-    assert exceptions["exceptions"] == []
 
 
 def test_ledger_verifies_and_holds_one_scaffolder_event(scaffolded: Scaffolded) -> None:
@@ -410,7 +404,7 @@ REFUSALS = [
         id="json-broken",
     ),
     pytest.param(
-        _file("contracts/data-sources.json", '{"schema": "bettong.exceptions/1", "sources": []}'),
+        _file("contracts/data-sources.json", '{"schema": "bettong.unknown/1", "sources": []}'),
         PLAIN,
         None,
         "shared_file_invalid",
@@ -426,14 +420,6 @@ REFUSALS = [
         "shared_file_invalid",
         5,
         id="json-extra-field",
-    ),
-    pytest.param(
-        _file("config/exceptions.json", '{"schema": "bettong.exceptions/1"}'),
-        PLAIN,
-        None,
-        "shared_file_invalid",
-        5,
-        id="exceptions-missing-list",
     ),
     pytest.param(
         _file("BETTONG_AGENT.md", "# my own notes\n"),
@@ -604,7 +590,7 @@ def repo_with_user_files(tmp_path: Path) -> Path:
         pytest.param(("mkdir", 1), id="mkdir-first"),
         pytest.param(("mkdir", 10), id="mkdir-last"),
         pytest.param(("open", 1), id="open-first"),
-        pytest.param(("open", 18), id="open-ledger"),
+        pytest.param(("open", 17), id="open-ledger"),
     ],
 )
 def test_failed_write_part_way_leaves_nothing_new(

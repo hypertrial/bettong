@@ -97,12 +97,15 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    `check: "lab"` and the `fields` it uses. For declared equations use `check: "linear"`. Keep `policy.allowed_hosts` empty for local files. Put the units under `extensions` as `x_...` keys,
    because the reader gets only the contract. Validate it with `bettong validate contract <file>`.
    Register each source in `contracts/data-sources.json`, and add one request per file to `REQUESTS` in
-   `src/<module>/cli.py`. `fetch` refuses an empty `REQUESTS` (`request_invalid`).
+   `src/<module>/cli.py`. `fetch` refuses an empty request list (`request_invalid`). For requests that depend on the
+   chosen contract or data root, pass `lab_main` a callable instead of the fixed list. It receives a copy of the
+   selected contract and the data root only when `fetch` runs.
 
 8. Set the budgets in the contract. Size them from the expected unit count and the golden unit count, with the
-   formulas in `BETTONG_AGENT.md`. Size them from invented data only. A budget of 0 allows nothing, so `fetch`
-   stops with `budget_exceeded`. `max_objects` and `max_total_bytes` count acquired source files only: Bettong's
-   packs of rows and of evidence are not charged, whatever their number.
+   formulas in `BETTONG_AGENT.md` and inspect the budget explanation from `bettong check`. It reports known inputs
+   and identifies unknowns. Size estimates with invented data and leave room for retries and independent checks.
+   A budget of 0 allows nothing, so `fetch` stops with `budget_exceeded`. The acquisition budgets count source files.
+   Store capacity is a separate safeguard and includes stored material such as packs and scratch space.
 
 9. Request the worked example once the tables, claims and documents are ready. The budgets, regression
    and example entry can still be drafts. Give the author a fresh session dedicated to this one task.
@@ -161,10 +164,16 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
     again finishes a promotion that was cut short. If it stops with `attestation_outdated`, a later event doubts the
     attestation. Fix the cause, run steps 13 and 14 again, then attest again in step 15.
 
-17. Build the replay kit with `pipeline.export_kit` from the current run so current findings and restrictions are
-    checked. See [REVIEW.md](REVIEW.md) for private kit requirements. Run `bettong replay <kit folder> --solver z3`
-    and compare its claim digest and status with the edition. A kit cannot check ledger history. Records needing a lab
-    adapter must be replayed with the lab's own `replay` verb.
+17. Build and check a replay kit from the current run. For an adapter-free export use the generic command.
+
+    ```sh
+    bettong kit --contract <file> --ledger <ledger> --data-dir <absolute-path> --out <kit-dir> --agent-id <id> --session-id <id> --solver z3
+    ```
+
+    Use the lab CLI `kit --out <kit-dir>` with its usual run flags when records need the lab replay adapter. A kit
+    can be written even if replay is inconclusive. Check the envelope's verification status and counts, and compare
+    the claim digest and status with the edition. The kit does not verify ledger history. See [REVIEW.md](REVIEW.md)
+    for private destinations and [LIMITS.md](LIMITS.md) for what replay cannot establish.
 
 18. Correct a doubt. Never edit a promoted edition. Copy the contract to version N+1 with mode `exploratory` and no
     `content_sha256`, make the change, set the golden hash again if the golden file changed, and freeze it. Then run

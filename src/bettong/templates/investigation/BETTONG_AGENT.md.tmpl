@@ -15,7 +15,7 @@ the second reader stub, an invented manual, `bettong.mk` and the synthetic test.
 - A repo may hold several investigations. Each has its own contract, ledger, lab package and data root.
 - `contracts/<slug>-contract-vN.json`: the contract. The highest N is the current version.
 - `contracts/<slug>/second_reader.py`: the second reader. See "The second reader" below.
-- `contracts/<slug>/manual.md` and `manual.txt`: an invented manual and its text copy, which the scaffold's contract
+- `contracts/<slug>/documents/manual.md` and `manual.txt`: an invented manual and its text copy, which the scaffold's contract
   quotes. Put your source's documents in their place.
 - `contracts/<slug>/example/`: the worked example. See "Documents and the worked example" below.
 - `investigations/<slug>/ledger.jsonl`: the ledger. Only commands write it.
@@ -29,7 +29,6 @@ the second reader stub, an invented manual, `bettong.mk` and the synthetic test.
 - `contracts/data-sources.json`: one entry per source, with the fields `id`, `owner`, `endpoint_hosts`, `terms_url`,
   `attribution`, `credentials` (`{"type": "none", "ref": ""}`), `freshness` and `last_reviewed` (`{"actor", "at"}`,
   with `at` as `YYYY-MM-DDTHH:MM:SSZ`).
-- `config/exceptions.json`: one entry per exception. A verifier attests each one.
 - Data root: an absolute path in the variable named by `DATA_ENV`. Each investigation needs its own. `Run.open`
   refuses a root that another investigation has used (`data_root_shared`).
 
@@ -298,7 +297,9 @@ exploratory contract may say `{"none_because": "..."}` instead.
 - A later doubt about a promoted edition is answered with `correct --reason R`, under a new contract version (above).
   It opens a new state that supersedes the edition. Run every phase again, then attest and promote the new edition.
   Promoting it retires the old one, and the old edition stays as it is until then.
-- In lab code call `bettong.pipeline.export_kit(run, out_dir)` in the open run.
+- Run the lab's `kit --out DIR` to build and verify a kit. For declared records alone, use
+  `bettong kit --ledger FILE --contract FILE --data-dir DIR --agent-id ID --session-id ID --out DIR`.
+  In lab code call `bettong.pipeline.export_kit(run, out_dir)` in the open run.
   Check the folder with `bettong replay <kit folder> --solver z3`.
   Mark restricted sources and documents with `restricted: true` and a licence. Use invented fixtures and
   declare `invented_fixtures: true`. Restricted promotion and private kits need explicit permission and
@@ -311,9 +312,10 @@ exploratory contract may say `{"none_because": "..."}` instead.
 Run the lab CLI from the repo root: `uv run --no-sync python -m <module>.cli <verb> [flags]`.
 
 - Verbs: `doctor`, `freeze`, `fetch`, `audit --window W`, `qualify`, `review`, `candidate`, `attest`, `promote`, `export-summary PATH`,
-  `correct --reason R`, `replay`, `demo`,
+  `correct --reason R`, `kit --out DIR`, `replay`, `demo`,
   `compare-readers` (`audit` runs it too).
-- `fetch` registers the sources and acquires the requests in `REQUESTS`. A download host must be allowed by both the
+- `fetch` registers the sources and acquires the requests in `REQUESTS`. This can also be a function
+  of the parsed contract and data directory. It runs only for fetch. A download host must be allowed by both the
   contract's `policy.allowed_hosts` and the source's `endpoint_hosts`. A local request is `{"source_id", "path"}`.
 - Flags: `--data-dir` (default: the `DATA_ENV` variable; absolute), `--contract` (default: the highest
   `contracts/<slug>-contract-vN.json`), `--agent-id`, `--session-id` (required by every verb that records), `--role`,

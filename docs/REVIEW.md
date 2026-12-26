@@ -1,5 +1,9 @@
 # Reviewing contradictions and restricted editions
 
+The falsifier investigates selected contradictions and records the reason for each finding. This role must remain
+independent of the author, operator and attesting verifier. A finding does not rewrite a frozen rule. If the rule was
+wrong, use the correction process and retain the original result alongside the correction.
+
 Qualification stores a `review` list. Read it with `run.store.get_asset(run.state.digests["review"])`. Each entry has `entry`, `reason`, `claim`,
 `bases`, `unit`, `rows`, `group` and `members`. Bases are sorted. `rows` hashes canonical table and row texts without
 source or row references. It is null for a group or an exact assumption, as is `unit`. Equivalent entries under several claim
@@ -59,7 +63,7 @@ Restricted promotion requires `allow_private=True` and an existing mode-0700 pub
 The lab CLI uses `promote --allow-private --publication-dir DIR`. When a public edition is corrected privately,
 its stored original and retirement notice go to the private destination. The ledger identifies the successor.
 The old public directory stays untouched and cannot tell readers about that correction. Restricted editions do not export evidence CSV or
-use ordinary formatters. A private kit needs `export_kit(..., allow_private=True)` and a private parent directory.
+use ordinary formatters. A private kit needs `--allow-private` on `bettong kit`, or `export_kit(..., allow_private=True)`, and a private parent directory.
 Verify its checksummed `PRIVATE` marker and `KitResult.private`. A public `export_summary(run, path)`, or lab CLI
 `export-summary PATH`, is possible only after complete promotion. It writes only six verdict totals and total units,
 with no identifiers, individual verdicts, rows, quotes or lab text. It requires one claim, at least two nonzero cells,

@@ -1,4 +1,4 @@
-"""Exact rational parsing, formatting, scaling, intervals and SMT-LIB literals."""
+"""Exact rational parsing, formatting, scaling and SMT-LIB literals."""
 
 import sys
 from fractions import Fraction
@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from bettong.errors import ValidationError
-from bettong.exact import contains, format_rational, interval, parse_rational, scale_to_integers, smt_real
+from bettong.exact import format_rational, parse_rational, scale_to_integers, smt_real
 
 
 @pytest.mark.parametrize(
@@ -160,37 +160,6 @@ def test_scale_to_integers_empty_input() -> None:
     assert scale_to_integers([]) == (1, [])
 
 
-def test_interval_bounds_are_centre_plus_and_minus_radius() -> None:
-    assert interval(Fraction(1, 2), Fraction(1, 4)) == (Fraction(1, 4), Fraction(3, 4))
-    assert interval(Fraction(1, 3), Fraction(1, 3)) == (Fraction(0), Fraction(2, 3))
-    assert interval(Fraction(7), Fraction(0)) == (Fraction(7), Fraction(7))
-
-
-@pytest.mark.parametrize("radius", [Fraction(-1), Fraction(-1, 10)])
-def test_interval_rejects_negative_radius(radius: Fraction) -> None:
-    with pytest.raises(ValidationError) as info:
-        interval(Fraction(0), radius)
-    assert info.value.code == "negative_radius"
-
-
-@pytest.mark.parametrize(
-    ("bounds", "value", "inside"),
-    [
-        ((Fraction(1, 4), Fraction(3, 4)), Fraction(1, 4), True),  # lower endpoint
-        ((Fraction(1, 4), Fraction(3, 4)), Fraction(3, 4), True),  # upper endpoint
-        ((Fraction(1, 4), Fraction(3, 4)), Fraction(1, 2), True),
-        ((Fraction(1, 4), Fraction(3, 4)), Fraction(1, 5), False),
-        ((Fraction(1, 4), Fraction(3, 4)), Fraction(3, 4) + Fraction(1, 10**12), False),
-        ((Fraction(1, 2), Fraction(1, 2)), Fraction(1, 2), True),  # zero-width interval
-        ((Fraction(1, 2), Fraction(1, 2)), Fraction(1, 2) + Fraction(1, 10**12), False),
-    ],
-)
-def test_contains_is_a_closed_interval(
-    bounds: tuple[Fraction, Fraction], value: Fraction, inside: bool
-) -> None:
-    assert contains(bounds, value) is inside
-
-
 @pytest.mark.parametrize(
     ("value", "term"),
     [
@@ -231,26 +200,6 @@ def _scale(value: Any) -> object:
     return scale_to_integers([Fraction(1), value])
 
 
-def _interval_centre(value: Any) -> object:
-    return interval(value, Fraction(1))
-
-
-def _interval_radius(value: Any) -> object:
-    return interval(Fraction(1), value)
-
-
-def _contains_lower(value: Any) -> object:
-    return contains((value, Fraction(1)), Fraction(0))
-
-
-def _contains_upper(value: Any) -> object:
-    return contains((Fraction(0), value), Fraction(0))
-
-
-def _contains_value(value: Any) -> object:
-    return contains((Fraction(0), Fraction(1)), value)
-
-
 @pytest.mark.parametrize("bad", [0.5, True, "1/2", None], ids=["float", "bool", "str", "none"])
 @pytest.mark.parametrize(
     "call",
@@ -258,11 +207,6 @@ def _contains_value(value: Any) -> object:
         _format,
         _smt,
         _scale,
-        _interval_centre,
-        _interval_radius,
-        _contains_lower,
-        _contains_upper,
-        _contains_value,
     ],
     ids=lambda f: f.__name__,
 )
@@ -272,16 +216,7 @@ def test_non_fraction_arguments_are_rejected(call: Any, bad: Any) -> None:
     assert info.value.code == "invalid_rational"
 
 
-def test_bad_bound_is_rejected_even_when_another_bound_decides() -> None:
-    # The lower bound alone decides this comparison (-1 is below 0), but the float upper bound still fails.
-    with pytest.raises(ValidationError) as info:
-        contains((Fraction(0), 0.5), Fraction(-1))
-    assert info.value.code == "invalid_rational"
-
-
 def test_int_arguments_are_exact() -> None:
     assert format_rational(5) == "5"
     assert smt_real(-5) == "(- 5.0)"
     assert scale_to_integers([1, Fraction(1, 2)]) == (2, [2, 1])
-    assert interval(2, 1) == (1, 3)
-    assert contains((0, 1), 1) is True

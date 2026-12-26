@@ -7,8 +7,9 @@ with the names the contract has, and never a value of the contract: it reaches a
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from copy import deepcopy
 from fractions import Fraction
-from typing import Any
+from typing import Any, NoReturn
 
 from bettong.compare import (
     _TEXT,
@@ -32,6 +33,93 @@ _TIMEOUT_SECONDS = 60  # for each solve; a case of an example is small
 _OUTCOMES = {"fits": "fits", "fails": "contradicts", "undecided": "unknown"}
 _NOT_EXACT = "sides_not_exact"
 _ADVICE = "move one of the two terms across the equation"
+
+
+def expand_example(value: Any) -> dict[str, Any]:
+    """Expand a compact worked example and validate the resulting full shape.
+
+    Full examples pass through unchanged. Compact examples use a shared ``files`` list, file names in each
+    case, positional rows in the author's field order, and pairs of explicit equation sides. A point side
+    denotes the same value at both bounds. Raises ValidationError (schema_invalid); no side effects.
+    """
+
+    def invalid() -> NoReturn:
+        raise ValidationError(
+            "invalid compact example",
+            code="schema_invalid",
+            next_action="Correct the compact example's structure and explicit values.",
+        )
+
+    if not isinstance(value, dict) or value.get("schema") != "bettong.example-compact/1":
+        _check_shape(value)
+        return value
+    try:
+        result = deepcopy(value)
+        result["schema"] = "bettong.example/1"
+        files = result.pop("files")
+        cases = result["cases"]
+        if not isinstance(files, list) or not isinstance(cases, list) or len(cases) > 1000:
+            invalid()
+        by_name: dict[str, Any] = {}
+        folded: set[str] = set()
+        for file in files:
+            if not isinstance(file, dict) or not isinstance(file.get("name"), str):
+                invalid()
+            name = file["name"]
+            if name.casefold() in folded:
+                invalid()
+            folded.add(name.casefold())
+            by_name[name] = file
+        tables: dict[str, list[str]] = {}
+        for table in result["rule"]["tables"]:
+            name = table["id"]
+            fields = [field["id"] for field in table["fields"]]
+            if not isinstance(name, str) or name in tables or any(not isinstance(f, str) for f in fields):
+                invalid()
+            if len(set(fields)) != len(fields):
+                invalid()
+            tables[name] = fields
+        used: set[str] = set()
+        for case in cases:
+            refs = case["files"]
+            if not isinstance(refs, list) or len(refs) > 100 or any(not isinstance(ref, str) for ref in refs):
+                invalid()
+            if len(refs) != len(set(refs)):
+                invalid()
+            used.update(refs)
+            case["files"] = [by_name[ref] for ref in refs]
+            for table, rows in case["rows"].items():
+                if not isinstance(rows, list):
+                    invalid()
+                for at, row in enumerate(rows):
+                    if isinstance(row, list):
+                        fields = tables[table]
+                        if len(row) != len(fields) or any(not isinstance(cell, str) for cell in row):
+                            invalid()
+                        rows[at] = dict(zip(fields, row, strict=True))
+            for reading in case.get("readings", {}).values():
+                for at, equation in enumerate(reading["equations"]):
+                    if isinstance(equation, list):
+                        if len(equation) != 2:
+                            invalid()
+                        sides = []
+                        for side in equation:
+                            if isinstance(side, str):
+                                side = [side, side, side]
+                            if (
+                                not isinstance(side, list)
+                                or len(side) != 3
+                                or any(not isinstance(number, str) for number in side)
+                            ):
+                                invalid()
+                            sides.append(dict(zip(("value", "low", "high"), side, strict=True)))
+                        reading["equations"][at] = dict(zip(("left", "right"), sides, strict=True))
+        if used != by_name.keys():
+            invalid()
+        _check_shape(result)
+        return result
+    except (KeyError, TypeError, AttributeError, RecursionError):
+        invalid()
 
 
 # The two sides of each equation.

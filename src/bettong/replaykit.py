@@ -37,6 +37,7 @@ from bettong.privacy import document_restrictions, private_directory
 from bettong.publication import require_public_urls, validate_manifest
 from bettong.schemas import validate_instance
 from bettong.solver import DECISIVE, Solver, Verdict, check_timeout
+from bettong.store import guard_git_destination
 from bettong.worker import Workers, worker_count
 
 _SUMS = "SHA256SUMS"
@@ -118,7 +119,8 @@ def build_replay_kit(
     allow_private=True and a mode-0700 parent outside Git. Audits with pipeline history require a pipeline export.
 
     Raises PreconditionError: kit_not_empty (out_dir is not absent or an empty real directory), write_failed
-    and file_unreadable. Raises PolicyDeniedError (restricted_source, ledger_required). Raises ValidationError (not_canonical, kit_audit_mismatch for a pack given twice) and
+    file_unreadable and git_check_failed. Raises PolicyDeniedError (restricted_source, ledger_required,
+    git_destination_unsafe). Raises ValidationError (not_canonical, kit_audit_mismatch for a pack given twice) and
     the codes of verify_replay_kit.
     Side effects: creates out_dir and its parents, and writes the files. SHA256SUMS is written last, so a
     build that fails leaves a folder that does not verify; delete it before trying again.
@@ -152,6 +154,7 @@ def _build_replay_kit(
     allow_private: bool = False,
     guard: Callable[[], AbstractContextManager[Any]],
 ) -> dict[str, str]:
+    guard_git_destination(out_dir)
     private = audit.get("restricted") is True
     if private and not allow_private:
         raise _private_denied("restricted_source")

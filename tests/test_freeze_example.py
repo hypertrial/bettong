@@ -19,6 +19,7 @@ from bettong.canonical import file_sha256, seal_record
 from bettong.cli import main
 from bettong.documents import compile_contract
 from bettong.evidence import check_held, replay_evidence
+from bettong.example import expand_example
 from bettong.ledger import Actor, Ledger
 from bettong.replaykit import verify_replay_kit
 from bettong.testing import (
@@ -53,7 +54,7 @@ class Project:
         self.path = self.folder / "contract.json"
         self.example = self.folder / "example" / "example.json"
         self.ledger = Ledger(root / "ledger.jsonl")
-        self.draft = deepcopy(widgets.contract(file_sha256(widgets.GOLDEN)))  # CLAIMS and TABLES are shared
+        self.draft = widgets.contract()
         self.write()
 
     def write(self) -> None:
@@ -61,7 +62,7 @@ class Project:
 
     def rework(self, change: Callable[[dict[str, Any]], object]) -> None:
         """Change the example, and list its new hash in the contract."""
-        example = json.loads(self.example.read_text(encoding="utf-8"))
+        example = expand_example(json.loads(self.example.read_text(encoding="utf-8")))
         change(example)
         self.example.write_text(json.dumps(example), encoding="utf-8")
         self.draft["example"]["sha256"] = file_sha256(self.example)
@@ -102,7 +103,9 @@ def test_the_real_example_is_recorded_and_the_freeze_names_it(project: Project) 
 def test_a_freeze_without_a_recorded_example_and_one_recorded_for_another_rule(project: Project) -> None:
     refused("example_missing", project.freeze)
     project.record()
-    project.draft["claims"][1]["readings"][0]["cites"][0]["quote"] = widgets.QUOTE_EXTREMES
+    project.draft["claims"][1]["readings"][0]["cites"][0]["quote"] = project.draft["claims"][0]["cites"][0][
+        "quote"
+    ]
     project.write()
     refused("example_missing", project.freeze)
 
@@ -439,8 +442,11 @@ def test_the_command_tells_the_author_writes_a_frame_and_records(
     command = ["example", "--contract", str(project.path)]
     code, told = run(*command, "--print")
     assert code == 0 and "WHAT YOU STATE" in told["data"]["for_author"]
+    hidden = ("ex-mean-off", "5/2", "11/4", "cases.csv", "1/4")
+    assert not any(item in told["data"]["for_author"] for item in hidden)
     frame_path = str(tmp_path / "frame.json")
     assert run(*command, "--frame", frame_path)[0] == 0
+    assert not any(item in Path(frame_path).read_text() for item in hidden)
     code, again = run(*command, "--frame", frame_path)
     assert [error["code"] for error in again["errors"]] == ["file_exists"]
     assert [error["code"] for error in run(*command)[1]["errors"]] == ["usage_invalid"]
@@ -458,10 +464,6 @@ def test_check_warns_about_digits_and_gives_the_words(
     project.draft["tables"][0]["description"] = "The statistics of at least 4 readings."
     project.write()
     (project.folder / "data-sources.json").write_text(json.dumps(widgets.registry()), encoding="utf-8")
-    (tmp_path / "config").mkdir()
-    (tmp_path / "config" / "exceptions.json").write_text(
-        json.dumps({"schema": "bettong.exceptions/1", "exceptions": []}), encoding="utf-8"
-    )
     shutil.rmtree(project.folder / "example")
     (tmp_path / "data").mkdir()
     main(["check", "--repo", str(tmp_path), "--data-dir", str(tmp_path / "data"), "--words", "--json"])

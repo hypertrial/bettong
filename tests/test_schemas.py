@@ -118,7 +118,6 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "hash",
     ),
     "attestation": ("finding_counts", "schema", "subject_digest", "actor", "statements", "ledger_ref", "at"),
-    "exceptions": ("schema", "exceptions"),
     "capability-manifest": (
         "schema",
         "bettong_version",
@@ -163,8 +162,6 @@ REQUIRED_NESTED: list[tuple[str, tuple[str | int, ...], str]] = [
     ("ledger-event", ("actor",), "session_id"),
     ("attestation", ("actor",), "role"),
     ("data-sources", ("sources", 0, "last_reviewed"), "at"),
-    ("exceptions", ("exceptions", 0), "attested_by"),
-    ("exceptions", ("exceptions", 0, "attested_by"), "session_id"),
     ("run-state", ("counters",), "objects"),
     ("capability-manifest", ("limits",), "max_solver_calls"),
 ]
@@ -179,7 +176,6 @@ CLOSED_NESTED: list[tuple[str, tuple[str | int, ...]]] = [
     ("audit-report", ("counts",)),
     ("manifest", ("sources", 0)),
     ("ledger-event", ("actor",)),
-    ("exceptions", ("exceptions", 0, "attested_by")),
     ("run-state", ("ledger_head",)),
     ("capability-manifest", ("commands", 0)),
 ]
@@ -201,7 +197,6 @@ BAD_ENUM_OR_CONST: list[tuple[str, tuple[str | int, ...], Any]] = [
     ("ledger-event", ("actor", "role"), "human"),
     ("attestation", ("actor", "role"), "operator"),
     ("attestation", ("statements", 0), "human_approved"),
-    ("exceptions", ("exceptions", 0, "attested_by", "role"), "operator"),
     ("capability-manifest", ("verdicts", 0), "MAYBE"),
     ("capability-manifest", ("modes", 0), "draft"),
     ("capability-manifest", ("commands", 0, "budgets"), ["max_time"]),
@@ -333,7 +328,7 @@ def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
 
 def test_kinds_are_the_spec_kinds() -> None:
     assert sorted(KINDS) == sorted(REQUIRED_TOP)
-    assert len(KINDS) == 12
+    assert len(KINDS) == 11
 
 
 def test_unknown_kind_is_refused() -> None:
@@ -443,23 +438,6 @@ def test_attested_or_promoted_with_digest_passes(status: str) -> None:
 @pytest.mark.parametrize("status", ["draft", "candidate", "preliminary"])
 def test_unattested_statuses_accept_null_attestation(status: str) -> None:
     validate_instance("manifest", BUILDERS["manifest"]() if status == "draft" else claiming_manifest(status))
-
-
-@pytest.mark.parametrize(
-    "attestation",
-    [
-        None,
-        {"role": "operator", "agent_id": "agent-operator", "session_id": "session-operator-1"},
-    ],
-    ids=["null", "operator-role"],
-)
-def test_exception_without_verifier_attestation_fails(attestation: Any) -> None:
-    exceptions = with_value(BUILDERS["exceptions"](), ("exceptions", 0, "attested_by"), attestation)
-    _assert_code(exceptions, "exceptions")
-
-
-def test_exception_missing_attestation_fails() -> None:
-    _assert_code(without(BUILDERS["exceptions"](), ("exceptions", 0, "attested_by")), "exceptions")
 
 
 ERROR_OBJECT = {
@@ -616,12 +594,6 @@ def test_evidence_rows_accept_tables_of_text_rows() -> None:
     row = {"ref": "r", "source_sha256": DIGEST_A, "values": {"a": ""}}
     rows = {"t": [row], "empty": []}
     validate_instance("evidence", seal_record({**BUILDERS["evidence"](), "rows": rows}))
-
-
-@pytest.mark.parametrize("field", ["description", "justification"])
-def test_exception_text_must_be_non_empty(field: str) -> None:
-    exceptions = with_value(BUILDERS["exceptions"](), ("exceptions", 0, field), "")
-    _assert_code(exceptions, "exceptions")
 
 
 @pytest.mark.parametrize(("length", "valid"), [(1000, True), (1001, False)], ids=["at-limit", "over-limit"])

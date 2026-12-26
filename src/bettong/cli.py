@@ -12,8 +12,10 @@ import re
 import shutil
 import sys
 import traceback
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from importlib.resources import files
@@ -26,8 +28,8 @@ from bettong.canonical import digest_of, file_sha256, load_json, read_failure, u
 from bettong.checker import check_checker
 from bettong.contracts import contract_content_sha256, load_contract, load_registry
 from bettong.documents import compile_contract
-from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
-from bettong.evidence import check_evidence, replay_evidence, replayer
+from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError, call_adapter
+from bettong.evidence import MAX_RECORD_BYTES, check_evidence, replay_evidence, replayer
 from bettong.ledger import ROLES, Actor, Ledger, RunState
 from bettong.pipeline import (
     Adapters,
@@ -47,6 +49,7 @@ from bettong.pipeline import (
     compare_readers,
     decode_population,
     draft_contract,
+    export_kit,
     export_summary,
     freeze_contract,
     frozen_as,
@@ -64,11 +67,11 @@ from bettong.pipeline import (
 from bettong.policy import Policy
 from bettong.privacy import restrictions as privacy_restrictions
 from bettong.publication import FormatterAdapter, validate_manifest
-from bettong.replaykit import kit_packs, verify_replay_kit
+from bettong.replaykit import KitResult, kit_packs, verify_replay_kit
 from bettong.scaffold import init_investigation
 from bettong.schemas import KINDS, load_schema, validate_author_draft, validate_instance
 from bettong.solver import DECISIVE, Verdict, run_solver
-from bettong.store import Store
+from bettong.store import Store, guard_git_destination
 from bettong.testing import SYNTHETIC_CASES, SYNTHETIC_EXPECTED, SyntheticCase, run_synthetic
 from bettong.wording import for_author, frame, in_words
 
@@ -125,6 +128,9 @@ class _Command:
     side_effects: tuple[str, ...] = ()
 
 
+type _Requests = Sequence[Mapping[str, Any]] | Callable[[dict[str, Any], Path], Sequence[Mapping[str, Any]]]
+
+
 @dataclass(frozen=True)
 class _Lab:
     """What a lab CLI is built from: its slug, data variable, repo, adapters, source requests and synthetic cases."""
@@ -133,7 +139,7 @@ class _Lab:
     data_env: str
     repo: Path
     adapters: Adapters
-    requests: Sequence[Mapping[str, Any]]
+    requests: _Requests
     credentials: Callable[[str], Mapping[str, str]] | None
     synthetic: Mapping[str, SyntheticCase]
 
@@ -260,7 +266,8 @@ def run_command(
                 )
             ]
     sensitive = sensitive or _PRIVATE_OUTPUT.get()
-    if name == "replay" and data.get("private") is False:
+    kit_command = name == "replay" or name == "kit" or name.endswith(" kit")
+    if kit_command and data.get("private") is False:
         sensitive = False
     if sensitive:
         trace = None
@@ -271,7 +278,7 @@ def run_command(
         elif name.endswith("review"):
             phases = data.get("phases", [])
             data = {"phases": [{"phase": phase["phase"], "data": phase["data"]} for phase in phases]}
-        elif name == "replay" and data.get("private") is True:
+        elif kit_command and data.get("private") is True:
             pass
         elif name == "validate" and not errors:
             data = {key: data[key] for key in ("kind", "valid") if key in data}
@@ -373,6 +380,18 @@ def _exit_code(errors: Sequence[BettongError]) -> int:
     return next((wanted for wanted in (2, 5, 3, 4) if any(e.exit_code == wanted for e in errors)), 1)
 
 
+def _console_error(error: BettongError) -> dict[str, str | bool]:
+    """Add safe locations only to errors that survived privacy redaction."""
+    fields = error.to_dict()
+    if error.adapter_line is not None:
+        locations = [f"lab line {error.adapter_line}"]
+        for digest, position in error.input_files:
+            location = f"registry entry {position}" if position is not None else "fixture"
+            locations.append(f"{location} SHA-256 {digest}")
+        fields["message"] = f"{error.message} ({', '.join(locations)})"
+    return fields
+
+
 def _envelope(
     name: str, artifacts: list[dict[str, str]], errors: Sequence[BettongError], data: Any, pretty: bool
 ) -> str:
@@ -381,7 +400,7 @@ def _envelope(
         "command": name,
         "bettong_version": bettong.__version__,
         "artifacts": artifacts,
-        "errors": [error.to_dict() for error in errors],
+        "errors": [_console_error(error) for error in errors],
         "data": data,
     }
     return json.dumps(envelope, indent=2 if pretty else None, allow_nan=False)
@@ -494,7 +513,7 @@ def _contains_restricted(value: Any) -> bool:
 
 def _generic_sensitive(args: argparse.Namespace) -> bool:
     """Classify generic commands before they read potentially private inputs."""
-    if args.command == "review":
+    if args.command in {"review", "kit"}:
         return True
     if args.command == "validate":
         if args.kind == "manifest":
@@ -834,6 +853,55 @@ def _formatter(spec: str) -> FormatterAdapter:
     return formatter
 
 
+def _kit_result(kit: KitResult) -> CommandResult:
+    """Use the same verification threshold and disclosure rules for new and existing kits."""
+    if kit.private:
+        return CommandResult(
+            {
+                "kind": "kit",
+                "private": True,
+                "fully_replayed": kit.fully_replayed,
+                "offline_limits": "The replay does not check documents, sessions, or historical changes.",
+            },
+            errors=[]
+            if kit.fully_replayed
+            else [
+                BlockedError(
+                    "the kit could not be fully replayed",
+                    code="replay_inconclusive",
+                    next_action="Inspect the private kit.",
+                )
+            ],
+        )
+    data: dict[str, Any] = {
+        "kind": "kit",
+        "private": False,
+        "claim_digest": kit.claim_digest,
+        "status": kit.status,
+        "verified": kit.verified,
+        "inconclusive": kit.inconclusive,
+        "fully_replayed": kit.fully_replayed,
+        "claims": kit.claims,
+        "headline": kit.headline,
+        "history_checked": kit.history_checked,
+        "unverified": list(kit.unverified),
+        "unproven": kit.unproven,
+        "second_reader": kit.second_reader,
+        "second_reader_note": "The kit holds no second reader: its files are only named by their hashes in "
+        "contract.json, and this replay did not run it.",
+        "unchecked_note": "Late, dropped, added and removed readings or units, changed data and previous counts are as stated, not checked. Nothing here checks the quotes, the text copies, the sessions or the worked example: "
+        "the kit holds the quotes (contract.json) and no document.",
+    }
+    if kit.fully_replayed:
+        return CommandResult(data)
+    pending = kit.blocking
+    action = _REPLAY_NEXT[Verdict(pending["verdict"])] if pending is not None else _NOTHING_DECIDED
+    blocked = BlockedError(
+        "the kit could not be fully replayed", code="replay_inconclusive", next_action=action
+    )
+    return CommandResult(data, errors=[blocked])
+
+
 def _replay(args: argparse.Namespace) -> CommandResult:
     """Derive again the verdict of one evidence record, or of every record in a replay kit.
 
@@ -854,55 +922,11 @@ def _replay(args: argparse.Namespace) -> CommandResult:
     solver = run_solver if args.solver == "z3" else None
     if path.is_dir():
         kit = verify_replay_kit(path, solver=solver, workers=args.workers)
-        if kit.private:
-            return CommandResult(
-                {
-                    "kind": "kit",
-                    "private": True,
-                    "fully_replayed": kit.fully_replayed,
-                    "offline_limits": "The replay does not check documents, sessions, or historical changes.",
-                },
-                errors=[]
-                if kit.fully_replayed
-                else [
-                    BlockedError(
-                        "the kit could not be fully replayed",
-                        code="replay_inconclusive",
-                        next_action="Inspect the private kit.",
-                    )
-                ],
-            )
-        data: dict[str, Any] = {
-            "kind": "kit",
-            "private": False,
-            "claim_digest": kit.claim_digest,
-            "status": kit.status,
-            "verified": kit.verified,
-            "inconclusive": kit.inconclusive,
-            "fully_replayed": kit.fully_replayed,
-            "claims": kit.claims,
-            "headline": kit.headline,
-            "history_checked": kit.history_checked,
-            "unverified": list(kit.unverified),
-            "unproven": kit.unproven,
-            "second_reader": kit.second_reader,
-            "second_reader_note": "The kit holds no second reader: its files are only named by their hashes in "
-            "contract.json, and this replay did not run it.",
-            "unchecked_note": "Late, dropped, added and removed readings or units, changed data and previous counts are as stated, not checked. Nothing here checks the quotes, the text copies, the sessions or the worked example: "
-            "the kit holds the quotes (contract.json) and no document.",
-        }
-        if kit.fully_replayed:
-            return CommandResult(data)
-        pending = kit.blocking
-        action = _REPLAY_NEXT[Verdict(pending["verdict"])] if pending is not None else _NOTHING_DECIDED
-        blocked = BlockedError(
-            "the kit could not be fully replayed", code="replay_inconclusive", next_action=action
-        )
-        return CommandResult(data, errors=[blocked])
+        return _kit_result(kit)
     record = load_json(path)
     contract = None if args.contract is None else load_contract(Path(args.contract))
     outcome = replay_evidence(record, solver=solver, contract=contract)
-    data = {
+    data: dict[str, Any] = {
         "kind": "evidence",
         "status": outcome.status,
         "recorded": record["verdict"],
@@ -940,6 +964,88 @@ def _init(args: argparse.Namespace) -> CommandResult:
     return CommandResult(data, artifacts=result.created)
 
 
+def _estimates(
+    contract: Mapping[str, Any],
+    folder: Path,
+    store: Store | None,
+    state: RunState | None,
+    pairs: Mapping[str, int],
+    controls: Mapping[str, int],
+) -> dict[str, Any]:
+    """Size one full confirmatory run. A missing count stays unknown. No adapter runs."""
+    saved_pairs: dict[str, int] = {}
+    saved_controls: Counter[str] | None = None
+    examples: Counter[str] | None = Counter()
+    if "file" in contract["example"]:
+        try:
+            examples = Counter(case["claim"] for case in _read_example(folder, contract)["cases"])
+        except BettongError:
+            examples = None
+    if state and store:
+        try:
+            if "audit" in state.digests:
+                audit = store.get_asset(state.digests["audit"])
+                validate_instance("audit-report", audit)
+                if audit["contract_content_sha256"] == state.contract_content_sha256:
+                    saved_pairs = {key: value["expected"] for key, value in audit["claims"].items()}
+            if "qualification" in state.digests:
+                known = store.get_asset(state.digests["qualification"])["controls"]
+                saved_controls = Counter(case["claim_id"] for case in known)
+        except (BettongError, KeyError, TypeError, ValueError):
+            pass  # these are optional sizing hints, never evidence of a pass
+    lean = int(contract["solver"]["independent"]["engine"] == "lean")
+    claims = {}
+    total: int | None = 0
+    for claim in contract["claims"]:
+        name = claim["id"]
+        n = pairs.get(name, saved_pairs.get(name))
+        c = controls.get(name, saved_controls[name] if saved_controls is not None else None)
+        g = len(contract["regression"]["expected"].get(name, {}))
+        e = examples[name] if examples is not None else None
+        r = len(claim.get("readings", ()))
+        # Two solver reservations per reading. Once for the population and examples,
+        # twice for golden cases and controls. Lean checks records, not controls.
+        calls = None
+        if n is not None and e is not None:
+            if not r:
+                calls = (1 + lean) * (3 * n + 2 * g + e)
+            elif c is not None:
+                calls = 2 * r * (n + e + 2 * g + 2 * c) + lean * (2 * n + e + 2 * g)
+        total = total + calls if total is not None and calls is not None else None
+        claims[name] = {
+            "pairs": n,
+            "readings": r,
+            "golden": g,
+            "controls": c,
+            "examples": e,
+            "solver_calls": calls,
+            "record_bytes_ceiling": n * MAX_RECORD_BYTES if n is not None else None,
+        }
+    spent = state.counters if state else {}
+    return {
+        "claims": claims,
+        "configured": contract["budgets"],
+        "spent": spent,
+        "suggested_solver_calls": None if total is None else total + spent.get("solver_calls", 0),
+        "basis": "One new full pass through attestation. Counts supplied on the command line override the saved audit and controls. Null means unknown. Use --pairs CLAIM=N and --controls CLAIM=N. Allow extra for retries, timeouts, reproductions and replays.",
+        "storage": "Budget the bytes and objects of every acquisition, including retries. The record ceiling is for uncompressed evidence alone. Reserve separate space for raw inputs, packs, scratch files, publication and the kit. Runtime and disk use need a rehearsal.",
+    }
+
+
+def _sizes(counts: Sequence[str], claims: set[str]) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for entry in counts:
+        key, _, value = entry.rpartition("=")
+        if key not in claims or key in result or not re.fullmatch("[0-9]{1,18}", value):
+            raise ValidationError(
+                "Supply one nonnegative count per known claim and flag.",
+                code="usage_invalid",
+                next_action="Use --pairs CLAIM=N or --controls CLAIM=N.",
+            )
+        result[key] = int(value)
+    return result
+
+
 def _check(args: argparse.Namespace) -> CommandResult:
     """Check a consumer repo and one investigation's data root, collecting every problem. Changes nothing.
 
@@ -947,7 +1053,7 @@ def _check(args: argparse.Namespace) -> CommandResult:
     requires, by the first ok freeze event of that version in the ledger of their investigation: an exploratory
     version is not pinned, a frozen or prospective one is pinned at its hash (contract_not_frozen,
     contract_pin_mismatch, contract_version_frozen), and every pinned hash has its file (frozen_contract_missing).
-    contracts/data-sources.json and config/exceptions.json are valid. Each allowed host of a contract is covered by
+    contracts/data-sources.json is valid. Each allowed host of a contract is covered by
     a registered endpoint host, either way round and case-insensitively (host_not_registered). No parent-directory
     step is in the text files of src, contracts, config, investigations and tests, or in the top-level build files
     (relative_data_path). investigations/*/ledger.jsonl chains verify; in the data dir, each saved state's ledger head
@@ -965,6 +1071,8 @@ def _check(args: argparse.Namespace) -> CommandResult:
     author of the worked example. With --words, data["words"] holds each contract in words. With --reader,
     the named trusted reader checks the rows of each existing worked example's raw files against its cases. With
     --checker, the named checker checks the latest valid contract version of each investigation.
+    --pairs and --controls supply per-claim counts for data.estimates. Invalid hints give usage_invalid.
+    A root exposed to a Git remote fails with data_in_repository, an unverifiable one with git_check_failed.
 
     Returns data.checks [{name, status: ok|warn|fail, detail}], and one error per failed check, with its code and
     next_action. No file contents appear in an error or a check. Raises nothing itself. With --reader, runs the trusted
@@ -1010,8 +1118,10 @@ def _check(args: argparse.Namespace) -> CommandResult:
             return []
 
     states: list[tuple[Path, RunState]] = []
+    store = None
     try:
-        Store(data_dir, readonly=True)
+        store = Store(data_dir, readonly=True)
+        guard_git_destination(data_dir)
     except (
         BettongError
     ) as error:  # not absolute, missing, unsafe or unreadable: nothing to compare the ledgers with
@@ -1069,7 +1179,10 @@ def _check(args: argparse.Namespace) -> CommandResult:
             candidate = load_json(path)
         except BettongError:
             candidate = None  # load_contract reports malformed files
-        if isinstance(candidate, dict) and candidate.get("schema") == "bettong.example/1":
+        if isinstance(candidate, dict) and candidate.get("schema") in (
+            "bettong.example/1",
+            "bettong.example-compact/1",
+        ):
             continue
         name = _rel(repo, path)
         if (contract := step(name, partial(load_contract, path))) is not None:
@@ -1111,8 +1224,6 @@ def _check(args: argparse.Namespace) -> CommandResult:
                 checks.append({"name": f"{name}: {entry['path']}", "status": "warn", "detail": detail})
     registry_path = repo / "contracts" / "data-sources.json"
     registry = step(_rel(repo, registry_path), partial(load_registry, registry_path))
-    exceptions = repo / "config" / "exceptions.json"
-    step(_rel(repo, exceptions), partial(_check_exceptions, exceptions))
     for slug, found in events.items():
         hashes = {contract_content_sha256(c) for c in contracts.values() if c["investigation"] == slug}
         pins = {
@@ -1220,13 +1331,28 @@ def _check(args: argparse.Namespace) -> CommandResult:
                 )
             ]
         record_many(_rel(repo, path), problems)
+    ids = {claim["id"] for contract in contracts.values() for claim in contract["claims"]}
+    pairs = _sizes(args.pairs, ids)
+    controls = _sizes(args.controls, ids)
+    by_digest = {state.contract_content_sha256: state for _, state in states}
+    estimates = {
+        name: _estimates(
+            contract,
+            (repo / name).parent,
+            store,
+            by_digest.get(contract_content_sha256(contract)),
+            pairs,
+            controls,
+        )
+        for name, contract in contracts.items()
+    }
     if not args.words:
-        return CommandResult({"checks": checks}, errors=errors)
+        return CommandResult({"checks": checks, "estimates": estimates}, errors=errors)
     words = {
         name: f"{in_words(contract, compile_contract(contract))}\nNot for the example's author.\n"
         for name, contract in contracts.items()
     }
-    return CommandResult({"checks": checks, "words": words}, errors=errors)
+    return CommandResult({"checks": checks, "words": words, "estimates": estimates}, errors=errors)
 
 
 def _adapter(spec: str, kind: str, method: str) -> Any:
@@ -1401,10 +1527,6 @@ def _text_files(folder: Path) -> list[Path]:
     if failures:
         raise read_failure(Path(failures[0].filename), failures[0])
     return sorted(found)
-
-
-def _check_exceptions(path: Path) -> None:
-    validate_instance("exceptions", load_json(path))
 
 
 def _pinned(
@@ -1721,7 +1843,7 @@ def _history_private(
 def _lab_sensitive(lab: _Lab, args: argparse.Namespace) -> bool:
     """Conservatively classify the current inputs and the entire ledger before reporting diagnostics."""
     try:
-        if args.command == "review":
+        if args.command in {"review", "kit"}:
             return True
         contract = load_contract(_lab_contract(lab, args))
         registry = load_registry(lab.repo / "contracts" / "data-sources.json")
@@ -1800,18 +1922,45 @@ class _ReviewReader:
         raise RuntimeError("review cannot read sources")
 
 
-def _review(args: argparse.Namespace) -> CommandResult:
-    adapters = Adapters(reader=_ReviewReader())
-    with Run.open(
+def _record_run(args: argparse.Namespace, role: str) -> Run:
+    """Open a recorded investigation without importing the lab's adapters."""
+    return Run.open(
         Path(args.contract),
         data_root=Path(args.data_dir),
         ledger_path=Path(args.ledger),
-        actor=_actor(args, "falsifier"),
-        adapters=adapters,
-        git_revision=args.git_revision or "review",
+        actor=Actor(getattr(args, "role", None) or role, args.agent_id, args.session_id),
+        adapters=Adapters(reader=_ReviewReader()),
+        git_revision=getattr(args, "git_revision", None) or args.command,
         workers=args.workers,
-    ) as run:
+    )
+
+
+def _review(args: argparse.Namespace) -> CommandResult:
+    with _record_run(args, "falsifier") as run:
         return _review_run(run, args)
+
+
+def _write_kit(run: Run, args: argparse.Namespace) -> CommandResult:
+    """Build from the current ledger, then verify the files actually written."""
+    path = Path(args.out)
+    export_kit(run, path, allow_private=args.allow_private)
+    kit = verify_replay_kit(
+        path,
+        workers=args.workers,
+        solver=run.adapters.solver if args.solver != "none" else None,
+        adapter=run.adapters.replay,
+    )
+    return _kit_result(kit)
+
+
+def _kit(args: argparse.Namespace) -> CommandResult:
+    with _record_run(args, "operator") as run:
+        return _write_kit(run, args)
+
+
+def _lab_kit(lab: _Lab, args: argparse.Namespace) -> CommandResult:
+    with _open(lab, args) as run:
+        return _write_kit(run, args)
 
 
 def _lab_export_summary(lab: _Lab, args: argparse.Namespace) -> CommandResult:
@@ -1846,10 +1995,16 @@ def _lab_freeze(lab: _Lab, args: argparse.Namespace) -> CommandResult:
 def _lab_fetch(lab: _Lab, args: argparse.Namespace) -> CommandResult:
     """Register the sources and acquire the lab's requests. The run's phases are reported."""
     with _open(lab, args) as run:
+        source = lab.requests
+        requests = (
+            call_adapter("requests", lambda: tuple(source(deepcopy(run.contract), run.store.root)))
+            if callable(source)
+            else source
+        )
         return _finish(
             [
                 partial(register_sources, run, lab.repo / "contracts" / "data-sources.json"),
-                partial(acquire_sources, run, lab.requests, credentials=lab.credentials),
+                partial(acquire_sources, run, requests, credentials=lab.credentials),
             ]
         )
 
@@ -1960,9 +2115,20 @@ def _lab_replay(lab: _Lab, args: argparse.Namespace) -> CommandResult:
 def _lab_demo(lab: _Lab, args: argparse.Namespace) -> CommandResult:
     """Run the lab's checker and solver on its synthetic cases. Needs no data root and writes nothing.
 
-    A verdict map other than SYNTHETIC_EXPECTED is synthetic_mismatch (ValidationError, exit 2), with both maps in the
+    No cases gives no_synthetic_cases (exit 5). A verdict map other than SYNTHETIC_EXPECTED is synthetic_mismatch (ValidationError, exit 2), with both maps in the
     data. A verdict that its second method contradicts is that method's own error, verdict_mismatch, with no data.
     """
+    if not lab.synthetic:
+        return CommandResult(
+            {},
+            errors=[
+                PreconditionError(
+                    "The lab provided no synthetic cases.",
+                    code="no_synthetic_cases",
+                    next_action="Supply synthetic cases to lab_main before running demo.",
+                )
+            ],
+        )
     verdicts = run_synthetic(lab.adapters.checker, lab.adapters.solver, lab.synthetic, lab.adapters.replay)
     data = {"verdicts": verdicts, "expected": SYNTHETIC_EXPECTED}
     if verdicts != SYNTHETIC_EXPECTED:
@@ -1990,6 +2156,11 @@ def _lab_commands(lab: _Lab) -> dict[str, _Command]:
         ),
         "freeze": _Command(
             "Freeze the contract in place and pin its hash in the ledger.", partial(_lab_freeze, lab)
+        ),
+        "kit": _Command(
+            "Build and verify a replay kit using this lab's adapters.",
+            partial(_lab_kit, lab),
+            (*_KIT_FLAGS, (("--solver",), {"choices": ("lab", "none"), "default": "lab"})),
         ),
         "fetch": _Command("Register the sources and acquire the requests.", partial(_lab_fetch, lab)),
         "audit": _Command(
@@ -2039,7 +2210,8 @@ def lab_main(
     data_env: str,
     repo: Path,
     adapters: Adapters,
-    requests: Sequence[Mapping[str, Any]] = (),
+    requests: Sequence[Mapping[str, Any]]
+    | Callable[[dict[str, Any], Path], Sequence[Mapping[str, Any]]] = (),
     credentials: Callable[[str], Mapping[str, str]] | None = None,
     synthetic: Mapping[str, SyntheticCase] = SYNTHETIC_CASES,
 ) -> int:
@@ -2047,21 +2219,31 @@ def lab_main(
 
     Params: argv is the command line without the program name; slug names the investigation; data_env names the
     environment variable for its data root (used when --data-dir is absent); repo is the consumer repo; adapters
-    are the lab's; requests are the source requests of fetch; credentials is passed to acquire_sources; synthetic
+    are the lab's. requests is a sequence or a function called only on fetch with a copy of the chosen contract
+    and the data root. A failing function reports adapter_failed or its Bettong error before registration.
+    credentials is passed to acquire_sources. synthetic
     are the cases of demo, under SYNTHETIC_EXPECTED's names.
     Shared flags: --data-dir, --contract (default: the highest contracts/<slug>-contract-vN.json), --agent-id,
     --session-id (required by verbs that record), --role (default operator, attest: verifier), --git-revision
     (required by verbs that open a run), --json, --debug.
     Verbs: doctor; freeze; fetch (register and acquire the requests); audit --window W (decode, validate,
     compare the readers, check, build the audit); compare-readers (that step alone); qualify; candidate; attest;
-    promote; correct --reason R; replay (every evidence record in the state); demo (the checker on the
+    promote; correct --reason R; kit --out DIR (build and verify the current audit); replay (every evidence record in the state); demo (the checker on the
     synthetic cases).
 
     Returns the exit code of run_command. Raises nothing itself, except that --help exits through
     SystemExit(0), as main does. Side effects: as the verb's, and the envelope on stdout and the log line on
     stderr.
     """
-    lab = _Lab(slug, data_env, Path(repo), adapters, tuple(requests), credentials, synthetic)
+    lab = _Lab(
+        slug,
+        data_env,
+        Path(repo),
+        adapters,
+        requests if callable(requests) else tuple(requests),
+        credentials,
+        synthetic,
+    )
     return _dispatch(argv, _lab_commands(lab), prog=slug, shared=(*_LAB_FLAGS, *_SHARED), prefix=f"{slug} ")
 
 
@@ -2114,6 +2296,14 @@ _LAB_FLAGS = (
     _WORKERS,
 )
 
+_KIT_FLAGS = (
+    (("--out",), {"required": True, "type": _path, "help": "new kit directory"}),
+    (
+        ("--allow-private",),
+        {"action": "store_true", "help": "permit a restricted kit in a private directory"},
+    ),
+)
+
 # The commands and their flags. The parser and capability_manifest() are both built from this table.
 COMMANDS: dict[str, _Command] = {
     "review": _Command(
@@ -2133,6 +2323,45 @@ COMMANDS: dict[str, _Command] = {
         outputs=("phases",),
         exit_codes=(0, 1, 2, 3, 4, 5),
         side_effects=("writes private review sheets or records findings",),
+    ),
+    "kit": _Command(
+        purpose="Build a replay kit from the current audit and verify it. Lab payloads can require the lab kit command.",
+        run=_kit,
+        arguments=(
+            *_KIT_FLAGS,
+            _DATA_DIR,
+            (("--contract",), {"required": True, "type": _path}),
+            (("--ledger",), {"required": True, "type": _path}),
+            (("--agent-id",), {"required": True}),
+            (("--session-id",), {"required": True}),
+            (
+                ("--solver",),
+                {"choices": ("z3", "none"), "default": "none", "help": "solver for smtlib records"},
+            ),
+            _WORKERS,
+        ),
+        outputs=(
+            "kind",
+            "private",
+            "claim_digest",
+            "status",
+            "verified",
+            "inconclusive",
+            "fully_replayed",
+            "claims",
+            "headline",
+            "history_checked",
+            "unverified",
+            "unproven",
+            "second_reader",
+            "unchecked_note",
+        ),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+        side_effects=(
+            "opens the store for writing",
+            "writes a replay kit even if replay is inconclusive",
+            "resets Z3's process-wide parameters while it solves",
+        ),
     ),
     "capabilities": _Command(
         purpose="Print the capability manifest: commands, flags, exit codes, modules, schemas, verdicts, modes, limits.",
@@ -2202,6 +2431,24 @@ COMMANDS: dict[str, _Command] = {
             ),
             _DATA_DIR,
             (
+                ("--pairs",),
+                {
+                    "action": "append",
+                    "default": [],
+                    "metavar": "CLAIM=N",
+                    "help": "expected pairs for this claim, for sizing only",
+                },
+            ),
+            (
+                ("--controls",),
+                {
+                    "action": "append",
+                    "default": [],
+                    "metavar": "CLAIM=N",
+                    "help": "negative controls for this claim, for sizing only",
+                },
+            ),
+            (
                 ("--reader",),
                 {"metavar": "MODULE:ATTRIBUTE", "help": "trusted lab reader for the example's raw files"},
             ),
@@ -2217,7 +2464,7 @@ COMMANDS: dict[str, _Command] = {
                 },
             ),
         ),
-        outputs=("checks", "words"),
+        outputs=("checks", "words", "estimates"),
         exit_codes=(0, 1, 2, 3, 4, 5),
     ),
     "example": _Command(

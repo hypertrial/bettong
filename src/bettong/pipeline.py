@@ -92,7 +92,7 @@ from bettong.evidence import (
     replay_checked,
     replayer,
 )
-from bettong.example import check_example, example_files, missing_cases, own_problems, places
+from bettong.example import check_example, example_files, expand_example, missing_cases, own_problems, places
 from bettong.fetch import Transport, fetch_url
 from bettong.history import History, Marks, marker_outputs
 from bettong.leanbridge import LeanBridge, check_agreement, check_program
@@ -485,6 +485,14 @@ def _guarded[T](
         elif cause is failure:
             raised.__cause__ = clean
         failure = clean
+    if failure.adapter_line is not None:
+        # Lab-provided advice can name paths or contain raw data.
+        failure = type(failure)(
+            "A lab adapter failed.",
+            code=failure.code,
+            next_action="Check the lab adapter.",
+            retryable=failure.retryable,
+        )
     try:
         record(failure)
     except Exception as problem:
@@ -908,7 +916,7 @@ def _read_example(folder: Path, contract: Mapping[str, Any]) -> dict[str, Any]:
     data = read_listed(folder, listed, contract["example"]["sha256"], keep=True)
     if data is None:
         raise _changed_example()
-    example: dict[str, Any] = loads_strict(data)
+    example: dict[str, Any] = expand_example(loads_strict(data))
     for name, sha256 in example_files(example).items():
         if read_listed(folder, _beside(listed, name), sha256) is None:
             raise _changed_example()
@@ -1099,7 +1107,7 @@ def record_example(contract_path: Path, example_path: Path, *, ledger: Ledger, a
         except OSError as error:
             raise read_failure(example_path, error) from error
         inputs["example"] = sha256 = sha256_hex(data)
-        example = loads_strict(data)
+        example = expand_example(loads_strict(data))
         files = example_files(example)  # the shape first
         if example["author"] != {"agent_id": actor.agent_id, "session_id": actor.session_id}:
             raise _not_the_author(operator)
@@ -1611,7 +1619,23 @@ def _part(encoded: bytes) -> str:
 
 def _decode_file(run: Run, rules: Rules, sha256: str) -> Iterator[tuple[dict[str, Any], bytes]]:
     """Yield each valid row of one source file with its line in a pack. Refuse the others at the end."""
-    yield from _decoded_rows(run.adapters.reader, run.contract, rules, run.store, sha256)
+    try:
+        yield from _decoded_rows(run.adapters.reader, run.contract, rules, run.store, sha256)
+    except BettongError as error:
+        _locate_inputs(run, error, {sha256})
+        raise
+
+
+def _locate_inputs(run: Run, error: BettongError, digests: set[str]) -> None:
+    """Attach up to five input digests and one-based registry positions to a lab exception for the CLI."""
+    if error.adapter_line is None:
+        return
+    try:
+        registry = {item["id"]: pos for pos, item in enumerate(_load(run, "registry")["sources"], 1)}
+        positions = {item["sha256"]: registry[item["id"]] for item in _load(run, "sources")}
+        error.input_files = [(digest, positions.get(digest)) for digest in sorted(digests)[:5]]
+    except (BettongError, KeyError, TypeError):
+        pass  # An unavailable index must not replace the original refusal.
 
 
 def _decoded_rows(
@@ -2100,6 +2124,8 @@ def check_population(run: Run) -> PhaseResult:
     index = {"made_by": made_by, "observations": run.state.digests["observations"], "packs": entries}
     outputs = {"evidence": run.store.put_asset(index)}
     data = {"missing": missing, "verdicts": {verdict.value: verdicts[verdict] for verdict in Verdict}}
+    if verdicts["lean_errors"] or verdicts["lean_disagreements"]:
+        data["lean"] = {"ERROR": verdicts["lean_errors"], "opposite_verdict": verdicts["lean_disagreements"]}
     return PhaseResult("check_population", outputs, data)
 
 
@@ -2433,6 +2459,13 @@ def _records(
         _time_left(run)
         record = _check_unit(run, rules, claim_id, unit, _unpacked(rules, units[unit]), sources)
         verdicts[record["verdict"]] += 1
+        if record["verdict"] == "ERROR":
+            methods = {item["id"]: item["verdict"] for item in record["subclaims"]}
+            lean = methods.get("method:lean")
+            if lean == "ERROR":
+                verdicts["lean_errors"] += 1
+            elif lean in DECISIVE and lean != methods["method:checker"]:
+                verdicts["lean_disagreements"] += 1
         yield unit, _record_line(record, claim_id)
 
 
@@ -2555,10 +2588,14 @@ def _check_unit(
         data = replace(data, reason=data.reason or "no_date")
     published = published_row(rules, rows)
     assert published is not None  # a pair is checked only when a reported table has a row
-    result = call_adapter(
-        "checker",
-        lambda: checker.check(claim_id, unit_ref, _copy(data.rows), _copy(run.contract)),
-    )
+    try:
+        result = call_adapter(
+            "checker",
+            lambda: checker.check(claim_id, unit_ref, _copy(data.rows), _copy(run.contract)),
+        )
+    except BettongError as error:
+        _locate_inputs(run, error, {row["source_sha256"] for group in rows.values() for row in group})
+        raise
     if run._attempt is not None:
         run._attempt.decided += 1
     claim: ClaimResult = loads_strict(canonical_json_bytes(result))  # a copy the checker holds no part of
@@ -3238,7 +3275,9 @@ def _replay(run: Run, record: Mapping[str, Any], under: Replayer, *, raw_lab: bo
         raise _second_method_missing(["lean"])
     found = _with_verdict("lean", _redecide(run, lean, record))
     if found.verdict not in DECISIVE:
-        return ReplayResult("inconclusive", found.verdict, f"re-decider: {found.detail or 'no verdict'}")
+        return ReplayResult(
+            "inconclusive", found.verdict, f"re-decider: {found.verdict.value} {found.detail or 'no verdict'}"
+        )
     if found.verdict != result.verdict:
         raise ValidationError(
             f"record says {result.verdict}, but the re-decider derived {found.verdict}",

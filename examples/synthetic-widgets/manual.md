@@ -7,3 +7,4 @@ Widget reporting manual, edition of 2026-01-01.
 3. The published smallest and largest reading are the smallest and the largest of those readings.
 4. A reading is a weight in grams. All weights are printed as measured, without rounding.
 5. Each reading of a unit has its own number. A blank cell means that there is no value.
+6. The mean may instead be rounded to the nearest half gram, including ties.

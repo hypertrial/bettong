@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Build and verify a replay kit with `bettong kit` or the lab's `kit` command. `check` estimates budget needs.
+  Writers refuse data roots and kit directories exposed to a Git remote. Public lab errors identify affected inputs.
+  The lab CLI accepts a request function, reports missing demo cases and distinguishes Lean errors from disagreement.
+- Worked examples accept `bettong.example-compact/1` as well as the original JSON form. Both seal the authored file.
+  The scaffold groups reference documents in a documents directory.
+- Removed the unused exception register, `Store.parser_key`, `Store.cache_get`, `Store.cache_put`,
+  `bettong.exact.interval` and `bettong.exact.contains`. The store cap and independent `check_coverage` remain.
+  See [Moving from 1.x](docs/MIGRATION.md).
+
 - Qualification selects contradiction reviews. Independent falsifiers submit findings and later gates recheck the full
   history, including two-session clearances and supported rule corrections. Restricted sources and documents require
   private publication and kits. A checked aggregate summary is available only under disclosure and overlap limits.

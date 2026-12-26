@@ -1,0 +1,198 @@
+{
+  "schema": "bettong.contract/4",
+  "investigation": "synthetic-widgets",
+  "version": 1,
+  "question": "Do the published count, min, mean and max of each invented widget match its readings?",
+  "mode": "exploratory",
+  "populations": [{"id": "widgets", "description": "Invented widgets.", "predicate": "all"}],
+  "claims": [
+    {
+      "id": "extremes",
+      "description": "Published min and max match the readings.",
+      "population_id": "widgets",
+      "check": "lab",
+      "checker_files": [{"path": "lab.py", "sha256": "c7744a2aa8f8853c91b21a905d691a75be49d792111506b410411a96f455260a"}],
+      "fields": ["published.min", "published.max", "reading.reading"],
+      "cites": [
+        {
+          "document": "manual",
+          "quote": "The published smallest and largest reading are the smallest and the largest of those readings.",
+          "place": "rule 3"
+        }
+      ],
+      "undated_because": "A widget record carries no date."
+    },
+    {
+      "id": "mean",
+      "description": "Published count and mean match the readings.",
+      "population_id": "widgets",
+      "check": "linear",
+      "undated_because": "A widget record carries no date.",
+      "expect": {"reading": {"unstated": "Only the published count says how many, and it is being checked."}},
+      "readings": [
+        {
+          "id": "as-published",
+          "description": "The count and the mean are those of the readings.",
+          "cites": [
+            {
+              "document": "manual",
+              "quote": "The published mean is the sum of those readings divided by their number.",
+              "place": "rule 2"
+            }
+          ],
+          "uses": {
+            "published.count": {"radius": {"constant": "0"}},
+            "published.mean": {"radius": {"constant": "0"}, "exact_because": "The invented values are not rounded."},
+            "reading.reading": {"radius": {"constant": "0"}, "exact_because": "The invented values are not rounded."}
+          },
+          "unknowns": {},
+          "equations": [
+            {"left": [{"field": "published.count"}], "is": "=", "right": [{"count": "reading"}]},
+            {"left": [{"field": "published.mean"}], "is": "=", "right": [{"mean": "reading.reading"}]}
+          ]
+        },
+        {
+          "id": "rounded-mean",
+          "description": "The mean may be rounded to the nearest half gram.",
+          "cites": [
+            {
+              "document": "manual",
+              "quote": "The published mean is the sum of those readings divided by their number.",
+              "place": "rule 2"
+            },
+            {
+              "document": "manual",
+              "quote": "The mean may instead be rounded to the nearest half gram, including ties.",
+              "place": "rule 6"
+            }
+          ],
+          "uses": {
+            "published.count": {"radius": {"constant": "0"}},
+            "published.mean": {"radius": {"constant": "1/4"}},
+            "reading.reading": {"radius": {"constant": "0"}, "exact_because": "The invented values are not rounded."}
+          },
+          "unknowns": {},
+          "equations": [
+            {"left": [{"field": "published.count"}], "is": "=", "right": [{"count": "reading"}]},
+            {"left": [{"field": "published.mean"}], "is": "=", "right": [{"mean": "reading.reading"}]}
+          ]
+        }
+      ]
+    }
+  ],
+  "tables": [
+    {
+      "id": "published",
+      "role": "reported",
+      "description": "The published statistics of a unit.",
+      "key": [],
+      "fields": [
+        {
+          "id": "count",
+          "meaning": "published number of readings",
+          "missing": [""],
+          "kind": "number",
+          "unit": "readings",
+          "whole": true
+        },
+        {
+          "id": "min",
+          "meaning": "published smallest reading",
+          "missing": [""],
+          "kind": "number",
+          "unit": "grams",
+          "whole": false
+        },
+        {
+          "id": "mean",
+          "meaning": "published mean reading",
+          "missing": [""],
+          "kind": "number",
+          "unit": "grams",
+          "whole": false
+        },
+        {
+          "id": "max",
+          "meaning": "published largest reading",
+          "missing": [""],
+          "kind": "number",
+          "unit": "grams",
+          "whole": false
+        }
+      ]
+    },
+    {
+      "id": "reading",
+      "role": "record",
+      "description": "The readings of a unit.",
+      "row_unit": "readings",
+      "key": ["n"],
+      "fields": [
+        {"id": "n", "meaning": "number of the reading", "missing": [""], "kind": "text"},
+        {
+          "id": "reading",
+          "meaning": "one reading",
+          "missing": [""],
+          "kind": "number",
+          "unit": "grams",
+          "whole": false
+        }
+      ]
+    }
+  ],
+  "solver": {
+    "engine": "z3",
+    "timeout_seconds": 10,
+    "independent": {"required": false, "engine": "none", "command": [], "timeout_seconds": 10}
+  },
+  "second_reader": {
+    "command": ["python3", "second_reader.py"],
+    "files": [
+      {
+        "path": "second_reader.py",
+        "sha256": "727f91dbfcc7814f94f3cc00a4af9fd0509565f7d1b7bf28eca5c60ad164070f"
+      }
+    ],
+    "timeout_seconds": 30
+  },
+  "regression": {
+    "golden_ref": "golden.csv",
+    "golden_sha256": "caf9e1ffa2a21ee46c72640635855502874db65221e6781d740296ede0d57ea8",
+    "expected": {"extremes": {"golden-1": "SAT", "golden-2": "SAT"}, "mean": {"golden-1": "SAT", "golden-2": "UNSAT"}}
+  },
+  "budgets": {"max_total_bytes": 100000, "max_objects": 10, "max_runtime_seconds": 300, "max_solver_calls": 150},
+  "policy": {"allowed_hosts": [], "publish": true, "requires_verifier_attestation": true},
+  "promotion": {"min_coverage": "2/3", "max_inconclusive": 0},
+  "publication": {
+    "csv_columns": [
+      "claim_id",
+      "unit_ref",
+      "verdict",
+      "reported.published.count",
+      "reported.published.min",
+      "reported.published.mean",
+      "reported.published.max",
+      "recomputed.min",
+      "recomputed.max"
+    ],
+    "allow_preliminary": false
+  },
+  "extensions": {},
+  "documents": [
+    {
+      "id": "manual",
+      "title": "Widget reporting manual",
+      "file": "manual.md",
+      "sha256": "32435e3b3fa0d10c1fa5ad37991a033bc689c9335aa87420f685bb9dfe99e645",
+      "text": "manual.txt",
+      "text_sha256": "32435e3b3fa0d10c1fa5ad37991a033bc689c9335aa87420f685bb9dfe99e645",
+      "from": "2026-01-01",
+      "to": null,
+      "open_because": "The manual is the edition in force."
+    }
+  ],
+  "example": {
+    "file": "example/example.json",
+    "sha256": "b97e6ed48220147d979d0e85ba632c03dbd4936a896957b6deb22aec5a50d4df"
+  }
+}

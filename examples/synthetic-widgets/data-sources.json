@@ -1,0 +1,15 @@
+{
+  "schema": "bettong.data-sources/1",
+  "sources": [
+    {
+      "id": "widgets",
+      "owner": "invented owner",
+      "endpoint_hosts": [],
+      "terms_url": "not applicable: invented data",
+      "attribution": "Synthetic widgets",
+      "credentials": {"type": "none", "ref": ""},
+      "freshness": "static",
+      "last_reviewed": {"actor": "widgets-operator", "at": "2026-01-01T00:00:00Z"}
+    }
+  ]
+}

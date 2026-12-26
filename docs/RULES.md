@@ -7,6 +7,11 @@ rule, and Bettong decides it for each unit with exact arithmetic. No lab code ru
 The example is invented. A widget oven publishes the mean temperature of each hour, and logs a temperature every 15
 minutes. One unit is one hour.
 
+Before writing JSON, identify the unit, the published quantities and the records that support them. Read the
+source documents for the permitted interpretations, units, missing codes and tolerances. State only what they support.
+When two statistics depend on the same underlying values, put their equations in one reading so one shared assignment
+must satisfy both. Checking the statistics as separate claims does not establish that joint condition.
+
 ## Tables
 
 A `reported` table holds what is published: one row for each unit, and an empty `key`. A `record` table holds the
