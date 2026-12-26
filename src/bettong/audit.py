@@ -10,6 +10,7 @@ from bettong.contracts import contract_content_sha256
 from bettong.errors import BettongError, ValidationError
 from bettong.evidence import checked_packs
 from bettong.exact import parse_rational
+from bettong.rules import compile_rules
 from bettong.schemas import validate_instance
 from bettong.second import listed_sha256
 
@@ -200,8 +201,10 @@ def gate_failures(
     Codes: those of check_coverage after its recount; missing_units (also an audit without records);
     blocked_units; inconclusive_overrun (against promotion.max_inconclusive); contract_mismatch, also for a frame
     kind that is not FRAME_KIND of the contract's mode, and for a second_reader that is not the contract's: the
-    reason it gives, or the digest of its files, the expected pairs of each claim and the "lab" claims.
-    Contradictory units never fail a gate. No side effects.
+    reason it gives, or the digest of its files, its tables, the expected pairs of each claim and the "lab" claims;
+    audit_mismatch, for its counts of rows and verdicts that the claims cannot have; and second_reader_undecided
+    (unless the contract is exploratory) when a "lab" pair was decided by one reader only. Contradictory units
+    never fail a gate. No side effects.
     """
     counts = _total(claims)
     failures = [failure_from(problem) for problem in _coverage_problems(audit, contract, claims)]
@@ -210,14 +213,8 @@ def gate_failures(
         failures.append(
             {"code": "contract_mismatch", "next_action": f"Rebuild the audit with frame kind {kind!r}."}
         )
-    counted = all(failure["code"] != "count_mismatch" for failure in failures)  # else its pairs say nothing
-    if counted and not _second_fits(audit["second_reader"], contract["second_reader"], claims):
-        failures.append(
-            {
-                "code": "contract_mismatch",
-                "next_action": "Rebuild the audit with the contract's second reader.",
-            }
-        )
+    if all(failure["code"] != "count_mismatch" for failure in failures):  # else its pairs say nothing
+        failures += _second_failures(audit["second_reader"], contract, claims)
     if any(found["missing"] > 0 for found in claims.values()) or not counts["processed"]:
         failures.append(
             {
@@ -248,17 +245,59 @@ def failure_from(error: BettongError) -> dict[str, str]:
     return {"code": error.code, "next_action": f"{error.next_action} ({error.message})"}
 
 
-def _second_fits(
-    found: Mapping[str, Any], declared: Mapping[str, Any], claims: Mapping[str, Mapping[str, Any]]
-) -> bool:
+def _second_failures(
+    found: Mapping[str, Any], contract: Mapping[str, Any], claims: Mapping[str, Mapping[str, Any]]
+) -> list[dict[str, str]]:
+    """Return the gates that the audit's second_reader fails: contract_mismatch (not the contract's), audit_mismatch
+    (counts that the claims cannot have) and, unless the contract is exploratory, second_reader_undecided (a "lab"
+    pair that only one reader decided).
+    """
+    declared = contract["second_reader"]
     if "none_because" in declared:
-        return dict(found) == dict(declared)
-    return (
-        found.get("program_sha256") == listed_sha256(declared["files"])
-        and found["pairs"] == {claim_id: counts["expected"] for claim_id, counts in claims.items()}
-        and found["verdicts"].keys()
-        == {claim_id for claim_id, counts in claims.items() if counts["check"] == "lab"}
+        fits = dict(found) == dict(declared)
+    else:
+        fits = (
+            found.get("program_sha256") == listed_sha256(declared["files"])
+            and found["rows"].keys() == {table["id"] for table in contract["tables"]}
+            and found["pairs"] == {claim_id: counts["expected"] for claim_id, counts in claims.items()}
+            and found["verdicts"].keys()
+            == {claim_id for claim_id, counts in claims.items() if counts["check"] == "lab"}
+        )
+    if not fits:
+        return [
+            {
+                "code": "contract_mismatch",
+                "next_action": "Rebuild the audit with the contract's second reader.",
+            }
+        ]
+    if "none_because" in declared:
+        return []
+    rules = compile_rules(contract["tables"], contract["claims"])
+    decided = {
+        claim_id: counts["compatible"] + counts["contradictory"] for claim_id, counts in claims.items()
+    }
+    # A decided pair has a row in every table of its claim, and each of ours is agreed or decided by us alone.
+    impossible = any(
+        found["rows"][table] < decided[claim_id]
+        for claim_id in claims
+        for table in rules.claim_tables(claim_id)
+    ) or any(
+        said["agreed"] + said["first_decides"] != decided[claim_id]
+        or said["second_decides"] > claims[claim_id]["expected"] - decided[claim_id]
+        for claim_id, said in found["verdicts"].items()
     )
+    if impossible:
+        action = "Rebuild the audit: its second reader's counts do not fit its claims."
+        return [{"code": "audit_mismatch", "next_action": action}]
+    alone = sorted(
+        claim_id
+        for claim_id, said in found["verdicts"].items()
+        if said["first_decides"] or said["second_decides"]
+    )
+    if contract["mode"] == "exploratory" or not alone:
+        return []
+    action = f"Find out why only one reader decides pairs of {', '.join(alone)}, then fix that side."
+    return [{"code": "second_reader_undecided", "next_action": action}]
 
 
 def _total(claims: Mapping[str, Mapping[str, int]]) -> dict[str, int]:

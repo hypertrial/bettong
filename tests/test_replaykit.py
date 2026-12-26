@@ -149,7 +149,7 @@ def make_parts(
         expected_refs=refs,
         inputs={},
         made_by=MADE_BY,
-        second_reader=second_reader(contract, refs),
+        second_reader=second_reader(contract, refs, records),
     )
     audit = evidenced(audit)
     _, files = derive_publication(evidence_rows(evidence), contract["publication"]["csv_columns"])
@@ -1024,7 +1024,7 @@ def test_a_kit_is_fully_replayed_only_when_every_decisive_record_is_verified_and
         expected_refs=[("mean", unit) for unit in CASES],
         inputs={},
         made_by=MADE_BY,
-        second_reader=second_reader(CONTRACT, [("mean", unit) for unit in CASES]),
+        second_reader=second_reader(CONTRACT, [("mean", unit) for unit in CASES], records),
     )
     audit = evidenced(audit)
     build_replay_kit(tmp_path / "kit", **{**parts, "evidence": evidence, "audit": audit})
@@ -1066,3 +1066,20 @@ def test_the_schema_of_a_kit_record_is_checked_once(kit: Path, monkeypatch: pyte
     monkeypatch.setattr(evidence, "validate_instance", counting)
     result = verify_replay_kit(kit, solver=run_solver)
     assert len(checked) == result.verified + result.inconclusive
+
+
+@pytest.mark.parametrize("edit", ["verdicts", "rows"])
+def test_a_kit_without_a_manifest_holds_the_second_readers_counts_to_the_audit(
+    tmp_path: Path, edit: str
+) -> None:
+    parts = make_parts()
+    del parts["manifest"], parts["attestation"]
+    verify_replay_kit(write_kit(tmp_path / "honest", parts))
+    block = parts["audit"]["second_reader"]
+    if edit == "rows":
+        counted = {**block, "rows": dict.fromkeys(block["rows"], 0)}
+    else:
+        said = block["verdicts"]["mean"]
+        counted = {**block, "verdicts": {"mean": {**said, "agreed": said["agreed"] + 1}}}
+    parts["audit"] = {**parts["audit"], "second_reader": counted}
+    refusal(lambda: verify_replay_kit(write_kit(tmp_path / "kit", parts)), "audit_mismatch")

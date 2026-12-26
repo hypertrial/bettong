@@ -5,11 +5,12 @@ import heapq
 import os
 import re
 import secrets
+import shutil
 import stat
 import struct
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from itertools import islice
 from pathlib import Path
 from types import TracebackType
@@ -54,7 +55,7 @@ def sort_key(*parts: str) -> bytes:
 
 class Store:
     """A data root holding raw/<sha256>, cache/<parser_key>/<digest>, assets/<digest>.json|jsonl|zip and two
-    pointers, plus scratch/ for the sorted runs of sorted_lines.
+    pointers, plus scratch/ for the sorted runs of sorted_lines and the second reader's private folders.
 
     An instance is not thread-safe and must not be shared between threads.
 
@@ -72,7 +73,7 @@ class Store:
         Params: max_total_bytes caps the bytes in raw, cache, assets, scratch and the pointers (None: no cap);
         readonly takes no lock and creates nothing.
         Side effects of a writer: creates root and its folders when missing, takes the lock, and deletes
-        temporary and scratch files a crashed writer left in the folders.
+        temporary files a crashed writer left in the folders, and everything in scratch/.
         Raises PreconditionError (data_root_not_absolute, data_root_unsafe, data_root_missing for a reader,
         file_unreadable, platform_unsupported, write_failed) and BlockedError (store_locked, retryable).
         """
@@ -401,10 +402,15 @@ class Store:
             raise _unsupported(f"the data root does not support file locks: {error.strerror}") from error
 
     def _sweep(self) -> int:
-        """Create missing folders, delete leftover temporary and scratch files and return the bytes held."""
+        """Create missing folders, delete leftover temporary files and all of scratch/, and return the bytes held."""
         total = sum(_size(self._pointer(name)) for name in ("latest", "candidate"))
         for name in _FOLDERS:
-            for parent, _, files in self._folder(name).walk(on_error=_raise):
+            folder = self._folder(name)
+            if name == "scratch":  # a killed run leaves the second reader's folder here
+                for entry in folder.iterdir():
+                    if entry.is_dir() and not entry.is_symlink():
+                        _remove_tree(entry)
+            for parent, _, files in folder.walk(on_error=_raise):
                 for file in files:
                     if name == "scratch" or _TEMPORARY.fullmatch(file):
                         (parent / file).unlink()
@@ -555,9 +561,15 @@ def pack_values(path: Path, data: bytes, *, canonical: bool = True) -> list[Any]
     if lines.pop() or not lines or not all(lines):
         raise _corrupt(path)
     values = [loads_strict(line) for line in lines]
-    # One encode of the whole list equals the joined lines only when every line is canonical.
-    if canonical and canonical_json_bytes(values) != b"[" + b",".join(lines) + b"]":
-        raise _corrupt(path)
+    # One encode of a list equals its joined lines only when every line is canonical. A thousand lines at a time:
+    # one encode of the whole pack grew the resident size with every pack read. All are encoded before the verdict.
+    if canonical:
+        same = [
+            canonical_json_bytes(values[at : at + 1000]) == b"[" + b",".join(lines[at : at + 1000]) + b"]"
+            for at in range(0, len(values), 1000)
+        ]
+        if not all(same):
+            raise _corrupt(path)
     return values
 
 
@@ -595,6 +607,22 @@ def _writing(path: Path) -> Iterator[None]:
 def _open_no_follow(path: str, flags: int) -> int:
     # O_NONBLOCK keeps a FIFO from hanging the open; it has no effect on regular files.
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+
+
+def _remove_tree(root: Path) -> None:
+    """Delete root, also after a program took away permissions, or put a link in its place."""
+    if root.is_symlink():
+        root.unlink()
+        return
+    with suppress(OSError):
+        root.chmod(0o700)
+    for parent, folders, _ in os.walk(root):
+        for name in folders:
+            path = os.path.join(parent, name)
+            if not os.path.islink(path):
+                with suppress(OSError):
+                    os.chmod(path, 0o700)
+    shutil.rmtree(root, ignore_errors=True)
 
 
 def _raise(error: OSError) -> None:

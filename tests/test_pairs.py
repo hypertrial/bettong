@@ -189,7 +189,7 @@ def two(
     **adapters: Any,
 ) -> Lab:
     """A frozen lab with the two claims. second adds options to the second reader's, which expects PAIRS and gives
-    no verdict. adapters replace the lab's own.
+    the true verdicts. adapters replace the lab's own.
     """
     root.mkdir(exist_ok=True)
     lab = Lab(
@@ -439,7 +439,8 @@ def answering(verdict: str, **says: Any) -> Checker:
 def test_only_a_decision_needs_values_to_show(tmp_path: Path, verdict: str, says: dict[str, Any]) -> None:
     """The unit is healthy. UNKNOWN and TIMEOUT stay, so max_inconclusive still counts them."""
     decisive = verdict in ("SAT", "UNSAT")
-    lab = two(tmp_path, checker=answering(verdict, **says))
+    second = {"verdicts": {TOP: {"w2": "UNKNOWN"}}}  # the second reader leaves it open too
+    lab = two(tmp_path, checker=answering(verdict, **says), second=second)
     with lab.open() as run:
         lab.advance(run, "build_audit_report")
         if decisive:
@@ -632,7 +633,8 @@ def test_a_claim_with_no_expected_pair_fails(tmp_path: Path) -> None:
 )
 def test_inconclusive_and_blocked_stay_totals(tmp_path: Path, verdict: str, allowed: int, code: str) -> None:
     forced = {(AVG, "w2"): verdict, (TOP, "w3"): verdict}  # one of each claim
-    lab = two(tmp_path, checker=Checker(forced), inconclusive=allowed)
+    second = {"verdicts": {AVG: {"w2": "UNKNOWN"}, TOP: {"w3": "UNKNOWN"}}}  # open for both readers
+    lab = two(tmp_path, checker=Checker(forced), inconclusive=allowed, second=second)
     assert qualification(lab) == {code}
 
 

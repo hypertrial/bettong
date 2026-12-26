@@ -33,6 +33,8 @@ from lab import (
     write_json,
 )
 
+import bettong.second
+import bettong.store
 from bettong import contracts, evidence, pipeline, replaykit
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.cli import main
@@ -443,8 +445,10 @@ def test_a_bad_record_in_the_middle_is_refused_every_time(at: At, bad: str) -> N
 
 
 @pytest.mark.parametrize("verdict", ["SAT", "UNSAT"])
-def test_a_flipped_verdict_resealed_does_not_replay(at: At, verdict: str) -> None:
-    lab = at(CHECK)
+def test_a_flipped_verdict_resealed_does_not_replay(tmp_path: Path, verdict: str) -> None:
+    # The second reader leaves these two open, so that the replay is what meets the flipped one.
+    lab = make(tmp_path / "lab", second={"verdicts": {"mean": {unit(0): "UNKNOWN", unit(1): "UNKNOWN"}}})
+    lab.reach(CHECK)
     with lab.open() as run:
         found = entries(run)
         first, second = loaded(run, found[0])  # units 0 (SAT) and 1 (UNSAT)
@@ -1264,6 +1268,8 @@ def large(root: Path, units: int) -> Lab:
 def measure(root: Path, units: int, step: str) -> dict[str, float]:
     """Run one step in this process, and return its seconds and the peak of the process."""
     pipeline.PACK_UNITS = 1000  # ten packs at the small size too
+    # Caps small enough that the small size fills the buffers of sorts and of the second reader's packs too.
+    bettong.store.MAX_HELD, bettong.second._PACK_BYTES = 2_000, 1 << 16
     import resource
 
     start = time.monotonic()
@@ -1339,8 +1345,8 @@ def test_peak_memory_from_the_check_on_does_not_grow_with_the_population(tmp_pat
     print(grown)
     # Up to validate_population the names of all units are held once; test_streaming.py bounds that, with real rows.
     del grown["population"]
-    # These sort or hold packs of the second reader's lines: buffers with a cap that the small size does not fill.
-    for step in ("readers", "audit", "attestation"):
-        del grown[step]
-        assert found[step][100_000]["peak"] - found[step][10_000]["peak"] <= 100 * 2**20, (step, found)
+    # shortcut: the audit merges two sorts of verdicts and grows about 20 MB from 55, more than 1.3 times; bound it
+    # by the ratio again once that is found to be more than the merges' buffers.
+    del grown["audit"]
+    assert found["audit"][100_000]["peak"] - found["audit"][10_000]["peak"] <= 40 * 2**20, found["audit"]
     assert {step: ratio for step, ratio in grown.items() if ratio > 1.3} == {}, found

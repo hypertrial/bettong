@@ -1025,3 +1025,18 @@ def test_make_verify_passes_for_a_lab_without_a_re_decider(tmp_path: Path) -> No
     result = _make_for_real(repo, data, "verify")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "check --repo" in result.stdout
+
+
+def test_the_second_readers_stub_writes_at_most_a_thousand_units_on_a_line(
+    scaffolded: Scaffolded, tmp_path: Path
+) -> None:
+    code = (scaffolded.repo / "contracts" / scaffolded.slug / "second_reader.py").read_text(encoding="utf-8")
+    stub: dict[str, Any] = {"__name__": "stub"}
+    exec(compile(code, "second_reader.py", "exec"), stub)
+    stub["rows"] = lambda path: ((f"u{n:04d}", "published", {}) for n in range(2500))
+    job = {"sources": [{"path": "raw", "sha256": "0" * 64}], "claims": [{"id": "mean"}]}
+    job["output"] = str(tmp_path / "output.jsonl")
+    write(tmp_path / "job.json", json.dumps(job))
+    stub["main"](str(tmp_path / "job.json"))
+    written = [json.loads(line) for line in Path(job["output"]).read_text(encoding="utf-8").splitlines()]
+    assert [len(line["pairs"][1]) for line in written if "pairs" in line] == [1000, 1000, 500]

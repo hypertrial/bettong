@@ -1,10 +1,12 @@
 """The second reader: a separate program that reads the raw files again, and the comparison with its output.
 
-run_second runs the program on copies of its own files and of the raw files, and sorts what it writes to disk.
+run_second runs the program on copies of its own files and of the raw files, in a folder of the store's scratch
+that the next writer of the store empties when a run was killed, and sorts what it writes to disk.
 The three compare functions set that beside our rows, pairs and verdicts, which they take in sorted order.
 Nothing here knows of the ledger.
 The program is limited in time and output to stop accidents, not a determined author: it runs as the same user,
-with the network and the disk, and a process it starts in a session of its own is not killed.
+with the network and the disk, and a process it starts in a session of its own is not killed. A program that is
+running when Bettong itself is killed runs on, without a timeout.
 """
 
 import contextlib
@@ -22,7 +24,7 @@ import tempfile
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -34,7 +36,7 @@ from bettong.canonical import canonical_json_bytes, digest_of, loads_strict
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
 from bettong.leanbridge import is_command, kill_group
 from bettong.solver import DECISIVE, Verdict, check_timeout
-from bettong.store import Store, _open_no_follow, sort_key
+from bettong.store import Store, _open_no_follow, _remove_tree, sort_key
 
 MAX_OUTPUT_BYTES = 1 << 33  # the output file: a million units of 24 rows are a few GiB
 MAX_LINE_BYTES = 1 << 26
@@ -60,6 +62,8 @@ class Second:
     verdict_packs: tuple[str, ...]  # [claim_id, unit_ref, verdict] of the pairs of "lab" claims
     fields: dict[str, tuple[str, ...]]  # the declared fields of each table, in order
     store: Store = field(repr=False, compare=False)
+    # Raises when the caller's budget has run out: called while the packs are read.
+    tick: Callable[[], object] = field(default=lambda: None, repr=False, compare=False)
 
 
 @dataclass
@@ -146,15 +150,17 @@ def run_second(
     tables: Sequence[Mapping[str, Any]],
     claims: Sequence[Mapping[str, Any]],
     store: Store,
+    tick: Callable[[], object] = lambda: None,
 ) -> Second:
     """Run the second reader over the raw files, and return what it wrote, sorted on disk.
 
     Params: folder and files as program_sha256; command is the program and its arguments, an argument that is a
     listed path standing for that file, and the first word an absolute or listed path or a name on PATH;
     sources are the registry entries of the raw files, each with "id" and "sha256"; tables and claims are
-    those of a valid contract; store holds the raw files and is open for writing.
+    those of a valid contract; store holds the raw files and is open for writing. tick is called while the output
+    is read, sorted and, later, compared: it raises when the caller has no time left.
 
-    The program runs in a private copy of its files, with the path of job.json as its last argument, only PATH,
+    The program runs in a private copy of its files in the store's scratch folder, with the path of job.json as its last argument, only PATH,
     HOME, TMPDIR and LANG, and no standard input or output. job.json holds sources (each with the "path" of a
     read-only copy), tables, claims and "output", the file of JSON lines it must write:
     {"rows": [unit_ref, table, source_sha256, [{field: text}, ...]]}, {"pairs": [claim_id, [unit_ref, ...]]}
@@ -172,7 +178,7 @@ def run_second(
     check_timeout(timeout_seconds)
     store.require_writer()
     digest = program_sha256(folder, files)
-    with _private_folder() as root:
+    with _private_folder(store) as root:
         output = root / "output.jsonl"
         program = root / "program"
         hashes = [source["sha256"] for source in sources]
@@ -200,7 +206,7 @@ def run_second(
         fields = {table["id"]: tuple(item["id"] for item in table["fields"]) for table in tables}
         checks = {claim["id"]: claim["check"] for claim in claims}
         with _open_output(output) as handle:
-            return _sorted_output(handle, digest, fields, checks, set(hashes), store)
+            return _sorted_output(handle, digest, fields, checks, set(hashes), store, tick)
 
 
 def compare_rows(second: Second, ours: Iterable[tuple[str, str, str, Mapping[str, str]]]) -> Differences:
@@ -234,7 +240,7 @@ def compare_rows(second: Second, ours: Iterable[tuple[str, str, str, Mapping[str
             for line in sorted(found):
                 yield key, line
 
-    theirs = ((sort_key(json.loads(line)[0]), line) for line in _lines(second.store, second.row_packs))
+    theirs = ((sort_key(json.loads(line)[0]), line) for line in _lines(second, second.row_packs))
     differences = Differences()
     for side, line in _apart(theirs, lines()):
         unit, table, source, texts = json.loads(line)
@@ -249,7 +255,7 @@ def compare_pairs(second: Second, ours: Iterable[tuple[str, str]]) -> Difference
 
     Raises BettongError (internal: ours is out of order) and the errors of Store.get_pack_bytes. No side effects.
     """
-    theirs = ((sort_key(*json.loads(line)), line) for line in _lines(second.store, second.pair_packs))
+    theirs = ((sort_key(*json.loads(line)), line) for line in _lines(second, second.pair_packs))
 
     def mine() -> Iterator[tuple[bytes, bytes]]:
         previous = b""
@@ -283,7 +289,7 @@ def compare_verdicts(second: Second, ours: Iterable[tuple[str, str, str]]) -> Di
 
     theirs = (
         (sort_key(claim_id, unit), verdict)
-        for claim_id, unit, verdict in map(json.loads, _lines(second.store, second.verdict_packs))
+        for claim_id, unit, verdict in map(json.loads, _lines(second, second.verdict_packs))
     )
     other = next(theirs, None)
 
@@ -338,9 +344,10 @@ def _apart(
             our = next(ours, None)
 
 
-def _lines(store: Store, packs: Sequence[str]) -> Iterator[bytes]:
+def _lines(second: Second, packs: Sequence[str]) -> Iterator[bytes]:
     for digest in packs:
-        yield from store.get_pack_bytes(digest).split(b"\n")[:-1]
+        second.tick()
+        yield from second.store.get_pack_bytes(digest).split(b"\n")[:-1]
 
 
 def _open_listed(folder: Path, path: str) -> io.BufferedReader:
@@ -408,29 +415,13 @@ def _writing() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _private_folder() -> Iterator[Path]:
+def _private_folder(store: Store) -> Iterator[Path]:
     with _writing():
-        root = Path(tempfile.mkdtemp(prefix="bettong-second-")).resolve()
+        root = Path(tempfile.mkdtemp(prefix="second-", dir=store.root / "scratch")).resolve()
     try:
         yield root
     finally:
-        _remove(root)
-
-
-def _remove(root: Path) -> None:
-    """Delete root, also after the program took away permissions, or put a link in its place."""
-    if root.is_symlink():
-        root.unlink()
-        return
-    with contextlib.suppress(OSError):
-        root.chmod(0o700)
-    for parent, folders, _ in os.walk(root):
-        for name in folders:
-            path = os.path.join(parent, name)
-            if not os.path.islink(path):
-                with contextlib.suppress(OSError):
-                    os.chmod(path, 0o700)
-    shutil.rmtree(root, ignore_errors=True)
+        _remove_tree(root)
 
 
 def _run(argv: list[str], name: str, root: Path, timeout_seconds: float) -> None:
@@ -539,7 +530,14 @@ def _open_output(path: Path) -> IO[bytes]:
 class _Reader:
     """Turns the lines of the output into the items to sort, and counts the rows."""
 
-    def __init__(self, fields: Mapping[str, tuple[str, ...]], checks: Mapping[str, str], sources: set[str]):
+    def __init__(
+        self,
+        fields: Mapping[str, tuple[str, ...]],
+        checks: Mapping[str, str],
+        sources: set[str],
+        tick: Callable[[], object],
+    ):
+        self.tick = tick
         self.fields = {table: dict.fromkeys(names) for table, names in fields.items()}
         self.checks = checks
         self.sources = sources
@@ -548,6 +546,7 @@ class _Reader:
     def items(self, handle: IO[bytes]) -> Iterator[tuple[bytes, bytes]]:
         total = number = 0
         while line := handle.readline(MAX_LINE_BYTES + 2):
+            self.tick()
             number += 1
             total += len(line)
             if len(line.removesuffix(b"\n")) > MAX_LINE_BYTES:
@@ -650,9 +649,11 @@ def _sorted_output(
     checks: Mapping[str, str],
     sources: set[str],
     store: Store,
+    tick: Callable[[], object],
 ) -> Second:
     """Sort the lines of the output, check the pairs against each other and the verdicts, and store them."""
-    reader = _Reader(fields, checks, sources)
+    paced = _paced(tick)
+    reader = _Reader(fields, checks, sources, paced)
     rows, pairs, verdicts = _Packs(store), _Packs(store), _Packs(store)
     counts = dict.fromkeys(checks, 0)
     lab = {claim_id.encode() for claim_id, check in checks.items() if check == "lab"}
@@ -661,6 +662,7 @@ def _sorted_output(
     merged = store.sorted_lines(reader.items(handle))
     with closing(cast(Any, merged)):  # removes its scratch files, on failure too
         for key, line in merged:
+            paced()
             if key[:1] == b"r":
                 rows.add(line)
                 continue
@@ -695,7 +697,21 @@ def _sorted_output(
         verdict_packs=verdicts.done(),
         fields=fields,
         store=store,
+        tick=tick,
     )
+
+
+def _paced(tick: Callable[[], object]) -> Callable[[], None]:
+    """Return a function that calls tick at most ten times a second, cheap enough for every line."""
+    due = 0.0
+
+    def call() -> None:
+        nonlocal due
+        if time.monotonic() >= due:
+            tick()
+            due = time.monotonic() + 0.1
+
+    return call
 
 
 def _unsorted() -> BettongError:

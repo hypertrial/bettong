@@ -63,7 +63,7 @@ from lab import (
     write_redecider,
 )
 
-from bettong import pipeline
+from bettong import pipeline, second
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.contracts import load_contract
 from bettong.errors import (
@@ -222,7 +222,7 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
         "program_sha256": compared["program_sha256"],
         "rows": compared["rows"],
         "pairs": {"mean": 3},
-        "verdicts": {"mean": {"agreed": 0, "second_decides": 0, "first_decides": 2}},
+        "verdicts": {"mean": {"agreed": 2, "second_decides": 0, "first_decides": 0}},
     }
     assert attestation["subject_digest"] == manifest["claim_digest"]
     assert attestation["ledger_ref"] == by_phase[CANDIDATE]["hash"]
@@ -244,8 +244,8 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     assert manifest["attestation"] == digest_of(attestation)
     rows = sum(compared["rows"].values())
     assert manifest["result"] == (
-        f"1 of 3 published means disagree A second reader read the raw files again and agreed on {rows} rows and "
-        "3 pairs."
+        f"1 of 3 published means disagree A second reader read the raw files again and agreed on {rows} rows, 3 "
+        "pairs and 2 verdicts."
     )
     assert {source["url"] for source in manifest["sources"]} == {FEED_URL, "local:archive"}
 
@@ -263,9 +263,9 @@ def test_clean_run_to_a_promoted_edition(at: At) -> None:
     [
         ({"skip": ["widget-2"]}, "readers_disagree"),
         ({"verdicts": {"mean": {"widget-2": "SAT"}}}, "verdicts_disagree"),
-        ({"verdicts": {"mean": {"widget-1": "SAT"}}}, "audit_mismatch"),
+        ({"verdicts": {"mean": {"widget-1": "UNKNOWN"}}}, "audit_mismatch"),
     ],
-    ids=["rows", "verdict", "decides more"],
+    ids=["rows", "verdict", "decides less"],
 )
 def test_the_second_reader_runs_again_at_attestation(at: At, options: Changes, code: str) -> None:
     lab = at(CANDIDATE)
@@ -393,6 +393,8 @@ def deciding(verdict: str) -> Changes:
 
 WRONG_CONTROL = (*CONTROLS, control("wrong", FEASIBLE, Verdict.UNSAT))
 NOT_PUBLIC = {"policy": {**exploratory_contract()["policy"], "publish": False}}
+# The second reader leaves widget-2 open, as a checker may.
+LEFT_OPEN = {"second": {"units": list(CASES), "verdicts": {"mean": {"widget-2": "UNKNOWN"}}}}
 # Name: contract changes, adapter changes, failed gates. Each run passes every phase before qualification.
 GATES: dict[str, tuple[Changes, Changes, set[str]]] = {
     "coverage": (promotion(min_coverage="5/7"), {}, {"claim_coverage_below_minimum"}),
@@ -401,12 +403,17 @@ GATES: dict[str, tuple[Changes, Changes, set[str]]] = {
         {"reader": Reader()},
         {"missing_units"},
     ),
-    "inconclusive": (promotion(min_coverage="1/3"), deciding("UNKNOWN"), {"inconclusive_overrun"}),
-    "blocked": (promotion(min_coverage="1/3"), deciding("ERROR"), {"blocked_units"}),
+    "alone": (LEFT_OPEN, {}, {"second_reader_undecided"}),
+    "inconclusive": (
+        {**promotion(min_coverage="1/3"), **LEFT_OPEN},
+        deciding("UNKNOWN"),
+        {"inconclusive_overrun"},
+    ),
+    "blocked": ({**promotion(min_coverage="1/3"), **LEFT_OPEN}, deciding("ERROR"), {"blocked_units"}),
     "control": ({}, {"controls": WRONG_CONTROL}, {"negative_control_failed"}),
     "publish": (NOT_PUBLIC, {}, {"publish_disabled"}),
     "several": (
-        {**promotion(min_coverage="1"), **NOT_PUBLIC},
+        {**promotion(min_coverage="1"), **NOT_PUBLIC, **LEFT_OPEN},
         {"controls": WRONG_CONTROL, **deciding("TIMEOUT")},
         {
             "claim_coverage_below_minimum",
@@ -484,7 +491,7 @@ def sign(
 
 
 def test_gates_at_their_limits_pass(tmp_path: Path) -> None:
-    lab = publishable(tmp_path, **promotion(min_coverage="1/3", max_inconclusive=1))
+    lab = publishable(tmp_path, **promotion(min_coverage="1/3", max_inconclusive=1), **LEFT_OPEN)
     lab.reach(PROMOTE, **deciding("UNKNOWN"))
     assert len(published(lab)) == 3
 
@@ -2289,7 +2296,9 @@ def test_qualification_compares_the_rows_with_the_packs_of_rows(
         found["readings"] = found["readings"][:-1]  # and everything after it derived from what is left
         return found
 
-    lab = publishable(tmp_path, **changes)
+    # The second reader leaves every unit open, so that qualification is what meets the other rows.
+    said = {"mean": dict.fromkeys(CASES, "UNKNOWN")}
+    lab = publishable(tmp_path, second={"units": list(CASES), "verdicts": said}, **changes)
     with monkeypatch.context() as patch:
         patch.setattr(pipeline, "_claim_rows", shortened)
         lab.reach("build_audit_report")
@@ -2311,3 +2320,38 @@ def test_a_verdict_that_was_not_confirmed_word_for_word_is_counted(
     lab.reach("qualify_investigation")
     with lab.open() as run:
         assert asset(run, "qualification")["unproven"] == {"mean": 3}
+
+
+def test_a_falsifier_may_compare_again_and_a_disagreement_then_blocks_promotion(at: At) -> None:
+    lab = at(ATTEST)
+    with amiss(lab, skip=["widget-2"]), lab.open("session-3", role="falsifier") as run:
+        refused("readers_disagree", lab.phase, run, "compare_readers")
+    with lab.open() as run:
+        refused("attestation_outdated", lab.phase, run, PROMOTE)
+    assert published(lab) == {}
+
+
+@pytest.mark.parametrize(("last", "phase"), [("validate_population", "compare_readers"), (CANDIDATE, ATTEST)])
+def test_a_second_reader_that_changes_a_raw_file_is_refused(at: At, last: str, phase: str) -> None:
+    lab = at(last)
+    with lab.open(**(VERIFIER if phase == ATTEST else {})) as run:
+        raw = run.store.raw_path(asset(run, "sources")[0]["sha256"])
+        with amiss(lab, damage=str(raw)):
+            refused("object_corrupt", lab.phase, run, phase)
+
+
+@pytest.mark.parametrize(("module", "name"), [(second, "_sorted_output"), (pipeline, "compare_rows")])
+def test_the_budget_may_run_out_while_the_second_reader_is_read(
+    at: At, monkeypatch: pytest.MonkeyPatch, module: Any, name: str
+) -> None:
+    lab = at("validate_population")
+    real = getattr(module, name)
+    with lab.open() as run:
+
+        def late(*args: Any) -> Any:
+            run.usage.runtime_seconds = run.policy.max_runtime_seconds
+            return real(*args)
+
+        monkeypatch.setattr(module, name, late)
+        error = refused("budget_exceeded", lab.phase, run, "compare_readers")
+    assert "second reader" in error.message

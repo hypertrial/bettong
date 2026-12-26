@@ -1005,7 +1005,7 @@ def frozen_study(
         claims=[CLAIMS[0]],
         checker=Checker(decides_by_mean),
         controls=controls,
-        second_reader=second_reader(root, pairs=pairs(U, claims=("mean",))),
+        second_reader=second_reader(root, pairs=pairs(U, claims=("mean",)), verdicts={"mean": {U: "SAT"}}),
         regression={"golden_ref": "golden.json", "golden_sha256": sha256, "expected": {"mean": expected}},
     )
     (root / "golden.json").write_text(json.dumps(golden), encoding="utf-8")

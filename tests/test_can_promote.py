@@ -84,7 +84,7 @@ def valid(
         expected_refs=pairs,
         inputs={"feed": DIGEST_A},
         made_by=MADE_BY,
-        second_reader=second_reader(document, pairs),
+        second_reader=second_reader(document, pairs, [record for pack in packs for record in pack]),
     )
     return {
         "contract": document,
@@ -451,3 +451,22 @@ def test_what_stops_the_reading_of_the_packs_is_raised_and_not_judged(error: Bet
     with pytest.raises(BettongError) as caught:
         can_promote(**{**case, "evidence": Unreadable()})
     assert caught.value is error
+
+
+@pytest.mark.parametrize(
+    ("said", "rows", "code"),
+    [
+        ({"agreed": 2, "first_decides": 1}, 3, "second_reader_undecided"),
+        ({"agreed": 2}, 3, "audit_mismatch"),  # one decision of ours is neither agreed nor ours alone
+        ({"second_decides": 1}, 3, "audit_mismatch"),  # there is no pair that we left open
+        ({}, 2, "audit_mismatch"),  # three decided units cannot come from two rows
+    ],
+    ids=["ours alone", "a decision lost", "theirs alone", "too few rows"],
+)
+def test_the_second_readers_counts_must_fit_the_claims(said: dict[str, int], rows: int, code: str) -> None:
+    case = valid()
+    block = case["audit"]["second_reader"]
+    changed = {**block["verdicts"], "mean": {**block["verdicts"]["mean"], **said}}
+    counted = {**block, "verdicts": changed, "rows": dict.fromkeys(block["rows"], rows)}
+    case["audit"] = {**case["audit"], "second_reader": counted}
+    assert gate(case) == {code}

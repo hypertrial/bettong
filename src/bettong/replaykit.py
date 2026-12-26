@@ -421,6 +421,8 @@ def _check_content(
         failed.append("exploratory_not_promotable")
     if "count_mismatch" in failed:
         raise _refused("kit_audit_mismatch", "the audit's counts do not match its packs")
+    if "audit_mismatch" in failed:
+        raise _refused("audit_mismatch", "the second reader's counts in the audit do not fit its claims")
     if "contract_mismatch" in failed:
         raise _refused(
             "contract_mismatch", "the audit's frame kind or second reader is not that of the contract"

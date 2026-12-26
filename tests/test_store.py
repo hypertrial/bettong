@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import os
+import random
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -11,6 +12,8 @@ from typing import Any
 
 import pytest
 
+from bettong import store as store_module
+from bettong.canonical import canonical_json_bytes, loads_strict
 from bettong.errors import BettongError, BlockedError, PolicyDeniedError, PreconditionError, ValidationError
 from bettong.store import Store
 
@@ -608,3 +611,38 @@ def test_parser_key_binds_content_order_extras_and_interpreter_but_not_path(
     with pytest.raises(PreconditionError) as caught:
         Store.parser_key([tmp_path / "absent"])
     assert caught.value.code == "file_missing"
+
+
+def test_the_lines_of_a_pack_are_encoded_a_thousand_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One encode of a whole pack grew the resident size with every pack read."""
+    sizes: list[int] = []
+    real = store_module.canonical_json_bytes
+
+    def counted(value: Any) -> bytes:
+        sizes.append(len(value))
+        return real(value)
+
+    monkeypatch.setattr(store_module, "canonical_json_bytes", counted)
+    assert store_module.pack_values(Path("pack"), b"1\n" * 2500) == [1] * 2500
+    assert sizes == [1000, 1000, 500]
+
+
+def test_the_check_by_thousands_accepts_what_one_encode_of_the_pack_accepts() -> None:
+    lines = [b"1", b'"a"', b'{"a":1,"b":2}', b'{"b":2,"a":1}', b"[1, 2]", b"1.0", b'"\\u0061"', b"[[1],2]"]
+    draw = random.Random(11)
+    for _ in range(60):
+        chosen = [draw.choice(lines[:3]) for _ in range(draw.choice([1, 999, 1000, 1001, 2500]))]
+        for _ in range(draw.choice([0, 0, 1, 2])):
+            chosen[draw.randrange(len(chosen))] = draw.choice(lines)
+        data = b"".join(line + b"\n" for line in chosen)
+        try:
+            values = [loads_strict(line) for line in chosen]
+            expected = None if canonical_json_bytes(values) == b"[" + b",".join(chosen) + b"]" else "refused"
+        except BettongError as error:
+            expected = error.code
+        try:
+            assert store_module.pack_values(Path("pack"), data) == [loads_strict(line) for line in chosen]
+            found = None
+        except BettongError as error:
+            found = "refused" if error.code == "object_corrupt" else error.code
+        assert found == expected, chosen

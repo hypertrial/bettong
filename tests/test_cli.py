@@ -217,7 +217,7 @@ def _audit(contract: dict[str, Any], records: list[dict[str, Any]]) -> dict[str,
         expected_refs=[("mean", record["subject"]["ref"]) for record in records],
         inputs={},
         made_by=MADE_BY,
-        second_reader=second_reader(contract, [("mean", r["subject"]["ref"]) for r in records]),
+        second_reader=second_reader(contract, [("mean", r["subject"]["ref"]) for r in records], records),
     )
     index = {"made_by": MADE_BY, "observations": "0" * 64, "packs": audit["packs"]}
     return {**audit, "inputs": {"observations": "0" * 64, "evidence": digest_of(index)}}

@@ -118,7 +118,7 @@ def test_phases_and_roles_are_those_of_the_spec() -> None:
     operator = ("operator",)
     assert list(PHASES.items()) == [
         ("freeze_contract", operator),
-        *((name, operator) for name in HERE),
+        *((name, ("operator", "falsifier") if name == "compare_readers" else operator) for name in HERE),
         ("build_audit_report", operator),
         ("qualify_investigation", ("operator", "falsifier")),
         ("build_publication_candidate", operator),
@@ -333,7 +333,7 @@ def test_every_wrong_role(tmp_path: Path) -> None:
     with lab.open() as run:
         operator = run.actor
         for name in HERE:
-            for role in wrong:
+            for role in set(wrong) - set(PHASES[name]):
                 run.actor = Actor(role, "agent-other", "session-other")
                 refused("role_not_allowed", lab.phase, run, name)
                 assert lab.ledger.events()[-1]["actor"] == run.actor.to_dict()

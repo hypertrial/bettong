@@ -92,12 +92,14 @@ def audit_of(contract: dict[str, Any], evidence: list[dict[str, Any]]) -> dict[s
         expected_refs=[(item["subject"]["grain"]["claim_id"], item["subject"]["ref"]) for item in evidence],
         inputs={},
         made_by=MADE_BY,
-        second_reader=second_reader(contract, [("mean", item["subject"]["ref"]) for item in evidence]),
+        second_reader=second_reader(
+            contract, [("mean", item["subject"]["ref"]) for item in evidence], evidence
+        ),
     )
 
 
 AUDIT = audit_of(CONTRACT, EVIDENCE)
-SENTENCE = "A second reader read the raw files again and agreed on 0 rows and 3 pairs."
+SENTENCE = "A second reader read the raw files again and agreed on 4 rows, 3 pairs and 2 verdicts."
 
 
 class Formatter:

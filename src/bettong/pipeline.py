@@ -119,7 +119,7 @@ PHASES: dict[str, tuple[str, ...]] = {
     "acquire_sources": ("operator",),
     "decode_population": ("operator",),
     "validate_population": ("operator",),
-    "compare_readers": ("operator",),
+    "compare_readers": ("operator", "falsifier"),
     "check_population": ("operator",),
     "build_audit_report": ("operator",),
     "qualify_investigation": ("operator", "falsifier"),
@@ -255,7 +255,8 @@ class Run:
     _judged_on: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _then: Callable[[], None] | None = field(default=None, init=False, repr=False)
     _aside: bool = field(default=False, init=False, repr=False)
-    _hashed: bool = field(default=False, init=False, repr=False)  # the re-decider's program, in this phase
+    # The re-decider's program, as this phase resolved and hashed it; None until the phase first starts it.
+    _program: str | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def open(
@@ -490,7 +491,7 @@ def _phase[**P](
         run.store.require_writer()  # a closed run has no lock, so it must not touch the state file
         run.ledger.verify(run.state.ledger_head)
         run._action = f"run {run.contract['mode']}"  # exploratory findings are tagged in the ledger
-        run._kept, run._judged_on, run._then, run._aside, run._hashed = {}, None, None, False, False
+        run._kept, run._judged_on, run._then, run._aside, run._program = {}, None, None, False, None
         inputs = {"contract": run.state.contract_content_sha256}
         run._started = time.monotonic()
 
@@ -513,6 +514,8 @@ def _phase[**P](
                 inputs.update(_established(run, phase))
                 _time_left(run)
                 result = work(run, *args, **kwargs)
+                if run._program is not None:  # still the program that was started, before anything has passed
+                    check_program((run._program,), run.contract["solver"]["independent"]["command_sha256"])
                 _time_left(run)
             finally:
                 _charge_runtime(run)
@@ -1185,7 +1188,8 @@ def _row_problems(rules: Rules, row: Any) -> Iterator[str]:
 @_phase
 def compare_readers(run: Run) -> PhaseResult:
     """Run the contract's second reader over the raw files, compare what it read with the packs of rows and the
-    frame, and store the asset "second". No claim is decided before this has passed.
+    frame, and store the asset "second". No claim is decided before this has passed. A falsifier may run it too:
+    a disagreement after attestation blocks promotion.
 
     The program (second.run_second) gets copies of its files and of the raw files, each with its registry entry,
     and the contract's tables and claims. The rows of each unit must be the same multisets, as text without the
@@ -1194,7 +1198,8 @@ def compare_readers(run: Run) -> PhaseResult:
 
     The asset holds program_sha256, rows by table and pairs by claim (both of the second reader), rows_sha256 (of
     the rows it wrote), verdict_packs, and differences: for rows and for pairs the counts and the first 100 with
-    their data. With none_because, the asset holds that reason, and no program runs.
+    their data. With none_because, the asset holds that reason, and no program runs. The raw files are hashed again
+    after the program ran (object_corrupt).
 
     Raises ValidationError: readers_disagree (after the asset is stored, and its digest is in the outputs of the
     failed event; the message counts by table and claim, without data), contract_drift, frame_mismatch and the
@@ -1213,8 +1218,22 @@ def compare_readers(run: Run) -> PhaseResult:
 
 def _read_again(run: Run, name: str) -> tuple[Second, str]:
     """Run the second reader, compare its rows and pairs with ours, and store the result as an asset, whose digest
-    is returned. Raises readers_disagree, with the asset as the output name, when they differ.
+    is returned. Raises readers_disagree, with the asset as the output name, when they differ. A budget_exceeded
+    from here says that it was at the second reader.
     """
+    try:
+        return _run_and_compare(run, name)
+    except PolicyDeniedError as error:
+        if error.code != "budget_exceeded":
+            raise
+        raise PolicyDeniedError(
+            "the runtime budget ran out while the second reader was run and compared",
+            code="budget_exceeded",
+            next_action=error.next_action,
+        ) from None
+
+
+def _run_and_compare(run: Run, name: str) -> tuple[Second, str]:
     settings = run.contract["second_reader"]
     registry = {source["id"]: source for source in _load(run, "registry")["sources"]}
     sources = [{**registry[item["id"]], **item} for item in _load(run, "sources")]
@@ -1229,11 +1248,13 @@ def _read_again(run: Run, name: str) -> tuple[Second, str]:
             run.contract["tables"],
             run.contract["claims"],
             run.store,
+            partial(_time_left, run),
         )
     except BlockedError as error:
         if error.code == "second_reader_timeout" and left < limit:
             raise out_of_time() from None
         raise
+    _hash_sources(run)  # the program ran as we do: the files must still be those acquired
     units = _load(run, "units")["packs"]
     _check_frame(run, units)
     found = {
@@ -1261,13 +1282,11 @@ def _read_again(run: Run, name: str) -> tuple[Second, str]:
 
 
 def _our_rows(run: Run) -> Iterator[tuple[str, str, str, dict[str, str]]]:
-    """Yield the rows of the packs of rows, as compare_rows takes them, holding one pack's bytes."""
+    """Yield the rows of the packs of rows, as compare_rows takes them, holding one pack."""
     fields = {table["id"]: [item["id"] for item in table["fields"]] for table in run.contract["tables"]}
     for pack in _load(run, "observations")["packs"]:
         _time_left(run)
-        # A line at a time: parsing whole packs of rows (store.get_pack) grows the resident size with every pack.
-        for line in run.store.get_pack_bytes(pack["sha256"]).split(b"\n")[:-1]:
-            unit, table, sha256, _, values = loads_strict(line)
+        for unit, table, sha256, _, values in run.store.get_pack(pack["sha256"]):
             yield unit, table, sha256, dict(zip(fields[table], values, strict=True))
 
 
@@ -1880,7 +1899,7 @@ def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
     The audit and every replay give it the same claim, rebuilt from the sealed record: the checker's ClaimResult
     without population, which a record does not hold, and with the published values that Bettong read.
     """
-    _require_contract_command(run, lean)
+    command = _require_contract_command(run, lean)
     _charge_solver(run, 1)
     claim = {
         "unit_ref": record["subject"]["ref"],
@@ -1894,8 +1913,9 @@ def _redecide(run: Run, lean: LeanBridge, record: Mapping[str, Any]) -> Any:
     }
     left = _time_left(run)
     shortened = left < lean.timeout_seconds
+    lean = copy(lean)
+    lean.command = command  # the file that was hashed, not what the name leads to by now
     if shortened:
-        lean = copy(lean)
         lean.timeout_seconds = left
     found = call_adapter("lean", partial(lean.decide, _copy(claim)))
     if shortened and isinstance(found, SolverResult) and found.verdict == Verdict.TIMEOUT:
@@ -1921,7 +1941,7 @@ def _solve(run: Run, payload: str, timeout_seconds: float) -> SolverResult:
     return found
 
 
-def _require_contract_command(run: Run, lean: LeanBridge) -> None:
+def _require_contract_command(run: Run, lean: LeanBridge) -> tuple[str, ...]:
     independent = run.contract["solver"]["independent"]
     declared = (tuple(independent["command"]), independent["timeout_seconds"])
     if (tuple(lean.command), lean.timeout_seconds) != declared:
@@ -1930,15 +1950,17 @@ def _require_contract_command(run: Run, lean: LeanBridge) -> None:
             code="command_not_allowed",
             next_action="Build the LeanBridge from solver.independent.command and timeout_seconds.",
         )
-    _require_program(run)
+    return _require_program(run)
 
 
-def _require_program(run: Run) -> None:
-    """Hash the program of solver.independent.command before a phase first uses it (check_program)."""
-    if not run._hashed:
-        independent = run.contract["solver"]["independent"]
-        check_program(independent["command"], independent["command_sha256"])
-        run._hashed = True
+def _require_program(run: Run) -> tuple[str, ...]:
+    """Return the command of solver.independent as it is to be started: its program resolved to an absolute path
+    and hashed, before a phase first uses it (check_program).
+    """
+    independent = run.contract["solver"]["independent"]
+    if run._program is None:
+        run._program = check_program(independent["command"], independent["command_sha256"])
+    return (run._program, *independent["command"][1:])
 
 
 def _frame_pairs(run: Run) -> list[tuple[str, str]]:
@@ -2009,9 +2031,9 @@ def _second_checker(run: Run) -> tuple[tuple[str, ...], float, float] | None:
     independent = run.contract["solver"]["independent"]
     if independent["engine"] != "lean":
         return None
-    _require_program(run)
+    command = _require_program(run)
     ends = time.monotonic() + _time_left(run)
-    return tuple(independent["command"]), independent["timeout_seconds"], ends
+    return command, independent["timeout_seconds"], ends
 
 
 def _population_of(run: Run, entries: Sequence[Mapping[str, Any]]) -> Iterator[tuple[str, str, int]]:
@@ -2127,6 +2149,7 @@ def _second_reader(run: Run, index: Mapping[str, Any], second: Second | None = N
         kept = _load(run, "second")
         packs = tuple(kept["verdict_packs"])
         second = Second(kept["program_sha256"], kept["rows"], kept["pairs"], (), (), packs, {}, run.store)
+        second = replace(second, tick=partial(_time_left, run))
     lab = [claim["id"] for claim in run.contract["claims"] if claim["check"] == "lab"]
     entries = [entry for entry in index["packs"] if entry["claim_id"] in lab]
     found = compare_verdicts(second, _verdicts(run, entries))
@@ -2280,7 +2303,7 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
             }
         )
     results |= {"replay": replayed, "unproven": unproven, "failures": failures}
-    if run._hashed:
+    if run._program is not None:
         results["command_sha256"] = run.contract["solver"]["independent"]["command_sha256"]
     run._kept = {name: run.store.put_asset(results)}
     _stop_on(failures, "not_qualified", f"The asset {run._kept[name]} lists what to do for each.")

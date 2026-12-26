@@ -7,7 +7,7 @@ these builders, so keep them valid against the schemas and free of domain names.
 
 import copy
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from bettong.canonical import seal_record, sha256_hex
@@ -108,18 +108,28 @@ def contract() -> dict[str, Any]:
     }
 
 
-def second_reader(contract: dict[str, Any], refs: Iterable[tuple[str, str]]) -> dict[str, Any]:
-    """The audit's second_reader for contract, when its second reader agrees on the expected pairs refs."""
+def second_reader(
+    contract: dict[str, Any], refs: Iterable[tuple[str, str]], records: Iterable[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """The audit's second_reader for contract, when its second reader agrees on the expected pairs refs and on the
+    decisions of records, with one row of each table for each decided unit.
+    """
     declared = contract["second_reader"]
     if "none_because" in declared:
         return dict(declared)
     pairs = Counter(claim_id for claim_id, _ in refs)
+    decided = Counter(
+        record["subject"]["grain"]["claim_id"] for record in records if record["verdict"] in ("SAT", "UNSAT")
+    )
     lab = [claim["id"] for claim in contract["claims"] if claim["check"] == "lab"]
     return {
         "program_sha256": listed_sha256(declared["files"]),
-        "rows": {table["id"]: 0 for table in contract["tables"]},
+        "rows": {table["id"]: max(decided.values(), default=0) for table in contract["tables"]},
         "pairs": {claim["id"]: pairs[claim["id"]] for claim in contract["claims"]},
-        "verdicts": {claim_id: {"agreed": 0, "second_decides": 0, "first_decides": 0} for claim_id in lab},
+        "verdicts": {
+            claim_id: {"agreed": decided[claim_id], "second_decides": 0, "first_decides": 0}
+            for claim_id in lab
+        },
     }
 
 

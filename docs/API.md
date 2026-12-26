@@ -170,12 +170,15 @@ row is missing or repeated. No side effects.
 `second_reader` names another program that reads the raw files again (see `compare_readers`):
 `{"command": [...], "files": [{"path", "sha256"}], "timeout_seconds": N}`. A path is relative, to the folder of the
 contract's file; an argument of `command` that is a listed path stands for that file; the first word is a listed or
-absolute path or a name on `PATH`. An exploratory contract may say `{"none_because": "why"}` instead; in another mode
+absolute path or a name on `PATH`. At least one word is a path of `files`, and no word after the first is an absolute
+path, holds `..`, or is `-c` or `-m` (`contract_invalid`): the words show what runs, not what a listed file calls. An
+exploratory contract may say `{"none_because": "why"}` instead; in another mode
 that is `contract_invalid`, and `freeze_contract` turns an exploratory contract into a frozen one.
 
 `solver.independent` has `engine` `none` or `lean`, `command`, `timeout_seconds` and, with a command, the required
-`command_sha256`: the SHA-256 of the file that the command's first word leads to, resolved as it will be started. It
-is hashed before a phase first uses it (`command_changed`). Name the checker itself: with an interpreter as the first
+`command_sha256`: the SHA-256 of the file that the command's first word leads to. A phase resolves that word to an
+absolute path and hashes the file before it first starts it, starts that path, and hashes it again before the phase
+passes (`command_changed`). Name the checker itself: with an interpreter as the first
 word, the hash is the interpreter's and says nothing of the script.
 
 ### `contract_content_sha256`
@@ -298,7 +301,7 @@ writer holds an advisory lock on `root/.lock` until `close()`. A reader takes no
 constructor requires an absolute path that is not a symlink. Raises `PreconditionError` `data_root_not_absolute`,
 `data_root_unsafe`, `data_root_missing` (for a reader), `platform_unsupported` or `write_failed`, and
 `BlockedError` `store_locked` (retryable). A writer creates the folders, takes the lock and deletes temporary
-and scratch files that a crashed writer left. The class is not thread-safe.
+files that a crashed writer left, and everything in `scratch/`. The class is not thread-safe.
 
 ```python
 Store.close(self) -> None
@@ -766,7 +769,8 @@ attestation, which must come from a session other than that of `audit.made_by`. 
 nothing to a claim. With an attestation, or a manifest that is attested, promoted or retired, a failed audit gate, or
 an exploratory contract is `kit_not_qualified`. Raises `ValidationError` `kit_too_large`, `kit_path_unsafe`,
 `kit_sums_invalid`, `kit_missing_file`, `kit_unlisted_file`, `kit_digest_mismatch`, `invalid_json`,
-`contract_mismatch`, `kit_audit_mismatch`, `duplicate_unit`, `kit_not_qualified`, `kit_source_uncited`,
+`contract_mismatch`, `kit_audit_mismatch`, `audit_mismatch` (the second reader's counts, with or without a manifest),
+`duplicate_unit`, `kit_not_qualified`, `kit_source_uncited`,
 `source_invalid` or `attestation_mismatch`, and the codes of the validators it calls. Raises `PreconditionError`
 `file_missing` or `file_unreadable`. No side effects.
 
@@ -1044,9 +1048,8 @@ promotion.
 Roles allowed for each phase:
 
 - `operator`: `freeze_contract`, `register_sources`, `acquire_sources`, `decode_population`,
-  `validate_population`, `compare_readers`, `check_population`, `build_audit_report`, `build_publication_candidate`,
-  `open_correction`.
-- `operator` or `falsifier`: `qualify_investigation`.
+  `validate_population`, `check_population`, `build_audit_report`, `build_publication_candidate`, `open_correction`.
+- `operator` or `falsifier`: `compare_readers`, `qualify_investigation`.
 - `verifier`: `attest_publication`.
 - `operator` or `verifier`: `promote_publication`.
 - Any role: `replay_evidence_record`, `replay_evidence_records`.
@@ -1239,8 +1242,8 @@ compare_readers(run: Run) -> PhaseResult
 ```
 
 Runs the contract's second reader over the raw files, compares what it read with the packs of rows and the frame, and
-stores the asset `second`, before any claim is decided. The program runs in a private folder with copies of its
-listed files and of the raw files, with the path of `job.json` as its last argument, only `PATH`, `HOME`, `TMPDIR` and
+stores the asset `second`, before any claim is decided. The program runs in a private folder of the store's `scratch/`
+with copies of its listed files and of the raw files, with the path of `job.json` as its last argument, only `PATH`, `HOME`, `TMPDIR` and
 `LANG`, and no standard input or output. `job.json` holds `sources` (the registry entry of each raw file, with `id`,
 `sha256` and the `path` of a copy), `tables`, `claims` and `output`, the file it writes, one JSON object per line:
 
@@ -1248,16 +1251,22 @@ listed files and of the raw files, with the path of `job.json` as its last argum
 - `{"pairs": [claim_id, [unit_ref, ...]]}`: every unit each claim covers, with or without data;
 - `{"verdicts": [claim_id, {unit_ref: word}]}`: for `lab` claims, `SAT`, `UNSAT`, `UNKNOWN` or `UNAVAILABLE`.
 
+A claim may have several lines. Write at most 1,000 units or verdicts on a line: a line is parsed whole.
+
 The rows of each unit must be the same multisets as ours, as text without the spaces at both ends (`1.5` and `1.50`
 differ: rounding is read from the text), and the pairs those of the frame. Verdicts are only kept here;
-`build_audit_report` compares them. The asset holds `program_sha256`, `rows` by table, `pairs` by claim, `rows_sha256`,
+`build_audit_report` compares them. The raw files of the store are hashed again after the program ran
+(`object_corrupt`). The asset holds `program_sha256`, `rows` by table, `pairs` by claim, `rows_sha256`,
 `verdict_packs` and `differences`: for rows and pairs the counts by table or claim and the first 100, with their data.
 Ledger and error messages carry counts only. With `none_because` no program runs, and the asset holds the reason.
 
 Raises `ValidationError` `readers_disagree` (the asset is stored first and named in the failed event),
 `contract_drift`, `frame_mismatch`, `second_reader_changed` or `second_reader_invalid`; `BlockedError`
 `second_reader_missing`, `second_reader_failed` or `second_reader_timeout`; `PolicyDeniedError` `budget_exceeded`,
-also when the time left in the runtime budget cut the program's timeout short; and the errors of every phase. The
+also when the time left in the runtime budget cut the program's timeout short, or ran out while its output was read,
+sorted or compared (the message names the second reader); and the errors of every phase. When Bettong itself is killed,
+the program runs on, without a timeout; the next writer of the store removes its folder. A falsifier may run this
+phase: a disagreement after attestation blocks promotion, as any failed phase does. The
 program's time and output are limited to stop accidents, not a determined author: it runs as the same user, with the
 network and the disk. At a million units of 24 rows each comparison takes minutes, the program's own time apart.
 
@@ -1339,7 +1348,13 @@ the first 100 are an asset, the output `disagreement` of the failed event), and 
 and every phase.
 
 The manifest's `result` ends with one sentence on the second reader, with the number of rows and pairs it agreed on,
-or with `No second reader: <reason>`.
+and for `lab` claims the number of verdicts both decided alike, or with `No second reader: <reason>`.
+
+A contract that can be promoted is refused by the gate (`second_reader_undecided`, at qualification, attestation,
+promotion and in a kit) when a pair of a `lab` claim was decided by one reader only. Undecided on both sides passes.
+The gate also holds the counts to the claims (`audit_mismatch`): `agreed` and `first_decides` add up to `compatible` and
+`contradictory`, `second_decides` is at most the rest of `expected`, and each table of a claim has at least as many rows
+as the claim has decided pairs. Verdicts of `linear` claims are not compared.
 
 ### `qualify_investigation`
 

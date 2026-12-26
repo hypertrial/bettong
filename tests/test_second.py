@@ -11,7 +11,6 @@ import random
 import re
 import signal
 import sys
-import tempfile
 import time
 import traceback
 import tracemalloc
@@ -26,7 +25,7 @@ import pytest
 from bettong import second, store
 from bettong.errors import BettongError, BlockedError, ValidationError
 from bettong.solver import Verdict
-from bettong.store import Store, sort_key
+from bettong.store import Store, _remove_tree, sort_key
 
 TABLES = [
     {"id": "days", "fields": [{"id": "mean"}, {"id": "note"}]},
@@ -105,8 +104,7 @@ class Bench:
     def __init__(self, root: Path, opened: Store) -> None:
         self.folder = root / "contract"
         self.folder.mkdir()
-        self.private = root / "private"
-        self.private.mkdir()
+        self.private = opened.root / "scratch"  # where the program's folder is made
         self.record = root / "record.json"
         self.store = opened
         assert opened.ingest_stream([RAW]) == (SHA, len(RAW))
@@ -148,10 +146,9 @@ class Bench:
 
 
 @pytest.fixture
-def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Bench]:
+def bench(tmp_path: Path) -> Iterator[Bench]:
     with Store(tmp_path / "root") as opened:
         made = Bench(tmp_path, opened)
-        monkeypatch.setattr(tempfile, "tempdir", str(made.private))
         yield made
     assert made.left() == []
 
@@ -549,7 +546,7 @@ def test_removal_copes_with_taken_permissions_and_never_follows_links(tmp_path: 
     locked.chmod(0o500)
     root.chmod(0o500)
     mode = outside.stat().st_mode
-    second._remove(root)
+    _remove_tree(root)
     assert not root.exists()
     assert (outside / "kept").read_text(encoding="utf-8") == "kept"
     assert outside.stat().st_mode == mode
@@ -559,7 +556,7 @@ def test_removal_of_a_link_leaves_its_target(tmp_path: Path) -> None:
     (tmp_path / "outside").mkdir()
     (tmp_path / "outside" / "kept").write_text("kept", encoding="utf-8")
     (tmp_path / "root").symlink_to(tmp_path / "outside")
-    second._remove(tmp_path / "root")
+    _remove_tree(tmp_path / "root")
     assert not (tmp_path / "root").is_symlink()
     assert (tmp_path / "outside" / "kept").read_text(encoding="utf-8") == "kept"
 
@@ -952,3 +949,15 @@ def test_memory_does_not_grow_with_the_population(bench: Bench, monkeypatch: pyt
     small, large = peak(2_000), peak(20_000)
     # The list of names that this test holds itself is about 60 bytes a unit.
     assert large - small < 2_500_000, (small, large)
+
+
+def test_what_is_read_is_stored_in_packs_of_a_bounded_size(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(second, "_PACK_BYTES", 200)
+    units = [f"u{n:02d}" for n in range(40)]
+    found = bench.reading([pairs("line", unit) for unit in units])
+    assert len(found.pair_packs) >= 3
+    sizes = [len(bench.store.get_pack_bytes(digest)) for digest in found.pair_packs]
+    assert max(sizes) < 300  # the cap, and the one line that reaches it
+    assert not second.compare_pairs(found, (("line", unit) for unit in units))

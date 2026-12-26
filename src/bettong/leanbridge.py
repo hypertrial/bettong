@@ -48,8 +48,9 @@ def is_command(command: object) -> bool:
     )
 
 
-def check_program(command: Sequence[str], sha256: str) -> None:
-    """Refuse unless the file that command's first word leads to, found as it will be started, has this SHA-256.
+def check_program(command: Sequence[str], sha256: str) -> str:
+    """Return the absolute path of the file that command's first word leads to, after checking its SHA-256. Start
+    that path, so that what runs is what was hashed.
 
     For an interpreter that is the interpreter's hash, not the script's: command must name the checker itself.
     Raises PreconditionError (redecider_missing: not found or not readable) and ValidationError (command_changed).
@@ -69,6 +70,7 @@ def check_program(command: Sequence[str], sha256: str) -> None:
             code="command_changed",
             next_action="Restore the program, or list its new command_sha256 in a new contract version.",
         )
+    return os.path.abspath(found)
 
 
 def _not_started(error: OSError) -> PreconditionError:

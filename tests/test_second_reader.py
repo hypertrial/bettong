@@ -61,7 +61,7 @@ Said = dict[str, Any]
 PUPPET = """\
 import json, os, signal, sys, time
 
-plan_path, job_path = sys.argv[1], sys.argv[-1]
+plan_path, job_path = json.loads(sys.argv[1])["plan"], sys.argv[-1]
 with open(plan_path, encoding="utf-8") as handle:
     plan = json.load(handle)
 with open(job_path, encoding="utf-8") as handle:
@@ -157,7 +157,7 @@ def program(root: Path, *, timeout: int = 60, first: str = sys.executable) -> di
     """Write PUPPET in root, and return the contract's second_reader for it."""
     (root / "puppet.py").write_text(PUPPET, encoding="utf-8")
     return {
-        "command": [first, "-S", "puppet.py", str(root / "plan.json")],
+        "command": [first, "-S", "puppet.py", json.dumps({"plan": str(root / "plan.json")})],
         "files": [{"path": "puppet.py", "sha256": sha256_hex(PUPPET.encode())}],
         "timeout_seconds": timeout,
     }
@@ -371,7 +371,7 @@ def test_an_earlier_phase_run_again_drops_the_comparison(tmp_path: Path) -> None
         refused("phase_out_of_order", lab.phase, run, CHECK)
 
 
-@pytest.mark.parametrize("role", ["verifier", "falsifier", "scaffolder"])
+@pytest.mark.parametrize("role", ["verifier", "scaffolder"])
 def test_only_the_operator_compares(tmp_path: Path, role: str) -> None:
     lab = make(tmp_path / "lab")
     lab.reach("validate_population")
@@ -440,7 +440,8 @@ def test_what_the_program_gets_and_that_writing_a_source_changes_nothing(
     assert "marker-not-for-the-program" not in json.dumps(seen["env"])
     assert {"PATH", "HOME", "TMPDIR", "LANG"} <= seen["env"].keys()
     assert seen["env"].keys() - {"PATH", "HOME", "TMPDIR", "LANG"} <= {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
-    assert Path(seen["env"]["HOME"]).parent == temp.resolve() and seen["env"]["TMPDIR"] == seen["env"]["HOME"]
+    scratch = lab.data_root.resolve() / "scratch"
+    assert Path(seen["env"]["HOME"]).parent == scratch and seen["env"]["TMPDIR"] == seen["env"]["HOME"]
     assert seen["stdin"] == ""
     assert Path(seen["script"]).is_relative_to(seen["env"]["HOME"])
     job = seen["job"]
@@ -452,7 +453,7 @@ def test_what_the_program_gets_and_that_writing_a_source_changes_nothing(
     assert not {item["path"] for item in job["sources"]} & {str(path) for path in held}
     contract = load_contract(lab.contract_path)
     assert (job["tables"], job["claims"]) == (contract["tables"], contract["claims"])
-    assert not list(temp.iterdir())
+    assert not list((lab.data_root / "scratch").iterdir())
 
 
 # Failures of the program
@@ -488,7 +489,7 @@ def test_a_program_that_fails_leaves_nothing_and_blocks_the_check(
         assert "3" in error.message
     (seen,) = ran(lab)
     assert gone(seen["pid"])
-    assert not list(temp.iterdir())
+    assert not list((lab.data_root / "scratch").iterdir())
 
 
 def test_a_program_that_is_not_installed(tmp_path: Path) -> None:
@@ -624,9 +625,11 @@ def test_the_audit_and_the_headline_say_what_the_second_reader_agreed_on(tmp_pat
     lab = make(tmp_path / "lab")
     # Theirs undecided for our SAT and UNSAT, and theirs decided where ours is UNAVAILABLE.
     tell(lab.root, with_verdicts(w1="UNKNOWN", w2="UNAVAILABLE", w3="SAT"))
-    lab.reach(CANDIDATE)
+    lab.reach(AUDIT)
     with lab.open() as run:
-        audit, manifest = asset(run, "audit"), asset(run, "manifest")
+        audit = asset(run, "audit")
+        error = refused("not_qualified", lab.phase, run, QUALIFY)
+    assert "second_reader_undecided" in error.message
     files = load_contract(lab.contract_path)["second_reader"]["files"]
     block = {
         "program_sha256": digest_of(files),
@@ -635,9 +638,13 @@ def test_the_audit_and_the_headline_say_what_the_second_reader_agreed_on(tmp_pat
         "verdicts": {"mean": {"agreed": 0, "second_decides": 1, "first_decides": 2}},
     }
     assert audit["second_reader"] == block  # and so no path and no time
+    told = make(tmp_path / "told")  # the truth, which is what can be promoted
+    told.reach(CANDIDATE)
+    with told.open() as run:
+        manifest = asset(run, "manifest")
     assert manifest["result"] == (
-        "1 of 3 published means disagree A second reader read the raw files again and agreed on 6 rows and "
-        "3 pairs."
+        "1 of 3 published means disagree A second reader read the raw files again and agreed on 6 rows, 3 pairs "
+        "and 2 verdicts."
     )
 
 
@@ -1049,20 +1056,11 @@ lab.adapters = {}
 with lab.open() as run:
     pipeline.compare_readers(run)
 """
-NOTHING_KILLS = pytest.mark.xfail(strict=True, reason="nothing kills the program when its parent is killed")
 
 
-@pytest.mark.parametrize(
-    "how",
-    [
-        signal.SIGINT,
-        pytest.param(signal.SIGTERM, marks=NOTHING_KILLS),
-        pytest.param(signal.SIGKILL, marks=NOTHING_KILLS),
-    ],
-    ids=["Ctrl-C", "SIGTERM", "SIGKILL"],
-)
-def test_stopping_the_run_leaves_no_program_running(tmp_path: Path, temp: Path, how: int) -> None:
-    lab = make(tmp_path / "lab")
+@contextlib.contextmanager
+def a_run_whose_program_sleeps(lab: Lab, temp: Path) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
+    """A second process that compares, and the program it started, once that runs. Both are killed afterwards."""
     lab.reach("validate_population")
     tell(lab.root, do="sleep", seconds=20)
     parent = subprocess.Popen(
@@ -1078,10 +1076,7 @@ def test_stopping_the_run_leaves_no_program_running(tmp_path: Path, temp: Path, 
             with contextlib.suppress(json.JSONDecodeError):  # a line half written
                 started = [seen["pid"] for seen in ran(lab)]
         assert started, "the second reader did not start"
-        parent.send_signal(how)
-        assert parent.wait(10) != 0
-        assert gone(started[0], 1)
-        assert not list(temp.iterdir())
+        yield parent, started[0]
     finally:
         parent.kill()
         parent.wait()
@@ -1089,3 +1084,25 @@ def test_stopping_the_run_leaves_no_program_running(tmp_path: Path, temp: Path, 
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(pid, signal.SIGKILL)
             assert gone(pid)
+
+
+def test_ctrl_c_leaves_no_program_running(tmp_path: Path, temp: Path) -> None:
+    lab = make(tmp_path / "lab")
+    with a_run_whose_program_sleeps(lab, temp) as (parent, program):
+        parent.send_signal(signal.SIGINT)
+        assert parent.wait(10) != 0
+        assert gone(program, 1)
+        assert not list((lab.data_root / "scratch").iterdir())
+
+
+@pytest.mark.parametrize("how", [signal.SIGTERM, signal.SIGKILL], ids=["SIGTERM", "SIGKILL"])
+def test_the_next_run_removes_the_folder_that_a_killed_run_left(tmp_path: Path, temp: Path, how: int) -> None:
+    """The program itself goes on: a documented limit."""
+    lab = make(tmp_path / "lab")
+    scratch = lab.data_root / "scratch"
+    with a_run_whose_program_sleeps(lab, temp) as (parent, _):
+        parent.send_signal(how)
+        assert parent.wait(10) != 0
+        assert any(entry.is_dir() for entry in scratch.iterdir())
+    with lab.open():
+        assert not list(scratch.iterdir())

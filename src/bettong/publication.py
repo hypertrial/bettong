@@ -293,7 +293,11 @@ def _second_sentence(audit: Mapping[str, Any]) -> str:
     if "none_because" in found:
         return f"No second reader: {found['none_because']}"
     rows, pairs = sum(found["rows"].values()), sum(found["pairs"].values())
-    return f"A second reader read the raw files again and agreed on {rows} rows and {pairs} pairs."
+    agreed = f"{rows} rows and {pairs} pairs"
+    if found["verdicts"]:  # of "lab" claims only: the verdicts of "linear" claims are not compared
+        verdicts = sum(said["agreed"] for said in found["verdicts"].values())
+        agreed = f"{rows} rows, {pairs} pairs and {verdicts} verdicts"
+    return f"A second reader read the raw files again and agreed on {agreed}."
 
 
 def claim_digest_for(manifest: Mapping[str, Any]) -> str:

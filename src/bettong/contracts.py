@@ -1,6 +1,6 @@
 """Investigation contracts and data-source registries: loading, validation and content hashing."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,8 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
     claim_id when there are several claims, and no "reported." column but reported.<table>.<field> of a reported
     field that a claim uses; independent.required with engine "none" is
     invalid; engine lean needs a command, and a command needs command_sha256. second_reader names a program, its
-    files as second.listed_sha256 takes them; only an exploratory contract may say why there is none instead
+    files as second.listed_sha256 takes them, and its command names one of them and, after its first word, no absolute
+    path, "..", "-c" or "-m"; only an exploratory contract may say why there is none instead
     (none_because).
     regression.expected lists at most MAX_GOLDEN_PAIRS pairs.
     A present content_sha256 must equal contract_content_sha256. Frozen and prospective contracts must carry one.
@@ -72,6 +73,7 @@ def validate_contract(contract: Mapping[str, Any]) -> None:
             problems.append("$.second_reader: a contract that can be promoted needs a second reader")
     else:
         listed_sha256(contract["second_reader"]["files"])
+        problems.extend(_command_problems(contract["second_reader"]))
     raise_problems(
         "contract",
         problems,
@@ -116,6 +118,18 @@ def contract_content_sha256(contract: Mapping[str, Any]) -> str:
     Raises ValidationError (not_canonical) when the contract cannot be encoded canonically.
     """
     return digest_of({key: value for key, value in contract.items() if key != "content_sha256"})
+
+
+def _command_problems(program: Mapping[str, Any]) -> Iterator[str]:
+    """Yield what would let the command run code that is not pinned, as far as its words show it."""
+    command = program["command"]
+    if not {entry["path"] for entry in program["files"]} & set(command):
+        yield "$.second_reader.command: names no listed file, as its path is given in files"
+    for at, word in enumerate(command[1:], 1):
+        if word.startswith("/") or "=/" in word or ".." in word:
+            yield f"$.second_reader.command[{at}]: an absolute path or .., so the file may not be a listed one"
+        elif word in ("-c", "-m"):
+            yield f"$.second_reader.command[{at}]: a program given on the line or by name is not a listed file"
 
 
 def validate_registry(registry: Mapping[str, Any]) -> None:

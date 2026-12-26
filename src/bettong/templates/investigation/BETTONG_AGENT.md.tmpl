@@ -61,8 +61,8 @@ Run `freeze` first. `fetch` runs `register_sources` and `acquire_sources`; it do
 refuse an exploratory contract, so without `freeze` you would see outcomes under a contract that can still change.
 `audit --window W` runs `decode_population` through `build_audit_report`.
 
-- Roles: freeze, register, acquire, decode, validate, compare, check, audit and candidate are `operator`. Qualify is
-  `operator` or `falsifier`. Attest is `verifier`. Promote is `operator` or `verifier`.
+- Roles: freeze, register, acquire, decode, validate, check, audit and candidate are `operator`. Compare and qualify
+  are `operator` or `falsifier`. Attest is `verifier`. Promote is `operator` or `verifier`.
 - Side paths: `replay` runs in any role. `correct` needs a promoted edition and the `operator` role.
 - A phase needs the one before it recorded under this contract. Otherwise it is refused (`phase_out_of_order`).
 - Each phase writes its assets, appends one ledger event, then saves the run state. Running a completed phase again
@@ -192,7 +192,9 @@ command, its files with their SHA-256 and its timeout under `second_reader`, wit
 folder; the comment in the stub says what it must write. Write it from the description of the raw format, not from the
 reader. `compare_readers` compares its rows, as text, and its (claim, unit) pairs with ours, and stops the run on any
 difference (`readers_disagree`). For a `lab` claim it also gives its own verdicts, which `build_audit_report`
-compares after every claim is checked (`verdicts_disagree`). `attest` runs it again. On a difference, find out which
+compares after every claim is checked (`verdicts_disagree`). Qualification needs both to decide the same pairs
+(`second_reader_undecided`). Write at most 1,000 units or verdicts on a line. The command names a listed file and, after
+its first word, no absolute path, `..`, `-c` or `-m`. `attest` runs it again. On a difference, find out which
 side is wrong: do not edit either to match, and never tune the checker on the second reader's verdicts. Only an
 exploratory contract may say `{"none_because": "..."}` instead.
 
@@ -288,8 +290,9 @@ Run them from the repo root with `make`. With one investigation, `SLUG` is found
   `.gitignore`.
 
 ## Limits, to repeat in every report
-- The second reader finds what the two programs read differently. A misunderstanding that both share, of the format
-  or of the rules, passes. It guards against accidents, not against an author who means to cheat it.
+- The second reader finds what the two programs read differently: it checks the reading of the data, not the rule.
+  Verdicts of `linear` claims are not compared. A misunderstanding that both share, of the format or of the rules,
+  passes. It guards against accidents, not against an author who means to cheat it.
 - A replay kit holds the second reader's file hashes, not the program, and a replay does not run it.
 - The golden file is judged at `qualify` and `attest`, not again at `promote`.
 - Nothing checks that a `lab` checker's recomputed values and population counts match its rows.

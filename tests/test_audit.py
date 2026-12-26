@@ -97,7 +97,10 @@ def assemble(
         expected_refs=refs,
         inputs={"feed": DIGEST_B} if inputs is None else inputs,
         made_by=MADE_BY,
-        second_reader=second_reader(doc, refs),
+        # After the evidence is checked, so that a record at fault is refused there and not here.
+        second_reader=lambda: second_reader(
+            doc, refs, [record for pack in evidence_packs for record in pack]
+        ),
     )
 
 
@@ -556,3 +559,15 @@ def test_a_frame_shrunk_to_hide_a_record_does_not_pass() -> None:
     doc = frozen_at("2/3", 1)
     report = with_value(build(doc, BASE_VERDICTS), ["frame", "expected", CLAIM], 2)
     assert "count_mismatch" in failed(with_value(report, ["counts", "expected"], 2), doc)
+
+
+@pytest.mark.parametrize(("mode", "codes"), [("exploratory", set()), ("frozen", {"second_reader_undecided"})])
+def test_only_an_exploratory_contract_may_leave_a_pair_to_one_reader(mode: str, codes: set[str]) -> None:
+    doc = contract() if mode == "exploratory" else frozen_at("2/3")
+    report = build(doc, BASE_VERDICTS)
+    block = report["second_reader"]
+    said = block["verdicts"]["count"]
+    one_less = {**said, "agreed": said["agreed"] - 1, "first_decides": 1}
+    report = {**report, "second_reader": {**block, "verdicts": {**block["verdicts"], "count": one_less}}}
+    found = {failure["code"] for failure in audit.gate_failures(report, doc, report["claims"])}
+    assert found & {"second_reader_undecided", "audit_mismatch"} == codes

@@ -54,8 +54,11 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
    `ADAPTERS` in `cli.py`.
    - The second reader is a program, not an adapter. Write it from the description of the raw format, with no code of
      the lab and without looking at the reader. Its docstring says what to print: every row as text, the units each
-     claim covers, and its own verdict for each pair of a `lab` claim. Put its SHA-256 in the contract's
-     `second_reader.files` after every change. It may be in any language: name it in `second_reader.command`. Only an
+     claim covers, and its own verdict for each pair of a `lab` claim, at most 1,000 units or verdicts on a line. It
+     must decide every pair that the checker decides, and no other (`second_reader_undecided`). It checks the reading of
+     the data, not the rule: the verdicts of `linear` claims are not compared. Put its SHA-256 in the contract's
+     `second_reader.files` after every change. It may be in any language: name it in `second_reader.command`, which names a listed file and, after its first word,
+     no absolute path, `..`, `-c` or `-m`. Only an
      exploratory contract may give `{"none_because": "..."}` instead, and it cannot be promoted.
    - `lean`: a `LeanBridge`, needed for `lean-input` derivations under any engine, and when the engine is `lean`. Its
      command and timeout must equal `solver.independent.command` and `timeout_seconds` in the contract, and

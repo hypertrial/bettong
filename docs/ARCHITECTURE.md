@@ -75,7 +75,7 @@ The pipeline runs twelve phases in this order. Each phase appends one ledger eve
    packs of whole units, so that they are never all in memory. It refuses a row that is there twice.
 5. `validate_population` (operator): checks the units of the packs against the expected pairs: no row outside the
    frame.
-6. `compare_readers` (operator): runs the second reader and compares its rows and pairs with ours, before any claim
+6. `compare_readers` (operator or falsifier): runs the second reader and compares its rows and pairs with ours, before any claim
    is decided.
 7. `check_population` (operator): decides each pair of a `linear` claim from its rows, or runs the checker on a pair
    of a `lab` claim and a second method for each decisive verdict, and stores the records in packs, one for each pack
@@ -100,7 +100,8 @@ every certificate to the contract's checker, such as the proven one in `lean/`, 
 A decisive verdict (SAT or UNSAT) of a `lab` claim needs a second method for its derivation: `smtlib` goes to the solver,
 `lean-input` to the Lean bridge, and `exact` to the lab's replay adapter. `check_agreement` combines the results.
 An ERROR, or a SAT and an UNSAT together, gives ERROR. When `solver.independent.engine` is `lean`, the
-Lean bridge decides every decisive unit too. The contract pins the SHA-256 of the program it starts. A record that it decided is decided by it again at each replay inside
+Lean bridge decides every decisive unit too. The contract pins the SHA-256 of the program it starts: a phase starts
+the absolute path that it hashed, and hashes it again before it passes. A record that it decided is decided by it again at each replay inside
 the pipeline.
 
 ### Gates
@@ -113,7 +114,8 @@ the pipeline.
 - Claims: each claim has at least one decided unit and meets `promotion.min_coverage` on its own
   (`claim_coverage_below_minimum`).
 - Second reader: it reads the same rows and expects the same pairs, unit by unit, and no pair of a `lab` claim is SAT
-  on one side and UNSAT on the other. Only an exploratory contract may give a reason instead of a program.
+  on one side and UNSAT on the other. Unless the contract is exploratory, no such pair is decided by one side only.
+  Only an exploratory contract may give a reason instead of a program.
 - Qualification: the golden file gives its expected verdicts, each control gives its expected verdict, and every
   decisive record replays.
 - Attestation: the verifier's session holds no other role in the investigation, and the attestation makes every
@@ -128,8 +130,13 @@ Every other check starts from the rows that the lab's reader handed over, so a r
 of them. The second reader is a program of its own, written from the raw format, that Bettong runs on copies of the raw
 files. Rows are compared as text, unit by unit, so two errors that would cancel in a total are both found, and the
 error names tables and claims. The run stops; neither side is taken as right. A `lab` claim has no rule in the
-contract, so the program also decides it itself, and the verdicts are compared only once every claim is checked, so
-that the first checker is not tuned on them. The verifier runs the program again.
+contract, so the program also decides it itself. Its verdicts are in the store before the check, and are only compared
+afterwards. The verdicts of `linear` claims are not compared: the second reader checks the reading of the data, not the
+rule, and a wrong rule or limit in the contract passes it. The verifier runs the program again.
+
+The contract's command names at least one listed file, and after its first word no absolute path, no `..`, and no `-c`
+or `-m`. That is what words show. A listed file that runs or imports something else is not seen, and neither is what an
+interpreter loads by itself.
 
 It does not find a misunderstanding that both programs share: of the format, of what a field means, or of a rule. It is
 not a sandbox: the program runs as the same user, with the network and the disk, and is limited in time and output to
