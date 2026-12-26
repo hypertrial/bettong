@@ -713,6 +713,14 @@ def test_a_run_left_early_keeps_the_workers_for_the_next() -> None:
         assert children(os.getpid()) == before
 
 
+@BOTH
+def test_a_pool_that_is_never_entered_opens_nothing(workers: int) -> None:
+    before = descriptors()
+    pool = worker.Pool(workers)
+    assert descriptors() == before
+    pool.close()
+
+
 def test_two_pools_at_once(tmp_path: Path) -> None:
     with worker.Pool(2, ("echo", "left")) as left, worker.Pool(2, ("echo", "right")) as right:
         a, b = left.run("state", range(20)), right.run("state", range(20))

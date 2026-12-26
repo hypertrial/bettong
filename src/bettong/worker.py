@@ -221,18 +221,19 @@ class Pool:
             raise _internal("a pool needs at least one worker")
         self.workers = workers
         self._setup = None if setup is None else (_target(setup[0]), setup[1])
-        self._selector = selectors.DefaultSelector()
+        self._selector: selectors.BaseSelector  # made on entering: it holds a descriptor
         self._children: list[_Child] = []
         self._runner: _Runner | None = None
-        self._open = self._busy = False
+        self._entered = self._open = self._busy = False
 
     def __enter__(self) -> "Pool":
         """Start the workers. Raises BlockedError (worker_failed) when one cannot be started, ends before it
         answers, or greets otherwise than this version of bettong does (not retryable); BettongError (internal)
         on a pool that was entered before."""
-        # close() closes the selector, also when there are no children.
-        if self._open or self._selector.get_map() is None:
+        if self._entered:
             raise _internal("a pool can be entered once")
+        self._selector = selectors.DefaultSelector()
+        self._entered = True
         try:
             setup = b"" if self._setup is None else pickle.dumps(self._setup, _PROTOCOL)
             if self.workers == 1:
@@ -262,7 +263,8 @@ class Pool:
         self._open = False
         self._runner = None
         if not self._children:  # nothing that a Ctrl-C could leave behind, so it need not be held back
-            self._selector.close()
+            if self._entered:
+                self._selector.close()
             return
         with _no_interrupt():
             # A child leaves the list only after all of this, so that a close that was cut short can be repeated.
