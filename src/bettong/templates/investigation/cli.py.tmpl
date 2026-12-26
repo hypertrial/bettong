@@ -3,23 +3,40 @@
 import sys
 from pathlib import Path
 
+from bettong.canonical import load_json
 from bettong.cli import lab_main
 from bettong.pipeline import Adapters
-from bettong.testing import SYNTHETIC_CASES
+from bettong.testing import SyntheticCase
 
-from __MODULE__.checker import Checker
 from __MODULE__.reader import Reader
 
 SLUG = "__SLUG__"
 DATA_ENV = "__DATA_ENV__"
 REPO = Path(__file__).resolve().parents[2]
-ADAPTERS = Adapters(reader=Reader(), checker=Checker())
+ADAPTERS = Adapters(reader=Reader())  # a "lab" claim needs checker= too: see BETTONG_AGENT.md
 # Source requests for `fetch`, each {"source_id": ..., "url": ...} or {"source_id": ..., "path": ...}.
 REQUESTS: list[dict[str, str]] = []
-# Synthetic cases named feasible, infeasible and empty, with verdicts SAT, UNSAT and UNAVAILABLE. Replace the
-# built-in cases with cases of your claim, in the shape of testing.SyntheticCase(contract, claim_id, unit_ref,
-# rows).
-SYNTHETIC = SYNTHETIC_CASES
+CONTRACT = load_json(REPO / "contracts/__SLUG__-contract-v1.json")
+
+
+def _case(published: str, records: tuple[str, ...]) -> SyntheticCase:
+    rows = {
+        "published": [{"ref": "row 1", "values": {"value": published}}],
+        "records": [
+            {"ref": f"row {n}", "values": {"record_id": str(n), "value": value}}
+            for n, value in enumerate(records, 2)
+        ],
+    }
+    return SyntheticCase(CONTRACT, "main", "unit-1", rows)
+
+
+# Synthetic cases of the claim "main", with verdicts SAT, UNSAT and UNAVAILABLE. Keep the names and verdicts,
+# and change the numbers, fields and claim id with the contract's rules.
+SYNTHETIC = {
+    "feasible": _case("2.0", ("1", "3")),
+    "infeasible": _case("5.0", ("2",)),
+    "empty": _case("", ()),
+}
 
 if __name__ == "__main__":
     raise SystemExit(

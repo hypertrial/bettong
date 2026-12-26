@@ -8,7 +8,16 @@ from functools import partial
 from typing import Any, NamedTuple
 
 from bettong.contracts import contract_content_sha256
-from bettong.evidence import ClaimResult, ReplayAdapter, after_rules, build_evidence, replay_evidence
+from bettong.evidence import (
+    ClaimResult,
+    ReplayAdapter,
+    after_rules,
+    build_evidence,
+    checker_missing,
+    decide_record,
+    replay_evidence,
+    replayer,
+)
 from bettong.exact import format_rational, parse_rational, smt_real
 from bettong.pipeline import CheckerAdapter
 from bettong.rules import compile_rules, read_unit
@@ -245,7 +254,7 @@ class StubTransport:
 
 
 class SyntheticCase(NamedTuple):
-    """One synthetic unit for run_synthetic: the contract, the lab claim to check, the unit and its text rows,
+    """One synthetic unit for run_synthetic: the contract, the claim to check, the unit and its text rows,
     shaped as NegativeControl.rows.
     """
 
@@ -268,15 +277,32 @@ SYNTHETIC_CASES: dict[str, SyntheticCase] = {
 }
 
 
+_SOURCE = {"id": "synthetic-readings", "url": "https://widgets.example/readings", "sha256": "a" * 64}
+
+
+def _run_declared(case: SyntheticCase, rows: dict[str, list[dict[str, Any]]]) -> Verdict:
+    """Decide a case of a "linear" claim and replay its record, as the pipeline does."""
+    if not any(rows.values()):
+        return Verdict.UNAVAILABLE  # the pipeline counts such a pair as missing
+    under = replayer(case.contract)
+    timeout = case.contract["solver"]["timeout_seconds"]
+    sources = {_SOURCE["sha256"]: _SOURCE}
+    record, _ = decide_record(under, case.claim_id, case.unit_ref, rows, sources, timeout_seconds=timeout)
+    outcome = replay_evidence(record, contract=case.contract, timeout_seconds=timeout)
+    verdict = Verdict(record["verdict"])
+    return Verdict.ERROR if verdict in DECISIVE and outcome.status != "verified" else verdict
+
+
 def run_synthetic(
-    checker: CheckerAdapter,
+    checker: CheckerAdapter | None,
     solver: Solver = run_solver,
     cases: Mapping[str, SyntheticCase] = SYNTHETIC_CASES,
     replay: ReplayAdapter | None = None,
 ) -> dict[str, str]:
     """Run a lab's checker on each synthetic case and return each case's verdict.
 
-    Params: checker is the lab's CheckerAdapter; solver re-derives "smtlib" derivations (run_solver by default);
+    A case of a "linear" claim runs no lab code: Bettong decides it, and its declared record is replayed against
+    the case's contract. Params: checker is the lab's CheckerAdapter, or None without a "lab" case; solver re-derives "smtlib" derivations (run_solver by default);
     replay is the lab's adapter for "lean-input" and "exact" derivations, as Adapters.replay; cases maps a name to
     its SyntheticCase, and the names are those of SYNTHETIC_EXPECTED, so a lab gives its own claim's shape under the
     same names. SYNTHETIC_CASES holds the built-in mean cases.
@@ -290,25 +316,31 @@ def run_synthetic(
     Nothing is written.
 
     Returns {case name: verdict value}. A BettongError from the checker, the solver, the adapter or build_evidence
-    passes through unchanged. Side effects: whatever the checker, solver and adapter do.
+    passes through unchanged, as do BlockedError (checker_missing) and the errors of rules.decide. Side effects:
+    whatever the checker, solver and adapter do.
     """
     verdicts: dict[str, str] = {}
     for name, case in cases.items():
         rules = compile_rules(case.contract["tables"], case.contract["claims"])
         data = read_unit(rules, case.claim_id, case.rows)
+        rows = {
+            table: [{**row, "source_sha256": _SOURCE["sha256"]} for row in case.rows.get(table, ())]
+            for table in rules.claim_tables(case.claim_id)
+        }
+        if rules.claims[case.claim_id].readings:
+            verdicts[name] = _run_declared(case, rows).value
+            continue
+        if checker is None:
+            raise checker_missing()
         # The checker may change what it is given.
         claim = checker.check(case.claim_id, case.unit_ref, data.rows, deepcopy(case.contract))
         build = partial(
             build_evidence,
             contract=case.contract,
             reported=data.reported,
-            source={
-                "id": "synthetic-readings",
-                "url": "https://widgets.example/readings",
-                "sha256": "a" * 64,
-                "ref": "row 1",
-            },
+            source={**_SOURCE, "ref": "row 1"},
             subject={"ref": case.unit_ref, "grain": {"claim_id": case.claim_id}},
+            rows=rows,
         )
         record = build(claim=claim)  # refuses a malformed claim
         if (final := after_rules(claim, data)) != record["verdict"]:

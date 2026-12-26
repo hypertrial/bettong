@@ -7,15 +7,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lab import missing_pairs, refused, registry, stored_rows
+from lab import Killed, kill_at, missing_pairs, refused, registry, stored_rows
 
 from bettong import pipeline
-from bettong.canonical import sha256_hex
+from bettong.canonical import canonical_json_bytes, seal_record, sha256_hex
 from bettong.contracts import validate_contract
-from bettong.errors import BettongError, BlockedError
+from bettong.errors import BettongError
+from bettong.evidence import build_evidence, replay_evidence
 from bettong.ledger import Actor
 from bettong.pipeline import Adapters, Run
-from bettong.regression import NegativeControl
+from bettong.regression import NegativeControl, run_negative_controls
 from bettong.rules import compile_rules
 from bettong.solver import Verdict
 from bettong.testing import SyntheticCase, exploratory_contract, run_synthetic
@@ -183,9 +184,11 @@ class Study:
         turn: Callable[[list[Row]], Any] = lambda rows: rows,
         checker: Any = None,
         controls: tuple[NegativeControl, ...] = (),
+        workers: int | None = None,
         **changes: Any,
     ) -> None:
         root.mkdir(exist_ok=True)
+        self.workers = workers
         self.root, self.checker, self.controls = root, checker or Checker(), controls
         self.contract = contract(**changes)
         if expected is None:
@@ -218,6 +221,7 @@ class Study:
             actor=actor,
             adapters=adapters,
             git_revision="synthetic",
+            workers=self.workers,
         ) as run:
             self.run = run
             arguments = {
@@ -326,19 +330,149 @@ def test_rules_tell_the_tables_of_a_claim_of_both_kinds() -> None:
     assert caught.value.code == "claim_unknown"
 
 
-def test_linear_claim_freezes_and_check_population_refuses_it(tmp_path: Path) -> None:
+def test_linear_claim_freezes_and_check_population_decides_it_without_lab_code(tmp_path: Path) -> None:
     study = Study(tmp_path, [day(), hour()], tables=[DAYS, HOURS], claims=[LINEAR])
     actor = Actor("operator", "agent-operator", "session-freeze")
     pipeline.freeze_contract(study.contract_path, ledger=pipeline.Ledger(study.ledger), actor=actor)
-    study.go("validate_population")
-    error = refusal(study, "linear_not_wired")
-    assert isinstance(error, BlockedError)
+    study.go()
+    (record,) = study.records().values()
+    assert (record["derivation"]["kind"], record["verdict"]) == ("declared", "SAT")
     assert not study.checker.calls
 
 
-def test_linear_claim_is_refused_also_when_no_unit_has_data(tmp_path: Path) -> None:
+def linear(root: Path, *files: list[Row], **changes: Any) -> Study:
+    """A Study of the claim LINEAR alone."""
+    return Study(root, *(files or ([day(), hour()],)), tables=[DAYS, HOURS], claims=[LINEAR], **changes)
+
+
+def resealed(record: Row, change: Callable[[Row], Any]) -> Row:
+    record = deepcopy(record)
+    del record["digest"]
+    change(record)
+    return seal_record(record)
+
+
+def payload(record: Row, decision: Row) -> None:
+    text = canonical_json_bytes(decision).decode()
+    record["derivation"] |= {"payload": text, "payload_ref": sha256_hex(text.encode())}
+
+
+FORGED: dict[str, tuple[str, Callable[[Row], Any]]] = {
+    "verdict": ("verdict_mismatch", lambda r: r.update(verdict="UNSAT")),
+    "reported value": ("verdict_mismatch", lambda r: r["reported"].update({"days.mean": "3"})),
+    "a row": ("verdict_mismatch", lambda r: r["rows"]["hours"][0]["values"].update(ozone="7")),
+    "decision": (
+        "verdict_mismatch",
+        lambda r: payload(r, {**json.loads(r["derivation"]["payload"]), "review": ["all"]}),
+    ),
+    "a subclaim": (
+        "verdict_mismatch",
+        lambda r: r.update(subclaims=[{"id": "x", "verdict": "SAT", "detail": ""}]),
+    ),
+    "a table left out": ("rows_invalid", lambda r: r["rows"].pop("hours")),
+    "another source": ("evidence_inconsistent", lambda r: r["source"].update(ref="other")),
+    "another kind": ("evidence_inconsistent", lambda r: r["derivation"].update(kind="exact")),
+    "another version": ("contract_mismatch", lambda r: r["contract"].update(version=2)),
+}
+
+
+@pytest.mark.parametrize(("code", "change"), FORGED.values(), ids=FORGED)
+def test_a_declared_record_must_follow_from_its_rows(
+    tmp_path: Path, code: str, change: Callable[[Row], Any]
+) -> None:
+    study = linear(tmp_path).go()
+    (record,) = study.records().values()
+    assert replay_evidence(record, contract=study.contract).status == "verified"
+    assert replay_evidence(record).status == "inconclusive"  # without the contract nothing is judged
+    refused(code, replay_evidence, resealed(record, change), contract=study.contract)
+
+
+def test_a_lab_result_is_never_declared(tmp_path: Path) -> None:
+    study = linear(tmp_path).go()
+    (record,) = study.records().values()
+    arguments: Row = {
+        "reported": record["reported"],
+        "source": record["source"],
+        "subject": record["subject"],
+    }
+    refused(
+        "claim_invalid",
+        build_evidence,
+        contract=study.contract,
+        claim=answer("line", U, "SAT"),
+        **arguments,
+    )
+
+
+def test_a_lab_claim_without_a_checker_is_refused(tmp_path: Path) -> None:
+    study = Study(tmp_path, [day(), hour(), top()])
+    study.checker = None
+    refusal(study, "checker_missing")
+    refused("checker_missing", run_synthetic, None)
+    control = NegativeControl("c", "mean", U, {}, Verdict.UNSAT)
+    refused("checker_missing", run_negative_controls, None, [control], study.contract)
+
+
+def test_linear_records_are_the_same_for_any_number_of_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pipeline, "PACK_UNITS", 1)  # a job for each unit, enough to start workers
+    rows = [
+        item
+        for n in range(8)
+        for item in (day(f"{U}{n}", "2" if n % 3 else "5"), hour(f"{U}{n}", ref=f"r{n}"))
+    ]
+    found = []
+    for workers in (1, 2, 8):
+        study = linear(tmp_path / str(workers), rows, workers=workers).go()
+        found.append(
+            ([pack["sha256"] for pack in study.asset("evidence")["packs"]], study.run.usage.solver_calls)
+        )
+    assert found[0] == found[1] == found[2]
+    assert len(found[0][0]) == 8
+
+
+def test_a_unit_that_timed_out_is_decided_again_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decided: list[str] = []
+    decide_record, solver_work = pipeline.decide_record, pipeline.solver_work
+
+    def counted(under: Any, claim_id: str, unit_ref: str, *args: Any, **options: Any) -> Any:
+        decided.append(unit_ref)
+        return decide_record(under, claim_id, unit_ref, *args, **options)
+
+    plain = linear(tmp_path / "plain").go()
+    monkeypatch.setattr(pipeline, "decide_record", counted)
+    monkeypatch.setattr(pipeline, "solver_work", lambda decision: (solver_work(decision)[0], True))
+    slow = linear(tmp_path / "slow").go()
+    assert decided == [U, U]
+    assert slow.asset("evidence")["packs"] == plain.asset("evidence")["packs"]
+    assert slow.run.usage.solver_calls == 2 * plain.run.usage.solver_calls
+
+
+def test_the_solver_budget_is_reserved_before_a_job(tmp_path: Path) -> None:
+    budgets = exploratory_contract()["budgets"]
+    refusal(linear(tmp_path / "over", budgets={**budgets, "max_solver_calls": 1}), "budget_exceeded")
+    study = linear(tmp_path / "enough", budgets={**budgets, "max_solver_calls": 2}).go()
+    assert study.run.usage.solver_calls == 1  # settled: one problem went to the solver
+
+
+def test_a_killed_process_leaves_the_reservation_charged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    study = linear(tmp_path)
+    with monkeypatch.context() as patch, pytest.raises(Killed):
+        kill_at(patch, pipeline, "decide_record")  # nothing is written after it
+        study.go()
+    saved = json.loads(study.run.state_path.read_text())
+    assert saved["counters"]["solver_calls"] == 2  # two for the one reading and unit
+
+
+def test_a_linear_claim_without_a_published_row_has_no_record(tmp_path: Path) -> None:
     study = Study(tmp_path, [hour()], tables=[DAYS, HOURS], claims=[LINEAR])
-    refusal(study, "linear_not_wired")
+    study.go()
+    assert study.records() == {}
 
 
 # Reader rows.
@@ -457,10 +591,12 @@ TEXTS: dict[str, tuple[str, str | None]] = {
     "10/4": ("ok", "5/2"),
     "0.0": ("ok", "0"),
     "-999.0": ("ok", "-999"),  # a missing code is an exact text
-    "9" * 1000: ("ok", "9" * 1000),
-    "1e999": ("ok", "1" + "0" * 999),  # 1000 characters in lowest terms, the most there may be
-    "1e-997": ("ok", "1/1" + "0" * 997),
-    "1e-998": ("invalid", None),  # 1001 characters
+    # 640 digits are the most there may be: every setting of the interpreter reads them.
+    "9" * 640: ("ok", "9" * 640),
+    "1e639": ("ok", "1" + "0" * 639),
+    "1e640": ("invalid", None),
+    "1e-639": ("ok", "1/1" + "0" * 639),
+    "1e-640": ("invalid", None),
     "1e-999": ("invalid", None),
     "-1e999": ("invalid", None),
     "": ("missing", None),
@@ -483,7 +619,7 @@ TEXTS: dict[str, tuple[str, str | None]] = {
     "1/0": ("invalid", None),
     "1/-2": ("invalid", None),
     "1e1000": ("invalid", None),
-    "9" * 1001: ("invalid", None),
+    "9" * 641: ("invalid", None),
     " ": ("invalid", None),
     ".": ("invalid", None),
 }
@@ -506,7 +642,7 @@ def test_published_text_from_reader_to_sealed_evidence(tmp_path: Path) -> None:
         raw: ({"days.mean": value}, "UNAVAILABLE" if value is None else "SAT")
         for raw, (_, value) in TEXTS.items()
     }
-    assert {record["schema"] for record in records.values()} == {"bettong.evidence/4"}
+    assert {record["schema"] for record in records.values()} == {"bettong.evidence/5"}
     assert_clean(study.ledger.read_text())
 
 

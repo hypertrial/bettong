@@ -1,8 +1,9 @@
 """Lab code for the synthetic widgets example: the reader, checker, recount, formatter, controls and contract.
 
 Every number is invented. The data describes nothing in the world. Read widgets.csv as the pattern for a lab:
-the reader hands over the text of each row, the contract's tables say what the texts are, the checker compares
-one claim of one unit, and Recount repeats the totals without using any of them.
+the reader hands over the text of each row, and the contract's tables say what the texts are. The claim "mean" is
+"linear": the contract states its rule and Bettong decides it. The claim "extremes" is "lab": the checker here
+compares one unit. Recount repeats the totals of both without using any of them.
 """
 
 import csv
@@ -25,17 +26,11 @@ SOURCE = HERE / "widgets.csv"
 GOLDEN = HERE / "golden.csv"
 SOURCE_ID = "widgets"
 INVESTIGATION = "synthetic-widgets"
-STATISTICS = ("count", "min", "mean", "max")
-# Two claims over the same units, each with its own published statistics.
-CLAIMS = {"extremes": ("min", "max"), "mean": ("count", "mean")}
-DESCRIPTIONS = {
-    "extremes": "Published min and max match the readings.",
-    "mean": "Published count and mean match the readings.",
-}
 UNITS = ("widget-a", "widget-b", "widget-c")  # the frame: a unit missing from the file is audited as missing
-COLUMNS = ["claim_id", "unit_ref", "verdict"] + [
-    column for name in STATISTICS for column in (f"reported.published.{name}", f"recomputed.{name}")
-]
+# Only a "lab" claim states recomputed values.
+COLUMNS = ["claim_id", "unit_ref", "verdict"]
+COLUMNS += [f"reported.published.{name}" for name in ("count", "min", "mean", "max")]
+COLUMNS += ["recomputed.min", "recomputed.max"]
 
 
 def _field(name: str, meaning: str, unit: str = "", *, whole: bool = False) -> dict[str, Any]:
@@ -69,6 +64,48 @@ TABLES = [
 ]
 
 
+# Two claims over the same units. Both compare exactly.
+_EXACT = {"radius": {"constant": "0"}, "exact_because": "The invented values are not rounded."}
+CLAIMS = [
+    {
+        "id": "extremes",
+        "description": "Published min and max match the readings.",
+        "population_id": "widgets",
+        "check": "lab",
+        "fields": ["published.min", "published.max", "reading.reading"],
+    },
+    {
+        "id": "mean",
+        "description": "Published count and mean match the readings.",
+        "population_id": "widgets",
+        "check": "linear",
+        "expect": {
+            "reading": {"unstated": "Only the published count says how many, and it is being checked."}
+        },
+        "readings": [
+            {
+                "id": "as-published",
+                "description": "The count and the mean are those of the readings.",
+                "uses": {
+                    "published.count": {"radius": {"constant": "0"}},
+                    "published.mean": _EXACT,
+                    "reading.reading": _EXACT,
+                },
+                "unknowns": {},
+                "equations": [
+                    {"left": [{"field": "published.count"}], "is": "=", "right": [{"count": "reading"}]},
+                    {
+                        "left": [{"field": "published.mean"}],
+                        "is": "=",
+                        "right": [{"mean": "reading.reading"}],
+                    },
+                ],
+            }
+        ],
+    },
+]
+
+
 def rows_of(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
     """Yield the rows of CSV lines: the text of each cell, in the table that the kind column names."""
     columns = {table["id"]: [field["id"] for field in table["fields"]] for table in TABLES}
@@ -87,32 +124,19 @@ class Reader:
     """Reads widgets.csv, or any file in the same layout."""
 
     def expected_units(self, contract: dict[str, Any]) -> list[tuple[str, str]]:
-        return [(claim_id, unit) for claim_id in CLAIMS for unit in UNITS]
+        return [(claim["id"], unit) for claim in contract["claims"] for unit in UNITS]
 
     def decode(self, raw_path: Path, contract: dict[str, Any]) -> Iterator[dict[str, Any]]:
         with raw_path.open(newline="", encoding="utf-8") as handle:
             yield from rows_of(handle)
 
 
-def _statistics(readings: list[Fraction]) -> dict[str, Fraction] | None:
-    """Return the statistics of the readings, or None when there are none."""
-    if not readings:
-        return None
-    return {
-        "count": Fraction(len(readings)),
-        "min": min(readings),
-        "mean": sum(readings, Fraction()) / len(readings),
-        "max": max(readings),
-    }
-
-
 class Checker:
-    """Compares the published statistics of one claim with the same statistics of a unit's readings, exactly.
+    """Compares the published min and max of a unit with those of its readings, exactly, for the "lab" claim.
 
-    A unit with no readings, or with a missing published statistic of the claim, is UNAVAILABLE. Otherwise a
-    statistic is SAT when it equals the reading's value and UNSAT when it does not, and the claim is SAT only when
-    both of its statistics are. A reading without a value is expected but not observed, so the result becomes
-    UNKNOWN, not UNSAT.
+    A unit with no readings, or with a missing published min or max, is UNAVAILABLE. Otherwise a statistic is SAT
+    when it equals the reading's value and UNSAT when it does not, and the claim is SAT only when both are. A
+    reading without a value is expected but not observed, so the result becomes UNKNOWN, not UNSAT.
     """
 
     def check(
@@ -122,18 +146,18 @@ class Checker:
         rows: dict[str, list[dict[str, Any]]],
         contract: dict[str, Any],
     ) -> ClaimResult:
-        names = CLAIMS[claim_id]
+        names = ("min", "max")
         texts = [row["values"]["reading"]["value"] for row in rows["reading"]]
         readings = [parse_rational(text) for text in texts if text is not None]
         published = {name: rows["published"][0]["values"][name]["value"] for name in names}
-        found = _statistics(readings)
         recomputed: dict[str, str | None]
-        if found is None or None in published.values():
+        if not readings or None in published.values():
             verdict = Verdict.UNAVAILABLE
             verdicts = dict.fromkeys(names, Verdict.UNAVAILABLE)
             recomputed = dict.fromkeys(names)
             payload = ""
         else:
+            found = {"min": min(readings), "max": max(readings)}
             values = {name: parse_rational(published[name]) for name in names}
             verdicts = {name: Verdict.SAT if values[name] == found[name] else Verdict.UNSAT for name in names}
             verdict = Verdict.SAT if all(item is Verdict.SAT for item in verdicts.values()) else Verdict.UNSAT
@@ -299,16 +323,7 @@ def contract(golden_sha256: str) -> dict[str, Any]:
         "question": "Do the published count, min, mean and max of each invented widget match its readings?",
         "mode": "exploratory",
         "populations": [{"id": "widgets", "description": "Invented widgets.", "predicate": "all"}],
-        "claims": [
-            {
-                "id": claim_id,
-                "description": DESCRIPTIONS[claim_id],
-                "population_id": "widgets",
-                "check": "lab",
-                "fields": [*(f"published.{name}" for name in names), "reading.reading"],
-            }
-            for claim_id, names in CLAIMS.items()
-        ],
+        "claims": CLAIMS,
         "tables": TABLES,
         "solver": {
             "engine": "z3",

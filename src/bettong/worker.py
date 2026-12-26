@@ -21,6 +21,7 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 
 import bettong
+from bettong import leanbridge
 from bettong.canonical import canonical_json_bytes
 from bettong.errors import BettongError, BlockedError, ValidationError
 from bettong.rules import Rules, compile_rules
@@ -30,6 +31,7 @@ TASKS: dict[str, str] = {
     "canonical_json": "bettong.worker:_canonical_json",
     "check_pack": "bettong.evidence:_check_pack_task",
     "compile_rules": "bettong.worker:_compile_rules",
+    "decide_pack": "bettong.pipeline:_decide_pack_task",
 }
 _GRACE_SECONDS = 1.0
 _FEW = 4  # fewer packs than this are done sooner in this process than processes are started
@@ -88,13 +90,14 @@ class _PlainUnpickler(pickle.Unpickler):
         raise _internal("a job or a result holds a class that is not Bettong's")
 
 
-def _loads(data: bytes | bytearray) -> Any:
+def loads_plain(data: bytes | bytearray) -> Any:
+    """Unpickle what Bettong itself pickled: built-in types, Counter, Fraction and its own classes, and no other."""
     return _PlainUnpickler(io.BytesIO(data)).load()
 
 
 def _call(request: bytes, state: Any) -> tuple[bool, Any]:
     try:
-        target, argument = _loads(request)
+        target, argument = loads_plain(request)
         module, _, name = target.partition(":")
         return True, getattr(importlib.import_module(module), name)(state, argument)
     except KeyboardInterrupt:
@@ -129,12 +132,30 @@ def serve() -> None:
     """Be a worker: say which version of bettong this is, then take the setup and the jobs from descriptor 0
     and reply on descriptor 1, until the input closes, also in the middle of a job. SIGINT is left to the parent.
 
+    A worker that is stopped (SIGTERM) or that loses its input first kills the programs it runs.
+
     Side effects: descriptor 0 becomes os.devnull and 1 standard error, so that no print can reach the wire.
     """
     import queue  # only a child needs it: a lab's own queue.py must not stop it from importing bettong
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})  # the parent starts us with it blocked
+    # A handler would run in the main thread, which may be in the middle of starting a program. So SIGTERM only
+    # writes its number to a pipe, also while a solver holds the main thread, and another thread ends the process.
+    stopped, stop = os.pipe()
+    os.set_blocking(stop, False)
+    signal.set_wakeup_fd(stop)
+    signal.signal(signal.SIGTERM, lambda number, frame: None)
+
+    def end() -> None:
+        leanbridge.kill_running()
+        os._exit(0)
+
+    def on_stop() -> None:
+        os.read(stopped, 1)
+        end()
+
+    threading.Thread(target=on_stop, daemon=True).start()
     jobs = os.fdopen(os.dup(0), "rb")
     replies = os.fdopen(os.dup(1), "wb")
     devnull = os.open(os.devnull, os.O_RDONLY)
@@ -158,7 +179,7 @@ def serve() -> None:
             while len(header := jobs.read(8)) == 8:
                 inbox.put(jobs.read(int.from_bytes(header)))
         finally:
-            os._exit(0)
+            end()
 
     threading.Thread(target=receive, daemon=True).start()
     send(bettong.__version__.encode())
@@ -221,7 +242,9 @@ class Pool:
             raise _internal("a pool needs at least one worker")
         self.workers = workers
         self._setup = None if setup is None else (_target(setup[0]), setup[1])
-        self._selector: selectors.BaseSelector  # made on entering: it holds a descriptor
+        # Made on entering, and only for children: it holds a descriptor, and a run in this process may be left
+        # half done, with nobody to close it.
+        self._selector: selectors.BaseSelector
         self._children: list[_Child] = []
         self._runner: _Runner | None = None
         self._entered = self._open = self._busy = False
@@ -232,13 +255,13 @@ class Pool:
         on a pool that was entered before."""
         if self._entered:
             raise _internal("a pool can be entered once")
-        self._selector = selectors.DefaultSelector()
         self._entered = True
         try:
             setup = b"" if self._setup is None else pickle.dumps(self._setup, _PROTOCOL)
             if self.workers == 1:
                 self._runner = _Runner(setup)
             else:
+                self._selector = selectors.DefaultSelector()
                 for _ in range(self.workers):
                     self._start(setup)
                 for child in self._children:
@@ -263,7 +286,7 @@ class Pool:
         self._open = False
         self._runner = None
         if not self._children:  # nothing that a Ctrl-C could leave behind, so it need not be held back
-            if self._entered:
+            if hasattr(self, "_selector"):  # the first child could not be started
                 self._selector.close()
             return
         with _no_interrupt():
@@ -337,7 +360,7 @@ class Pool:
                 if isinstance(outcome, BaseException):
                     raise outcome
                 try:
-                    ok, value = _loads(outcome)
+                    ok, value = loads_plain(outcome)
                 except Exception as error:
                     raise _internal(f"a result could not be read ({type(error).__name__})") from None
                 if not ok:

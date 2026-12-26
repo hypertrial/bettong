@@ -1,0 +1,227 @@
+# Writing a rule
+
+A rule says how a published value follows from records. It has two parts of a contract: `tables`, which say what a
+source's rows hold, and `claims`, which say what must be true of them. A claim with `check: "linear"` states its
+rule, and Bettong decides it for each unit with exact arithmetic. No lab code runs.
+
+The example is invented. A widget oven publishes the mean temperature of each hour, and logs a temperature every 15
+minutes. One unit is one hour.
+
+## Tables
+
+A `reported` table holds what is published: one row for each unit, and an empty `key`. A `record` table holds the
+rows behind it, told apart by `key`. Every number states its unit, and `missing` lists the exact texts that mean "no
+value". A missing value is never zero.
+
+```json
+{"tables": [
+  {"id": "published", "role": "reported", "description": "What the oven publishes for one hour.", "key": [],
+   "fields": [
+     {"id": "mean", "kind": "number", "meaning": "mean temperature of the hour", "unit": "degrees",
+      "whole": false, "missing": ["", "-999"]}]},
+  {"id": "readings", "role": "record", "description": "The logged temperatures.", "row_unit": "readings",
+   "key": ["minute"],
+   "fields": [
+     {"id": "minute", "kind": "text", "meaning": "minute of the hour", "missing": [""]},
+     {"id": "temperature", "kind": "number", "meaning": "one logged temperature", "unit": "degrees",
+      "whole": false, "missing": ["", "-999"]},
+     {"id": "flag", "kind": "text", "meaning": "ok or suspect", "missing": [""]}]}
+]}
+```
+
+## One reading
+
+A claim has:
+
+- `expect`, for each record table: which records a unit must have. `keys` lists them, `count` or `count_field` says
+  how many, and `unstated` says why that is not known. A unit with other records is `UNKNOWN`.
+- `readings`: the ways to read the source. Each has `uses`, `unknowns` and `equations`.
+- `uses`: how far each number may be from what is printed. `{"printed": 1}` is a number rounded to 1 decimal, so
+  within 0.05. A text with any other number of decimals, such as `50` or `20.25`, is then `UNKNOWN`
+  (`decimals_unclear`). `{"printed": "text"}` takes the decimals from the text. `{"constant": "1/2"}` is a fixed distance,
+  and `{"field": "table.field"}` takes it from the row. `{"constant": "0"}` is exact: say why in `exact_because`,
+  or an `UNSAT` asks for a review (`assumed_exact`).
+- `equations`: `left`, `is` (`=`, `<=` or `>=`) and `right`, each side a sum of terms. A term is a published `field`,
+  a `sum`, `mean`, `min` or `max` of a record field, a `count` of a record table, an `unknown` or a `constant`. It
+  may have `where` (which rows), `weight` (a factor for each row) and `times` (exact factors).
+
+```json
+{"claims": [
+  {"id": "hourly-mean", "description": "The published mean is the mean of the hour's readings.",
+   "population_id": "hours", "check": "linear",
+   "expect": {"readings": {"keys": [["00"], ["15"], ["30"], ["45"]]}},
+   "readings": [
+     {"id": "all", "description": "The mean is over all four readings.",
+      "uses": {"published.mean": {"radius": {"printed": 1}}, "readings.temperature": {"radius": {"printed": 1}}},
+      "unknowns": {},
+      "equations": [{"left": [{"field": "published.mean"}], "is": "=",
+                     "right": [{"mean": "readings.temperature"}]}]}]}
+]}
+```
+
+The rows of one unit, and what Bettong decides:
+
+```json
+{"rows": {
+   "published": [{"mean": "20.2"}],
+   "readings": [
+     {"minute": "00", "temperature": "20.0", "flag": "ok"},
+     {"minute": "15", "temperature": "20.4", "flag": "ok"},
+     {"minute": "30", "temperature": "20.2", "flag": "ok"},
+     {"minute": "45", "temperature": "20.2", "flag": "ok"}]},
+ "verdict": "SAT", "reason": ""}
+```
+
+## A second reading and a missing code
+
+A source often leaves something open. Here it does not say whether a `suspect` reading counts. Declare both, each as
+a reading. The claim is `SAT` when one reading fits, `UNSAT` when all fail, and `UNKNOWN` otherwise. Declare the
+readings before you look at results. A `keep` and `drop` filter lists every code: another one is `unlisted_code`.
+
+```json
+{"claims": [
+  {"id": "hourly-mean", "description": "The published mean is the mean of the hour's readings.",
+   "population_id": "hours", "check": "linear",
+   "expect": {"readings": {"keys": [["00"], ["15"], ["30"], ["45"]]}},
+   "readings": [
+     {"id": "all", "description": "The mean is over all four readings.",
+      "uses": {"published.mean": {"radius": {"printed": 1}}, "readings.temperature": {"radius": {"printed": 1}}},
+      "unknowns": {},
+      "equations": [{"left": [{"field": "published.mean"}], "is": "=",
+                     "right": [{"mean": "readings.temperature"}]}]},
+     {"id": "ok-only", "description": "Suspect readings are left out.",
+      "uses": {"published.mean": {"radius": {"printed": 1}}, "readings.temperature": {"radius": {"printed": 1}}},
+      "unknowns": {},
+      "equations": [{"left": [{"field": "published.mean"}], "is": "=",
+                     "right": [{"mean": "readings.temperature",
+                                "where": [{"field": "readings.flag", "keep": ["ok"], "drop": ["suspect"]}]}]}]}]}
+]}
+```
+
+Only the second reading fits these rows, so the claim is `SAT`:
+
+```json
+{"rows": {
+   "published": [{"mean": "20.2"}],
+   "readings": [
+     {"minute": "00", "temperature": "20.0", "flag": "ok"},
+     {"minute": "15", "temperature": "20.4", "flag": "ok"},
+     {"minute": "30", "temperature": "20.2", "flag": "ok"},
+     {"minute": "45", "temperature": "31.0", "flag": "suspect"}]},
+ "verdict": "SAT", "reason": ""}
+```
+
+No reading fits these, so it is `UNSAT`:
+
+```json
+{"rows": {
+   "published": [{"mean": "21.0"}],
+   "readings": [
+     {"minute": "00", "temperature": "20.0", "flag": "ok"},
+     {"minute": "15", "temperature": "20.4", "flag": "ok"},
+     {"minute": "30", "temperature": "20.2", "flag": "ok"},
+     {"minute": "45", "temperature": "20.2", "flag": "ok"}]},
+ "verdict": "UNSAT", "reason": ""}
+```
+
+A declared missing code makes these `UNKNOWN`. It is not read as a number:
+
+```json
+{"rows": {
+   "published": [{"mean": "20.2"}],
+   "readings": [
+     {"minute": "00", "temperature": "20.0", "flag": "ok"},
+     {"minute": "15", "temperature": "-999", "flag": "ok"},
+     {"minute": "30", "temperature": "20.2", "flag": "ok"},
+     {"minute": "45", "temperature": "20.2", "flag": "ok"}]},
+ "verdict": "UNKNOWN", "reason": "missing_value"}
+```
+
+To leave such rows out on purpose, say so in a reading, with `where`: `{"field": "readings.temperature",
+"present": true}`.
+
+A unit is `UNAVAILABLE`, not `UNKNOWN`, when a number that the claim needs is not there at all.
+
+After `UNSAT`, every reading runs once more with every radius doubled. The decision then says whether something fits
+with wider rounding (`fits_wider`) or the wider run could not tell (`wider_undecided`). Neither changes the verdict.
+
+## What is refused when the contract is loaded
+
+A rule that is unclear is refused (`schema_invalid` or `rules_invalid`), so that no unit is decided by a guess:
+
+- an unknown table or field, a text field used as a number, or a published field used as a record field;
+- sides of an equation in different units, or a radius field of another unit or table;
+- an equation without a published value, or with the same term on both sides;
+- a number that is used but not listed in `uses`, or listed and not used; an unknown declared and not used;
+- a `times` or `weight` number that is not exact, or `exact_because` on a number that is not exact;
+- a record table without an `expect`, two readings with the same content, or a table that no claim uses.
+
+## Caps
+
+At load: 16 readings in a claim, 100 terms in a reading, 8 factors in a term, 8 key columns in a table, 200
+characters in a number written in a rule, 1,024 bits for the common denominator of those in one reading, and 1 MiB
+of canonical JSON for all tables and claims.
+
+For each unit: 100,000 rows in the tables of a claim; about 500,000 passes over rows (fewer rows when a reading has
+many sums and filters); 150 million for those passes times the bits of the longest number one of them handles (the
+common denominator of the numbers read, their longest numerator, and the factors of a sum), which leaves room for
+thousands of fractions with denominators up to 1,000; 3,300 bits, about 1,000 characters, for one such number; 1,000
+cases for maxima and minima; and 1 MiB for a decision. Past a cap the unit is `UNKNOWN`, never decided.
+
+A text with more than 640 digits, written out or as a value (`1e700`), is not a number.
+
+Two limits to plan for, when the records are rounded:
+
+- A maximum and a minimum of the same records in one reading are `UNKNOWN` from 32 records on. Declare two claims.
+- A maximum over more than 1,000 records stays `UNKNOWN`.
+
+## What each reason of UNKNOWN means
+
+Reasons from the rows. Look at the source and at the rule:
+
+| Reason | Meaning | What to do |
+| --- | --- | --- |
+| `no_row`, `repeated_row` | a reported table has no row, or more than one | make the reader give one row for each unit |
+| `no_records` | a record table has no row | check that the source and the reader give them |
+| `missing_key` | a row has a missing code in its key | give each row its key, or a key that the source has |
+| `repeated_key` | two rows have the same key | find what tells them apart, and add it to `key` |
+| `unexpected_records` | the records are not those of `expect` | check the reader; if the source leaves records out, say so |
+| `missing_value` | a number or a filter code that is needed is missing | declare a reading that leaves it out, if the source allows |
+| `not_a_number` | a text is no number and no missing code | add the code to `missing`, or correct the reader |
+| `unlisted_code` | a filter met a code in neither `keep` nor `drop` | read what the code means, then list it in a new version |
+| `decimals_unclear` | the text has not the declared decimals, or does not show its rounding | if the source drops zeros, or its decimals vary, find its rounding rule and state it as a constant radius |
+| `negative_radius` | a radius taken from a field is below 0 | check the field |
+| `not_whole`, `outside_range` | a number breaks its field's `whole`, `min` or `max` | check the data, then the limits |
+| `nothing_selected` | a filter left no row for a sum, mean or extreme | check the codes of the filter |
+| `value_not_tested` | it would fit, but a published value has no effect in it | correct the rule for this case |
+
+Reasons from the size of the problem, or from the solver:
+
+| Reason | Meaning | What to do |
+| --- | --- | --- |
+| `problem_too_large` | the unit is past a cap on rows, passes or digits | name smaller units, or split the claim |
+| `too_many_cases` | maxima and minima give more than 1,000 cases | split the claim; see the limits above |
+| `certificate_too_large` | the proof is too large to check | name smaller units, or split the claim |
+| `too_many_splits`, `number_too_long`, `solver_gave_up` | the solver could not finish | simplify the rule, mostly its whole unknowns |
+| `timeout` | the solver ran out of time | raise `solver.timeout_seconds` in a new contract version |
+
+A change to a frozen contract is a new version.
+
+## When a rule must stay `lab`
+
+Equations here are linear. Use `check: "lab"`, with your own checker, for what they cannot say:
+
+- a percentile or a median;
+- a standard deviation;
+- a ratio or mean over a total that is itself unknown, which would multiply or divide two unknown values.
+
+## Whose word a verdict is
+
+The audit says for each claim whether it is `linear` or `lab`.
+
+- `linear`: anyone can check it. Each record holds the unit's rows and the decision with its proof. `bettong replay`
+  checks them with no solver and no lab code. When the contract asks for it, the proven checker in `lean/` checks
+  them too. What this cannot show is that the rows are those of the source, or that the rule is the right one.
+- `lab`: the verdict rests on the lab's code. A second method re-decides what the checker wrote, not whether the
+  checker wrote the right thing. A replay kit cannot find a `lab` verdict that was changed to `UNAVAILABLE` or
+  `UNKNOWN`, or one that carries another unit's formula.

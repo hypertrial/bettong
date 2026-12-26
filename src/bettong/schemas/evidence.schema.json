@@ -5,10 +5,10 @@
   "additionalProperties": false,
   "required": [
     "schema", "digest", "investigation", "contract", "source", "subject", "reported", "recomputed",
-    "verdict", "subclaims", "assumptions", "derivation", "refs"
+    "verdict", "subclaims", "assumptions", "derivation", "rows"
   ],
   "properties": {
-    "schema": {"const": "bettong.evidence/4"},
+    "schema": {"const": "bettong.evidence/5"},
     "digest": {"$ref": "#/$defs/sha256"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "contract": {
@@ -62,12 +62,27 @@
       "additionalProperties": false,
       "required": ["kind", "payload_ref", "payload"],
       "properties": {
-        "kind": {"enum": ["smtlib", "lean-input", "exact"]},
+        "kind": {"enum": ["smtlib", "lean-input", "exact", "declared"]},
         "payload_ref": {"$ref": "#/$defs/sha256"},
         "payload": {"type": "string"}
       }
     },
-    "refs": {"type": "array", "items": {"$ref": "#/$defs/sha256"}}
+    "rows": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ref", "source_sha256", "values"],
+          "properties": {
+            "ref": {"$ref": "#/$defs/text"},
+            "source_sha256": {"$ref": "#/$defs/sha256"},
+            "values": {"type": "object", "additionalProperties": {"type": "string"}}
+          }
+        }
+      }
+    }
   },
   "$defs": {
     "text": {"type": "string", "minLength": 1},

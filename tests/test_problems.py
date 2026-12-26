@@ -12,7 +12,7 @@ import json
 import random
 import subprocess
 import sys
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import replace
 from fractions import Fraction as F
 from itertools import product
@@ -306,6 +306,81 @@ def test_random_problems_agree_with_their_meaning(grid, seed, count):
         assert verdict is (SAT if expected else UNSAT), problem
         seen[verdict] += 1
     assert min(seen.values()) > count // 8, seen
+
+
+def test_the_rows_of_a_case_are_those_made_row_by_row():
+    rng = random.Random(31)
+    for _ in range(3000):
+        problem = random_problem(rng, grid=False)
+        choices = product(*(e.members for e in problem.extremes))
+        assert [linear._system(problem, choice) for choice in choices] == list(case_systems(problem)), problem
+
+
+def one_off(rng, certificate):
+    """A copy of certificate with one number changed, or one item of a list gone or twice."""
+    changed = copy.deepcopy(certificate)
+    places, pending = [], [changed]
+    while pending:
+        node = pending.pop()
+        for key, child in node.items() if isinstance(node, dict) else enumerate(node):
+            places.append((node, key))
+            if isinstance(child, dict | list):
+                pending.append(child)
+    node, key = rng.choice([(node, key) for node, key in places if isinstance(node[key], str | int)])
+    if isinstance(node, list) and rng.random() < 0.1:
+        node.pop(key) if rng.random() < 0.5 else node.insert(key, node[key])
+    elif isinstance(node[key], int):
+        node[key] += rng.choice([-1, 1])
+    else:
+        node[key] = str(F(node[key]) + rng.choice([0, 1, -1, F(1, 7), F(1, 10**30)]))
+    return changed
+
+
+def test_the_checker_agrees_with_the_restated_rules_on_good_and_altered_certificates():
+    rng = random.Random(32)
+    seen = Counter()
+    for _ in range(700):
+        problem = random_problem(rng, grid=rng.random() < 0.5)
+        answer = solve(problem)
+        if answer.certificate is None:
+            continue
+        for certificate in (answer.certificate, *(one_off(rng, answer.certificate) for _ in range(8))):
+            try:
+                expected = expected_check(problem, answer.verdict, certificate)
+            except (KeyError, IndexError, TypeError, ValueError):  # a shape the restated rules do not take
+                continue
+            assert check_answer(problem, answer.verdict, certificate) is expected, (problem, certificate)
+            seen[answer.verdict, expected] += 1
+    assert len(seen) == 4 and min(seen.values()) > 200, seen
+
+
+def test_a_point_without_a_solver_is_found_exactly_when_one_equation_over_separate_values_fits():
+    rng = random.Random(33)
+    seen = Counter()
+    for _ in range(3000):
+        size = rng.randint(1, 4)
+        values = []
+        for _ in range(size):
+            low = F(rng.randint(-4, 4), 2)
+            values.append(V(low, low + F(rng.randint(0, 4), 2)))
+        members = rng.sample(range(size), size)
+        cut = rng.randint(0, size)  # the first values stand alone, the rest in at most two extremes
+        half = rng.randint(cut, size)
+        extremes = [
+            (rng.choice(["max", "min"]), *part) for part in (members[cut:half], members[half:]) if part
+        ]
+        factors = [F(n) for n in (-2, -1, 0, 1, 2)] + [F(1, 3)]
+        terms = [(i, rng.choice(factors)) for i in members[:cut]]
+        tops = [(j, rng.choice(factors)) for j in range(len(extremes))]
+        relation = rng.choice(["=", "<=", ">="])
+        equation = E(relation, F(rng.randint(-8, 8), rng.choice([1, 2, 3])), *terms, extremes=tops)
+        problem = P(values, [equation], *extremes)
+        point = linear._between(problem)
+        assert (point is not None) is fits(problem), problem
+        if point is not None:
+            assert true_fit(problem, point), (problem, point)
+        seen[point is None, bool(extremes)] += 1
+    assert min(seen.values()) > 100, seen
 
 
 # --- tampering ---------------------------------------------------------------------------------------
@@ -649,3 +724,20 @@ def test_invalid_structure_is_refused(values, extremes, equations):
     with pytest.raises(ValidationError) as caught:
         solve(Problem(values, extremes, equations))
     assert caught.value.code == "system_invalid"
+
+
+def test_a_point_too_long_to_write_leaves_the_search_to_find_a_shorter_one():
+    p, q = 10**400 + 1, 10**400 + 3
+    problem = P([V(F(1, p), 1), V(F(1, q), 1)], [E("=", -1, (0, 1), (1, 1))])
+    assert any(len(str(x)) > 1000 for x in linear._between(problem))
+    answer = linear.solve_problem(problem, timeout_seconds=30)
+    assert answer.verdict == linear.Verdict.SAT
+    assert linear.check_answer(problem, answer.verdict, answer.certificate)
+
+
+def test_a_check_takes_the_work_that_was_counted_and_stops_without_it():
+    problem = P([V(0, 1), V(0, 2)], [E(">=", -4, extremes=[(0, 1)])], ("max", 0, 1))
+    answer = linear.solve_problem(problem, timeout_seconds=30)
+    assert answer.verdict == linear.Verdict.UNSAT and answer.work > 0
+    for work, expected in [(answer.work, True), (answer.work - 1, False), (0, False)]:
+        assert linear.check_answer(problem, answer.verdict, answer.certificate, work=[work]) is expected

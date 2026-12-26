@@ -133,7 +133,7 @@ def test_valid_case_passes(case: dict[str, Any]) -> None:
         (("audit", "frame", "expected", "extra"), 0, "count_mismatch"),
         *((("audit", "counts", name), 9, "count_mismatch") for name in COUNT_NAMES),
         *((("audit", "claims", "mean", name), 9, "count_mismatch") for name in COUNT_NAMES),
-        (("audit", "claims", "extra"), ZEROS, "count_mismatch"),
+        (("audit", "claims", "extra"), {**ZEROS, "check": "lab"}, "count_mismatch"),
         (("audit", "packs", 1, "claim_id"), "extra", "evidence_mismatch"),
         (("audit", "packs", 1, "records"), 2, "evidence_mismatch"),
         (("audit", "packs", 1, "sha256"), f"{0:064x}", "evidence_mismatch"),

@@ -11,9 +11,12 @@ about the world: no real source, population, measurement or result is involved.
 
 - A contract draft, which `freeze_contract` seals as frozen. It has two claims over the same units: `mean` (the
   published count and mean of a unit match its readings) and `extremes` (the published min and max do).
+- `mean` is a `linear` claim: the contract states its rule, Bettong decides it with no lab code, and anyone can check
+  the result. `extremes` is a `lab` claim, so that the example also shows a checker; its verdict rests on that code.
+  [Writing a rule](../../docs/RULES.md) says which to use.
 - A reader that hands over the text of each cell, and contract tables that say what the texts are. Bettong reads
   them, so a blank is never zero and the published values in the evidence are the source's own.
-- A checker that compares the statistics of one claim exactly and writes an SMT-LIB payload that Z3 re-decides.
+- A checker that compares the min and max exactly and writes an SMT-LIB payload that Z3 re-decides.
 - An independent recount, which reads the raw file without the reader or the checker.
 - Negative controls and a golden file that pin the checker's behaviour. Each claim has, between them, a case that
   expects SAT and one that expects UNSAT.
@@ -29,7 +32,7 @@ about the world: no real source, population, measurement or result is involved.
 | --- | --- |
 | `widgets.csv` | The invented population: a published row per unit, then a numbered row per reading. |
 | `golden.csv` | Invented golden units for the regression check. |
-| `lab.py` | Reader, Checker, Recount, Formatter, negative controls, registry and contract. |
+| `lab.py` | The two claims, Reader, Checker, Recount, Formatter, negative controls, registry and contract. |
 | `run_demo.py` | Runs all twelve phases into a folder you choose and prints one JSON envelope. |
 
 ## How to run

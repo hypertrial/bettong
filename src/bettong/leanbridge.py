@@ -1,4 +1,4 @@
-"""Bridge to a lab's external re-decider, and the rule for combining verdicts from several methods."""
+"""Bridge to an external re-decider, a lab's or that of lean/, and the rule for combining verdicts."""
 
 import contextlib
 import os
@@ -7,13 +7,16 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import Any, Protocol
 
-from bettong.errors import PreconditionError, ValidationError
+from bettong.errors import BlockedError, PreconditionError, ValidationError
 from bettong.solver import DECISIVE, SolverResult, Verdict, check_timeout
 
 _MAX_OUTPUT_BYTES = 1 << 20
 _ENVIRONMENT = ("PATH", "HOME", "LANG")
+_running: set[subprocess.Popen[bytes]] = set()  # started and not yet reaped
+_starting = threading.Lock()  # held from before a program starts until it is in _running
 
 
 class LeanAdapter(Protocol):
@@ -76,7 +79,7 @@ class LeanBridge:
             payload = self.adapter.serialize(claim).encode("utf-8")
         except Exception as error:
             return _error(f"adapter could not serialise the claim ({type(error).__name__})")
-        status, output = self._run(payload)
+        status, output = _run(self.command, self.timeout_seconds, payload)
         if status is None:
             return SolverResult(Verdict.TIMEOUT, f"no answer within {self.timeout_seconds} seconds", "lean")
         if len(output) > _MAX_OUTPUT_BYTES:
@@ -91,55 +94,90 @@ class LeanBridge:
             return _error(f"adapter returned {type(verdict).__name__}, not a Verdict")
         return SolverResult(verdict, engine="lean")
 
-    def _run(self, payload: bytes) -> tuple[int | None, bytes]:
-        """Return the exit status, None after a timeout, and at most one byte over the output limit."""
-        try:
-            with tempfile.TemporaryFile() as stdin:
-                stdin.write(payload)
-                stdin.seek(0)
+
+def _kill_group(process: subprocess.Popen[bytes]) -> None:
+    if process.returncode is None:  # not reaped yet, so the group id is still this one
+        # shortcut: a descendant in a session of its own survives, and delays decide past the
+        # timeout while it holds stdout open; add a pid sandbox if one ever does
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+
+def kill_running() -> None:
+    """Kill every program that runs now, with its group, for a process that is about to end: the timer that would
+    have done it ends with the process, and no program starts afterwards. Not for the main thread while it is
+    inside _run, which would wait for itself.
+    """
+    _starting.acquire()  # never released
+    for process in list(_running):
+        _kill_group(process)
+
+
+def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tuple[int | None, bytes]:
+    """Return the exit status, None after a timeout, and at most one byte over the output limit."""
+    try:
+        with tempfile.TemporaryFile() as stdin:
+            stdin.write(payload)
+            stdin.seek(0)
+            with _starting:
                 process = subprocess.Popen(
-                    self.command,
+                    command,
                     stdin=stdin,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     env={name: os.environ[name] for name in _ENVIRONMENT if name in os.environ},
                     start_new_session=True,
                 )
-        except OSError as error:
-            raise PreconditionError(
-                f"the re-decider could not be started ({type(error).__name__})",
-                code="redecider_missing",
-                next_action="Build or install the binary named by the contract's independent command.",
-            ) from error
+                _running.add(process)
+    except OSError as error:
+        raise PreconditionError(
+            f"the re-decider could not be started ({type(error).__name__})",
+            code="redecider_missing",
+            next_action="Build or install the binary named by the contract's independent command.",
+        ) from error
 
-        def kill() -> None:
-            if process.returncode is None:  # not reaped yet, so the group id is still this one
-                # shortcut: a descendant in a session of its own survives, and delays decide past the
-                # timeout while it holds stdout open; add a pid sandbox if one ever does
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(process.pid, signal.SIGKILL)
+    kill = partial(_kill_group, process)
+    expired = threading.Event()
 
-        expired = threading.Event()
+    def expire() -> None:
+        expired.set()
+        kill()
 
-        def expire() -> None:
-            expired.set()
-            kill()
-
-        timer = threading.Timer(min(self.timeout_seconds, threading.TIMEOUT_MAX), expire)
-        timer.daemon = True
+    timer = threading.Timer(min(timeout_seconds, threading.TIMEOUT_MAX), expire)
+    timer.daemon = True
+    assert process.stdout is not None
+    output = b""
+    try:
         timer.start()
-        assert process.stdout is not None
-        output = b""
-        try:
-            with process.stdout as stdout:
-                output = stdout.read(_MAX_OUTPUT_BYTES + 1)
-            if len(output) <= _MAX_OUTPUT_BYTES:
-                process.wait()
-        finally:
-            timer.cancel()
-            kill()
+        with process.stdout as stdout:
+            output = stdout.read(_MAX_OUTPUT_BYTES + 1)
+        if len(output) <= _MAX_OUTPUT_BYTES:
             process.wait()
-        return (None if expired.is_set() else process.returncode), output
+    finally:
+        timer.cancel()
+        kill()
+        process.wait()
+        _running.discard(process)
+    return (None if expired.is_set() else process.returncode), output
+
+
+def check_lines(command: Sequence[str], timeout_seconds: float, lines: Sequence[bytes]) -> list[bool]:
+    """Ask the checker of lean/ (bettong-check), or a program that speaks its lines, one process for all of them.
+
+    Returns one answer for each line, in order: True for "true". The process is run as LeanBridge.decide runs
+    its own. Raises PreconditionError (redecider_missing), and BlockedError (redecider_failed) past the timeout,
+    on another exit status, or unless there is exactly one "true" or "false" for each line.
+    """
+    status, output = _run(command, timeout_seconds, b"".join(line + b"\n" for line in lines))
+    answers = output.splitlines()
+    if status != 0 or len(answers) != len(lines) or not set(answers) <= {b"true", b"false"}:
+        found = f"exit status {status}" if status else "not one answer for each question"
+        raise BlockedError(
+            f"the re-decider gave no answers: {'no answer in time' if status is None else found}",
+            code="redecider_failed",
+            next_action="Check solver.independent.command and timeout_seconds, then run the phase again.",
+        )
+    return [answer == b"true" for answer in answers]
 
 
 def check_agreement(results: Mapping[str, Verdict]) -> Verdict:

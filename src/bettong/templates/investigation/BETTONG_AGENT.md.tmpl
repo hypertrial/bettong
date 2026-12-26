@@ -5,7 +5,7 @@ Bettong is a shared library and command line for data-consistency investigations
 step in a hash-chained ledger, and blocks publication until the gates pass. Bettong holds no investigation: this repo
 does. The Bettong version is the one pinned in the repo's dependencies.
 
-This file came from `bettong init <slug> --into . --data-env <VAR>`, which also wrote the contract, the stubs,
+This file came from `bettong init <slug> --into . --data-env <VAR>`, which also wrote the contract, the reader stub,
 `bettong.mk` and the synthetic test. A second investigation in this repo gets its own `init` run and data root.
 
 `<slug>` is an investigation's name. `<module>` is the slug with `-` replaced by `_`, and its lab package is
@@ -17,8 +17,8 @@ This file came from `bettong init <slug> --into . --data-env <VAR>`, which also 
 - `investigations/<slug>/ledger.jsonl`: the ledger. Only commands write it.
 - `investigations/<slug>/golden.json`: the golden witness. You write it.
 - `investigations/<slug>/REPORT.md` and `replay.md`: the question, results and replay steps. You write REPORT.md.
-- `src/<module>/`: `reader.py`, `checker.py` and `cli.py`. In `cli.py`, `DATA_ENV` names the data-root variable,
-  `REQUESTS` lists the sources to fetch, `ADAPTERS` holds the lab code and `SYNTHETIC` holds the synthetic cases.
+- `src/<module>/`: `reader.py` and `cli.py`, and `checker.py` once a claim is `lab`. In `cli.py`, `DATA_ENV` names
+  the data-root variable, `REQUESTS` lists the sources to fetch, `ADAPTERS` holds the lab code and `SYNTHETIC` holds the synthetic cases.
 - `tests/test_<module>_synthetic.py`: the synthetic test. `docs/<MODULE>_VERIFICATION.md`: one row per gate.
 - Shared files, the same for every investigation: this file, `bettong.mk`, `publication/README.md` and
   `.gitignore.bettong-snippet`. Leave them as the scaffold wrote them.
@@ -76,12 +76,10 @@ new version. Before you freeze, set and check:
 - `question`, `populations` and `claims`. The reader gets only the contract, so list the units under an `extensions`
   key named `x_...`, for example `"x_stations": ["A", "B", "C"]`. A claim's `id` is the id the checker and the
   synthetic cases use. A unit may have several claims.
-- `tables` and each claim's `fields`. A table is what one kind of row of a source holds: `role` `reported` (one row
+- `tables` and each claim's rules (`readings`, or `fields` for a `lab` claim). A table is what one kind of row of a source holds: `role` `reported` (one row
   for each unit, `key` empty) or `record` (rows told apart by `key`, with `row_unit` naming what one row is). Each
   field is `number` (with `unit` and `whole`) or `text`, and lists in `missing` the exact texts that mean no value.
-  A claim has `check: "lab"` and lists in `fields` every `table.field` it depends on, at least one a number field of a
-  reported table. A table that no claim uses is refused (`rules_invalid`). `check: "linear"` cannot be run yet
-  (`linear_not_wired`).
+  A claim has `check: "linear"` or `check: "lab"` (below). A table that no claim uses is refused (`rules_invalid`).
 - `promotion`. `min_coverage` is the share of units decided (SAT or UNSAT) that publication needs of each claim on its
   own, and each claim needs at least one decided unit. `max_inconclusive` is the most inconclusive results allowed,
   over all claims. A unit without records is UNAVAILABLE and lowers coverage. The scaffold's `4/5` is a placeholder.
@@ -94,11 +92,33 @@ new version. Before you freeze, set and check:
 - `solver.engine` is `z3`. A solver result must name that engine (`engine_mismatch`). `testing.FakeSolver` reports
   `fake`, so it cannot serve a pipeline run.
 
-Golden units go through the reader, the checker and the second methods, so they spend solver calls. A changed golden
-file is refused (`golden_drift`).
+Golden units go through the reader, the rules or the checker, and the second methods, so they spend solver calls. A
+changed golden file is refused (`golden_drift`).
 
 `freeze` makes an exploratory contract frozen in place and stamps `content_sha256`. A version the ledger has frozen
 cannot run as exploratory again (`contract_version_frozen` if its content differs).
+
+### `linear` or `lab`
+Use `linear` unless the rule cannot be written that way.
+- `linear`: the contract states the rule as equations over the published values and the records: sums, means,
+  counts, maxima and minima, with the rounding of each number. Bettong decides it with no lab code. Each record holds
+  its rows and the decision, so anyone can check the verdict. The scaffold's claim `main` is one: a mean. `expect`
+  says which records a unit must have, `uses` how far each number may be rounded, and more than one reading states
+  what the source leaves open. The claim holds when one reading fits.
+- `lab`: your checker decides. Use it only for what equations cannot say, such as a percentile, a standard deviation or
+  a mean over a total that is itself unknown. The verdict then rests on your code, and a reader of the audit sees `lab`.
+
+### Adding a `lab` claim
+Give the claim `check: "lab"` and, in place of `expect` and `readings`, `fields`: every `table.field` it depends on, at
+least one a number field of a reported table. Write `src/<module>/checker.py` and pass it in `cli.py`
+(`Adapters(reader=Reader(), checker=Checker())`). A `lab` claim without a checker blocks (`checker_missing`).
+
+    class Checker:
+        def check(self, claim_id, unit_ref, rows, contract) -> ClaimResult:
+            ...
+
+"The reader and the checker" below says what `check` gets and returns. Give each `lab` claim its own synthetic cases
+in `SYNTHETIC`, controls and golden units.
 
 ### A new version
 Do this for any change after a freeze, including a correction and a larger budget.
@@ -120,14 +140,18 @@ contract must be written without.
   set it generously.
 - `max_objects` and `max_total_bytes` count acquired source files only: one object and its size each time a file is
   fetched, failed downloads included.
-- `max_solver_calls` counts each time the solver or `lean` decides a claim of a unit. An `exact` derivation goes to the lab's
-  `replay` adapter and spends none; controls spend none either. With D the expected (claim, unit) pairs (the most that
-  can be decided) and G the golden pairs, allow for:
-  - one full pass (`audit`, `qualify`, `attest`): 3·D + 2·G
-  - a reproduction (`fetch`, `audit`, `qualify`, `candidate`): 2·D + G. It also outdates the attestation (see below).
-  - each `replay`: D
-  - when `solver.independent.engine` is `lean` or `both`: twice each of these, because the re-decider decides every
-    unit again too, replays included
+- `max_solver_calls` counts each time the solver or `lean` decides a claim of a unit. With D the expected (claim,
+  unit) pairs (the most that can be decided), G the golden pairs and C the controls, allow for:
+  - `lab` claims, one full pass (`audit`, `qualify`, `attest`): 3·D + 2·G. An `exact` derivation goes to the lab's
+    `replay` adapter and spends none; their controls spend none either.
+  - `lab` claims, a reproduction (`fetch`, `audit`, `qualify`, `candidate`): 2·D + G. It also outdates the
+    attestation (see below).
+  - `lab` claims, each `replay`: D
+  - `lab` claims when `solver.independent.engine` is `lean` or `both`: twice each of these, because the re-decider
+    decides every unit again too, replays included
+  - `linear` claims of R readings, one full pass: at most 2·R·(D + 2·G + 2·C); a reproduction: 2·R·(D + G + C). A
+    replay spends none, except to decide again a unit in which the solver gave up.
+  - `linear` claims when the engine is `lean` or `both`: D + G more at each `qualify` and each `attest`
 
 Add up the passes, reproductions and replays you plan, and allow for one failed attempt of each. What was spent is in
 `counters` in `<data root>/state/<content_sha256>.json`. Spend belongs to a contract hash, so a new version starts at
@@ -135,7 +159,7 @@ zero.
 
 ## Adapters
 `ADAPTERS` in `src/<module>/cli.py` holds the lab code.
-- `reader` and `checker`: the stubs in `src/<module>/`. See "The reader and the checker" below.
+- `reader`: the stub in `src/<module>/`. `checker`: only for `lab` claims. See "The reader and the checker" below.
 - `independent`: an `IndependentAdapter`, `recompute(source_refs, contract)`. It is a second implementation that reads
   the raw files without the reader. The contract requires it, so until it is supplied `replicate_independent` is
   blocked (`independent_adapter_missing`). It returns `{claim_id: counts}` for every claim of the contract. In each,
@@ -144,7 +168,9 @@ zero.
   that claim, or the phase fails (`replication_mismatch`). Only the totals of each claim are compared, not units.
 - `lean`: a `LeanBridge`, the external re-decider. Its command and timeout must equal the contract's
   `solver.independent.command` and `timeout_seconds` (`command_not_allowed` otherwise). It decides `lean-input`
-  derivations, and every decisive result when the engine is `lean` or `both`.
+  derivations, and every decisive result of a `lab` claim when the engine is `lean` or `both`. `linear` claims need no
+  adapter: with that engine, `qualify` and `attest` give their certificates to the command itself, which must speak as
+  Bettong's Lean checker (`bettong-check`) does. So a contract with both kinds of claim has one program for both.
 - `replay`: a callable that takes an evidence record and returns a `Verdict`. It decides `exact` derivations and
   replays `lean-input` records. Without it those replays are inconclusive, and qualify blocks.
 - `controls`: `NegativeControl(name, claim_id, unit_ref, rows, expected)`. Each is a deliberately wrong input, as
@@ -170,7 +196,7 @@ zero.
   claim: a unit's rows serve every claim expected for it. `values` holds every field of the table as the text in the
   source, `""` for a cell the source leaves out. The reader may trim layout padding and change nothing else. It never
   reads a number: Bettong does, with the contract's `missing` codes, and adds the source's digest.
-- `Checker.check(claim_id, unit_ref, rows, contract)` returns one ClaimResult per claim and unit, which names that
+- For a `lab` claim, `Checker.check(claim_id, unit_ref, rows, contract)` returns one ClaimResult per claim and unit, which names that
   claim and unit. `rows` is `{table: [{"ref", "values"}]}` for the claim's tables, holding the listed fields and the
   keys, each as `{raw, value, status, reason}`; `value` is null unless `status` is `ok`. Its `population` holds the
   expected and observed record counts. A unit without records reports 0 and 0, and its verdict is UNAVAILABLE. A
@@ -186,12 +212,12 @@ zero.
 
 ## Synthetic cases and the synthetic test
 - `SYNTHETIC` in `cli.py` holds three `testing.SyntheticCase(contract, claim_id, unit_ref, rows)` cases: `feasible` (SAT),
-  `infeasible` (UNSAT) and `empty` (UNAVAILABLE). Keep those names and verdicts. The built-in cases are about a mean.
-  For your claim, build each case from the lab's contract (load `contracts/<slug>-contract-vN.json`), the claim's id,
-  a unit and its text rows, `{table: [{"ref", "values"}]}`.
+  `infeasible` (UNSAT) and `empty` (UNAVAILABLE). Keep those names and verdicts. The scaffold's cases are about its
+  mean. Each case holds the lab's contract (`contracts/<slug>-contract-vN.json`), the claim's id, a unit and its text
+  rows, `{table: [{"ref", "values"}]}`.
 - A decisive case is derived again by its own method: `smtlib` by the solver, and `lean-input` or `exact` by the replay
   adapter (`ADAPTERS.replay`, which the synthetic test passes). A decisive verdict that is not verified gives ERROR.
-- The synthetic test runs the checker on `SYNTHETIC`. `make verify-fast` runs it. It needs no data.
+- The synthetic test decides the cases of `SYNTHETIC`. `make verify-fast` runs it. It needs no data.
 - `demo` runs the same cases through the CLI and writes nothing.
 
 ## Qualify, attest and promote
@@ -237,12 +263,12 @@ Run the lab CLI from the repo root: `uv run --no-sync python -m <module>.cli <ve
 ## Verify tiers
 Run them from the repo root with `make`. With one investigation, `SLUG` is found on its own. With several, add
 `SLUG=<slug>`.
-- `make verify-fast`: the synthetic test. Needs no data. Run it after every change to the checker.
+- `make verify-fast`: the synthetic test. Needs no data. Run it after every change to the rules or the checker.
 - `make verify`: also `doctor`, which fails when the solver or the re-decider that the contract needs is missing, and
   `bettong check` on the repo, which covers contracts, ledgers, publication, hosts and relative
   data paths. Needs the data root: set the investigation's `DATA_ENV` variable, or pass `DATA_DIR=<absolute path>`.
 - `make verify-release LAB_ARGS="--agent-id ... --session-id ... --git-revision ..."`: also the lab's replay of every
-  evidence record, with the re-decider too when it decided the record or the contract's engine is `lean` or `both`.
+  evidence record, with the re-decider too for a `lab` record that it decided or when the engine is `lean` or `both`.
   Each decided record costs the solver calls of a `replay`, so repeated runs spend the frozen budget.
 
 ## Setup
@@ -258,7 +284,7 @@ Run them from the repo root with `make`. With one investigation, `SLUG` is found
 - Attest does not decode the raw files. Without an independent adapter, the link from a raw file to its evidence
   rests on the operator.
 - The golden file is judged at `qualify` and `attest`, not again at `promote`.
-- Nothing checks that the checker's recomputed values and population counts match its rows.
+- Nothing checks that a `lab` checker's recomputed values and population counts match its rows.
 - A data root belongs to one investigation. If it is lost, no other root can correct the edition.
 - `next_action` text from lab errors is written to the ledger, so it must hold no data.
 - A hard kill loses that phase's spend. Deleting a state file resets the budgets.

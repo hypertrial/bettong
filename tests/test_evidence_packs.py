@@ -218,7 +218,7 @@ def test_the_index_the_records_and_the_audit_say_what_the_text_says(at: At) -> N
         assert "validator" not in record
         assert seal_record(record) == record
         assert "session" not in json.dumps(record)
-    assert audit["schema"] == "bettong.audit-report/3"
+    assert audit["schema"] == "bettong.audit-report/4"
     assert "rows" not in audit
     assert (audit["packs"], audit["made_by"]) == (index["packs"], index["made_by"])
     assert audit["frame"]["expected"] == {"mean": 7, "other": 6}
@@ -1029,7 +1029,12 @@ def test_a_flipped_verdict_in_a_resealed_kit_does_not_replay(kit: Kit, parts: di
 
 def test_a_kit_record_of_a_source_the_manifest_does_not_cite_is_refused(kit: Kit) -> None:
     records = kit_pack(kit, read(kit, "audit")["packs"][0])
-    records[0] = seal_record({**records[0], "source": {**records[0]["source"], "sha256": "0" * 64}})
+    rows = {
+        table: [{**row, "source_sha256": "0" * 64} for row in found]
+        for table, found in records[0]["rows"].items()
+    }
+    source = {**records[0]["source"], "sha256": "0" * 64}
+    records[0] = seal_record({**records[0], "source": source, "rows": rows})
     rewrite(kit, 0, records)
     refused("kit_source_uncited", verify_replay_kit, kit, solver=fake_solver())
 

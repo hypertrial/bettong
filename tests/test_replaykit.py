@@ -35,6 +35,7 @@ from bettong.testing import (
     exploratory_contract,
     frozen_contract,
     observations,
+    unit_rows,
 )
 
 Parts = dict[str, Any]  # the keyword arguments of build_replay_kit
@@ -70,7 +71,17 @@ def make_record(
         reported={"published.mean": case[0]},
         source=source,
         subject={"ref": unit, "grain": {}},
+        rows=held_rows(case, unit, source["sha256"]),
     )
+
+
+def held_rows(case: Any, unit: str, sha256: str) -> dict[str, list[dict[str, Any]]]:
+    """What a record holds of the rows of a case."""
+    tables = unit_rows(observations(*case, unit_ref=unit))
+    return {
+        table: [{**row, "source_sha256": sha256} for row in tables.get(table, ())]
+        for table in ("published", "readings")
+    }
 
 
 def packed(records: list[Any]) -> list[list[Any]]:
@@ -620,10 +631,11 @@ def unqualified(gate: str) -> Parts:
         return make_parts(
             contract, records=[make_record(unit, contract) for unit in ("widget-1", "widget-2")]
         )
-    verdict = {"blocked_units": "ERROR", "inconclusive_overrun": "UNKNOWN"}[gate]
-    return make_parts(
-        records=[*map(make_record, ("widget-1", "widget-2")), make_record("widget-3", verdict=verdict)]
-    )
+    if gate == "blocked_units":
+        third = make_record("widget-3", verdict="ERROR")
+    else:  # rows that hold the numbers, since without them UNKNOWN cannot be
+        third = make_record("widget-3", case=FEASIBLE, verdict="UNKNOWN")
+    return make_parts(records=[*map(make_record, ("widget-1", "widget-2")), third])
 
 
 @pytest.mark.parametrize(
@@ -741,7 +753,7 @@ RECORD_EDITS: dict[str, list[tuple[list[str | int], Any]]] = {
         (["derivation", "payload"], PAYLOAD),
         (["derivation", "payload_ref"], sha256_hex(PAYLOAD.encode("utf-8"))),
     ],
-    "refs": [(["refs"], [DIGEST_A])],
+    "rows": [(["rows"], {"published": []})],
     "source ref": [(["source", "ref"], "row 2")],
     "subject grain": [(["subject", "grain", "day"], "2026-01-01")],
 }
@@ -761,9 +773,16 @@ def widget_2_resealed(*edits: tuple[list[str | int], Any]) -> Callable[[Parts], 
     return edit
 
 
+# What the record says against its own rows is refused as that, before the audit is compared.
+AGAINST_ITS_ROWS = {
+    "reported": "verdict_mismatch",
+    "rows": "rows_invalid",
+    "source ref": "evidence_inconsistent",
+    "subject grain": "evidence_inconsistent",
+}
 NARROW_FORGERIES: dict[str, tuple[str, Callable[[Parts], Parts]]] = {
     **{
-        f"resealed {name}": ("audit_mismatch", widget_2_resealed(*edits))
+        f"resealed {name}": (AGAINST_ITS_ROWS.get(name, "audit_mismatch"), widget_2_resealed(*edits))
         for name, edits in RECORD_EDITS.items()
     },
     "counts and frame, consistently": (

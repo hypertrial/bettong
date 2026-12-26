@@ -59,7 +59,7 @@ REQUIRED_TOP: dict[str, tuple[str, ...]] = {
         "subclaims",
         "assumptions",
         "derivation",
-        "refs",
+        "rows",
     ),
     "audit-report": (
         "schema",
@@ -298,7 +298,7 @@ def _assert_code(document: dict[str, Any], kind: str, code: str = "schema_invali
 def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
     schema = load_schema(kind)
     Draft202012Validator.check_schema(schema)
-    version = {"manifest": 4, "audit-report": 3, "evidence": 4, "contract": 2, "rules": 2}.get(kind, 1)
+    version = {"manifest": 4, "audit-report": 4, "evidence": 5, "contract": 2, "rules": 2}.get(kind, 1)
     assert schema["properties"]["schema"]["const"] == f"bettong.{kind}/{version}"
 
 
@@ -564,15 +564,29 @@ def test_loaded_schema_is_not_changed_by_validation() -> None:
     assert json.dumps(load_schema("evidence"), sort_keys=True) == before
 
 
-@pytest.mark.parametrize(
-    "refs", [["not-a-digest"], ["A" * 64], [DIGEST_A, "b" * 63]], ids=["text", "upper", "short"]
-)
-def test_evidence_refs_must_be_sha256_digests(refs: list[str]) -> None:
-    _assert_code(with_value(BUILDERS["evidence"](), ("refs",), refs), "evidence")
+BAD_ROWS: dict[str, Any] = {
+    "no object": [],
+    "table no list": {"t": {}},
+    "row no object": {"t": ["row 1"]},
+    "no ref": {"t": [{"source_sha256": DIGEST_A, "values": {}}]},
+    "empty ref": {"t": [{"ref": "", "source_sha256": DIGEST_A, "values": {}}]},
+    "short digest": {"t": [{"ref": "r", "source_sha256": "b" * 63, "values": {}}]},
+    "digest with a newline": {"t": [{"ref": "r", "source_sha256": DIGEST_A + "\n", "values": {}}]},
+    "value no text": {"t": [{"ref": "r", "source_sha256": DIGEST_A, "values": {"a": 1}}]},
+    "float value": {"t": [{"ref": "r", "source_sha256": DIGEST_A, "values": {"a": 1.0}}]},
+    "another key": {"t": [{"ref": "r", "source_sha256": DIGEST_A, "values": {}, "unit": "u"}]},
+}
 
 
-def test_evidence_refs_accept_digests() -> None:
-    validate_instance("evidence", seal_record({**BUILDERS["evidence"](), "refs": [DIGEST_A]}))
+@pytest.mark.parametrize("rows", BAD_ROWS.values(), ids=list(BAD_ROWS))
+def test_evidence_rows_are_refused(rows: Any) -> None:
+    _assert_code(with_value(BUILDERS["evidence"](), ("rows",), rows), "evidence")
+
+
+def test_evidence_rows_accept_tables_of_text_rows() -> None:
+    row = {"ref": "r", "source_sha256": DIGEST_A, "values": {"a": ""}}
+    rows = {"t": [row], "empty": []}
+    validate_instance("evidence", seal_record({**BUILDERS["evidence"](), "rows": rows}))
 
 
 @pytest.mark.parametrize("field", ["description", "justification"])

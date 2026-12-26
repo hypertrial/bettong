@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- Breaking, with no conversion: claims with `check: "linear"` run. `check_population` decides them without lab code, in
+  the worker processes, and every replay (qualification, attestation, promotion, batch and single replay, replay kits)
+  checks that the verdict follows from the rows in the record. `bettong.evidence/5` replaces `refs` with `rows`, the
+  text rows of the claim's tables, also for `lab` claims, and adds the derivation kind `declared`;
+  `bettong.audit-report/4` says per claim whether it is `linear` or `lab`. `Adapters.checker` is optional,
+  `build_evidence` takes `rows`, `replay_evidence` takes `contract`, `bettong replay` takes `--contract`, and
+  `KitResult` has `unproven`. New: `checker_missing`; `linear_not_wired` is gone. A unit whose rows make its record
+  larger than 16 MiB is `record_too_large`. Qualification and attestation refuse (`evidence_mismatch`) a record whose
+  rows are not those of the packs of rows, and their asset gets `unproven`. Every solver and re-decider charge is saved
+  in the run state before the call.
+- `solver.independent.engine` `lean` or `both` works with `linear` claims: qualification and attestation give every
+  certificate, those of golden units included, to the program of `solver.independent.command`, which speaks as
+  `lean/` (`bettong-check`) does, one process for a pack of records. New: `redecider_failed`. Such a contract was
+  refused with `second_method_missing` before.
+- The scaffold starts with a `linear` claim, a mean, and writes no `checker.py`; `BETTONG_AGENT.md` says how to add a
+  `lab` claim. The synthetic example's `mean` claim is `linear`, beside its `lab` claim. `docs/RULES.md` says how to
+  write a rule.
+- A record is held to its own rows wherever it is checked, for `lab` claims too (`rows_invalid`,
+  `evidence_inconsistent`, `verdict_mismatch`): rows of exactly the claim's tables with a published row, `reported` and
+  `source` as the rows give them, no verdict beyond what missing or unclear data allow, and a grain that names the claim
+  alone. A `declared` payload must be canonical JSON. `replay_evidence` with `contract` refuses a record of any kind made
+  under another contract. A unit whose rows no record could hold (8 MiB a claim, or 300,000 number cells) is
+  `unit_too_large` when the population is read. A time-out in less than the contract's time is `budget_exceeded`, and
+  the second program gets no more than the runtime left. No second program outlives its worker. A failed
+  `check_population` keeps the reservation of the job that failed and releases those behind it; after Ctrl-C all of it stays charged. `unproven` counts the same records in
+  qualification, attestation and a kit, and `ReplayResult` has `unproven`. `run_negative_controls` takes `spent`.
 - Packs of evidence are checked in several processes, and in full once for a session: a later pass reads and hashes
   the bytes again and compares. Records given as objects are checked in full every time, and attestation and kit
   verification do their own full check. New: `Run.open`, `verify_replay_kit` and `build_replay_kit` take `workers`,
@@ -51,6 +77,23 @@
 - `bettong.rules` turns declared tables and claims, with one unit's raw text, into a decision that `check_decision`
   rebuilds and re-checks. It adds the schema kind `rules`. The pipeline reads text with it, and does not yet decide
   `linear` claims. It is not part of the public API.
+- A decision made elsewhere can be replayed: `rules.claim_rows` gives the rows it depends on, and
+  `rules.replay_decision` says `verified`, `inconclusive` or `mismatch`. Checking has limits, so that a stranger's
+  record cannot make it slow: `MAX_DECISION_BYTES`, `MAX_CLAIM_ROWS`, and bounds on the numbers and on the work of
+  the certificates. `decide` never gives what `check_decision` refuses for its size: it answers `UNKNOWN` with
+  `problem_too_large` or `certificate_too_large`. Deciding and checking are several times faster, with the same
+  results; one equation over separate maxima or minima now fits without Z3, with a point of its own. A decision
+  holds each distinct tree of a certificate once, with its number for every case (`rules.expand_certificate` writes
+  them out), so that a month of hourly records is decided. A decision too large keeps its verdict and gives up the
+  certificates of the wider run first. `replay_decision` decides again wherever a result is somebody's word, and
+  compares every result.
+- Rules have caps, so that a rule set cannot make reading a unit slow: 16 readings in a claim, 100 terms in a reading,
+  8 factors in a term, 8 key columns in a table, 200 characters in a number written in a rule, 1024 bits of common
+  denominator for the constants of a reading, and 1 MiB for all tables and claims. For each unit, the numbers read and
+  their sums take at most 3300 bits, and the passes over rows times those bits at most 150 million. Keys are read once
+  for all readings.
+- A number with more than 640 digits, written out or as a value, is not a number, so that a text is read the same
+  whatever the interpreter's digit limit.
 - `lean/` holds a second checker of `bettong.linear` answers, with a proof that it accepts no wrong one. `make lean` builds it and
   compares the two checkers. CI runs that only when one of them changed, and a release needs it.
 - `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.

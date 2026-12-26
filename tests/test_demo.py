@@ -255,8 +255,8 @@ def test_the_run_gives_the_verdicts_audit_counts_coverage_edition_and_kit(demo: 
     none = {"inconclusive": 0, "missing": 0, "blocked": 0}
     each = {"expected": 3, "processed": 3, "unavailable": 1, **none}
     assert data["claims"] == {
-        "extremes": {**each, "compatible": 2, "contradictory": 0},
-        "mean": {**each, "compatible": 1, "contradictory": 1},
+        "extremes": {**each, "check": "lab", "compatible": 2, "contradictory": 0},
+        "mean": {**each, "check": "linear", "compatible": 1, "contradictory": 1},
     }
     assert data["audit"] == {
         "expected": 6,

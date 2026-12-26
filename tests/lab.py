@@ -512,8 +512,8 @@ class Clock:
     def slow(self, seconds: float, call: Callable[..., Any]) -> Callable[..., Any]:
         """call, but each time it takes that long."""
 
-        def wait(*args: Any) -> Any:
+        def wait(*args: Any, **options: Any) -> Any:
             self.now += seconds
-            return call(*args)
+            return call(*args, **options)
 
         return wait

@@ -7,17 +7,31 @@ import json
 import math
 import pickle
 import random
+import re
+import sys
+import time
 from collections import Counter
 from fractions import Fraction
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import bettong.rules
+from bettong.canonical import canonical_json_bytes
 from bettong.errors import ValidationError
 from bettong.linear import check_answer, solve_problem
-from bettong.rules import build_problem, check_decision, compile_rules, decide, read_unit
+from bettong.rules import (
+    build_problem,
+    check_decision,
+    claim_rows,
+    compile_rules,
+    decide,
+    expand_certificate,
+    read_unit,
+    replay_decision,
+)
 from bettong.solver import Verdict
 
 EXACT = {"radius": {"constant": "0"}}
@@ -612,6 +626,12 @@ def test_bad_unit_text(unit: str) -> None:
     assert info.value.code in {"rules_invalid", "schema_invalid"}
 
 
+def test_a_long_run_of_spaces_in_a_unit_is_read_in_one_way() -> None:
+    before = time.process_time()
+    test_bad_unit_text("m" + " " * 100_000 + "!")
+    assert time.process_time() - before < 5  # 2,000 spaces once took 8 s, growing with their cube
+
+
 @pytest.mark.parametrize("term", [number("1", "count"), {"unknown": "k"}], ids=["constant", "unknown"])
 def test_a_term_unit_is_checked_too(term: dict) -> None:
     unit = term.get("unit", "rate")
@@ -657,7 +677,7 @@ def equal_pair(**field: Any) -> Any:
         ("1e001", "10"),
         ("6/4", "3/2"),
         ("-6/4", "-3/2"),
-        ("0" * 999 + "5", "5"),
+        ("0" * 639 + "5", "5"),
     ],
 )
 def test_text_that_is_a_number(text: str, value: str) -> None:
@@ -668,7 +688,7 @@ def test_text_that_is_a_number(text: str, value: str) -> None:
 
 BAD_TEXT = ["<5", "1,234", "NaN", "nan", "inf", "-inf", " 5", "5 ", "5\n", "\t5", "1_000", "0x10", "5%"]
 BAD_TEXT += [".", "+", "--5", "e3", "1e", "1e1000", "1/0", "1/", "/2", "1.2.3", "\u0665", "\uff15", ""]
-BAD_TEXT += ["0" * 1000 + "5"]
+BAD_TEXT += ["0" * 640 + "5", "1/" + "0" * 640 + "5", "1e640", "1e-640", "9" * 320 + "." + "9" * 321]
 
 
 @pytest.mark.parametrize("text", BAD_TEXT, ids=ascii)
@@ -2256,6 +2276,7 @@ def test_hostile_values_are_refused_without_raising(make: Any) -> None:
     for unit in (FAILS, FITS_BOTH):
         decision = run(rules, unit)
         assert check_decision(rules, "total", unit, make()) is False
+        assert replay(rules, unit, make()) == REFUSED
         places = [at for at, _ in nodes(decision) if at and (len(at) < 4 or at[-1] == "certificate")]
         for at in places:
             mutated = copy.deepcopy(decision)
@@ -2264,6 +2285,7 @@ def test_hostile_values_are_refused_without_raising(make: Any) -> None:
                 parent = parent[key]
             parent[at[-1]] = make()
             assert check_decision(rules, "total", unit, mutated) is False, at
+            assert replay(rules, unit, mutated) == REFUSED, at
 
 
 def test_a_real_solver_reason() -> None:
@@ -2286,7 +2308,7 @@ def stub_solver(monkeypatch: pytest.MonkeyPatch, stubbed: Any, verdict: Verdict,
 
     def solve(problem: Any, **limits_: Any) -> Any:
         if problem == stubbed:
-            return SimpleNamespace(verdict=verdict, certificate=None, detail=reason)
+            return SimpleNamespace(verdict=verdict, certificate=None, detail=reason, work=0)
         return real(problem, **limits_)
 
     monkeypatch.setattr(bettong.rules, "solve_problem", solve)
@@ -2385,3 +2407,407 @@ def test_a_number_key_is_held_to_its_limits_on_both_paths(key: str, reason: str)
     assert outcome(rules, values) == (unknown(reason) if reason else ("SAT", ""))
     rows = {table: [{"ref": "1", "values": row} for row in found] for table, found in values.items()}
     assert read_unit(rules, "by-lab", rows).reason == reason
+
+
+# --- the rows of a record, and replaying someone else's decision ------------------------------------------
+
+REFUSED = ("mismatch", "not_from_rows")
+
+
+def replay(rules: Any, rows: dict, decision: object, timeout: float | None = None) -> tuple[str, str]:
+    return replay_decision(rules, "total", rows, decision, timeout_seconds=timeout)
+
+
+def test_claim_rows_are_the_claim_tables_in_one_order() -> None:
+    tables = [reported(num("a")), record(num("x"), word("flag")), record(num("y"), id="other")]
+    keep = [{"field": "logs.flag", "keep": ["ok"], "drop": ["no"]}]
+    total = claim(reading({"tank.a": EXACT, "logs.x": EXACT}, eq(f("tank.a"), over("sum", where=keep))))
+    total["expect"] = ANY
+    uses = {"tank.a": EXACT, "other.y": EXACT}
+    second = claim(reading(uses, eq(f("tank.a"), over("sum", "other.y"))), id="second")
+    second["expect"] = {"other": {"unstated": "not said"}}
+    rules = compile_rules(tables, [total, second])
+    rows = logs("2", "5", "3", flag=["ok", "no", "ok"])
+    unit = {"other": [{"n": "0", "y": "1"}], "logs": rows, "tank": [{"a": "5"}]}
+    found = claim_rows(rules, "total", unit)
+    assert list(found) == ["tank", "logs"] and found["logs"] == rows
+    assert all(a is b for a, b in zip(found["logs"], rows, strict=True))  # the very rows given
+    decision = run(rules, unit)
+    assert run(rules, found) == decision and check_decision(rules, "total", found, decision)
+    twice = {"tank": [{"a": "7"}, {"a": "5"}], "logs": rows[::-1] + [rows[0] | {"x": "1"}]}
+    assert claim_rows(rules, "total", twice) == claim_rows(
+        rules, "total", {table: found[::-1] for table, found in twice.items()}
+    )
+    assert claim_rows(rules, "total", {}) == {"tank": [], "logs": []}
+    for call, code in [
+        (lambda: claim_rows(rules, "total", {"logs": [{"n": "1"}]}), "rows_invalid"),
+        (lambda: claim_rows(rules, "none", {}), "claim_unknown"),
+        (lambda: replay_decision(rules, "total", {"x": []}, {}, timeout_seconds=None), "rows_invalid"),
+        (lambda: replay(rules, unit, decision, timeout=0), "invalid_timeout"),
+    ]:
+        with pytest.raises(ValidationError) as info:
+            call()
+        assert info.value.code == code
+
+
+def test_replay_says_what_a_decision_is_worth(monkeypatch: pytest.MonkeyPatch) -> None:
+    rules = two_claims()
+    for unit in (FAILS, FITS_BOTH):
+        assert replay(rules, unit, run(rules, unit)) == ("verified", "")
+    hole = run(rules, HOLE)
+    assert replay(rules, HOLE, hole) == ("inconclusive", "missing_value")
+    assert replay(rules, FAILS, hole) == REFUSED
+
+    def solved(*args: Any, **options: Any) -> Any:
+        raise AssertionError("nothing is solved offline")
+
+    # Somebody's word for it: a unit that can be decided, said to have run out of time.
+    said = {"verdict": "UNKNOWN", "reason": "timeout", "review": []}
+    item = {"result": "undecided", "reason": "timeout", "certificate": None, "wider": None}
+    said["readings"] = [item | {"id": reading_id} for reading_id in ("by-sum", "by-top")]
+    with monkeypatch.context() as patch:
+        patch.setattr(bettong.rules, "solve_problem", solved)
+        assert replay(rules, FAILS, said) == ("inconclusive", "unproven")
+    assert replay(rules, FAILS, said, timeout=30) == ("mismatch", "decided_otherwise")
+    stub_solver(monkeypatch, build_problem(rules, "total", "by-sum", FAILS), Verdict.TIMEOUT, "timeout")
+    stub = bettong.rules.solve_problem
+
+    def give_up(problem: Any, **options: Any) -> Any:
+        if problem == build_problem(rules, "total", "by-top", FAILS):
+            return SimpleNamespace(verdict=Verdict.TIMEOUT, certificate=None, detail="timeout", work=0)
+        return stub(problem, **options)
+
+    monkeypatch.setattr(bettong.rules, "solve_problem", give_up)
+    assert replay(rules, FAILS, said, timeout=30) == ("inconclusive", "timeout")
+    # another word for the same: the reason given is what deciding again came to, not what the record says
+    stub_solver(
+        monkeypatch, build_problem(rules, "total", "by-sum", FAILS), Verdict.UNKNOWN, "solver_gave_up"
+    )
+    assert replay(rules, FAILS, said, timeout=30) == ("inconclusive", "solver_gave_up")
+
+
+# --- limits on the work of a check ------------------------------------------------------------------------
+
+
+def too_large(rules: Any, rows: dict, reason: str) -> dict:
+    """The decision, which is UNKNOWN for a size and is accepted as it stands."""
+    decision = run(rules, rows)
+    assert (decision["verdict"], decision["reason"], decision["review"]) == ("UNKNOWN", reason, [])
+    assert all(item["certificate"] is None and item["wider"] is None for item in decision["readings"])
+    return decision
+
+
+@pytest.mark.parametrize(
+    ("limit", "value"),
+    [("MAX_CLAIM_ROWS", 2), ("_MAX_PASS_BITS", 4), ("_MAX_ROW_WALKS", 0)],
+)
+def test_a_problem_over_a_limit_is_not_tried(monkeypatch: pytest.MonkeyPatch, limit: str, value: int) -> None:
+    rules = two_claims()
+    decision = run(rules, FAILS)
+    monkeypatch.setattr(bettong.rules, limit, value)
+    assert not check_decision(rules, "total", FAILS, decision)
+    again = too_large(rules, FAILS, "problem_too_large")
+    assert replay(rules, FAILS, again) == ("inconclusive", "problem_too_large")  # data, so it is shown
+
+
+@pytest.mark.parametrize(
+    ("limit", "value"),
+    [("MAX_DECISION_BYTES", 200), ("_MAX_CERTIFICATE_BITS", 1), ("_MAX_CHECK_WORK", 0)],
+)
+def test_a_certificate_over_a_limit_is_neither_kept_nor_accepted(
+    monkeypatch: pytest.MonkeyPatch, limit: str, value: int
+) -> None:
+    rules = one_total(printed(0), printed(0))
+    unit = unit_of("30", "2", "3")
+    decision = run(rules, unit)
+    certificate = decision["readings"][0]["certificate"]
+    certificate["trees"][0]["combine"] = [
+        [i, str(Fraction(m) / 3)] for i, m in certificate["trees"][0]["combine"]
+    ]
+    assert check_decision(rules, "total", unit, decision)  # a third of each multiplier proves it as well
+    monkeypatch.setattr(bettong.rules, limit, value)
+    assert not check_decision(rules, "total", unit, decision)
+    if limit != "_MAX_CERTIFICATE_BITS":
+        again = too_large(rules, unit, "certificate_too_large")
+        assert replay(rules, unit, again) == ("inconclusive", "unproven")
+
+
+def test_a_certificate_too_costly_to_check_is_not_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    rules = one_total(printed(0), printed(0))
+    unit = unit_of("5", "2", "3")
+    assert run(rules, unit)["verdict"] == "SAT"
+    # A point with a denominator: every number of it is another bit of the common one.
+    monkeypatch.setattr(bettong.rules, "_MAX_CERTIFICATE_BITS", 0)
+    real = bettong.rules.solve_problem
+
+    def thirds(problem: Any, **options: Any) -> Any:
+        answer = real(problem, **options)
+        return SimpleNamespace(verdict=answer.verdict, certificate={"point": ["1/3"]}, detail="", work=0)
+
+    monkeypatch.setattr(bettong.rules, "solve_problem", thirds)
+    too_large(rules, unit, "certificate_too_large")
+
+
+def test_keys_chosen_to_share_one_hash_are_told_apart_at_once() -> None:
+    keys = [str(i * (2**61 - 1)) for i in range(1, 30_001)]  # as numbers, all have the hash 0
+    logs_table = record(num("x"), id="logs") | {"fields": [num("n", whole=True), num("x")]}
+    total = claim(reading({"tank.a": EXACT, "logs.x": EXACT}, eq(f("tank.a"), over("sum"))), expect=ANY)
+    rules = compile_rules([reported(num("a")), logs_table], [total])
+    rows = {"tank": [{"a": "30000"}], "logs": [{"n": key, "x": "1"} for key in keys]}
+    problem = build_problem(rules, "total", "plain", rows)
+    assert not isinstance(problem, str)
+
+
+# --- a month of hourly records: each distinct tree of a certificate once ----------------------------------
+
+
+def month_rules() -> Any:
+    tables = [reported(num("m"), num("top")), record(num("x"))]
+    uses = {"tank.m": printed(1), "tank.top": printed(1)}
+    equations = eq(f("tank.m"), over("mean")), eq(f("tank.top"), over("max"))
+    radii = {"a": "1/20", "b": "1/2", "c": "1/10"}
+    readings = [reading(uses | {"logs.x": const(r)}, *equations, id=name) for name, r in radii.items()]
+    return rules_for(tables, *readings)
+
+
+def month_of(count: int, mean_off: int = 0, top_off: int = 0) -> dict:
+    draw = random.Random(count)
+    tenths = [draw.randint(50, 600) for _ in range(count)]
+    mean = sum(tenths) / count / 10 + mean_off
+    top = max(tenths) / 10 + top_off
+    return {"tank": [{"m": f"{mean:.1f}", "top": f"{top:.1f}"}], "logs": logs(*(str(t / 10) for t in tenths))}
+
+
+@pytest.mark.parametrize(
+    ("off", "verdict", "distinct"), [((0, 0), "SAT", 0), ((3, 0), "UNSAT", 1), ((0, 3), "UNSAT", 744)]
+)
+def test_a_month_of_hourly_records_is_decided(off: tuple, verdict: str, distinct: int) -> None:
+    rules, rows = month_rules(), month_of(744, *off)
+    decision = run(rules, rows)
+    assert (decision["verdict"], decision["reason"]) == (verdict, "")
+    for reading_id, entry in zip("abc", decision["readings"], strict=True):
+        certificate = entry["certificate"]
+        assert len(certificate.get("trees", [])) == distinct
+        full = expand_certificate(certificate)
+        assert check_answer(build_problem(rules, "total", reading_id, rows), Verdict(verdict), full)
+
+
+def test_a_tree_not_named_as_it_must_be_is_refused() -> None:
+    rules, rows = month_rules(), month_of(5, 0, 3)
+    decision = run(rules, rows)
+    certificate = decision["readings"][0]["certificate"]
+    cases, trees = certificate["cases"], certificate["trees"]
+    assert (cases, len(trees)) == ([0, 1, 2, 3, 4], 5)
+    assert expand_certificate(certificate) == {"cases": trees}
+    wrong = [
+        {"cases": [*cases[:-1], 5], "trees": trees},  # out of range
+        {"cases": [*cases[:-1], -1], "trees": trees},
+        {"cases": [False, True, 2, 3, 4], "trees": trees},
+        {"cases": [*cases[:-1], "4"], "trees": trees},
+        {"cases": cases, "trees": [*trees, {"combine": []}]},  # unused
+        {"cases": [*cases, 5], "trees": [*trees, trees[0]]},  # doubled
+        {"cases": 5, "trees": trees},
+        {"cases": cases, "trees": None},
+        {"cases": cases, "trees": trees, "x": []},
+        {"cases": trees},  # every tree written out
+    ]
+    for other in wrong:
+        assert expand_certificate(other) is None, other
+        forged = copy.deepcopy(decision)
+        forged["readings"][0]["certificate"] = other
+        assert not check_decision(rules, "total", rows, forged), other
+    # well formed, but the trees do not stand at their cases
+    forged = copy.deepcopy(decision)
+    forged["readings"][0]["certificate"] = {"cases": cases[::-1], "trees": trees}
+    assert not check_decision(rules, "total", rows, forged)
+    for other in [None, [], "", {"point": 1.5}]:
+        assert expand_certificate(other) is None, other
+
+
+def test_the_wider_certificates_are_given_up_before_the_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
+    rules = one_total(printed(0), printed(0))
+    unit = unit_of("30", "2", "3")
+    full = run(rules, unit)
+    without = copy.deepcopy(full)
+    without["readings"][0]["wider"] = {
+        "result": "undecided",
+        "reason": "certificate_too_large",
+        "certificate": None,
+    }
+    without["review"] = ["wider_undecided"]
+    monkeypatch.setattr(bettong.rules, "MAX_DECISION_BYTES", len(canonical_json_bytes(full)) - 1)
+    assert run(rules, unit) == without
+    assert replay(rules, unit, without) == ("verified", "unproven")
+    assert replay(rules, unit, without, timeout=30) == ("verified", "")
+
+
+def test_a_result_rewritten_as_a_solvers_reason_is_found_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran_out = {"result": "undecided", "reason": "timeout", "certificate": None}
+    mismatch = ("mismatch", "decided_otherwise")
+    rules = one_total(printed(0), printed(0))
+    fits_wider = unit_of("7", "2", "3")  # 5 +/- 1 as printed, 5 +/- 2 wider
+    hidden = run(rules, fits_wider)
+    assert "fits_wider" in hidden["review"]
+    hidden["readings"][0]["wider"] = ran_out
+    hidden["review"] = ["wider_undecided"]
+    assert replay(rules, fits_wider, hidden) == ("verified", "unproven")
+    assert replay(rules, fits_wider, hidden, timeout=30) == mismatch
+    two = two_claims()
+    said = run(two, FITS_BOTH)
+    said["readings"][1] |= ran_out  # SAT stands on the other reading
+    assert replay(two, FITS_BOTH, said) == ("verified", "unproven")
+    assert replay(two, FITS_BOTH, said, timeout=30) == mismatch
+    # deciding again ends for a reason of the data, so the solver's reason was never true
+    rate = rate_rules()
+    assert replay(rate, rate_rows("0"), undecided("timeout"), timeout=30) == mismatch
+    # deciding again ends for a solver's reason at the same place
+    unit = unit_of("30", "2", "3")
+    real = run(rules, unit)
+    other = copy.deepcopy(real)
+    other["readings"][0]["wider"] = ran_out
+    other["review"] = ["wider_undecided"]
+    wider = build_problem(rules, "total", "plain", unit, widen=2)
+    stub_solver(monkeypatch, wider, Verdict.UNKNOWN, "solver_gave_up")
+    assert replay(rules, unit, other, timeout=30) == ("verified", "unproven")
+    assert replay(rules, unit, real, timeout=30) == ("verified", "")  # no one's word in it
+
+
+def test_long_numerators_make_a_problem_too_large(monkeypatch: pytest.MonkeyPatch) -> None:
+    rules = one_total(printed(0), printed(0))
+    monkeypatch.setattr(bettong.rules, "_MAX_PASS_BITS", 200)
+    assert run(rules, unit_of("5", "2", "3"))["verdict"] == "SAT"
+    assert outcome(rules, unit_of("5", "2", str(10**40))) == unknown("problem_too_large")
+
+
+@pytest.mark.parametrize("value", [[8] * 99, [-(10**30), 0, 9, 10], [False, None, True], {"a": [1023]}])
+def test_the_size_counted_is_not_below_the_bytes_written(monkeypatch: pytest.MonkeyPatch, value: Any) -> None:
+    monkeypatch.setattr(bettong.rules, "MAX_DECISION_BYTES", len(canonical_json_bytes(value)) - 1)
+    assert not bettong.rules._within_bytes(value)
+
+
+@pytest.mark.parametrize("limit", [640, 4300, 0])
+def test_a_text_is_read_the_same_whatever_the_digit_limit(limit: int) -> None:
+    before = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(limit)
+        for text in ["7" * 640, "0" * 639 + "5", "1e639", "." + "3" * 499]:
+            assert bettong.rules._value_of(text) is not None, len(text)
+        for text in ["7" * 641, "0" * 700 + "5", "1e640", "1e-640", "9" * 320 + "." + "9" * 321]:
+            assert bettong.rules._value_of(text) is None, len(text)
+    finally:
+        sys.set_int_max_str_digits(before)
+
+
+# --- caps on what a rule set may declare -------------------------------------------------------------------
+
+
+def capped(
+    readings: int = 1,
+    terms: int = 2,
+    factors: int = 0,
+    keys: int = 1,
+    chars: int = 1,
+    radius: str = "0",
+    limit: str = "0",
+    constants: tuple = (),
+) -> Any:
+    """Rules in which one thing is as large as asked: a = a number, plus more numbers on the left."""
+    log = record(num("x")) | {"key": [f"k{i}" for i in range(keys)]}
+    log["fields"] = [word(f"k{i}") for i in range(keys)] + [num("x", min=limit)]
+    extra = [number(text) for text in constants] + [
+        number(str(i + 100)) for i in range(terms - 2 - len(constants))
+    ]
+    a = f("tank.a", times=[number("1", "1")] * factors) if factors else f("tank.a")
+    built = [
+        reading(
+            {"tank.a": const(radius), "logs.x": EXACT},
+            eq([a, *extra], number(str(i + 1).zfill(chars))),
+            eq(f("tank.a"), over("sum"), ">="),
+            id=f"r{i}",
+        )
+        for i in range(readings)
+    ]
+    return compile_rules([reported(num("a")), log], [claim(*built, expect=ANY)])
+
+
+# the second equation adds two terms
+AT_CAPS = {
+    "readings": ({"readings": 16}, {"readings": 17}, "$.claims[0]:"),
+    "terms": ({"terms": 98}, {"terms": 99}, "reading 'r0'"),
+    "factors": ({"factors": 8}, {"factors": 9}, "reading 'r0'"),
+    "key columns": ({"keys": 8}, {"keys": 9}, "table 'logs'"),
+    "a constant": ({"chars": 200}, {"chars": 201}, "reading 'r0'"),
+    "a radius": ({"radius": "0." + "0" * 198}, {"radius": "0." + "0" * 199}, "reading 'r0'"),
+    "a limit": ({"limit": "-" + "1" * 199}, {"limit": "-" + "1" * 200}, "field 'x'"),
+    "constants together": (
+        {"terms": 4, "constants": (f"1/{10**150 + 1}",)},
+        {"terms": 5, "constants": (f"1/{10**190 + 1}", f"1/{10**190 + 3}")},
+        "reading 'r0'",
+    ),
+}
+
+
+@pytest.mark.parametrize(("within", "over_it", "where"), AT_CAPS.values(), ids=AT_CAPS)
+def test_rules_over_a_cap_are_refused(within: dict, over_it: dict, where: str) -> None:
+    capped(**within)
+    with pytest.raises(ValidationError) as info:
+        capped(**over_it)
+    assert info.value.code == "rules_invalid"
+    assert where in info.value.message
+
+
+def test_long_numbers_together_make_a_problem_too_large() -> None:
+    rules = equal_pair()
+    long = f"1/{10**600}"
+    assert outcome(rules, {"tank": [{"a": long, "b": long}]}) == SAT
+    for a, b in [(f"1/{10**500 + 1}", f"1/{10**500 + 3}"), (str(10**600), f"1/{10**400 + 1}")]:
+        assert outcome(rules, {"tank": [{"a": a, "b": b}]}) == unknown("problem_too_large"), (a, b)
+
+
+def test_long_factors_make_a_problem_too_large() -> None:
+    table = reported(num("a", unit="1"), num("b", unit="1"))
+    product = f("tank.a", times=[f("tank.a")] * 5)
+    rules = rules_for([table], reading({"tank.a": EXACT, "tank.b": EXACT}, eq(product, f("tank.b"))))
+    assert outcome(rules, {"tank": [{"a": str(10**100), "b": str(10**600)}]}) == SAT
+    assert outcome(rules, {"tank": [{"a": str(10**200), "b": "1"}]}) == unknown("problem_too_large")
+
+
+def test_rules_that_take_too_many_bytes_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    capped()
+    monkeypatch.setattr(bettong.rules, "_MAX_RULES_BYTES", 100)
+    with pytest.raises(ValidationError) as info:
+        capped()
+    assert info.value.code == "rules_invalid"
+
+
+def test_each_table_is_judged_once_and_each_reading_by_its_own_tables() -> None:
+    logs_table, gauges = record(num("x")), record(num("z"), id="gauges", key="m")
+    narrow = reading({"tank.a": EXACT, "logs.x": EXACT}, eq(f("tank.a"), over("sum")), id="narrow")
+    uses = {"tank.a": EXACT, "logs.x": EXACT, "gauges.z": EXACT}
+    wide = reading(uses, eq(f("tank.a"), [over("sum"), over("sum", "gauges.z")]), id="wide")
+    rules = rules_for([reported(num("a")), logs_table, gauges], narrow, wide)
+    rows = {"tank": [{"a": "4"}], "logs": [{"n": "0", "x": "2"}] * 2, "gauges": [{"m": "", "z": "0"}]}
+    decision = run(rules, rows)
+    assert [entry["reason"] for entry in decision["readings"]] == ["repeated_key", "missing_key"]
+
+
+def test_the_examples_of_the_rules_page_load_and_decide_as_it_says() -> None:
+    page = (Path(__file__).resolve().parents[1] / "docs" / "RULES.md").read_text(encoding="utf-8")
+    tables: list[dict[str, Any]] = []
+    claims: list[dict[str, Any]] = []
+    seen = 0
+    for block in re.findall(r"```json\n(.*?)```", page, re.DOTALL):
+        example = json.loads(block)
+        tables, claims = example.get("tables", tables), example.get("claims", claims)
+        if "claims" in example:
+            compile_rules(tables, claims)
+        elif "rows" in example:
+            rules = compile_rules(tables, claims)
+            decision = decide(rules, claims[0]["id"], example["rows"], timeout_seconds=30)
+            assert (decision["verdict"], decision["reason"]) == (example["verdict"], example["reason"]), block
+        seen += 1
+    assert seen == page.count("```json") == 7
+    # The page's table of reasons names every one the code can give.
+    reasons = (*bettong.rules._VALUE_REASONS, *bettong.rules._TABLE_REASONS, *bettong.rules._SOLVER_REASONS)
+    reasons += ("no_row", "repeated_row", "no_records", "value_not_tested", "too_many_cases")
+    assert [reason for reason in reasons if f"`{reason}`" not in page] == []

@@ -22,7 +22,7 @@ import bettong
 from bettong.canonical import digest_of, file_sha256, load_json, read_failure, utc_now
 from bettong.contracts import contract_content_sha256, load_contract, load_registry
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
-from bettong.evidence import check_evidence, replay_evidence
+from bettong.evidence import check_evidence, replay_evidence, replayer
 from bettong.ledger import ROLES, Actor, Ledger, RunState
 from bettong.pipeline import (
     Adapters,
@@ -579,7 +579,7 @@ def _validate_kit_manifest(path: Path, formatter: str) -> None:
     validate_manifest(
         load_json(path),
         contract=contract,
-        evidence=kit_packs(kit, audit),
+        evidence=kit_packs(kit, audit, under=replayer(contract)),
         audit=audit,
         formatter=_formatter(formatter),
     )
@@ -621,10 +621,12 @@ def _replay(args: argparse.Namespace) -> CommandResult:
     """Derive again the verdict of one evidence record, or of every record in a replay kit.
 
     Params: path is an evidence record file, or a replay kit folder; solver z3 re-decides smtlib payloads with
-    z3-solver, none does not (those records are then inconclusive). Only a verified record, or a kit that is fully
+    z3-solver, none does not (those records are then inconclusive). A "declared" record file needs contract, its
+    contract file; no solver runs for it. A kit holds its contract. Only a verified record, or a kit that is fully
     replayed (every recorded SAT or UNSAT re-derived, and at least one verified), is a success. Otherwise the error
     is BlockedError (replay_inconclusive, exit 3) with next_action by cause. A kit's data holds the counts of each
-    claim, how many records were verified and were not, and the first 20 that were not (unverified).
+    claim, how many records were verified and were not, and the first 20 that were not (unverified), and unproven:
+    by "linear" claim, the records that rest in part on a solver's word.
     Success means that the records replay, not that they are the published claim: compare a kit's claim_digest and
     status, null without a manifest, with the publication or the ledger.
     Raises ValidationError and PreconditionError from the replay (for example solver_missing with z3 absent, and
@@ -644,6 +646,7 @@ def _replay(args: argparse.Namespace) -> CommandResult:
             "fully_replayed": kit.fully_replayed,
             "claims": kit.claims,
             "unverified": list(kit.unverified),
+            "unproven": kit.unproven,
         }
         if kit.fully_replayed:
             return CommandResult(data)
@@ -654,7 +657,8 @@ def _replay(args: argparse.Namespace) -> CommandResult:
         )
         return CommandResult(data, errors=[blocked])
     record = load_json(path)
-    outcome = replay_evidence(record, solver=solver)
+    contract = None if args.contract is None else load_contract(Path(args.contract))
+    outcome = replay_evidence(record, solver=solver, contract=contract)
     data = {
         "kind": "evidence",
         "status": outcome.status,
@@ -664,7 +668,9 @@ def _replay(args: argparse.Namespace) -> CommandResult:
     }
     if outcome.status == "verified":
         return CommandResult(data)
-    if Verdict(record["verdict"]) in DECISIVE:
+    if contract is None and record["derivation"]["kind"] == "declared":
+        next_action = "Pass --contract with the contract file of this record, then run replay again."
+    elif Verdict(record["verdict"]) in DECISIVE:
         next_action = _REPLAY_NEXT[outcome.verdict]
     else:
         next_action = _UNDECIDED.format(recorded=record["verdict"])
@@ -1618,9 +1624,19 @@ COMMANDS: dict[str, _Command] = {
                 ("--solver",),
                 {"choices": ("z3", "none"), "default": "z3", "help": "solver for smtlib records"},
             ),
+            (("--contract",), {"type": _path, "help": "the contract file of a declared record"}),
             _WORKERS,
         ),
-        outputs=("kind", "claim_digest", "status", "verdict", "fully_replayed", "claims", "unverified"),
+        outputs=(
+            "kind",
+            "claim_digest",
+            "status",
+            "verdict",
+            "fully_replayed",
+            "claims",
+            "unverified",
+            "unproven",
+        ),
         exit_codes=(0, 1, 2, 3, 4, 5),
         side_effects=("resets Z3's process-wide parameters while it solves",),
     ),

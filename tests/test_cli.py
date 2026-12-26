@@ -48,6 +48,8 @@ from bettong.testing import (
     claim_result,
     exploratory_contract,
     frozen_contract,
+    observations,
+    unit_rows,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -179,6 +181,15 @@ def strict_json(text: str) -> Any:
 # Building blocks: evidence records, replay kits and a scaffolded repository.
 
 
+def _rows(unit: str) -> dict[str, list[dict[str, Any]]]:
+    """What a record holds of the rows of a unit."""
+    tables = unit_rows(observations(*UNITS[unit], unit_ref=unit))
+    return {
+        table: [{**row, "source_sha256": "a" * 64} for row in tables.get(table, ())]
+        for table in ("published", "readings")
+    }
+
+
 def _evidence(unit: str, contract: dict[str, Any] | None = None) -> dict[str, Any]:
     return build_evidence(
         contract=contract or frozen_contract(),
@@ -186,6 +197,7 @@ def _evidence(unit: str, contract: dict[str, Any] | None = None) -> dict[str, An
         reported={"published.mean": UNITS[unit][0]},
         source={"id": unit, "url": f"https://widgets.example/{unit}", "sha256": "a" * 64, "ref": "row 1"},
         subject={"ref": unit, "grain": {}},
+        rows=_rows(unit),
     )
 
 
@@ -971,7 +983,7 @@ def test_init_reports_each_artifact_with_its_digest(
     assert run.code == 0
     env = run.envelope
     written = sorted(path.relative_to(repo).as_posix() for path in repo.rglob("*") if path.is_file())
-    assert len(written) == 16
+    assert len(written) == 15
     assert sorted(Path(item["path"]).relative_to(repo).as_posix() for item in env["artifacts"]) == written
     for item in env["artifacts"]:
         assert item["name"] == Path(item["path"]).name
@@ -988,7 +1000,6 @@ SLUG_FILES = (
     f"investigations/{PLAIN}/ledger.jsonl",
     f"src/{PLAIN}/__init__.py",
     f"src/{PLAIN}/reader.py",
-    f"src/{PLAIN}/checker.py",
     f"src/{PLAIN}/cli.py",
     f"tests/test_{PLAIN}_synthetic.py",
     f"docs/{PLAIN.upper()}_VERIFICATION.md",
@@ -1559,6 +1570,7 @@ def _record_file(base: Path, record: dict[str, Any]) -> str:
                         "ref": "row 1",
                     },
                     subject={"ref": "widget-1", "grain": {}},
+                    rows=_rows("widget-1"),
                 ),
             ),
             None,
@@ -2540,7 +2552,7 @@ def test_the_installed_console_script_runs_capabilities_as_one_envelope() -> Non
     assert json.loads(log)["exit_code"] == 0
 
 
-def test_the_generated_lab_cli_fails_closed_until_its_checker_is_written(tmp_path: Path) -> None:
+def test_the_generated_lab_cli_decides_its_synthetic_cases_with_no_lab_code(tmp_path: Path) -> None:
     repo = _scaffold(tmp_path)
     done = subprocess.run(
         [sys.executable, "-m", f"{PLAIN}.cli", "demo"],
@@ -2551,12 +2563,10 @@ def test_the_generated_lab_cli_fails_closed_until_its_checker_is_written(tmp_pat
         timeout=60,
         check=False,
     )
-    assert done.returncode == 3
+    assert done.returncode == 0, done.stdout + done.stderr
     env = json.loads(done.stdout)
-    assert (env["command"], [error["code"] for error in env["errors"]]) == (
-        f"{PLAIN} demo",
-        ["domain_adapter_missing"],
-    )
+    assert (env["command"], env["errors"]) == (f"{PLAIN} demo", [])
+    assert env["data"]["verdicts"] == {"feasible": "SAT", "infeasible": "UNSAT", "empty": "UNAVAILABLE"}
 
 
 def test_a_kit_folder_with_a_record_file_the_audit_does_not_list_is_refused(
