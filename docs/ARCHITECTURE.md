@@ -45,7 +45,8 @@ One line each, in `src/bettong/`:
 - `ledger`: actors, the hash-chained ledger, the run state and attestations.
 - `solver`: verdicts, and the Z3 runner for SMT-LIB payloads.
 - `leanbridge`: runs a lab's external re-decider, and combines verdicts from several methods.
-- `worker`: a pool of child processes that run Bettong's own tasks and give the results back in job order.
+- `worker`: a pool of child processes that run Bettong's own tasks and give the results back in job order. It does
+  the full check of packs of evidence read from disk.
 - `evidence`: sealed evidence records built from a checker's result, the one function that reads them in packs, and
   their offline replay.
 - `audit`: verdict tallies, coverage checks and the comparison with an independent recount.
@@ -107,6 +108,20 @@ the pipeline.
 - Budgets: the charge that would pass a cap is refused with `budget_exceeded`. Runtime, received bytes and earlier
   charges stay spent.
 - Publication: `can_promote` collects every failed gate. A contradiction never fails a gate.
+
+## Processes
+
+A pack of evidence read from disk is checked in full (schema, seals, order, one claim, one contract) once for a
+session, or once for a kit verification, and remembered by the SHA-256 of the bytes that were read. A later pass reads
+and hashes the bytes again, and compares what was remembered: the entry, the contract, the sources, the listed packs
+and the order across packs. Nothing of this is stored, and attestation and kit verification, each in its own session
+or call, do their own full check. Records that a caller gives as objects are checked in full every time.
+
+The full check, and the cutting down of records to what a pass needs, run in child processes that import Bettong
+only. A worker gets the path of a pack and the digest the main process computed, refuses other bytes, and writes
+nothing. The main process reads and hashes every pack first, decides what holds across packs, keeps the totals and
+touches the ledger. The reader, checker, replay, formatter and re-decider run in the main process. Results, errors,
+events and every stored byte are the same for any number of workers.
 
 ## Modes
 

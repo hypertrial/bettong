@@ -23,15 +23,17 @@ from typing import Any
 
 import bettong
 from bettong.canonical import canonical_json_bytes
-from bettong.errors import BettongError, BlockedError
+from bettong.errors import BettongError, BlockedError, ValidationError
 from bettong.rules import Rules, compile_rules
 
 # What a pool may run. Each function takes what setup returned (None without one) and then its job.
 TASKS: dict[str, str] = {
     "canonical_json": "bettong.worker:_canonical_json",
+    "check_pack": "bettong.evidence:_check_pack_task",
     "compile_rules": "bettong.worker:_compile_rules",
 }
 _GRACE_SECONDS = 1.0
+_FEW = 4  # fewer packs than this are done sooner in this process than processes are started
 _PROTOCOL = pickle.HIGHEST_PROTOCOL
 # What a child runs, with the parent's bettong/__init__.py and then its import path as arguments. -I keeps
 # PYTHONPATH, the working folder and the user's site folder out; the parent's path comes after the standard
@@ -436,3 +438,49 @@ class Pool:
             assert child.job is not None
             del child.inbox[:8]
             done[child.job], child.inbox, child.job = child.inbox, bytearray(), None
+
+
+def worker_count(workers: int | None) -> int:
+    """Return the number of processes to use: workers, or for None the usable CPUs less two, at least 1.
+
+    Raises ValidationError (usage_invalid) for anything but None or an int of at least 1. No side effects.
+    """
+    if workers is None:
+        usable = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+        return max(1, usable - 2)
+    if type(workers) is not int or workers < 1:  # type(), because True is an int
+        raise ValidationError(
+            "workers is not a positive integer",
+            code="usage_invalid",
+            next_action="Pass the number of processes, at least 1, or leave it out.",
+        )
+    return workers
+
+
+class Workers:
+    """The processes of one session or call: started by the first run that is long enough to repay them, kept
+    for later runs until close(), and started again after an error or close() stopped them. remembered holds
+    what the owner keeps of the results for as long as it lives; close() leaves it.
+    """
+
+    def __init__(self, count: int = 1) -> None:
+        self.count = count
+        self.remembered: dict[str, Any] = {}
+        self._pool: Pool | None = None
+
+    def run(self, name: str, jobs: Iterable[Any], *, packs: int) -> Iterator[Any]:
+        """Return what Pool.run returns. packs, the number of jobs, decides whether processes are used; so does
+        a run that is inside another, which works in this process."""
+        pool = self._pool if self._pool is not None and self._pool._open else None
+        if self.count == 1 or packs < _FEW or (pool is not None and pool._busy):
+            with Pool(1) as alone:
+                yield from alone.run(name, jobs)
+            return
+        if pool is None:
+            pool = self._pool = Pool(min(self.count, packs)).__enter__()
+        yield from pool.run(name, jobs)
+
+    def close(self) -> None:
+        """Stop the processes. Safe to call again."""
+        if self._pool is not None:
+            self._pool.__exit__()

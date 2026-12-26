@@ -79,7 +79,7 @@ class _Rows:
     ) -> None:
         if isinstance(evidence, Iterator):  # it could not be read a second time
             evidence = list(evidence)
-        self._packs = partial(checked_packs, evidence, contract=contract, listed=listed)
+        self._packs = partial(checked_packs, evidence, contract=contract, listed=listed, need="rows")
         self._used: set[tuple[str, str, str]] = set()  # (claim_id, side, field)
         self.columns: set[str] = set()
         for entry, records in self._packs():

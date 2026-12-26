@@ -118,7 +118,7 @@ def build_audit(
     entries: list[Mapping[str, Any]] = []
 
     def listed() -> Checked:
-        for entry, records in checked_packs(evidence, contract=contract):
+        for entry, records in checked_packs(evidence, contract=contract, need="counts"):
             entries.append(entry)
             yield entry, records
 
@@ -153,7 +153,7 @@ def check_coverage(
     promotion.min_coverage on its own). Raises ValidationError with the first code that fails. The audit should
     already pass validate_instance. No side effects.
     """
-    packs = checked_packs(evidence, contract=contract, listed=audit["packs"])
+    packs = checked_packs(evidence, contract=contract, listed=audit["packs"], need="counts")
     claims = recount_frame(contract, packs, expected_refs)
     for problem in _coverage_problems(audit, contract, claims):
         raise problem
@@ -173,7 +173,7 @@ def audit_failures(
     without judging them (object_corrupt, and any error that is no ValidationError) passes through. No side effects.
     """
     try:
-        packs = checked_packs(evidence, contract=contract, listed=audit["packs"])
+        packs = checked_packs(evidence, contract=contract, listed=audit["packs"], need="counts")
         claims = recount(contract, packs, audit["frame"]["expected"])
     except ValidationError as error:
         if error.code == "object_corrupt":  # a damaged store is no finding about the evidence

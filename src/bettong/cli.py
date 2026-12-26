@@ -362,6 +362,13 @@ def _path(text: str) -> str:
     return text
 
 
+def _count(text: str) -> int:
+    """Return a number of processes: an integer of at least 1."""
+    if not (text.isascii() and text.isdigit() and int(text)):
+        raise argparse.ArgumentTypeError("not an integer of at least 1")
+    return int(text)
+
+
 def _parser(
     commands: Mapping[str, _Command],
     *,
@@ -627,7 +634,7 @@ def _replay(args: argparse.Namespace) -> CommandResult:
     path = Path(args.path)
     solver = run_solver if args.solver == "z3" else None
     if path.is_dir():
-        kit = verify_replay_kit(path, solver=solver)
+        kit = verify_replay_kit(path, solver=solver, workers=args.workers)
         data: dict[str, Any] = {
             "kind": "kit",
             "claim_digest": kit.claim_digest,
@@ -1259,6 +1266,7 @@ def _open(lab: _Lab, args: argparse.Namespace, default_role: str = "operator") -
         actor=_actor(args, default_role),
         adapters=lab.adapters,
         git_revision=args.git_revision,
+        workers=args.workers,
     )
 
 
@@ -1484,6 +1492,14 @@ _DEBUG = (
     {"action": "store_true", "help": "put the traceback of an unexpected error in the stderr log line"},
 )
 _SHARED = (_JSON, _DEBUG)
+_WORKERS = (
+    ("--workers",),
+    {
+        "type": _count,
+        "metavar": "N",
+        "help": "processes that check packs of evidence; default: the usable CPUs less two",
+    },
+)
 _DATA_DIR = (
     ("--data-dir",),
     {
@@ -1516,6 +1532,7 @@ _LAB_FLAGS = (
             "help": "the lab's git revision, recorded in evidence; required by verbs that run",
         },
     ),
+    _WORKERS,
 )
 
 # The commands and their flags. The parser and capability_manifest() are both built from this table.
@@ -1601,6 +1618,7 @@ COMMANDS: dict[str, _Command] = {
                 ("--solver",),
                 {"choices": ("z3", "none"), "default": "z3", "help": "solver for smtlib records"},
             ),
+            _WORKERS,
         ),
         outputs=("kind", "claim_digest", "status", "verdict", "fully_replayed", "claims", "unverified"),
         exit_codes=(0, 1, 2, 3, 4, 5),

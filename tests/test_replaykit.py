@@ -21,7 +21,7 @@ from bettong import evidence, replaykit
 from bettong.audit import FRAME_KIND, build_audit
 from bettong.canonical import canonical_json_bytes, digest_of, seal_record, sha256_hex
 from bettong.errors import BettongError, PolicyDeniedError, PreconditionError
-from bettong.evidence import SCHEMA_CHECKED, build_evidence
+from bettong.evidence import build_evidence
 from bettong.publication import build_manifest, derive_publication, evidence_rows
 from bettong.replaykit import build_replay_kit, verify_replay_kit
 from bettong.schemas import validate_instance
@@ -1079,6 +1079,5 @@ def test_the_schema_of_a_kit_record_is_checked_once(kit: Path, monkeypatch: pyte
 
     monkeypatch.setattr(replaykit, "validate_instance", counting)
     monkeypatch.setattr(evidence, "validate_instance", counting)
-    SCHEMA_CHECKED.clear()
     result = verify_replay_kit(kit, solver=run_solver)
     assert len(checked) == result.verified + result.inconclusive

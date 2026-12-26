@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Packs of evidence are checked in several processes, and in full once for a session: a later pass reads and hashes
+  the bytes again and compares. Records given as objects are checked in full every time, and attestation and kit
+  verification do their own full check. New: `Run.open`, `verify_replay_kit` and `build_replay_kit` take `workers`,
+  the lab verbs and `bettong replay` take `--workers` (default: the usable CPUs less two), and `worker_failed`
+  (retryable) when a worker process ends. The lab's adapters run in the main process, and no stored byte changes.
 - Breaking, with no conversion: evidence records are kept in packs, and no phase holds them all. The asset `evidence`
   is `{made_by, observations, packs}`, a record loses `validator`, the audit loses `rows` and `generated_by` and gains
   `packs` and `made_by`, and the manifest loses `evidence_content_sha256`: its claim digest covers the audit's packs.
