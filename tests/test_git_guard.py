@@ -144,7 +144,13 @@ def test_sweep_cannot_remove_a_local_checkout(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "patterns", ["data/*\n!data/raw/", "data/**\n!data/state/", "data\n!data/\ndata/*\n!data/raw/"]
+    "patterns",
+    [
+        "*\n!data/\n!data/raw/\n!data/raw/*",
+        "data/*\n!data/raw/",
+        "data/**\n!data/state/",
+        "data\n!data/\ndata/*\n!data/raw/",
+    ],
 )
 @pytest.mark.parametrize("exists", [False, True])
 def test_child_wildcard_cannot_prove_the_directory_is_ignored(

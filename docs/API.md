@@ -404,7 +404,9 @@ A writer checks the resolved data root before creating it. For each enclosing Gi
 directory must be ignored and have no tracked descendants. The same check covers a kit destination and the demo
 run directory. An exposed path gives `data_in_repository`. A failed Git inspection gives `git_check_failed`.
 A read-only Store can inspect an existing root. A private destination still needs mode 0700 outside Git.
-The check is made when opening the writer or preparing output. Keep the checkout configuration stable during use.
+For an absent destination, a positive preliminary ignore check can require briefly creating empty directories
+to check directory-only exclusions and negations. These are removed before proceeding. Keep the checkout
+configuration stable during use.
 
 Every write raises `PolicyDeniedError` `store_readonly` on a read-only store, `PreconditionError` `store_closed`
 after `close()`, `PreconditionError` `write_failed` when the disk refuses, and `PolicyDeniedError`

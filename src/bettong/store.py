@@ -103,45 +103,45 @@ def guard_git_destination(path: Path) -> None:
 
 
 def _ignored_directory(root: Path, env: Mapping[str, str], relative: str) -> bool:
-    """Require the directory itself to be excluded, even before it exists.
+    """Require Git to exclude the directory node. Child patterns can leave exceptions exposed."""
 
-    A trailing slash alone can match a children-only wildcard like data/*, with an exception
-    for data/raw. The bare path alone misses directory-only patterns for an absent directory.
-    Ask for both rules, ignoring a wildcard hit on the slash unless it also excludes the node.
-    """
-    name = os.fsencode(relative)
-    answer = _git(
-        root,
-        env,
-        "check-ignore",
-        "--no-index",
-        "-v",
-        "-z",
-        "--non-matching",
-        "--stdin",
-        payload=name + b"\0" + name + b"/\0",
-    )
-    fields = answer.stdout.split(b"\0")
-    if (
-        answer.returncode not in (0, 1)
-        or len(fields) != 9
-        or fields[3] != name
-        or fields[7] != name + b"/"
-        or fields[8]
-    ):
-        raise OSError("cannot inspect Git exclusions")
-    rule = fields[6]
-    return bool(rule) and not rule.startswith(b"!") and (rule.endswith(b"/") or fields[:3] == fields[4:7])
+    def ignored(path: str) -> bool:
+        answer = _git(root, env, "check-ignore", "--no-index", "-q", "--", path)
+        if answer.returncode not in (0, 1):
+            raise OSError("cannot inspect Git exclusions")
+        return answer.returncode == 0
+
+    directory = root / relative
+    if directory.exists():
+        return ignored(relative)
+    # Git cannot apply directory-only exclusions or negations to a missing node.
+    # A trailing slash is a preliminary test only. Probe the actual empty directory
+    # before writing any files. Remove only empty directories created by this call.
+    if not ignored(relative + "/"):
+        return False
+    created: list[Path] = []
+    try:
+        current = root
+        for part in Path(relative).parts:
+            current /= part
+            try:
+                current.mkdir(mode=0o700)
+            except FileExistsError:
+                if current.is_symlink() or not current.is_dir():
+                    raise
+            else:
+                created.append(current)
+        return ignored(relative)
+    finally:
+        for path in reversed(created):
+            path.rmdir()
 
 
-def _git(
-    root: Path, env: Mapping[str, str], *args: str, payload: bytes | None = None
-) -> subprocess.CompletedProcess[bytes]:
+def _git(root: Path, env: Mapping[str, str], *args: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", "-c", "core.fsmonitor=false", "-C", str(root), *args],
         env=env,
-        stdin=subprocess.DEVNULL if payload is None else None,
-        input=payload,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=30,
         check=False,
