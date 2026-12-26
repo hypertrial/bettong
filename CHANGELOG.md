@@ -26,7 +26,7 @@
   under another contract. A unit whose rows no record could hold (8 MiB a claim, or 300,000 number cells) is
   `unit_too_large` when the population is read. A time-out in less than the contract's time is `budget_exceeded`, and
   the second program gets no more than the runtime left. No second program outlives its worker. A failed
-  `check_population` keeps the reservation of the job that failed and releases those behind it. `unproven` counts the same records in
+  `check_population` keeps the reservation of the job that failed and releases those behind it; after Ctrl-C all of it stays charged. `unproven` counts the same records in
   qualification, attestation and a kit, and `ReplayResult` has `unproven`. `run_negative_controls` takes `spent`.
 - Packs of evidence are checked in several processes, and in full once for a session: a later pass reads and hashes
   the bytes again and compares. Records given as objects are checked in full every time, and attestation and kit

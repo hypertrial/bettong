@@ -311,6 +311,26 @@ def test_a_failed_run_is_charged_the_same_for_any_number_of_workers(
     assert charged[0] == charged[1] > 0
 
 
+def test_after_an_interrupt_all_that_was_reserved_stays_charged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(worker, "_FEW", 1)
+    monkeypatch.setattr(pipeline, "PACK_UNITS", 1)
+    lab = make(tmp_path / "lab", claims=(ONE,))
+    lab.reach("validate_population")
+    with opened(lab, 4) as run:
+        then = []
+
+        def interrupted(lines: Any) -> str:
+            then.append(run.usage.solver_calls)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(run.store, "put_pack", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            lab.advance(run, CHECK)
+        assert [run.usage.solver_calls] == then and then[0] > 2  # more than the first job
+
+
 def test_the_job_that_fails_keeps_what_it_reserved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """What it solved is not known. One unit a pack and one reading: two calls reserved, one made."""
     monkeypatch.setattr(worker, "_FEW", 1)

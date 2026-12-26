@@ -879,7 +879,8 @@ Runs a pinned re-decider, such as Lean, once per claim, without a shell. The con
 runs nothing. It raises `ValidationError` `invalid_command` or `invalid_timeout`. `decide` sends the adapter's
 serialised claim on stdin and returns a result with engine `lean`. Exit status 0 with output that the adapter
 parses gives that verdict. A run past the timeout is killed, with its process group, and gives `TIMEOUT`; a
-grandchild in a session of its own survives the kill and, while it holds stdout open, delays the timeout. An adapter exception, another
+grandchild in a session of its own survives the kill and, while it holds stdout open, delays the timeout. When the process that calls it is itself
+killed, the re-decider runs on without a timeout. An adapter exception, another
 exit status, output over 1 MiB, or an unparsable result gives `ERROR`. Raises `PreconditionError`
 `redecider_missing` when the binary cannot be run. Side effects: one subprocess, given only `PATH`, `HOME` and
 `LANG`, and a temporary file for its stdin.
@@ -1276,7 +1277,7 @@ from several files that is a known limit.
 
 Solver and re-decider calls are charged to `solver_calls` before they run; for `linear` claims the most a pack can need
 is reserved before it is decided, and settled with the true number afterwards. The run state is saved with every
-charge before the call it pays for, so a process that is killed leaves it spent. Raises `BlockedError` `checker_missing`
+charge before the call it pays for, so a process that is killed or interrupted leaves it spent. Raises `BlockedError` `checker_missing`
 or `second_method_missing` (a `lab` claim), `PolicyDeniedError`
 `command_not_allowed` or `budget_exceeded`, `ValidationError` `engine_mismatch`, `claim_invalid`, and the errors of
 `build_evidence`, the adapters and every phase.

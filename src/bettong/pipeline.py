@@ -1399,10 +1399,10 @@ def _decide_linear(
                         again.append((len(entries), len(made), claim_id, set(timed_out)))
                     entries += made
                 waiting = True
-    except BaseException:
+    except Exception:
         # So that a failed run is charged the same for any number of workers: the job that failed keeps all it
-        # reserved, since what it solved is not known, and what was reserved for jobs behind it is released. Only a
-        # kill leaves that charged.
+        # reserved, since what it solved is not known, and what was reserved for jobs behind it is released. Not
+        # after Ctrl-C: jobs behind it may have solved too, so all stays charged, as after a kill.
         if waiting and held:
             held.popleft()
         run.usage.solver_calls -= sum(most(claim_id, units) for claim_id, units in held)

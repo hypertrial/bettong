@@ -37,7 +37,8 @@ A claim has:
   how many, and `unstated` says why that is not known. A unit with other records is `UNKNOWN`.
 - `readings`: the ways to read the source. Each has `uses`, `unknowns` and `equations`.
 - `uses`: how far each number may be from what is printed. `{"printed": 1}` is a number rounded to 1 decimal, so
-  within 0.05. `{"printed": "text"}` takes the decimals from the text. `{"constant": "1/2"}` is a fixed distance,
+  within 0.05. A text with any other number of decimals, such as `50` or `20.25`, is then `UNKNOWN`
+  (`decimals_unclear`). `{"printed": "text"}` takes the decimals from the text. `{"constant": "1/2"}` is a fixed distance,
   and `{"field": "table.field"}` takes it from the row. `{"constant": "0"}` is exact: say why in `exact_because`,
   or an `UNSAT` asks for a review (`assumed_exact`).
 - `equations`: `left`, `is` (`=`, `<=` or `>=`) and `right`, each side a sum of terms. A term is a published `field`,
@@ -188,7 +189,7 @@ Reasons from the rows. Look at the source and at the rule:
 | `missing_value` | a number or a filter code that is needed is missing | declare a reading that leaves it out, if the source allows |
 | `not_a_number` | a text is no number and no missing code | add the code to `missing`, or correct the reader |
 | `unlisted_code` | a filter met a code in neither `keep` nor `drop` | read what the code means, then list it in a new version |
-| `decimals_unclear` | the text does not show its rounding | state the decimals in `printed`, or a constant radius |
+| `decimals_unclear` | the text has not the declared decimals, or does not show its rounding | if the source drops zeros, or its decimals vary, find its rounding rule and state it as a constant radius |
 | `negative_radius` | a radius taken from a field is below 0 | check the field |
 | `not_whole`, `outside_range` | a number breaks its field's `whole`, `min` or `max` | check the data, then the limits |
 | `nothing_selected` | a filter left no row for a sum, mean or extreme | check the codes of the filter |
@@ -222,5 +223,5 @@ The audit says for each claim whether it is `linear` or `lab`.
   checks them with no solver and no lab code. When the contract asks for it, the proven checker in `lean/` checks
   them too. What this cannot show is that the rows are those of the source, or that the rule is the right one.
 - `lab`: the verdict rests on the lab's code. A second method re-decides what the checker wrote, not whether the
-  checker wrote the right thing. A replay kit cannot find a `lab` verdict that was changed to `UNAVAILABLE`, or one
-  that carries another unit's formula.
+  checker wrote the right thing. A replay kit cannot find a `lab` verdict that was changed to `UNAVAILABLE` or
+  `UNKNOWN`, or one that carries another unit's formula.
