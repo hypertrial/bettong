@@ -95,9 +95,9 @@
 - A number with more than 640 digits, written out or as a value, is not a number, so that a text is read the same
   whatever the interpreter's digit limit.
 - `lean/` holds a second checker of `bettong.linear` answers, with a proof that it accepts no wrong one. `make lean` builds it and
-  compares the two checkers. CI runs that only when one of them changed, and a release needs it.
+  compares the two checkers. Run it when one of them changed, and before a release.
 - `parse_rational` raises `invalid_rational`, not a bare `ValueError`, when the interpreter's digit limit has been lowered.
-- CI runs when a pull request is opened ready for review or marked ready, not on each push.
+- All checks run locally. The CI and Lean workflows are gone; only `release.yml`, which publishes to PyPI, is left.
 - 2.0.0.dev0: several claims can share a unit. Evidence, audit, coverage, the CSV and replay kits have one row per
   pair of claim and unit. Breaking, with no conversion: `expected_units` returns `(claim_id, unit_ref)` tuples,
   reader rows name no claim, `check`, `NegativeControl`, `SyntheticCase` and `RegressionCase` take it,

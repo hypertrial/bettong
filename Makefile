@@ -46,7 +46,7 @@ lean: setup ## Builds and proves the Lean checker, then compares it with linear.
 	cd lean && lake build
 	BETTONG_LEAN_REQUIRED=1 $(RUN) pytest -q tests/test_lean_checker.py
 
-ci: verify ## The CI gate; same as verify
+ci: verify ## Same as verify
 
 clean: ## Removes build/, dist/, *.egg-info and cache dirs; keeps .venv and source
 	rm -rf build dist *.egg-info .pytest_cache .mypy_cache .ruff_cache
