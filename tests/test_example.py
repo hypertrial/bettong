@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+import bettong
 from bettong.compare import Mismatch, compare_rules, remarks
 from bettong.documents import check_citations, check_documents, effective, row_date, row_dates
 from bettong.errors import ValidationError
@@ -3582,6 +3583,8 @@ def test_the_author_is_told_the_outline_and_what_is_asked() -> None:
         {"id": "pump", "title": "Manual"},
     ]
     text = for_author(contract)
+    assert f"https://github.com/hypertrial/bettong/blob/v{bettong.__version__}/docs/EXAMPLE.md" in text
+    assert not re.search(r"__[A-Z][A-Z0-9_]*__", text)
     for shown_part in (
         *("Guide (original: docs/guide.pdf; text copy: docs/guide.txt)", "Table logs, record"),
         *("logs.x, number: x", "CLAIM day", "Reading energy", "unpublished number loss: lost"),

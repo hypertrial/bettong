@@ -30,7 +30,7 @@ match `inspect.signature`, with module prefixes removed from the annotations.
 
 ### `__version__`
 
-The package version, `"2.0.0.dev0"`. It matches the version in `pyproject.toml`.
+The package version, `"2.0.0"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 

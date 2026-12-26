@@ -16,6 +16,16 @@ interpretation or underlying data are true. Read this guide alongside [the archi
   must all hold at once.
 - A record identifies one source file. A reported table drawn from several files can have incomplete source attribution.
 
+## Numbers and precision
+
+With `{"printed": "text"}`, a whole number ending in zero such as `50` could be rounded to units or tens.
+Bettong returns `UNKNOWN` with `decimals_unclear`. Writing `50.0` would assert a different precision.
+Keep the original text. Declare a fixed number of places or a constant radius only when the documents support it.
+
+Check the source's input grammar separately. Bettong accepts forms such as `05`, `+5` and `.5` and can decide
+long decimals within the [rule limits](RULES.md#caps). A stricter source format may reject these strings.
+Test those refusals separately from arithmetic agreement on shared inputs.
+
 ## Replay and history
 
 - A replay kit does not contain the second reader or the full population's row packs. Replay cannot prove that a row

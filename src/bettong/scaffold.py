@@ -95,6 +95,7 @@ def init_investigation(slug: str, into: Path, *, data_env: str | None = None) ->
             next_action="Create the repo folder, or correct the path given to --into.",
         )
     tokens = {
+        "__VERSION__": bettong.__version__,
         "__SLUG__": slug,
         "__MODULE__": module,
         "__MODULE_UPPER__": module.upper(),

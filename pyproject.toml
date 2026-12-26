@@ -4,13 +4,19 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bettong"
-version = "2.0.0.dev0"
+version = "2.0.0"
 description = "Agent-operated harness for frozen, exact, replayable data investigations."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = ["jsonschema>=4.23,<5"]
+
+[project.urls]
+Source = "https://github.com/hypertrial/bettong"
+Documentation = "https://github.com/hypertrial/bettong/tree/v2.0.0/docs"
+Changelog = "https://github.com/hypertrial/bettong/blob/v2.0.0/CHANGELOG.md"
+Issues = "https://github.com/hypertrial/bettong/issues"
 
 [project.optional-dependencies]
 solver = ["z3-solver>=4.13,<5"]
