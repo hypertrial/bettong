@@ -193,8 +193,9 @@ folder; the comment in the stub says what it must write. Write it from the descr
 reader. `compare_readers` compares its rows, as text, and its (claim, unit) pairs with ours, and stops the run on any
 difference (`readers_disagree`). For a `lab` claim it also gives its own verdicts, which `build_audit_report`
 compares after every claim is checked (`verdicts_disagree`). Qualification needs both to decide the same pairs
-(`second_reader_undecided`). Write at most 1,000 units or verdicts on a line. The command names a listed file and, after
-its first word, no absolute path, `..`, `-c` or `-m`. `attest` runs it again. On a difference, find out which
+(`second_reader_undecided`). Write at most 1,000 units or verdicts on a line. The command is a listed file, or an
+interpreter and then a listed file, with no option between them; after that file no absolute path and no `..`. `attest`
+runs it again, with the same interpreter or not at all (`command_changed`). On a difference, find out which
 side is wrong: do not edit either to match, and never tune the checker on the second reader's verdicts. Only an
 exploratory contract may say `{"none_because": "..."}` instead.
 

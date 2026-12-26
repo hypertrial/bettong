@@ -158,7 +158,9 @@ def test_clean_run_with_the_real_solver(lab: Lab) -> None:
     known = {"contract": sha256}
     for result, event in zip(results, events[1:], strict=True):
         assert result.phase == event["phase"]
-        also = ["frame"] if result.phase == "validate_population" else []
+        also = {"validate_population": ["frame"], "compare_readers": ["second_reader_program"]}.get(
+            result.phase, []
+        )
         assert result.outputs == event["outputs"]
         assert list(result.outputs) == [OUTPUT[result.phase], *also]
         assert event["inputs"] == known  # each phase names everything it builds on

@@ -26,6 +26,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -748,6 +749,7 @@ def test_two_pools_at_once(tmp_path: Path) -> None:
 PRELUDE = """
 import os, signal, sys, time
 from pathlib import Path
+from types import SimpleNamespace
 sys.path.insert(0, sys.argv[1])
 import test_worker as t
 from bettong import worker
@@ -1040,3 +1042,16 @@ def test_a_queue_module_of_a_lab_does_not_stop_the_import(tmp_path: Path) -> Non
         [sys.executable, str(tmp_path / "lab.py")], capture_output=True, text=True, timeout=60
     )
     assert (done.returncode, done.stdout) == (0, "imported\n"), done.stderr
+
+
+@pytest.mark.parametrize("step", [1, 3, 7, 8, 11, 100])
+def test_a_result_is_the_same_however_the_pipe_cuts_it(monkeypatch: pytest.MonkeyPatch, step: int) -> None:
+    result = bytes(range(40))
+    wire = len(result).to_bytes(8) + result
+    pieces = [wire[at : at + step] for at in range(0, len(wire), step)]
+    child = SimpleNamespace(job=0, stdout=-1, chunks=[], got=0, size=None)
+    done: dict[int, Any] = {}
+    monkeypatch.setattr(worker.os, "read", lambda descriptor, most: pieces.pop(0))
+    while child.job is not None:
+        worker.Pool._read(None, child, done)  # type: ignore[arg-type]
+    assert (done, pieces, child.chunks, child.got, child.size) == ({0: result}, [], [], 0, None)

@@ -1345,8 +1345,9 @@ def test_peak_memory_from_the_check_on_does_not_grow_with_the_population(tmp_pat
     print(grown)
     # Up to validate_population the names of all units are held once; test_streaming.py bounds that, with real rows.
     del grown["population"]
-    # shortcut: the audit merges two sorts of verdicts and grows about 20 MB from 55, more than 1.3 times; bound it
-    # by the ratio again once that is found to be more than the merges' buffers.
+    # shortcut: the audit's memory grows with the number of units, about 0.22 MB for each 1,000, about half of it the
+    # list of expected pairs. It is bounded by what 90,000 more units may add, not by a ratio; bound the list before
+    # populations much over a million.
     del grown["audit"]
     assert found["audit"][100_000]["peak"] - found["audit"][10_000]["peak"] <= 40 * 2**20, found["audit"]
     assert {step: ratio for step, ratio in grown.items() if ratio > 1.3} == {}, found

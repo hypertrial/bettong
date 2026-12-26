@@ -10,6 +10,7 @@ import errno
 import json
 import os
 import shutil
+import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -58,6 +59,7 @@ from lab import (
     refused,
     remembered_events,
     saved,
+    second_reader,
     two_claims,
     write_json,
     write_redecider,
@@ -2355,3 +2357,30 @@ def test_the_budget_may_run_out_while_the_second_reader_is_read(
         monkeypatch.setattr(module, name, late)
         error = refused("budget_exceeded", lab.phase, run, "compare_readers")
     assert "second reader" in error.message
+
+
+@pytest.mark.parametrize("change", ["rewritten", "another on PATH"])
+def test_the_second_readers_program_must_be_the_one_that_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    tools, shadow, started = tmp_path / "tools", tmp_path / "shadow", tmp_path / "started"
+    root = tmp_path / "lab"
+    for folder in (tools, shadow, root):
+        folder.mkdir()
+    wrapper = f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'
+    (tools / "interpret").write_text(wrapper, encoding="utf-8")
+    (tools / "interpret").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shadow}{os.pathsep}{tools}{os.pathsep}{os.environ['PATH']}")
+    program = second_reader(root, units=list(CASES))
+    program["command"][0] = "interpret"
+    lab = publishable(root, second_reader=program)
+    lab.reach(CANDIDATE)
+    assert saved_state(lab)["digests"]["second_reader_program"] == sha256_hex(wrapper.encode())
+
+    target = (tools if change == "rewritten" else shadow) / "interpret"
+    target.write_text(f'#!/bin/sh\necho >> "{started}"\n' + wrapper, encoding="utf-8")
+    target.chmod(0o755)
+    with lab.open(**VERIFIER) as run:
+        refused("command_changed", lab.phase, run, ATTEST)
+        assert "attestation" not in run.state.digests
+    assert not started.exists()

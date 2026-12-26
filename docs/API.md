@@ -169,11 +169,14 @@ row is missing or repeated. No side effects.
 
 `second_reader` names another program that reads the raw files again (see `compare_readers`):
 `{"command": [...], "files": [{"path", "sha256"}], "timeout_seconds": N}`. A path is relative, to the folder of the
-contract's file; an argument of `command` that is a listed path stands for that file; the first word is a listed or
-absolute path or a name on `PATH`. At least one word is a path of `files`, and no word after the first is an absolute
-path, holds `..`, or is `-c` or `-m` (`contract_invalid`): the words show what runs, not what a listed file calls. An
-exploratory contract may say `{"none_because": "why"}` instead; in another mode
-that is `contract_invalid`, and `freeze_contract` turns an exploratory contract into a frozen one.
+contract's file; an argument of `command` that is a listed path stands for that file. Either the first word is a
+listed file, or it is an interpreter or program (an absolute path or a name on `PATH`) and the second word is a listed
+file, with nothing between them, so no option. No word after that file is an absolute path or holds `..`
+(`contract_invalid`). What a first word that is not listed is, is not judged, and a changed interpreter is not noticed
+from one investigation or comparison to the next; that it stayed the same between a comparison and its attestation is
+(see `compare_readers`). The interpreter that a listed file's first line names, and whatever a listed file calls, are
+not noticed at all. An exploratory contract may say `{"none_because": "why"}` instead; in another mode that is
+`contract_invalid`, and `freeze_contract` turns an exploratory contract into a frozen one.
 
 `solver.independent` has `engine` `none` or `lean`, `command`, `timeout_seconds` and, with a command, the required
 `command_sha256`: the SHA-256 of the file that the command's first word leads to. A phase resolves that word to an
@@ -1242,8 +1245,8 @@ compare_readers(run: Run) -> PhaseResult
 ```
 
 Runs the contract's second reader over the raw files, compares what it read with the packs of rows and the frame, and
-stores the asset `second`, before any claim is decided. The program runs in a private folder of the store's `scratch/`
-with copies of its listed files and of the raw files, with the path of `job.json` as its last argument, only `PATH`, `HOME`, `TMPDIR` and
+stores the asset `second`, before any claim is decided. The program runs in a private folder of the store's `scratch/`,
+below the data root, with copies of its listed files and of the raw files, with the path of `job.json` as its last argument, only `PATH`, `HOME`, `TMPDIR` and
 `LANG`, and no standard input or output. `job.json` holds `sources` (the registry entry of each raw file, with `id`,
 `sha256` and the `path` of a copy), `tables`, `claims` and `output`, the file it writes, one JSON object per line:
 
@@ -1256,19 +1259,27 @@ A claim may have several lines. Write at most 1,000 units or verdicts on a line:
 The rows of each unit must be the same multisets as ours, as text without the spaces at both ends (`1.5` and `1.50`
 differ: rounding is read from the text), and the pairs those of the frame. Verdicts are only kept here;
 `build_audit_report` compares them. The raw files of the store are hashed again after the program ran
-(`object_corrupt`). The asset holds `program_sha256`, `rows` by table, `pairs` by claim, `rows_sha256`,
+(`object_corrupt`).
+
+When the command's first word is not a listed file, the SHA-256 of the program it led to is in the event's outputs as
+`second_reader_program`. `attest_publication` starts that program or none (`command_changed`): a name on `PATH` that
+now leads to other bytes is refused. The ledger alone names it.
+
+The asset holds `program_sha256`, `rows` by table, `pairs` by claim, `rows_sha256`,
 `verdict_packs` and `differences`: for rows and pairs the counts by table or claim and the first 100, with their data.
 Ledger and error messages carry counts only. With `none_because` no program runs, and the asset holds the reason.
 
 Raises `ValidationError` `readers_disagree` (the asset is stored first and named in the failed event),
-`contract_drift`, `frame_mismatch`, `second_reader_changed` or `second_reader_invalid`; `BlockedError`
+`command_changed`, `contract_drift`, `frame_mismatch`, `second_reader_changed` or `second_reader_invalid`; `BlockedError`
 `second_reader_missing`, `second_reader_failed` or `second_reader_timeout`; `PolicyDeniedError` `budget_exceeded`,
 also when the time left in the runtime budget cut the program's timeout short, or ran out while its output was read,
 sorted or compared (the message names the second reader); and the errors of every phase. When Bettong itself is killed,
 the program runs on, without a timeout; the next writer of the store removes its folder. A falsifier may run this
-phase: a disagreement after attestation blocks promotion, as any failed phase does. The
-program's time and output are limited to stop accidents, not a determined author: it runs as the same user, with the
-network and the disk. At a million units of 24 rows each comparison takes minutes, the program's own time apart.
+phase. A disagreement after attestation blocks promotion, as any failed phase does; a comparison that agrees is a new
+result too, so it sends the investigation back to this phase, and every later phase runs again. The program's time and
+output are limited to stop accidents: it runs as the same user, with the network and the disk, and from its folder
+below the data root it could look into the store. This guards against accidents, not against an author who wants to
+cheat. At a million units of 24 rows each comparison takes minutes, the program's own time apart.
 
 ### `check_population`
 
@@ -1348,10 +1359,12 @@ the first 100 are an asset, the output `disagreement` of the failed event), and 
 and every phase.
 
 The manifest's `result` ends with one sentence on the second reader, with the number of rows and pairs it agreed on,
-and for `lab` claims the number of verdicts both decided alike, or with `No second reader: <reason>`.
+and for `lab` claims the number of verdicts both decided alike. It goes on to count the verdicts that one reader only
+decided, when there are any, and, when there are `linear` claims beside `lab` claims, to say that verdicts are compared
+for `lab` claims only. Without a second reader it is `No second reader: <reason>`.
 
 A contract that can be promoted is refused by the gate (`second_reader_undecided`, at qualification, attestation,
-promotion and in a kit) when a pair of a `lab` claim was decided by one reader only. Undecided on both sides passes.
+promotion and in a kit with an attestation or an attested, promoted or retired manifest) when a pair of a `lab` claim was decided by one reader only. Undecided on both sides passes.
 The gate also holds the counts to the claims (`audit_mismatch`): `agreed` and `first_decides` add up to `compatible` and
 `contradictory`, `second_decides` is at most the rest of `expected`, and each table of a claim has at least as many rows
 as the claim has decided pairs. Verdicts of `linear` claims are not compared.

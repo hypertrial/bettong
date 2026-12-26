@@ -243,7 +243,7 @@ def stored(lab: Lab) -> dict[str, Any]:
 
 def assets(run: Any) -> Iterator[tuple[str, str]]:
     for name, digest in run.state.digests.items():
-        if name not in ("claim", "supersedes"):
+        if name not in ("claim", "supersedes", "second_reader_program"):  # not assets
             yield name, digest
 
 

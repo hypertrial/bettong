@@ -407,10 +407,26 @@ def test_duplicate_json_keys_in_a_file_are_refused(
         ["python3", "second.py", "/opt/read.py"],
         ["python3", "second.py", "--with=/opt/read.py"],
         ["python3", "second.py", "../read.py"],
+        ["second.py", "../read.py"],
         ["python3", "-c", "import read", "second.py"],
+        ["python3", "-cimport read", "second.py"],
+        ["python3", "-Bc", "import read", "second.py"],
         ["python3", "-m", "read", "second.py"],
+        ["python3", "-S", "second.py"],
     ],
-    ids=["no file", "another file", "absolute", "absolute value", "parent", "inline", "module"],
+    ids=[
+        "no file",
+        "another file",
+        "absolute",
+        "absolute value",
+        "parent",
+        "parent after the file",
+        "inline",
+        "glued",
+        "bundled",
+        "module",
+        "any option",
+    ],
 )
 def test_the_second_readers_command_runs_its_listed_files(command: list[str]) -> None:
     program = {**_program("second.py"), "command": command}
@@ -418,5 +434,5 @@ def test_the_second_readers_command_runs_its_listed_files(command: list[str]) ->
 
 
 def test_the_second_readers_program_may_be_an_absolute_path_to_an_interpreter() -> None:
-    program = {**_program("second.py"), "command": ["/usr/bin/python3", "-S", "second.py"]}
+    program = {**_program("second.py"), "command": ["/usr/bin/python3", "second.py"]}
     validate_contract(with_value(contract(), ["second_reader"], program))

@@ -184,7 +184,7 @@ def second_reader(folder: Path, *, timeout: int = 60, **options: Any) -> dict[st
     """
     data = SECOND.read_bytes()
     (folder / "second.py").write_bytes(data)
-    command = [sys.executable, "-S", "second.py"]
+    command = [sys.executable, "second.py"]
     command += [json.dumps(options)] if options else []
     files = [{"path": "second.py", "sha256": sha256_hex(data)}]
     return {"command": command, "files": files, "timeout_seconds": timeout}
@@ -439,7 +439,7 @@ def remembered_events() -> Iterator[None]:
 @contextlib.contextmanager
 def amiss(lab: "Lab", **options: Any) -> Iterator[None]:
     """While in the block, the second reader of lab (made with second={"more": ...}) takes these options too."""
-    (option,) = json.loads(lab.contract_path.read_text(encoding="utf-8"))["second_reader"]["command"][3:]
+    (option,) = json.loads(lab.contract_path.read_text(encoding="utf-8"))["second_reader"]["command"][2:]
     path = Path(json.loads(option)["more"])
     write_json(path, options)
     try:

@@ -1199,7 +1199,9 @@ def compare_readers(run: Run) -> PhaseResult:
     The asset holds program_sha256, rows by table and pairs by claim (both of the second reader), rows_sha256 (of
     the rows it wrote), verdict_packs, and differences: for rows and for pairs the counts and the first 100 with
     their data. With none_because, the asset holds that reason, and no program runs. The raw files are hashed again
-    after the program ran (object_corrupt).
+    after the program ran (object_corrupt). When the command's first word is not a listed file, the SHA-256 of the
+    program it led to is in the event's outputs as second_reader_program, and attest_publication runs that program
+    or none (command_changed).
 
     Raises ValidationError: readers_disagree (after the asset is stored, and its digest is in the outputs of the
     failed event; the message counts by table and claim, without data), contract_drift, frame_mismatch and the
@@ -1213,16 +1215,19 @@ def compare_readers(run: Run) -> PhaseResult:
         outputs = {"second": run.store.put_asset(settings)}
         return PhaseResult("compare_readers", outputs, dict(settings))
     second, digest = _read_again(run, "second")
-    return PhaseResult("compare_readers", {"second": digest}, {"rows": second.rows, "pairs": second.pairs})
+    outputs = {"second": digest}
+    if second.started_sha256 is not None:  # later comparisons of these readings start that program or none
+        outputs["second_reader_program"] = second.started_sha256
+    return PhaseResult("compare_readers", outputs, {"rows": second.rows, "pairs": second.pairs})
 
 
-def _read_again(run: Run, name: str) -> tuple[Second, str]:
+def _read_again(run: Run, name: str, pinned: str | None = None) -> tuple[Second, str]:
     """Run the second reader, compare its rows and pairs with ours, and store the result as an asset, whose digest
     is returned. Raises readers_disagree, with the asset as the output name, when they differ. A budget_exceeded
     from here says that it was at the second reader.
     """
     try:
-        return _run_and_compare(run, name)
+        return _run_and_compare(run, name, pinned)
     except PolicyDeniedError as error:
         if error.code != "budget_exceeded":
             raise
@@ -1233,7 +1238,7 @@ def _read_again(run: Run, name: str) -> tuple[Second, str]:
         ) from None
 
 
-def _run_and_compare(run: Run, name: str) -> tuple[Second, str]:
+def _run_and_compare(run: Run, name: str, pinned: str | None) -> tuple[Second, str]:
     settings = run.contract["second_reader"]
     registry = {source["id"]: source for source in _load(run, "registry")["sources"]}
     sources = [{**registry[item["id"]], **item} for item in _load(run, "sources")]
@@ -1249,6 +1254,7 @@ def _run_and_compare(run: Run, name: str) -> tuple[Second, str]:
             run.contract["claims"],
             run.store,
             partial(_time_left, run),
+            pinned,
         )
     except BlockedError as error:
         if error.code == "second_reader_timeout" and left < limit:
@@ -2606,7 +2612,7 @@ def _require_second_reader(run: Run) -> None:
 
 def _compare_again(run: Run) -> None:
     """Run the second reader in this session, and compare its rows, pairs and verdicts with the packs."""
-    second, _ = _read_again(run, "reread")
+    second, _ = _read_again(run, "reread", run.state.digests.get("second_reader_program"))
     audit = _load(run, "audit")
     if _second_reader(run, audit, second) != audit["second_reader"]:
         raise ValidationError(

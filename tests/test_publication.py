@@ -811,3 +811,22 @@ def test_a_formatter_cannot_hide_that_reading_its_rows_failed(
     rows = evidence_rows(Packs([{"sha256": DIGEST_A}], load))
     with pytest.raises(failure):
         derive_publication(rows, COLUMNS, Swallows())
+
+
+@pytest.mark.parametrize(
+    ("counts", "linear", "tail"),
+    [
+        ((3, 0, 0), False, "3 verdicts."),
+        ((1, 1, 1), False, "1 verdicts. Verdicts decided by one reader only: 2."),
+        ((3, 0, 0), True, "3 verdicts. Verdicts are compared for lab claims only."),
+    ],
+    ids=["all agreed", "one reader only", "linear beside lab"],
+)
+def test_the_sentence_says_what_was_not_agreed_or_compared(
+    counts: tuple[int, int, int], linear: bool, tail: str
+) -> None:
+    said = dict(zip(("agreed", "second_decides", "first_decides"), counts, strict=True))
+    pairs = {"mean": 3, **({"total": 3} if linear else {})}
+    found = {"rows": {"published": 3}, "pairs": pairs, "verdicts": {"mean": said}}
+    head = f"A second reader read the raw files again and agreed on 3 rows, {sum(pairs.values())} pairs and "
+    assert publication._second_sentence({"second_reader": found}) == head + tail

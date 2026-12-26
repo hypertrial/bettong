@@ -588,7 +588,7 @@ def fewer(reader: Any, units: int) -> Any:
 def second_lab(root: Path, first: Lab, **changes: Any) -> Lab:
     """A lab like first, a lab of the stages, checked, but for what changes says."""
     command = json.loads(first.contract_path.read_text(encoding="utf-8"))["second_reader"]["command"]
-    second = {"more": json.loads(command[3])["more"]}  # the same command, so the same contract
+    second = {"more": json.loads(command[2])["more"]}  # the same command, so the same contract
     lab = make(root, columns=[*COLUMNS, "recomputed.late"], checker=Late(), second=second)
     for name, value in changes.items():
         if name == "contract":

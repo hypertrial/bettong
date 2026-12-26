@@ -101,7 +101,8 @@ A decisive verdict (SAT or UNSAT) of a `lab` claim needs a second method for its
 `lean-input` to the Lean bridge, and `exact` to the lab's replay adapter. `check_agreement` combines the results.
 An ERROR, or a SAT and an UNSAT together, gives ERROR. When `solver.independent.engine` is `lean`, the
 Lean bridge decides every decisive unit too. The contract pins the SHA-256 of the program it starts: a phase starts
-the absolute path that it hashed, and hashes it again before it passes. A record that it decided is decided by it again at each replay inside
+the absolute path that it hashed, and hashes it again before it passes. A checker swapped and put back within one phase
+is not noticed. A record that it decided is decided by it again at each replay inside
 the pipeline.
 
 ### Gates
@@ -134,13 +135,17 @@ contract, so the program also decides it itself. Its verdicts are in the store b
 afterwards. The verdicts of `linear` claims are not compared: the second reader checks the reading of the data, not the
 rule, and a wrong rule or limit in the contract passes it. The verifier runs the program again.
 
-The contract's command names at least one listed file, and after its first word no absolute path, no `..`, and no `-c`
-or `-m`. That is what words show. A listed file that runs or imports something else is not seen, and neither is what an
-interpreter loads by itself.
+The contract's command is a listed file, or an interpreter and a listed file as the second word, with no option between
+them; after that file no absolute path and no `..`. What the interpreter is, is not judged, and a changed one is not
+noticed from one comparison to the next. Its SHA-256 is in the event of `compare_readers`, and attestation starts the
+same bytes or none (`command_changed`). A listed file that runs or imports something else is not seen, and neither is
+what an interpreter loads by itself. A falsifier may compare again at any time; also a comparison that agrees sends the
+investigation back to `compare_readers`.
 
 It does not find a misunderstanding that both programs share: of the format, of what a field means, or of a rule. It is
-not a sandbox: the program runs as the same user, with the network and the disk, and is limited in time and output to
-stop accidents, not an author who means to cheat. Its files are pinned by hash; what they call is not.
+not a sandbox: the program runs as the same user, with the network and the disk, in a folder below the data root from
+which it could look into the store, and is limited in time and output. That is a guard against accidents, not against
+an author who wants to cheat. Its files are pinned by hash; what they call is not.
 
 ## Processes
 

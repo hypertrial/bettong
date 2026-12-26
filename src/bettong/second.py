@@ -26,13 +26,13 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 from typing import IO, Any, cast
 
-from bettong.canonical import canonical_json_bytes, digest_of, loads_strict
+from bettong.canonical import canonical_json_bytes, digest_of, file_sha256, loads_strict
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
 from bettong.leanbridge import is_command, kill_group
 from bettong.solver import DECISIVE, Verdict, check_timeout
@@ -64,6 +64,9 @@ class Second:
     store: Store = field(repr=False, compare=False)
     # Raises when the caller's budget has run out: called while the packs are read.
     tick: Callable[[], object] = field(default=lambda: None, repr=False, compare=False)
+    started_sha256: str | None = (
+        None  # of the program started, when the command's first word is not a listed file
+    )
 
 
 @dataclass
@@ -151,6 +154,7 @@ def run_second(
     claims: Sequence[Mapping[str, Any]],
     store: Store,
     tick: Callable[[], object] = lambda: None,
+    pinned: str | None = None,
 ) -> Second:
     """Run the second reader over the raw files, and return what it wrote, sorted on disk.
 
@@ -158,7 +162,9 @@ def run_second(
     listed path standing for that file, and the first word an absolute or listed path or a name on PATH;
     sources are the registry entries of the raw files, each with "id" and "sha256"; tables and claims are
     those of a valid contract; store holds the raw files and is open for writing. tick is called while the output
-    is read, sorted and, later, compared: it raises when the caller has no time left.
+    is read, sorted and, later, compared: it raises when the caller has no time left. A first word that is not a
+    listed path leads to a program that is hashed before it is started (Second.started_sha256) and, with pinned,
+    must have that SHA-256. What it is, is not judged.
 
     The program runs in a private copy of its files in the store's scratch folder, with the path of job.json as its last argument, only PATH,
     HOME, TMPDIR and LANG, and no standard input or output. job.json holds sources (each with the "path" of a
@@ -166,7 +172,8 @@ def run_second(
     {"rows": [unit_ref, table, source_sha256, [{field: text}, ...]]}, {"pairs": [claim_id, [unit_ref, ...]]}
     and, for "lab" claims, {"verdicts": [claim_id, {unit_ref: SAT, UNSAT, UNKNOWN or UNAVAILABLE}]}.
 
-    Raises ValidationError: contract_invalid, invalid_timeout, second_reader_changed and second_reader_invalid
+    Raises ValidationError: command_changed, contract_invalid, invalid_timeout, second_reader_changed and
+    second_reader_invalid
     (no output file, a fault in it, no pairs, or too large); BlockedError: second_reader_missing (the program
     cannot be started), second_reader_failed (an exit status other than 0) and second_reader_timeout;
     PreconditionError (write_failed) and the errors of Store. A failed or late program has the last 20 lines of
@@ -201,12 +208,14 @@ def run_second(
             if found is None:
                 raise _missing(command[0], "it is not on PATH, listed or an absolute path")
             first = os.path.abspath(found)
+        started = None if command[0] in listed else _started_sha256(first, command[0], pinned)
         argv = [first, *(listed.get(part, part) for part in command[1:]), str(root / "job.json")]
         _run(argv, command[0], root, timeout_seconds)
         fields = {table["id"]: tuple(item["id"] for item in table["fields"]) for table in tables}
         checks = {claim["id"]: claim["check"] for claim in claims}
         with _open_output(output) as handle:
-            return _sorted_output(handle, digest, fields, checks, set(hashes), store, tick)
+            found_output = _sorted_output(handle, digest, fields, checks, set(hashes), store, tick)
+        return replace(found_output, started_sha256=started)
 
 
 def compare_rows(second: Second, ours: Iterable[tuple[str, str, str, Mapping[str, str]]]) -> Differences:
@@ -736,6 +745,20 @@ def _changed(path: str) -> ValidationError:
         code="second_reader_changed",
         next_action="Restore the file, or list its new hash in a new contract version.",
     )
+
+
+def _started_sha256(path: str, name: str, pinned: str | None) -> str:
+    try:
+        found = file_sha256(Path(path))
+    except PreconditionError as error:
+        raise _missing(name, "there is no file there that can be read") from error
+    if pinned not in (None, found):
+        raise ValidationError(
+            f"the program {name!r} that runs the second reader is not the one that compared these readings",
+            code="command_changed",
+            next_action="Restore that program, or run every phase again from compare_readers.",
+        )
+    return found
 
 
 def _missing(name: str, detail: str) -> BlockedError:

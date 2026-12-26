@@ -157,7 +157,7 @@ def program(root: Path, *, timeout: int = 60, first: str = sys.executable) -> di
     """Write PUPPET in root, and return the contract's second_reader for it."""
     (root / "puppet.py").write_text(PUPPET, encoding="utf-8")
     return {
-        "command": [first, "-S", "puppet.py", json.dumps({"plan": str(root / "plan.json")})],
+        "command": [first, "puppet.py", json.dumps({"plan": str(root / "plan.json")})],
         "files": [{"path": "puppet.py", "sha256": sha256_hex(PUPPET.encode())}],
         "timeout_seconds": timeout,
     }
