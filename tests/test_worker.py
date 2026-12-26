@@ -41,6 +41,25 @@ from bettong.errors import (
     ValidationError,
 )
 
+
+@pytest.mark.parametrize("bad", [0, 257, 10**200, True, 1.5])
+def test_invalid_worker_counts_never_start_a_process(bad: Any) -> None:
+    with pytest.raises(ValidationError) as invalid:
+        worker.Workers(bad)
+    assert invalid.value.code == "usage_invalid"
+    with pytest.raises(BettongError) as internal:
+        worker.Pool(bad)
+    assert internal.value.code == "internal"
+
+
+@pytest.mark.parametrize(("cpus", "expected"), [(1, 1), (3, 1), (7, 5), (258, 256), (1024, 256)])
+def test_worker_defaults_are_bounded(monkeypatch: pytest.MonkeyPatch, cpus: int, expected: int) -> None:
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: range(cpus), raising=False)
+    assert worker.worker_count(None) == expected
+    assert worker.worker_count(256) == 256
+    assert worker.Pool(256).workers == 256
+
+
 SECRET = "hunter2"
 BIG = 50 << 20
 BOTH = pytest.mark.parametrize("workers", [1, 4])

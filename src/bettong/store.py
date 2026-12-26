@@ -9,8 +9,8 @@ import shutil
 import stat
 import struct
 import subprocess
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import ExitStack, closing, contextmanager, suppress
 from itertools import islice
 from pathlib import Path
 from types import TracebackType
@@ -380,11 +380,13 @@ class Store:
             held.sort()
             while len(runs) > MAX_MERGE:
                 merged = runs[:MAX_MERGE]
-                runs.append(self._write_run(heapq.merge(*map(self._read_run, merged))))
+                with self._merge_runs(merged, []) as ordered:
+                    runs.append(self._write_run(ordered))
                 for run in merged:
                     self._drop_run(run)
                 del runs[:MAX_MERGE]
-            yield from heapq.merge(*map(self._read_run, runs), held)
+            with self._merge_runs(runs, held) as ordered:
+                yield from ordered
         finally:
             for run in runs:
                 self._drop_run(run)
@@ -452,7 +454,16 @@ class Store:
         digest, size = self._install(_frames(items), "scratch", suffix=suffix)
         return self.root / "scratch" / (digest + suffix), digest, size
 
-    def _read_run(self, run: tuple[Path, str, int]) -> Iterator[tuple[bytes, bytes]]:
+    @contextmanager
+    def _merge_runs(
+        self, runs: list[tuple[Path, str, int]], held: list[tuple[bytes, bytes]]
+    ) -> Iterator[Iterator[tuple[bytes, bytes]]]:
+        """Close every reader before dropping runs, even when another reader or the writer fails."""
+        with ExitStack() as stack:
+            streams = [stack.enter_context(closing(self._read_run(run))) for run in runs]
+            yield heapq.merge(*streams, held)
+
+    def _read_run(self, run: tuple[Path, str, int]) -> Generator[tuple[bytes, bytes], None, None]:
         path, digest, size = run
         self._object("scratch", path.name)
         hasher = hashlib.sha256()

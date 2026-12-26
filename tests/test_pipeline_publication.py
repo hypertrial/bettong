@@ -2133,6 +2133,32 @@ def test_a_pack_damaged_between_the_audit_and_the_gate_is_no_gate_failure(
         assert "qualification" not in lab.ledger.events()[-1]["outputs"]
 
 
+@pytest.mark.parametrize("forged", [False, True])
+def test_completed_pack_failure_survives_expiry_before_first_replay(
+    at: At, monkeypatch: pytest.MonkeyPatch, forged: bool
+) -> None:
+    lab = at("build_audit_report")
+    real = pipeline.checked_packs
+
+    def finished(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("need") != "replay":
+            yield from real(*args, **kwargs)
+            return
+        failure = ValidationError("already checked", code="evidence_mismatch")
+        first = {"subject": {"ref": "sample"}, "digest": "0" * 64, "verdict": "SAT", "with_late": "SAT"}
+        items = [first, ("later", "1" * 64, "SAT", failure)] if forged else [first]
+        monkeypatch.setattr(pipeline, "_time_left", lambda _: exhausted())
+        yield {"claim_id": "mean"}, items
+
+    def exhausted() -> None:
+        raise PolicyDeniedError("expired", code="budget_exceeded")
+
+    monkeypatch.setattr(pipeline, "checked_packs", finished)
+    monkeypatch.setattr(pipeline, "_replay", lambda *a, **kw: pytest.fail("replay started after expiry"))
+    with lab.open() as run:
+        refused("evidence_mismatch" if forged else "budget_exceeded", lab.phase, run, QUALIFY)
+
+
 def test_a_replay_found_inconclusive_before_the_budget_runs_out_stays_a_finding(
     at: At, monkeypatch: pytest.MonkeyPatch
 ) -> None:

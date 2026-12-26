@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Check external reader executables before and after use and require the comparison's program digest at later
+  gates. Repeat an old comparison that lacks a required digest. Keep completed publication recovery available.
+- Report an observed evidence failure even when the checking budget runs out. A stored pack that disappears
+  before a worker reads it gives `object_missing`.
+- Stop helpers in the program's process group, close sort readers even on failure and limit workers to 1 through 256.
+
 - Build and verify a replay kit with `bettong kit` or the lab's `kit` command. `check` estimates budget needs.
   Writers refuse data roots and kit directories exposed to a Git remote. Public lab errors identify affected inputs.
   The lab CLI accepts a request function, reports missing demo cases and distinguishes Lean errors from disagreement.

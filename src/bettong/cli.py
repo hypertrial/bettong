@@ -74,6 +74,7 @@ from bettong.solver import DECISIVE, Verdict, run_solver
 from bettong.store import Store, guard_git_destination
 from bettong.testing import SYNTHETIC_CASES, SYNTHETIC_EXPECTED, SyntheticCase, run_synthetic
 from bettong.wording import for_author, frame, in_words
+from bettong.worker import MAX_WORKERS
 
 _PRIVATE_OUTPUT: ContextVar[bool] = ContextVar("cli_private_output", default=False)
 
@@ -597,10 +598,14 @@ def _path(text: str) -> str:
 
 
 def _count(text: str) -> int:
-    """Return a number of processes: an integer of at least 1."""
-    if not (text.isascii() and text.isdigit() and int(text)):
-        raise argparse.ArgumentTypeError("not an integer of at least 1")
-    return int(text)
+    """Parse an ASCII count without converting an unbounded integer."""
+    digits = text.lstrip("0")
+    if not (digits.isascii() and digits.isdigit() and len(digits) <= len(str(MAX_WORKERS))):
+        raise argparse.ArgumentTypeError("invalid process count")
+    count = int(digits)
+    if count > MAX_WORKERS:
+        raise argparse.ArgumentTypeError(f"at most {MAX_WORKERS} processes")
+    return count
 
 
 def _parser(
@@ -2266,7 +2271,7 @@ _WORKERS = (
     {
         "type": _count,
         "metavar": "N",
-        "help": "processes that check packs of evidence; default: the usable CPUs less two",
+        "help": f"processes that check packs of evidence (1 to {MAX_WORKERS}, default usable CPUs less two within bounds)",
     },
 )
 _DATA_DIR = (

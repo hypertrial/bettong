@@ -5,6 +5,7 @@ The re-deciders are Python scripts written to tmp_path and run by this interpret
 
 import json
 import os
+import signal
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -179,9 +180,8 @@ def alive(pid: int) -> bool:
     [
         "time.sleep(60)",
         "os.close(1); time.sleep(60)",
-        "print('SAT', flush=True); os._exit(0) if child else time.sleep(60)",
     ],
-    ids=["hangs", "closes-stdout", "child-keeps-stdout"],
+    ids=["hangs", "closes-stdout"],
 )
 def test_timeout_kills_the_whole_process_group(decide: Decide, tmp_path: Path, ending: str) -> None:
     pids = tmp_path / "pids"
@@ -193,15 +193,55 @@ if child:
         file.write(f"{{os.getpid()}} {{child}}")
 {ending}
 """
-    started = time.monotonic()
-    assert decide(source, timeout=0.8).verdict == TIMEOUT
-    assert time.monotonic() - started < 10
-    processes = [int(pid) for pid in pids.read_text(encoding="utf-8").split()]
-    assert len(processes) == 2
-    deadline = time.monotonic() + 5  # init reaps the orphan a moment later
-    while any(map(alive, processes)) and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert not any(map(alive, processes))
+    processes: list[int] = []
+    try:
+        started = time.monotonic()
+        assert decide(source, timeout=0.8).verdict == TIMEOUT
+        assert time.monotonic() - started < 10
+        processes = [int(pid) for pid in pids.read_text(encoding="utf-8").split()]
+        assert len(processes) == 2
+        deadline = time.monotonic() + 5  # init reaps the orphan a moment later
+        while any(map(alive, processes)) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not any(map(alive, processes))
+    finally:
+        if not processes and pids.exists():
+            processes = [int(pid) for pid in pids.read_text(encoding="utf-8").split()]
+        for pid in processes:
+            if alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("keeps_stdout", [True, False])
+def test_leader_exit_cleans_up_descendant(decide: Decide, tmp_path: Path, keeps_stdout: bool) -> None:
+    pids = tmp_path / "child"
+    source = f"""
+import os, time
+child = os.fork()
+if child:
+    with open({str(pids)!r}, "w") as file:
+        file.write(str(child))
+    print("SAT", flush=True)
+    os._exit(0)
+if not {keeps_stdout!r}:
+    os.close(1)
+time.sleep(60)
+"""
+    child = None
+    try:
+        started = time.monotonic()
+        assert decide(source, timeout=5).verdict == SAT
+        assert time.monotonic() - started < 4
+        child = int(pids.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 5
+        while alive(child) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not alive(child)
+    finally:
+        if child is None and pids.exists():
+            child = int(pids.read_text(encoding="utf-8"))
+        if child is not None and alive(child):
+            os.kill(child, signal.SIGKILL)
 
 
 def test_shell_metacharacters_stay_literal(

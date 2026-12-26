@@ -237,7 +237,7 @@ def verify_replay_kit(
     "lean-input" and "exact" payloads. A record whose solver or adapter is absent is inconclusive. A "declared"
     record needs neither, and imports no solver: it is checked against its own rows (evidence.replay_declared),
     in the workers. workers is
-    the number of processes that check the packs (None: the usable CPUs less two, at least 1; with few packs,
+    the number of processes that check the packs (None: the usable CPUs less two, bounded to 1 through 256; with few packs,
     none are started). They import Bettong only: solver and adapter run in this process. The result and the
     errors are the same for any number.
 

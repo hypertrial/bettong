@@ -217,8 +217,8 @@ zero.
   replays `lean-input` records. Without it those replays are inconclusive, and qualify blocks.
 - `controls`: `NegativeControl(name, claim_id, unit_ref, rows, expected)`. Each is a deliberately wrong input, as
   text in the reader's shape without `unit_ref`, `{table: [{"ref", "values"}]}`, with the verdict a correct checker
-  must give for that claim. At least one must expect UNSAT,
-  and every claim needs a control or golden unit that expects UNSAT and one that expects SAT. Otherwise `qualify` fails
+  must give for that claim. At least one control must expect UNSAT (`no_negative_controls`). A golden unit
+  alone cannot meet this condition. In addition, every claim needs a control or golden unit that expects UNSAT and one that expects SAT. Otherwise `qualify` fails
   (`negative_control_failed`).
 - `formatter`: a `FormatterAdapter` for the publication text. Each method gets the evidence rows as an iterable
   with no length or index, each walk a complete pass: keep only what you need. `derive_fields(evidence_rows)` returns any of `subject`,
@@ -241,7 +241,10 @@ For `lab` claims `build_audit_report` runs it again with `verdicts: true`, compa
 compares its verdicts after every claim is checked (`verdicts_disagree`). Qualification needs both to decide the same pairs
 (`second_reader_undecided`). Write at most 1,000 units or verdicts on a line. The command is a listed file, or an
 interpreter and then a listed file, with no option between them; after that file no absolute path and no `..`. `attest`
-runs it again, with the same interpreter or not at all (`command_changed`). On a difference, find out which
+runs it again and checks the executable digest (`command_changed`). A listed first word must be executable.
+Limit output to 8 GiB total and 64 MiB per line. Two environments sharing one Python binary have the same
+interpreter digest. Pin packages separately. If a comparison lacks a required program digest, repeat the
+comparison and all later steps. Set `--workers` from 1 to 256. On a difference, find out which
 side is wrong: do not edit either to match, and never tune the checker on the second reader's verdicts. Only an
 exploratory contract may say `{"none_because": "..."}` instead.
 

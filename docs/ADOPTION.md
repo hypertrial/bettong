@@ -74,6 +74,10 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
      `second_reader.files` after every change. It may be in any language: name it in `second_reader.command`, which is a listed file, or an interpreter and
      then a listed file, with no option between them; after that file no absolute path and no `..`. Only an
      exploratory contract may give `{"none_because": "..."}` instead, and it cannot be promoted.
+     Make a listed first word executable. Keep the output within 8 GiB and each line within 64 MiB. Keep the
+     interpreter and its packages fixed. Virtual environments sharing a Python binary have the same interpreter
+     digest even if they load different packages. If an earlier comparison lacks a program digest, repeat the
+     comparison and all later phases.
    - `lean`: a `LeanBridge`, needed for `lean-input` derivations under any engine, and when the engine is `lean`. Its
      command and timeout must equal `solver.independent.command` and `timeout_seconds` in the contract, and
      `command_sha256` must be the SHA-256 of the program the command starts. `linear` claims need no adapter: the
@@ -83,7 +87,8 @@ place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WID
      `figure_name` to `figure.<extension>` if it writes a figure.
    - `controls`: `NegativeControl` items, each with its `claim_id`, `unit_ref` and text rows shaped like the
      reader's, without `unit_ref`. They are judged after the data rules, as real data is, so a control with a blank
-     published value is UNAVAILABLE whatever the checker says. At least one must expect UNSAT. Every claim needs a control or golden unit that expects UNSAT and one that expects SAT.
+     published value is UNAVAILABLE whatever the checker says. At least one control must expect UNSAT
+     (`no_negative_controls`). A golden unit alone cannot serve as that control. Every claim needs a control or golden unit that expects UNSAT and one that expects SAT.
      Otherwise qualify fails.
 
 6. Write the golden file in the reader's format, at the path in `regression.golden_ref`. Its units go through the
