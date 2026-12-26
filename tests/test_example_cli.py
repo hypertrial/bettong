@@ -7,6 +7,7 @@ import pytest
 from test_example_guide import MANUAL, RULE, _cases, _contract, _raw
 
 from bettong.cli import main
+from bettong.errors import BlockedError
 from bettong.wording import frame as example_frame
 
 
@@ -243,6 +244,29 @@ def test_check_feeds_example_raw_files_to_the_explicit_reader(
     codes = {error["code"] for error in envelope["errors"]}
     assert READER.calls == 1, output
     assert ("worked_example_mismatch" in codes) is wrong_format, output
+
+
+def test_check_reader_does_not_publish_lab_advice(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, data, _ = _reader_fixture(tmp_path, capsys)
+
+    def failed(*args: object) -> None:
+        raise BlockedError(
+            "secret payload", code="feed_changed", next_action="private marker", retryable=True
+        )
+
+    monkeypatch.setattr(READER, "decode", failed)
+    code = main(
+        ["check", "--repo", str(repo), "--data-dir", str(data), "--reader", f"{__name__}:READER", "--json"]
+    )
+    captured = capsys.readouterr()
+    assert code != 0
+    errors = json.loads(captured.out)["errors"]
+    (error,) = [entry for entry in errors if entry["code"] == "feed_changed"]
+    assert error["retryable"] and "example reader" in error["message"]
+    assert "private marker" not in captured.out + captured.err
+    assert "secret payload" not in captured.out + captured.err
 
 
 def test_check_with_reader_skips_an_exploratory_contract_without_an_example(

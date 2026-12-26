@@ -1093,15 +1093,17 @@ def _check(args: argparse.Namespace) -> CommandResult:
             checks.append({"name": name, "status": "ok", "detail": detail})
             return
         checks.append({"name": name, "status": "fail", "detail": ", ".join(p.code for p in problems)})
-        errors.extend(
-            type(problem)(
-                f"{name}: {problem.message}",
-                code=problem.code,
-                next_action=problem.next_action,
-                retryable=problem.retryable,
+        for problem in problems:
+            # Keep the check name without restoring lab advice stripped by the adapter boundary.
+            fields = _console_error(problem)
+            errors.append(
+                type(problem)(
+                    f"{name}: {fields['message']}",
+                    code=problem.code,
+                    next_action=str(fields["next_action"]),
+                    retryable=problem.retryable,
+                )
             )
-            for problem in problems
-        )
 
     def record(name: str, problem: BettongError | None, detail: str = "ok") -> None:
         record_many(name, [] if problem is None else [problem], detail)
