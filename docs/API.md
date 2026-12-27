@@ -1673,7 +1673,7 @@ path may then be supplied. By default, successful delivery installs `edition.jso
 the run and call `bettong.stream_edition.resume_delivery(run, destination, request,
 trusted_event=promotion_hash)` against the independently retained promotion event.
 A changed destination, failed binding or damaged file blocks recovery. The profile
-supports opening a correction. Replacement promotion and public distribution remain disabled.
+supports opening a correction and private replacement delivery. Public distribution remains disabled.
 
 A new frozen synthetic contract with pinned `x_stream_inventory` and `x_stream_truth` can set
 `extensions.x_stream_csv` to `on-demand-v1` before freezing. This commits the mode, SHA-256
@@ -1815,7 +1815,35 @@ Use a fresh verifier session and call `attest_publication` with `golden_path`,
 The verifier repeats the reader comparison, rebuilds both editions and the corrected
 claim, and checks a fresh global sample and bounded Lean certificates. A synced
 attestation can be recovered with `stream_followup.resume` by the same verifier.
-The predecessor pointer remains unchanged. Corrected promotion remains disabled.
+The predecessor pointer remains unchanged until private promotion completes.
+
+Obtain the two independent receipts for the original promotion and corrected verifier.
+Use `stream_corrected_kit.Trust(previous, previous_inventory, subject)` with a read-only
+store and the verifier-ended ledger for `stream_corrected_kit.index`. Retain its digest
+separately. Supply it to `stream_corrected_kit.replay`, `export` or `consume_csv`.
+The paired kit verifies the historical sample receipt and recomputes both populations.
+It cannot establish a later promotion.
+
+For the private corrected delivery, use `stream_replacement.Request(paired, inventory,
+previous_delivery, head, deadline, reserve)`. Keep the original delivery unchanged.
+Pass the current independently held ledger hash as `head` and this request as
+`private_hourly` to `promote_publication` with `allow_private=True`. The operator
+replays both editions before committing. If interrupted after commitment, the same
+operator calls `stream_replacement.resume_delivery(run, destination, request,
+trusted_event=promotion_hash)` with the pre-commit head and remaining deadline.
+Use `resume_failure` only to recover a synced failed attempt. The prior pointer
+moves only after the new private directory is checked.
+
+Retain `stream_replacement_kit.Trust(paired, inventory, edition, promotion)` and
+the separate final inventory from `stream_replacement_kit.index`. Use these
+with `stream_replacement_kit.export`, `replay` and `consume_csv` on the promoted ledger.
+Pass the original directory as `previous_delivery` to export. Keep the destination
+outside the store and both private deliveries. Treat all chunks sent to `write` as
+provisional until the final receipt authenticates the exact CSV bytes.
+For a disconnected export, set `delivery=None` and use an empty private work
+directory outside the copy. Both editions and the exact corrected CSV are
+recomputed. This development profile requires the pinned Parquet writer and
+does not authorize public distribution.
 
 For other profiles the operation works as follows.
 

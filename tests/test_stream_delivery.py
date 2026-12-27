@@ -230,3 +230,31 @@ def test_ftruncate_failure_cleans_staging_without_publication(delivery, monkeypa
     assert calls == [len(data)] and reserved
     assert not path.exists()
     assert not list(path.parent.glob(".bettong-delivery-*"))
+
+
+@pytest.mark.parametrize("failure", ["ENOSPC", "EDQUOT", "EIO"])
+def test_replacement_disk_exhaustion_is_retryable_only_for_capacity_failures(delivery, monkeypatch, failure):
+    import errno
+
+    from bettong import stream_replacement
+    from bettong.errors import PolicyDeniedError
+
+    path, manifest, content = delivery
+    manifest["claim"]["csv_delivery"] = "on-demand-v1"
+    admitted = []
+
+    def fail(fd):
+        raise OSError(getattr(errno, failure), "staging failed")
+
+    with monkeypatch.context() as context:
+        context.setattr(os, "fsync", fail)
+        expected = OSError if failure == "EIO" else PolicyDeniedError
+        with pytest.raises(expected) as caught, stream_replacement._delivery_space():
+            _deliver(path, manifest, [content], reserve=admitted.append)
+        if failure != "EIO":
+            assert caught.value.retryable and caught.value.code == "store_cap_exceeded"
+    assert not list(path.parent.iterdir())
+    with stream_replacement._delivery_space():
+        _deliver(path, manifest, [content], reserve=admitted.append)
+    assert len(admitted) == 2 and admitted[0] == admitted[1]
+    _check(path, manifest)

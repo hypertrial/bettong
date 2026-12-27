@@ -41,6 +41,7 @@ from bettong import (
     stream_lifecycle,
     stream_plan,
     stream_readers,
+    stream_replacement,
     stream_selection,
     stream_successor,
 )
@@ -630,6 +631,7 @@ def _phase[**P](
         opening = stream_plan.active(run._opened_contract) and phase == "open_correction"
         continuing = not opening and stream_plan.delta_mode(run._opened_contract)
         successor = continuing and phase == "check_population"
+        replacement = continuing and phase == "promote_publication"
         followup = continuing and phase in (
             "build_audit_report",
             "qualify_investigation",
@@ -640,7 +642,15 @@ def _phase[**P](
         )
         if not successor and not opening and not followup and phase != "promote_publication":
             native.require(kwargs.get("private_hourly") is None, "native_unsupported")
-        if followup:
+        if replacement:
+            delivery = kwargs.get("private_hourly")
+            native.require(
+                isinstance(delivery, stream_replacement.Request) and kwargs.get("allow_private") is True,
+                "native_unsupported",
+            )
+            assert isinstance(delivery, stream_replacement.Request)
+            stream_replacement.preflight(run, delivery)
+        elif followup:
             receipt = kwargs.get("private_hourly")
             native.require(isinstance(receipt, stream_followup.Request), "native_unsupported")
             assert isinstance(receipt, stream_followup.Request)
@@ -672,7 +682,9 @@ def _phase[**P](
         run._kept, run._judged_on, run._then, run._aside, run._program = {}, None, None, False, None
         run._stream_lean = {}
         inputs = {"contract": run.state.contract_content_sha256}
-        bind_early = followup and phase in ("build_publication_candidate", "attest_publication")
+        bind_early = (
+            replacement or followup and phase in ("build_publication_candidate", "attest_publication")
+        )
         if bind_early:
             # Even an interruption during the first example check must leave
             # a retry bound to the same qualified inputs.
@@ -694,6 +706,12 @@ def _phase[**P](
         run._started = time.monotonic()
 
         def append(outputs: Mapping[str, str], error: BettongError | None = None) -> dict[str, Any]:
+            # Bind the operator-supplied inventory even on an early failure. It
+            # belongs to the attempt, not the verifier's saved predecessor state.
+            event_inputs = inputs
+            if replacement:
+                assert isinstance(delivery, stream_replacement.Request)
+                event_inputs = {**inputs, "paired_inventory": delivery.inventory}
             if run._stream_marker is not None:
                 inputs["results_started"] = run._stream_marker
                 if error is not None:
@@ -710,7 +728,7 @@ def _phase[**P](
                 run.actor,
                 phase,
                 run._action,
-                inputs=inputs,
+                inputs=event_inputs,
                 outputs=outputs,
                 error=error,
                 expected_head=run._judged_on if error is None or continuing else None,
@@ -790,7 +808,14 @@ def _phase[**P](
             finally:
                 _charge_runtime(run)
             _require_contract_identity(run)
-            if followup:
+            if replacement:
+                assert isinstance(delivery, stream_replacement.Request)
+                native.require(
+                    run.ledger.head() == run._judged_on == run.state.ledger_head
+                    and run.store.get_pointer("stream_latest") == delivery.paired.previous.edition
+                    and time.monotonic() < delivery.deadline
+                )
+            elif followup:
                 assert isinstance(receipt, stream_followup.Request)
                 stream_followup.require(run, receipt, phase)
             elif continuing and not successor:
@@ -4765,15 +4790,15 @@ def promote_publication(
     *,
     publication_dir: Path,
     allow_private: bool = False,
-    private_hourly: stream_edition.Request | None = None,
+    private_hourly: stream_edition.Request | stream_replacement.Request | None = None,
 ) -> PhaseResult:
     """Record the attested candidate as the current edition and write it to publication_dir.
 
     Private hourly delivery needs allow_private, a trusted private_hourly request and a NEW absolute
     child of an existing private directory outside the store. Delivery includes edition.json and, unless
     the frozen synthetic contract commits to on-demand CSV delivery, evidence.csv.
-    If interrupted after the ledger commit, reopen and use stream_edition.resume_delivery with the trusted
-    promotion event. The private stream_latest pointer does not activate public distribution.
+    After a ledger commit interruption, reopen with the trusted promotion event. Use
+    stream_edition.resume_delivery for originals and stream_replacement.resume_delivery for corrections. The private stream_latest pointer does not activate public distribution.
 
     For the small-frame format publication_dir must already exist.
 
@@ -4808,6 +4833,9 @@ def promote_publication(
                 code="stream_delivery_preflight",
                 next_action="Provide the independent trust anchor, deadline and reservation.",
             )
+        if isinstance(private_hourly, stream_replacement.Request):
+            native.require(stream_plan.delta_mode(run.contract), "native_unsupported")
+            return stream_replacement.stage(run, publication_dir, private_hourly)
         return stream_edition.stage(run, publication_dir, private_hourly)
     native.require(private_hourly is None, "native_unsupported")
     run._judged_on = run.ledger.head()  # read before anything is judged

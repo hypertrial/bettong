@@ -19,7 +19,6 @@ from bettong import (
     stream_kit,
     stream_plan,
     stream_promoted,
-    stream_review,
     stream_selection,
     stream_successor,
     stream_transfer,
@@ -150,6 +149,8 @@ def replay(
     reserve: Callable[[int], None],
 ) -> Row:
     """Replay the original and the corrected decisions and verify historical statements."""
+    from bettong import stream_review
+
     _require(
         store.readonly
         and _hash(inventory)
