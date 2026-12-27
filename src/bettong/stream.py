@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -269,88 +270,217 @@ def execute_part(
     decision operation installs decisions.tsv or decisions.tsv.zst. The ledger owner supplies
     the committed agreement and a separately trusted digest for replay.
     """
-    _require(0 < deadline - time.monotonic() <= 3600)
+    job = Job(part, primary, second, agreement, replay, compression, trusted_artifact)
+    return _execute(engine, (job,), work, deadline, batch=False)[0]
+
+
+@dataclass(frozen=True)
+class Job:
+    part: Part
+    primary: ReaderOutput
+    second: ReaderOutput | None = None
+    agreement: Mapping[str, Any] | None = None
+    replay: tuple[Path, str] | None = None
+    compression: int | None = None
+    trusted_artifact: Mapping[str, Any] | None = None
+
+    @property
+    def operation(self) -> str:
+        return "compare" if self.second else "replay" if self.replay is not None else "decide"
+
+    def inventory(self) -> list[dict[str, str]]:
+        inputs = [self.primary] if self.second is None else [self.primary, self.second]
+        return [reader.inventory(self.part) for reader in inputs]
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    job: Job
+    request: bytes
+    before: list[dict[str, str]]
+    decisions: Path
+    original: str | None
+
+    def validate(self, reply: Any) -> dict[str, Any]:
+        job = self.job
+        files = {"request.json", "response.json"}
+        if job.agreement is not None:
+            files.add(self.decisions.name)
+        _require({item.name for item in self.decisions.parent.iterdir()} == files)
+        result = _validate(
+            reply, job.part, self.request, job.second is not None, self.decisions, job.compression
+        )
+        if job.agreement is not None:
+            _require(
+                result["roots"] == job.agreement["roots"] and result["largest"] == job.agreement["largest"]
+            )
+        if job.replay is not None:
+            path, trusted = job.replay
+            _require(
+                result["digest"] == trusted
+                and _digest(path, min(_LIMIT - 1, job.part.units * 2048)) == self.original
+            )
+            _require(
+                result["decision_sha256"] == self.original
+                if job.compression is None
+                else result["artifact"] == job.trusted_artifact
+            )
+        _require(job.inventory() == self.before)
+        return result
+
+
+def _prepare(job: Job, stage: Path) -> _Prepared:
+    part, primary, second, agreement = job.part, job.primary, job.second, job.agreement
+    compression, replay, trusted_artifact = job.compression, job.replay, job.trusted_artifact
     _require((second is None) == (agreement is not None))
     _require(replay is None or agreement is not None)
     _require(compression is None or type(compression) is int and compression in (1, 3, 5))
     _require((trusted_artifact is not None) == (compression is not None and replay is not None))
-    installed_proof(engine)
-    operation = "compare" if second else "replay" if replay is not None else "decide"
+    before = job.inventory()
+    if second:
+        _require(primary.directory != second.directory)
+    if agreement is not None:
+        _bound_agreement(part, agreement)
+    request = canonical_json_bytes(
+        {
+            "schema": "bettong.stream/1",
+            "operation": job.operation,
+            **part.fields(),
+            "primary": str(primary.directory),
+            "second": str(second.directory) if second else None,
+            "roots": agreement["roots"] if agreement is not None else None,
+            **({"compression": compression} if compression is not None else {}),
+        }
+    )
+    _require(len(request) <= 65536)
+    decisions = stage / ("decisions.tsv" if compression is None else "decisions.tsv.zst")
+    original = None
+    if replay is not None:
+        path, trusted = replay
+        _require(_hash(trusted))
+        _private(path.parent)
+        size = min(_LIMIT - 1, part.units * 2048)
+        original = _digest(path, size)
+        if trusted_artifact is not None:
+            _require(
+                canonical_json_bytes(trusted_artifact)
+                == canonical_json_bytes(
+                    {
+                        "encoding": "zstd",
+                        "level": compression,
+                        "sha256": original,
+                        "bytes": path.stat().st_size,
+                    }
+                )
+            )
+        with path.open("rb") as src, decisions.open("xb") as dst:
+            while block := src.read(1 << 20):
+                _require(dst.tell() + len(block) <= size)
+                dst.write(block)
+        _require(_digest(decisions, size) == original)
+    return _Prepared(job, request, before, decisions, original)
+
+
+def _batch_replies(engine: Engine, stage: Path, items: list[_Prepared], deadline: float) -> list[Any]:
+    names = {"request.json", "response.json"}
+    for item in items:
+        folder = item.decisions.parent
+        names.add(folder.name)
+        with (folder / "request.json").open("xb") as handle:
+            handle.write(item.request)
+    data = canonical_json_bytes(
+        {
+            "schema": "bettong.stream-batch/1",
+            "requests": [hashlib.sha256(item.request).hexdigest() for item in items],
+        }
+    )
+    receipt = _run(engine, stage, data, deadline)
+    _require({p.name for p in stage.iterdir()} == names)
+    responses = []
+    hashes = []
+    for item in items:
+        folder = item.decisions.parent
+        _private(folder)
+        _require(_digest(folder / "request.json", 65536) == hashlib.sha256(item.request).hexdigest())
+        reply = folder / "response.json"
+        raw = _read(reply, 65536)
+        hashes.append(hashlib.sha256(raw).hexdigest())
+        _require(_digest(reply, 65536) == hashes[-1])
+        responses.append(loads_strict(raw))
+    _require(
+        receipt
+        == {
+            "schema": "bettong.stream-batch-reply/1",
+            "request_sha256": hashlib.sha256(data).hexdigest(),
+            "responses": hashes,
+        }
+    )
+    return responses
+
+
+def execute_batch(
+    engine: Engine, jobs: tuple[Job, ...], work: Path, *, deadline: float
+) -> list[dict[str, Any]]:
+    """Run one bounded phase in a new process. Only the owner's final manifest commits it."""
+    return _execute(engine, jobs, work, deadline, batch=True)
+
+
+def _execute(
+    engine: Engine, jobs: tuple[Job, ...], work: Path, deadline: float, *, batch: bool
+) -> list[dict[str, Any]]:
+    _require(0 < deadline - time.monotonic() <= 3600)
+    _require(type(jobs) is tuple and 0 < len(jobs) <= 100)
+    previous = last = ""
+    for job in jobs:
+        part = job.part
+        part.fields()
+        _require(
+            (job.operation, part.plan, part.profile, job.compression)
+            == (jobs[0].operation, jobs[0].part.plan, jobs[0].part.profile, jobs[0].compression)
+        )
+        _require(part.part > previous and part.first > last)
+        previous, last = part.part, part.last
+    proof = installed_proof(engine)
     try:
         _private(work)
         _require(not any(work.iterdir()))
-        inputs = [primary] if second is None else [primary, second]
-        before = [reader.inventory(part) for reader in inputs]
-        if second:
-            _require(primary.directory != second.directory)
-        roots = None
-        if agreement is not None:
-            roots = agreement.get("roots")
-            _bound_agreement(part, agreement)
-        request = canonical_json_bytes(
-            {
-                "schema": "bettong.stream/1",
-                "operation": operation,
-                **part.fields(),
-                "primary": str(primary.directory),
-                "second": str(second.directory) if second else None,
-                "roots": roots,
-                **({"compression": compression} if compression is not None else {}),
-            }
-        )
-        with tempfile.TemporaryDirectory(dir=work) as scratch:
-            stage = Path(scratch)
-            filename = "decisions.tsv" if compression is None else "decisions.tsv.zst"
-            decisions = stage / filename
-            if replay is not None:
-                path, trusted = replay
-                _require(_hash(trusted))
-                _private(path.parent)
-                size = min(_LIMIT - 1, part.units * 2048)
-                original = _digest(path, size)
-                if trusted_artifact is not None:
-                    _require(
-                        canonical_json_bytes(trusted_artifact)
-                        == canonical_json_bytes(
-                            {
-                                "encoding": "zstd",
-                                "level": compression,
-                                "sha256": original,
-                                "bytes": path.stat().st_size,
-                            }
-                        )
-                    )
-                with path.open("rb") as src, decisions.open("xb") as dst:
-                    while block := src.read(1 << 20):
-                        _require(dst.tell() + len(block) <= size)
-                        dst.write(block)
-                _require(_digest(decisions, size) == original)
-            reply = _run(engine, stage, request, deadline)
-            files = {"request.json", "response.json"}
-            if agreement is not None:
-                files.add(filename)
-            _require({item.name for item in stage.iterdir()} == files)
-            result = _validate(reply, part, request, second is not None, decisions, compression)
-            if agreement is not None:
-                _require(result["roots"] == roots and result["largest"] == agreement["largest"])
-            if replay is not None:
-                _require(
-                    result["digest"] == trusted
-                    and _digest(path, size) == original
-                    and (
-                        result["decision_sha256"] == original
-                        if compression is None
-                        else result["artifact"] == trusted_artifact
-                    )
-                )
-            _require(before == [reader.inventory(part) for reader in inputs])
+        with ExitStack() as undo:
+            with tempfile.TemporaryDirectory(dir=work) as scratch:
+                stage = Path(scratch)
+                items = []
+                for i, job in enumerate(jobs):
+                    _require(time.monotonic() < deadline)
+                    folder = stage
+                    if batch:
+                        folder = stage / f"job-{i:03d}"
+                        folder.mkdir(mode=0o700)
+                    items.append(_prepare(job, folder))
+                if batch:
+                    replies = _batch_replies(engine, stage, items, deadline)
+                else:
+                    replies = [_run(engine, stage, items[0].request, deadline)]
+                _require(installed_proof(engine) == proof)
+                results = [item.validate(reply) for item, reply in zip(items, replies, strict=True)]
+                _require(time.monotonic() <= deadline)
+                if jobs[0].operation == "decide":
+                    for i, item in enumerate(items):
+                        dest = work
+                        if batch:
+                            dest = work / f"part-{i:06d}"
+                            dest.mkdir(mode=0o700)
+                            undo.callback(dest.rmdir)
+                        decisions = item.decisions
+                        decisions.chmod(0o400)
+                        os.link(decisions, dest / decisions.name)
+                        undo.callback((dest / decisions.name).unlink, missing_ok=True)
+                        decisions.unlink()
+                        sync_directory(dest)
+                    if batch:
+                        sync_directory(work)
+                _require(time.monotonic() <= deadline)
             _require(time.monotonic() <= deadline)
-            if operation == "decide":
-                decisions.chmod(0o400)
-                os.link(decisions, work / filename)
-                decisions.unlink()
-                sync_directory(work)
-            return result
+            undo.pop_all()
+            return results
     except subprocess.TimeoutExpired:
         raise PreconditionError(
             "Streaming deadline reached.",

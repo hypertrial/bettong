@@ -299,3 +299,12 @@ def test_part_refuses_unsafe_unit_boundaries(unit: str) -> None:
 def test_part_refuses_slash_in_part_id() -> None:
     part = stream.Part("a" * 64, "a/b", "series", 1, 0, "a", "a", "b" * 64, "c" * 64)
     assert_refused(part.fields)
+
+
+def test_singleton_rechecks_proof_after_engine(boundary, monkeypatch):
+    proofs = iter([{"checker": "a" * 64}, {"checker": "b" * 64}])
+    monkeypatch.setattr(stream, "installed_proof", lambda _: next(proofs))
+    with pytest.raises(ValidationError):
+        boundary.execute("changed-proof", agreement=boundary.agreement)
+    assert boundary.state.calls == 1
+    assert not (boundary.temp / "changed-proof" / "decisions.tsv").exists()
