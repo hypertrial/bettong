@@ -1497,6 +1497,16 @@ before a rebuild. Streaming corrections, restricted sources, qualification, prom
 remain unsupported. Reader staging uses at most six separate sandboxed processes and reduces
 concurrency when the joint reservation exceeds the store cap.
 
+Before running a new synthetic scale investigation, freeze a separate `truth.json` for each
+edition. The contract extension `x_stream_truth` pins its canonical SHA-256. The
+`bettong.scale-truth/1` object contains `inventory`, the digest of `stream.json`, the exact
+`unknown` total and an ordered `parts` list. Each entry contains `part`, `unknown` and
+`decision_sha256` over the independent uncompressed answer bytes, including reasons and flags.
+Set `promotion.max_inconclusive` to that exact total. Budget two acquired source files per part.
+Preserve the independent calculation and compare every answer byte separately during qualification.
+The engine checks each digest and count against retained expectations during decision and replay.
+Earlier unpinned diagnostics cannot qualify as scale trials.
+
 For pack-based investigations, this phase audits the evidence against the pairs of the stored `frame`, and refuses (`frame_mismatch`) when the reader now
 expects others, and stores the asset `audit`. `window` describes the
 period covered. The frame kind follows the contract's mode. Low coverage is recorded here and stops

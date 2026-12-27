@@ -37,6 +37,9 @@ def marker_outputs(contract: Mapping[str, Any], pins: Pins, started: str, compar
         "example_file",
         "second_reader_program",
     }
+    if "x_stream_truth" in contract["extensions"]:
+        names.add("stream_truth")
+        _require(pins.get("stream_truth") == contract["extensions"]["x_stream_truth"])
     _require(pins.keys() == names and all(stream._hash(v) for v in pins.values()))
     _require(stream._hash(started) and stream._hash(comparison))
     return {
@@ -117,6 +120,7 @@ def decide(
     _require(engine.sha256 == edition.engine)
     width = min(workers, 8, len(edition.parts))
     parallel = stream.Parallelism(width, width * 1_000_000_000)
+    truth = store.get_asset(pins["stream_truth"])["parts"] if "stream_truth" in pins else None
     # Exhaust this independent first pass, including exact EOF, before syncing a marker.
     for _ in agreements(store, pins, edition, deadline):
         pass
@@ -151,6 +155,8 @@ def decide(
                 replies = stream_phase._dispatch(engine, tuple(jobs), work, start, deadline, parallel)
                 for (index, row), job, reply in zip(group, jobs, replies, strict=True):
                     _require(job.primary.inventory(job.part) == row["readers"][0])
+                    if truth is not None:
+                        stream_plan.check_truth(truth[index], reply)
                     path = work / f"part-{index:06d}" / "decisions.tsv.zst"
                     artifact = reply["artifact"]
                     _require(path.stat().st_size == artifact["bytes"])
@@ -178,11 +184,14 @@ def _records(
     store: Store, pins: Pins, edition: Edition, marker: str, sha: str, deadline: float
 ) -> Iterator[tuple[Row, Row]]:
     header = {"edition": edition.digest(), "marker": marker, "agreements": pins["stream_agreements"]}
-    for frozen, record, row in zip(
-        edition.parts,
-        _pack(store, sha, edition, deadline),
-        agreements(store, pins, edition, deadline),
-        strict=True,
+    truth = store.get_asset(pins["stream_truth"])["parts"] if "stream_truth" in pins else None
+    for index, (frozen, record, row) in enumerate(
+        zip(
+            edition.parts,
+            _pack(store, sha, edition, deadline),
+            agreements(store, pins, edition, deadline),
+            strict=True,
+        )
     ):
         result = record["result"]
         _require(record == {**header, "result": result})
@@ -202,6 +211,8 @@ def _records(
         )
         _require(stream._hash(body["decisions"]) and stream._hash(body["decision_sha256"]))
         stream._counts(body["counts"], frozen.part.units)
+        if truth is not None:
+            stream_plan.check_truth(truth[index], result)
         path = _raw(store, artifact["sha256"])
         _require(
             artifact
