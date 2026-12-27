@@ -224,8 +224,46 @@ def check_delivery(contract: Mapping[str, Any], claim: Mapping[str, Any]) -> Non
         native.require("csv_delivery" not in claim, "native_binding_invalid")
 
 
+def delta_mode(contract: Mapping[str, Any]) -> bool:
+    ext = contract.get("extensions", {})
+    if "x_stream_delta" not in ext and "x_stream_selection" not in ext:
+        return False
+    native.require(
+        on_demand(contract)
+        and _hash(ext.get("x_stream_delta"))
+        and _hash(ext.get("x_stream_selection"))
+        and type(contract.get("version")) is int
+        and contract["version"] > 1,
+        "native_binding_invalid",
+    )
+    return True
+
+
+def delta_files(
+    contract: Mapping[str, Any], folder: Path, inventory: Mapping[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate the independent edit selection and the physical source map before freezing."""
+    from bettong import stream_sources
+
+    def pinned(name: str, digest: str) -> dict[str, Any]:
+        native.require(_hash(digest), "native_binding_invalid")
+        raw = native._pinned(folder, name, digest)
+        obj = loads_strict(raw)
+        native.require(type(obj) is dict and canonical_json_bytes(obj) == raw, "native_binding_invalid")
+        return dict(obj)
+
+    native.require(delta_mode(contract), "native_binding_invalid")
+    ext = contract["extensions"]
+    selection = pinned("selection.json", ext["x_stream_selection"])
+    delta = pinned("delta.json", ext["x_stream_delta"])
+    original = pinned("original.json", selection.get("original", ""))
+    stream_sources.describe(original, dict(inventory), selection, delta)
+    return selection, delta
+
+
 def active(contract: Mapping[str, Any]) -> bool:
     on_demand(contract)
+    delta_mode(contract)
     ext = contract.get("extensions", {})
     native.require("x_stream_truth" not in ext or "x_stream_inventory" in ext, "native_binding_invalid")
     return "x_stream_inventory" in ext
@@ -247,6 +285,8 @@ def configuration(contract: Mapping[str, Any], folder: Path) -> dict[str, Any]:
     _declared(contract, inventory, pin)
     if "x_stream_truth" in contract["extensions"]:
         frozen_truth(contract, folder, inventory)
+    if delta_mode(contract):
+        delta_files(contract, folder, inventory)
     return dict(inventory)
 
 

@@ -1198,6 +1198,7 @@ Run.open(
     adapters: Adapters,
     git_revision: str,
     workers: int | None = None,
+    private_capacity: Callable[[], int] | None = None,
 ) -> Self
 ```
 
@@ -1755,7 +1756,32 @@ and commits its exposure, the superseded edition and a charged checkpoint. It ke
 After an interruption following the append, reopen as the same operator and call
 `stream_correction.resume_opening(run, request, trusted_event=opening_event_hash)` with a fresh
 deadline, the original setup head and an independently held hash of the committed opening.
-This development path stops before corrected source ingestion and cannot publish a replacement.
+With no new storage settings the development path stops at opening. For a new synthetic
+correction, select on-demand CSV and bind `x_stream_selection` and `x_stream_delta` to
+the canonical digests of `selection.json` and `delta.json` before freezing. Supply the
+original inventory as `original.json` and the corrected inventory as `stream.json`.
+Only the fixed synthetic generator profile is supported. Each part must contain at most
+100,000 units in complete 24-hour groups. The independent selection must identify
+exactly 1% of units in each part. Only those hour-00 values may increase by one tenth.
+
+Pass `private_capacity` to `Run.open` for this mode. The callback returns the positive
+store ceiling already reserved against the investigation budget. Hold the reservation
+for the session. Account for physical allocation, all other investigations, ledger and
+state files, staging and portable copies separately in the joint monitor.
+
+After opening, register sources and pass the complete set of local patch files to
+`acquire_sources`, each named with its SHA-256 followed by `.json`. The source ID
+identifies the reconstructed target. Every attempt reserves and charges the full
+logical request before installing patches. Failed and interrupted attempts retain the
+charge. A new attempt requires a new reservation. Reader phases reconstruct private
+copies from authenticated original files and patches. No corrected raw copy is retained.
+
+After interruption between a sparse intake ledger append and checkpoint save, reopen
+as the same operator and call `stream_correction.resume_phase(run, trusted_event=event_hash)`
+with the independently recorded event hash. A committed reservation or failure leaves
+the previous successful phase in place. Retry acquisition with a fresh budget check.
+This development path ends after both readers agree. Corrected decisions and replacement
+promotion are disabled.
 
 For other profiles the operation works as follows.
 

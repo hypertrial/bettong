@@ -2,6 +2,8 @@
 
 ## 3.0.0.dev0
 
+- Stage exact synthetic correction files from pinned sparse edits for independent reader comparison.
+
 - Stream exact evidence CSVs on demand for newly opted-in frozen synthetic hourly contracts.
 
 - Archive and fully replay the original private hourly edition before opening a data correction.

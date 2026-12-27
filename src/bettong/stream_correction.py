@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 from bettong import stream_edition, stream_history, stream_kit, stream_plan, stream_promoted
 from bettong.canonical import canonical_json_bytes, digest_of
 from bettong.contracts import contract_content_sha256, rules_digest
+from bettong.ledger import RunState
+from bettong.policy import Usage
 from bettong.store import Store
 from bettong.stream import _hash, _require
 
@@ -174,6 +176,11 @@ def _build(run: "Run", request: Request, *, committed: bool) -> Row:
             and previous["extensions"]["x_stream_inventory"] != current["extensions"]["x_stream_inventory"]
             and previous["extensions"]["x_stream_truth"] != current["extensions"]["x_stream_truth"]
         )
+        if stream_plan.delta_mode(current):
+            selection, _ = stream_plan.delta_files(
+                current, run.folder, stream_plan.configuration(current, run.folder)
+            )
+            _require(selection["original"] == exposure["bindings"]["stream_inventory"])
         marks = stream_history.common_marks(previous, current)
     _require(
         all(
@@ -294,3 +301,224 @@ def resume_opening(run: "Run", request: Request, *, trusted_event: str) -> Row:
         run.state = state
         run._commit_pending = False
     return opening
+
+
+_RESERVE = "reserve_sparse_acquisition"
+
+
+def reserve_acquisition(run: "Run", objects: int, size: int) -> None:
+    """Debit a complete immutable request before installing its first patch.
+
+    A crashed or failed attempt retains this conservative charge. The marker
+    advances only the ledger head, never the successful intake phase or pins.
+    """
+    from bettong import pipeline
+
+    _require(run._judged_on == run.state.ledger_head == run.ledger.head())
+    run.usage.charge(run.policy, objects=objects, total_bytes=size)
+    predecessor = replace(run.state, counters=run.usage.to_dict())
+    charge = run.store.put_asset(asdict(predecessor))
+    predecessor.save(run.state_path)
+    run.state = predecessor
+    run._commit_pending = True
+    head = pipeline._append(
+        run.ledger,
+        run.contract,
+        run.actor,
+        _RESERVE,
+        "reserve complete sparse acquisition",
+        inputs={"contract": run.state.contract_content_sha256, **run.state.digests},
+        outputs={_RESERVE + "_charge": charge},
+        expected_head=run._judged_on,
+    )
+    run.state = replace(predecessor, ledger_head=head)
+    run.state.save(run.state_path)
+    run._judged_on = head
+    run._commit_pending = False
+
+
+@stream_kit._guard
+def require_opening(run: "Run", phase: str | None) -> None:
+    """Admit only a complete, charged successor of the exact archived promotion."""
+    from bettong import native
+
+    events = run.ledger.events()
+    pins = run.state.digests
+    _require(
+        stream_plan.delta_mode(run.contract)
+        and run.store.max_total_bytes is not None
+        and run.state.ledger_head == run.ledger.head()
+        and run.store.get_pointer("stream_latest") == pins["supersedes"]
+        and run.store.get_pointer("latest") is None
+        and run.store.get_pointer("candidate") is None
+        and run.actor.role == "operator"
+        and run.contract["content_sha256"] == run.state.contract_content_sha256
+    )
+    openings = [e for e in events if e["phase"] == "open_correction" and e["status"] == "ok"]
+    _require(len(openings) == 1)
+    event = openings[0]
+    opening = run.store.get_asset(pins["stream_history"])
+    exposure = opening["predecessor"]
+    subject = exposure["subject"]
+    prefix = _setup(events[: event["seq"] - 1], run.contract, subject["promotion"], event["prev_hash"])
+    _, archived = stream_edition.prefix(run.store, prefix, create=False)
+    prior = prefix[-1]
+    edition = run.store.get_asset(pins["supersedes"])
+    checkpoint = run.store.get_asset(pins["correction_checkpoint"])
+    _require(
+        event["inputs"] == {"contract": run.state.contract_content_sha256}
+        and event["outputs"]
+        == {k: pins[k] for k in ("supersedes", "stream_history", "correction_checkpoint")}
+        and event["action"] == _ACTION
+        and event["actor"]["role"] == "operator"
+        and event["engine"] == native.binding(run.contract).sha256 == prior["engine"]
+        and event["investigation"] == run.contract["investigation"]
+        and opening["schema"] == "bettong.hourly-correction-opening/1"
+        and opening["contract"] == run.state.contract_content_sha256
+        and opening["version"] == run.contract["version"]
+        and opening["prefix"] == archived
+        and opening["setup_head"] == event["prev_hash"]
+        and checkpoint["ledger_head"] == {"hash": event["prev_hash"], "seq": event["seq"] - 1}
+        and checkpoint["contract_content_sha256"] == run.state.contract_content_sha256
+        and not checkpoint["phase"]
+        and not checkpoint["digests"]
+        and subject["edition"] == prior["outputs"]["edition"] == pins["supersedes"]
+        and subject["claim"] == prior["outputs"]["claim"] == edition["claim_digest"]
+        and exposure["bindings"] == edition["bindings"]
+        and exposure["head"] == {"seq": prior["seq"], "hash": prior["hash"]}
+        and all(
+            e["actor"]["role"] == "operator" or e["actor"]["session_id"] != run.actor.session_id
+            for e in events
+        )
+    )
+    # Reconstruct the whole successful suffix rather than accepting a state
+    # assembled from authenticated events belonging to different attempts.
+    known = {**event["inputs"], **event["outputs"]}
+    previous = "open_correction"
+    phases = (
+        "register_sources",
+        "acquire_sources",
+        "decode_population",
+        "validate_population",
+        "compare_readers",
+    )
+    pos = 0
+    reserved = False
+    counters = Usage.from_dict(checkpoint["counters"]).to_dict()
+    for item in events[event["seq"] :]:
+        _require(
+            pos < len(phases)
+            and (
+                item["phase"] == phases[pos]
+                or (phases[pos] == "acquire_sources" and item["phase"] == _RESERVE)
+            )
+            and item["actor"]["role"] == "operator"
+            and item["engine"] == event["engine"]
+            and item["investigation"] == event["investigation"]
+            and item["status"] in ("ok", "failed", "blocked")
+        )
+        key = item["phase"] + "_charge"
+        saved = run.store.get_asset(item["outputs"][key])
+        charged = Usage.from_dict(saved["counters"]).to_dict()
+        _require(
+            all(charged[k] >= v for k, v in counters.items())
+            and saved
+            == asdict(
+                RunState(
+                    run.state.investigation,
+                    known["contract"],
+                    previous,
+                    {k: v for k, v in known.items() if k != "contract"},
+                    charged,
+                    {"seq": item["seq"] - 1, "hash": item["prev_hash"]},
+                )
+            )
+        )
+        if item["phase"] == _RESERVE:
+            _require(
+                item["status"] == "ok"
+                and item["inputs"] == known
+                and item["outputs"].keys() == {key}
+                and item["action"] == "reserve complete sparse acquisition"
+                and charged["objects"] > counters["objects"]
+                and charged["total_bytes"] > counters["total_bytes"]
+            )
+            counters = charged
+            reserved = True
+            continue
+        counters = charged
+        if item["status"] == "ok":
+            _require(item["phase"] != "acquire_sources" or reserved)
+            expected = dict(known)
+            if item["phase"] == "compare_readers":
+                expected["example_file"] = run.contract["example"]["sha256"]
+            _require(item["inputs"] == expected and known.keys().isdisjoint(item["outputs"]))
+            known.update(item["inputs"])
+            known.update(item["outputs"])
+            previous = phases[pos]
+            pos += 1
+        else:
+            _require(item["outputs"].keys() == {key} and item["inputs"].get("contract") == known["contract"])
+        reserved = False
+    _require(all(run.state.counters[k] >= v for k, v in counters.items()))
+    if phase is not None:
+        _require(pos < len(phases) and phases[pos] == phase)
+    _require(previous == run.state.phase and known == {"contract": run.state.contract_content_sha256, **pins})
+    _require(run.ledger.head() == {"seq": len(events), "hash": events[-1]["hash"]})
+
+
+@stream_kit._guard
+def resume_phase(run: "Run", *, trusted_event: str) -> None:
+    """Finish one interrupted sparse intake checkpoint using the independently held event hash."""
+    from bettong import pipeline
+
+    run.store.require_writer()
+    pipeline._require_contract_identity(run)
+    state = run.state
+    prior = state.ledger_head
+    _require(prior and _hash(trusted_event) and not run._commit_pending)
+    assert prior is not None
+    events = run.ledger.events()
+    _require(len(events) == prior["seq"] + 1)
+    event = events[-1]
+    phase = event["phase"]
+    outputs = event["outputs"]
+    _require(
+        event["hash"] == trusted_event
+        and event["prev_hash"] == prior["hash"]
+        and event["actor"] == asdict(run.actor)
+        and event["inputs"]["contract"] == state.contract_content_sha256
+        and phase
+        in (
+            _RESERVE,
+            "register_sources",
+            "acquire_sources",
+            "decode_population",
+            "validate_population",
+            "compare_readers",
+        )
+        and run.store.get_asset(outputs[phase + "_charge"]) == asdict(state)
+        and run.usage.to_dict() == state.counters
+    )
+    head = {"hash": trusted_event, "seq": len(events)}
+    recovered = replace(state, ledger_head=head)
+    if event["status"] == "ok" and phase != _RESERVE:
+        pins = {**event["inputs"], **outputs}
+        del pins["contract"]
+        recovered = replace(recovered, phase=phase, digests=pins)
+    with run.ledger.unchanged(head):
+        run.state = recovered
+        try:
+            require_opening(run, None)
+            for name, pin in outputs.items():
+                if name == "stream_agreements":
+                    from bettong.store import MAX_PACK_BYTES
+                    from bettong.stream import _digest
+
+                    _require(_digest(run.store._object("assets", pin + ".jsonl"), MAX_PACK_BYTES) == pin)
+                elif name != "second_reader_program":
+                    run.store.check_asset(pin)
+            recovered.save(run.state_path)
+        except BaseException:
+            run.state = state
+            raise

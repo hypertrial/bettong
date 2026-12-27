@@ -7,7 +7,7 @@ import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bettong import native, stream, stream_phase, stream_plan, stream_readers
 from bettong.canonical import canonical_json_bytes, digest_of
@@ -15,6 +15,11 @@ from bettong.errors import PolicyDeniedError
 from bettong.store import MAX_PACK_BYTES, Store
 from bettong.stream import _require
 from bettong.stream_phase import Edition
+
+if TYPE_CHECKING:
+    from bettong.stream_sources import Source
+
+type Sources = dict[str, "Source"]
 
 PHASES = ("decode_population", "validate_population", "compare_readers")
 
@@ -64,19 +69,66 @@ def _raw(store: Store, sha: str) -> Path:
     return store._object("raw", sha)
 
 
-def _size(store: Store, files: dict[str, str]) -> int:
-    return sum(_raw(store, sha).lstat().st_size for sha in files.values())
+def source_map(contract: Mapping[str, Any], store: Store, pins: Mapping[str, str]) -> Sources:
+    """Resolve only explicitly frozen synthetic replacements. Never infer a missing file."""
+    if not stream_plan.delta_mode(contract):
+        _require("stream_delta" not in pins and "stream_selection" not in pins)
+        return {}
+    from bettong import stream_sources
+
+    for key in ("stream_inventory", "stream_selection", "stream_delta"):
+        _require(pins[key] == contract["extensions"]["x_" + key])
+    history = store.get_asset(pins["stream_history"])
+    previous = history["predecessor"]
+    _require(
+        history["contract"] == contract["content_sha256"]
+        and previous["subject"]["edition"] == pins["supersedes"]
+    )
+    original = store.get_asset(previous["bindings"]["stream_inventory"])
+    return stream_sources.describe(
+        original,
+        store.get_asset(pins["stream_inventory"]),
+        store.get_asset(pins["stream_selection"]),
+        store.get_asset(pins["stream_delta"]),
+    )
+
+
+def _size(store: Store, files: dict[str, str], sparse: Sources | None = None) -> int:
+    total = 0
+    for name, sha in files.items():
+        if sparse and name in ("daily", "hourly"):
+            _require(sha in sparse and sparse[sha].table == name)
+            total += sparse[sha].budget()
+        else:
+            total += _raw(store, sha).lstat().st_size
+    return total
 
 
 def _stage(
-    store: Store, path: Path, files: dict[str, str], deadline: float, *, maximum: int | None = None
+    store: Store,
+    path: Path,
+    files: dict[str, str],
+    deadline: float,
+    *,
+    maximum: int | None = None,
+    sparse: Sources | None = None,
 ) -> None:
     """Never expose the raw store inode or other parts to a reader via its inputs."""
     staged = 0
     for name, sha in files.items():
         _require(name in stream._TABLES and time.monotonic() < deadline)
-        raw = _raw(store, sha)
         target = path / (name + ".parquet")
+        if sparse and name in ("daily", "hourly"):
+            _require(sha in sparse and sparse[sha].table == name)
+            descriptor = sparse[sha]
+            staged += descriptor.budget()
+            _require(maximum is None or staged <= maximum)
+            # Whole wave has been reserved before dispatch. Recheck the local
+            # bound before exposing any reconstructed file to a reader.
+            store._reserve(staged)
+            descriptor.stage(store, target, deadline, store._reserve)
+            continue
+        raw = _raw(store, sha)
         with os.fdopen(os.open(raw, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
             before = os.fstat(src.fileno())
             _require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid() and before.st_nlink == 1)
@@ -142,6 +194,7 @@ def run_phase(
     _require(phase in PHASES and 0 < deadline - time.monotonic() <= 3600)
     pins = dict(digests)
     edition = _edition(contract, folder, store, pins)
+    sparse = source_map(contract, store, pins)
     trusted = edition.digest()
     engine = native.binding(contract)
     _require(engine.sha256 == edition.engine)
@@ -180,10 +233,10 @@ def run_phase(
                 job = _directory(root, f"job-{i}")
                 source = _directory(job, "input")
                 output = _directory(job, "output")
-                raw = _size(store, sources)
+                raw = _size(store, sources, sparse)
                 reserve += raw
                 store._reserve(reserve)
-                _stage(store, source, sources, deadline, maximum=raw)
+                _stage(store, source, sources, deadline, maximum=raw, sparse=sparse)
                 limit = stream_readers.file_limit(source)
                 reserve += stream_readers.launch_bytes(
                     contract, folder, role, output, stream_readers._OUTPUTS
@@ -198,13 +251,13 @@ def run_phase(
                 if phase == "compare_readers":
                     frame_limit = stream_readers.file_limit(jobs[-1][0])
                     _require(_raw(store, retained["frame"]).lstat().st_size <= frame_limit)
-                    size = _size(store, sources) + frame_limit
+                    size = _size(store, sources, sparse) + frame_limit
                 else:
-                    size = _size(store, retained)
+                    size = _size(store, retained, sparse)
                 reserve += size
                 store._reserve(reserve)
                 path = _directory(root, f"retained-{i}")
-                _stage(store, path, retained, deadline, maximum=size)
+                _stage(store, path, retained, deadline, maximum=size, sparse=sparse)
                 primary = stream.ReaderOutput(path, sources)
                 _require(primary.inventory(part) == retained)
                 retained_inputs.append((part, primary))
@@ -341,8 +394,13 @@ def run_phase(
             outputs = {"stream_frame": store.put_asset(_manifest("frame", trusted, frames))}
     _require(len(columns) == len(edition.parts))
     for files in columns:
-        for sha in files.values():
-            _require(stream._digest(_raw(store, sha), stream._LIMIT - 1) == sha)
+        for table, sha in files.items():
+            if sparse and table in ("hourly", "daily"):
+                _require(sha in sparse and sparse[sha].table == table)
+                sparse[sha].check(store, deadline)
+            else:
+                _require(stream._digest(_raw(store, sha), stream._LIMIT - 1) == sha)
+    _require(source_map(contract, store, pins) == sparse)
     for key in ("stream_columns", "stream_frame"):
         if key in pins:
             store.check_asset(pins[key])

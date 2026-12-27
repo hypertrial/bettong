@@ -338,9 +338,12 @@ class Run:
         adapters: Adapters,
         git_revision: str,
         workers: int | None = None,
+        private_capacity: Callable[[], int] | None = None,
     ) -> Self:
         """Open the store and resume from the saved state, or start clean when this contract has none.
 
+        For a sparse synthetic correction, private_capacity must return the store ceiling already
+        admitted against the joint budget. Keep that allocation reserved until the run closes.
         The state lives in data_root/state/<contract content sha256>.json, so an edited contract starts
         clean, budgets included. git_revision is the lab's revision, recorded in evidence. data_root must be
         absolute. An investigation has one data root, which it shares with no other. The folder of contract_path
@@ -392,8 +395,18 @@ class Run:
             for checkpoint in previous.glob("*.json"):
                 if checkpoint.is_file() and not checkpoint.is_symlink():
                     RunState.load(checkpoint)
-        store = Store(data_root)
+        limit = None
+        if stream_plan.delta_mode(contract):
+            native.require(callable(private_capacity), "native_binding_invalid")
+            assert private_capacity is not None
+            limit = private_capacity()
+            native.require(type(limit) is int and 0 < limit < 200_000_000_000, "native_binding_invalid")
+        else:
+            native.require(private_capacity is None, "native_unsupported")
+        store = Store(data_root, max_total_bytes=limit)
         try:
+            if limit is not None:
+                store._reserve(1)
             state_path = _state_folder(store.root) / f"{sha256}.json"
             events = _events_of(ledger, investigation)
             if contract["mode"] == "exploratory" and frozen_as(events, contract["version"]) is not None:
@@ -613,7 +626,11 @@ def _phase[**P](
             )
         run.ledger.verify(run.state.ledger_head)
         opening = stream_plan.active(run._opened_contract) and phase == "open_correction"
-        if opening:
+        continuing = not opening and stream_plan.delta_mode(run._opened_contract)
+        if continuing:
+            stream_correction.require_opening(run, phase)
+            native.require(run.state.counters == run.usage.to_dict())
+        elif opening:
             request = kwargs.get("private_hourly")
             native.require(isinstance(request, stream_correction.Request), "native_unsupported")
             assert isinstance(request, stream_correction.Request)
@@ -664,7 +681,7 @@ def _phase[**P](
                 inputs=inputs,
                 outputs=outputs,
                 error=error,
-                expected_head=run._judged_on if error is None else None,
+                expected_head=run._judged_on if error is None or continuing else None,
             )
 
         def attempt() -> PhaseResult:
@@ -741,7 +758,9 @@ def _phase[**P](
             finally:
                 _charge_runtime(run)
             _require_contract_identity(run)
-            checkpoint = None
+            if continuing:
+                stream_correction.require_opening(run, phase)
+            checkpoint = phase + "_charge" if continuing else None
             if phase == "build_publication_candidate" and "stream_candidate" in result.outputs:
                 checkpoint = "stream_checkpoint"
             elif phase == "attest_publication" and "stream_verification" in result.outputs:
@@ -750,7 +769,7 @@ def _phase[**P](
                 checkpoint = "correction_checkpoint"
             elif phase == "promote_publication" and "destination" in result.outputs:
                 checkpoint = "delivery_checkpoint"
-                # Delivery rereads both files after the durable decision. Count it
+                # Delivery rereads the committed files after the durable decision. Count it
                 # separately, including the checkpoint, append and lock wait.
                 run._started = time.monotonic()
                 _time_left(run)
@@ -759,7 +778,7 @@ def _phase[**P](
                 run.state = replace(run.state, counters=run.usage.to_dict(), ledger_head=run._judged_on)
                 run.state.save(run.state_path)
                 result.outputs[checkpoint] = digest_of(asdict(run.state))
-                if checkpoint in ("delivery_checkpoint", "correction_checkpoint"):
+                if continuing or checkpoint in ("delivery_checkpoint", "correction_checkpoint"):
                     native.require(run.store.put_asset(asdict(run.state)) == result.outputs[checkpoint])
                 prepared = dict(result.outputs)
                 run._commit_pending = True
@@ -824,6 +843,18 @@ def _phase[**P](
                     for e in run.ledger.events()
                 ):
                     return
+            if continuing and run._commit_pending and prepared is None:
+                # The reservation append may have reached disk. Resume it
+                # against the trusted event instead of appending again.
+                return
+            if continuing:
+                # A failed attempt must also survive a crash after its ledger append.
+                run._judged_on = run.state.ledger_head
+                run.state = replace(run.state, counters=run.usage.to_dict())
+                run.state.save(run.state_path)
+                charge = run.store.put_asset(asdict(run.state))
+                run._kept = {phase + "_charge": charge}
+                run._commit_pending = True
             try:
                 run.state = replace(run.state, ledger_head=append(run._kept, error))
             finally:  # what was spent stays spent, even when the ledger refuses the event
@@ -1638,6 +1669,14 @@ def register_sources(run: Run, registry_path: Path) -> PhaseResult:
             truth = stream_plan.frozen_truth(run.contract, run.folder, inventory)
             outputs["stream_truth"] = run.store.put_asset(truth)
             native.require(outputs["stream_truth"] == run.contract["extensions"]["x_stream_truth"])
+        if stream_plan.delta_mode(run.contract):
+            selection, delta = stream_plan.delta_files(run.contract, run.folder, inventory)
+            outputs["stream_selection"] = run.store.put_asset(selection)
+            outputs["stream_delta"] = run.store.put_asset(delta)
+            native.require(
+                selection["original"]
+                == _load(run, "stream_history")["predecessor"]["bindings"]["stream_inventory"]
+            )
         outputs["stream_inventory"] = run.store.put_asset(inventory)
         native.require(outputs["stream_inventory"] == run.contract["extensions"]["x_stream_inventory"])
     restricted_docs = [doc for doc in run.contract["documents"] if doc.get("restricted")]
@@ -1695,11 +1734,44 @@ def acquire_sources(
             run.store.check_asset(truth_pin)
         expected = Counter(part[name]["id"] for part in before["parts"] for name in ("daily", "hourly"))
         native.require(expected == Counter(r["source_id"] for r in requests), "native_binding_invalid")
+    sparse = (
+        stream_lifecycle.source_map(run.contract, run.store, run.state.digests)
+        if stream_plan.delta_mode(run.contract)
+        else {}
+    )
+    by_patch = {source.patch: source for source in sparse.values()}
+    if sparse:
+        native.require(
+            credentials is None
+            and transport is None
+            and all("path" in r for r in requests)
+            and Counter(Path(r["path"]).name for r in requests) == Counter(pin + ".json" for pin in by_patch),
+            "request_invalid",
+        )
+        stream_correction.reserve_acquisition(run, len(sparse), sum(s.size for s in sparse.values()))
     sources: list[dict[str, str]] = []
     for request in requests:
         source_id = request["source_id"]
         left = _time_left(run)
-        if "url" in request:
+        if sparse:
+            native.require("path" in request and credentials is None and transport is None, "request_invalid")
+            path = Path(request["path"])
+            descriptor = by_patch.pop(path.stem, None)
+            native.require(descriptor is not None and path.name == path.stem + ".json", "request_invalid")
+            assert descriptor is not None
+            raw = native._pinned(path.parent, path.name, descriptor.patch)
+            native.require(
+                len(raw) <= 1_000_000 and run.store.put_asset(loads_strict(raw)) == descriptor.patch
+            )
+            with tempfile.TemporaryDirectory(dir=run.store.root / "scratch") as scratch:
+                descriptor.stage(
+                    run.store,
+                    Path(scratch) / (descriptor.table + ".parquet"),
+                    time.monotonic() + min(left, _time_left(run)),
+                    run.store._reserve,
+                )
+            url, sha256 = public_url(f"local:{source_id}"), descriptor.target
+        elif "url" in request:
             # The time this phase has used is not charged yet, so fetch_url must be told.
             limits = replace(run.policy, max_runtime_seconds=run.usage.runtime_seconds + math.ceil(left))
             hosts = tuple(registered[source_id]["endpoint_hosts"])
@@ -1731,8 +1803,12 @@ def acquire_sources(
         inventory = _load(run, "stream_inventory")
         native.require(stream_plan.configuration(run.contract, run.folder) == inventory)
         edition = stream_plan.bind_edition(run.contract, inventory, sources, inventory_sha=inventory_sha)
+        native.require(not by_patch)
         for source in sources:
-            run.store.raw_path(source["sha256"])
+            if sparse:
+                sparse[source["sha256"]].check(run.store, time.monotonic() + _time_left(run))
+            else:
+                run.store.raw_path(source["sha256"])
         outputs["stream_edition"] = run.store.put_asset(
             {
                 "schema": "bettong.hourly-acquisition/1",
