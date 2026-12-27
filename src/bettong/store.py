@@ -408,7 +408,10 @@ class Store:
         return self._read_asset(digest, ".zip")
 
     def set_pointer(
-        self, name: Literal["latest", "candidate"], digest: str, validate: Callable[[Any], bool | None]
+        self,
+        name: Literal["latest", "candidate", "stream_latest"],
+        digest: str,
+        validate: Callable[[Any], bool | None],
     ) -> None:
         """Point name at a JSON asset after loading it and passing it to validate.
 
@@ -431,7 +434,7 @@ class Store:
         write_atomic(path, data)
         self._used += growth
 
-    def get_pointer(self, name: Literal["latest", "candidate"]) -> str | None:
+    def get_pointer(self, name: Literal["latest", "candidate", "stream_latest"]) -> str | None:
         """Return the digest name points at, or None when it was never set.
 
         Raises ValidationError (invalid_pointer for an unknown name, pointer_corrupt, invalid_json).
@@ -507,7 +510,7 @@ class Store:
 
     def _sweep(self) -> int:
         """Create missing folders, delete leftover temporary files and all of scratch/, and return the bytes held."""
-        total = sum(_size(self._pointer(name)) for name in ("latest", "candidate"))
+        total = sum(_size(self._pointer(name)) for name in ("latest", "candidate", "stream_latest"))
         for name in _FOLDERS:
             folder = self._folder(name)
             if name == "scratch":  # a killed run leaves the second reader's folder here
@@ -597,11 +600,11 @@ class Store:
         return path
 
     def _pointer(self, name: str) -> Path:
-        if name not in ("latest", "candidate"):
+        if name not in ("latest", "candidate", "stream_latest"):
             raise ValidationError(
                 f"unknown pointer {name!r}",
                 code="invalid_pointer",
-                next_action="Use latest or candidate.",
+                next_action="Use latest, candidate or stream_latest.",
             )
         return self._entry(f"{name}.json")
 

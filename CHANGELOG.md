@@ -2,6 +2,8 @@
 
 ## 3.0.0.dev0
 
+- Bind private first-hourly delivery to an attested CSV and support recovery and disconnected replay.
+
 - Add `bettong compile` for data-independent routing and bounded slow-claim declarations.
 - Require both readers to agree on stored text including surrounding spaces.
 - Improve public draft diagnostics and bound traversal memory for deeply nested inputs.

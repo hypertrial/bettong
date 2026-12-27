@@ -35,6 +35,7 @@ from bettong import (
     review,
     stream_audit,
     stream_decisions,
+    stream_edition,
     stream_lifecycle,
     stream_plan,
     stream_readers,
@@ -610,6 +611,12 @@ def _phase[**P](
                 next_action="Close the run and reopen it to recover the committed candidate.",
             )
         run.ledger.verify(run.state.ledger_head)
+        if stream_plan.active(run._opened_contract) and _current(run) is not None:
+            raise PreconditionError(
+                "A private hourly edition has already been committed.",
+                code="edition_committed",
+                next_action="Check the delivery or resume it against the trusted promotion event.",
+            )
         run._action = f"run {run._opened_contract['mode']}"  # exploratory findings are tagged in the ledger
         run._kept, run._judged_on, run._then, run._aside, run._program = {}, None, None, False, None
         run._stream_lean = {}
@@ -681,6 +688,7 @@ def _phase[**P](
                             "review_contradictions",
                             "build_publication_candidate",
                             "attest_publication",
+                            "promote_publication",
                         ),
                         "native_unsupported",
                     )
@@ -730,15 +738,34 @@ def _phase[**P](
                 checkpoint = "stream_checkpoint"
             elif phase == "attest_publication" and "stream_verification" in result.outputs:
                 checkpoint = "verification_checkpoint"
+            elif phase == "promote_publication" and "destination" in result.outputs:
+                checkpoint = "delivery_checkpoint"
+                # Delivery rereads both files after the durable decision. Count it
+                # separately, including the checkpoint, append and lock wait.
+                run._started = time.monotonic()
+                _time_left(run)
             if checkpoint:
                 # Persist the charged predecessor before the single durable commitment.
                 run.state = replace(run.state, counters=run.usage.to_dict(), ledger_head=run._judged_on)
                 run.state.save(run.state_path)
                 result.outputs[checkpoint] = digest_of(asdict(run.state))
+                if checkpoint == "delivery_checkpoint":
+                    native.require(run.store.put_asset(asdict(run.state)) == result.outputs[checkpoint])
                 prepared = dict(result.outputs)
                 run._commit_pending = True
-            head = append(result.outputs)
-            if run._then is not None:
+            if checkpoint == "delivery_checkpoint":
+                try:
+                    _time_left(run)
+                    head = append(result.outputs)
+                    assert run._then is not None
+                    with run.ledger.unchanged(head):
+                        run._then()
+                        _time_left(run)
+                finally:
+                    _charge_runtime(run)
+            else:
+                head = append(result.outputs)
+            if checkpoint != "delivery_checkpoint" and run._then is not None:
                 if phase in ("promote_publication", "export_summary", "review_sheets"):
                     with run.ledger.unchanged(head):
                         run._then()
@@ -772,6 +799,11 @@ def _phase[**P](
                 if any(
                     e["phase"] == phase and e["status"] == "ok" and e["outputs"] == prepared for e in later
                 ):
+                    if "delivery_checkpoint" in prepared:
+                        # Retain time spent after the append. Recovery checks the
+                        # same predecessor and allows only the runtime to advance.
+                        run.state = replace(run.state, counters=run.usage.to_dict())
+                        run.state.save(run.state_path)
                     return
             if run._stream_marker is not None:
                 # A terminal append may have failed after writing the event.
@@ -4353,8 +4385,21 @@ def _check_manifest(run: Run, manifest: Mapping[str, Any]) -> None:
 
 
 @_phase
-def promote_publication(run: Run, *, publication_dir: Path, allow_private: bool = False) -> PhaseResult:
-    """Record the attested candidate as the current edition, then write it to publication_dir, which must exist.
+def promote_publication(
+    run: Run,
+    *,
+    publication_dir: Path,
+    allow_private: bool = False,
+    private_hourly: stream_edition.Request | None = None,
+) -> PhaseResult:
+    """Record the attested candidate as the current edition and write it to publication_dir.
+
+    Private hourly delivery needs allow_private, a trusted private_hourly request and a NEW absolute
+    child of an existing private directory outside the store. Its files are edition.json and evidence.csv.
+    If interrupted after the ledger commit, reopen and use stream_edition.resume_delivery with the trusted
+    promotion event. The private stream_latest pointer does not activate public distribution.
+
+    For the small-frame format publication_dir must already exist.
 
     The edition is <slug>-<claim16>.json, the attested manifest with status promoted, and its files
     <slug>-<claim16>-<name>; claim16 starts its claim digest. An edition it supersedes also gets
@@ -4379,6 +4424,16 @@ def promote_publication(run: Run, *, publication_dir: Path, allow_private: bool 
     publication_dir), publication_conflict, write_failed. Raises the errors of verify_attestation,
     attest_publication's checks and every phase.
     """
+    if stream_plan.active(run.contract):
+        run._action = "check private hourly delivery"
+        if not allow_private or private_hourly is None:
+            raise PreconditionError(
+                "Private hourly delivery requires the trusted verifier event and joint reservation.",
+                code="stream_delivery_preflight",
+                next_action="Provide the independent trust anchor, deadline and reservation.",
+            )
+        return stream_edition.stage(run, publication_dir, private_hourly)
+    native.require(private_hourly is None, "native_unsupported")
     run._judged_on = run.ledger.head()  # read before anything is judged
     if _has_example(run.contract):
         # Recovery may have only the edition and the ledger, with no phase assets in the state.
