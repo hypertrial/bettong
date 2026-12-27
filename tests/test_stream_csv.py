@@ -17,7 +17,13 @@ def _sha(data):
 
 
 def _answer(unit, claim, verdict):
-    return ("\t".join((unit, claim, verdict, "", "fits", "", "", "", "", "")) + "\n").encode()
+    tails = {
+        "SAT": ("", "fits", "", "", "", "", ""),
+        "UNSAT": ("", "fails", "", "fails", "", "", ""),
+        "UNKNOWN": ("unexpected_records", "undecided", "unexpected_records", "", "", "", ""),
+        "UNAVAILABLE": ("missing_value", "undecided", "missing_value", "", "", "", ""),
+    }
+    return ("\t".join((unit, claim, verdict, *tails[verdict])) + "\n").encode()
 
 
 @pytest.fixture
@@ -235,3 +241,45 @@ def test_transient_daily_path_substitution_is_refused(case, monkeypatch, tmp_pat
     with pytest.raises(ValidationError):
         _pieces(case)
     assert swaps and path.read_bytes() == original
+
+
+def test_multibatch_csv_matches_publication_oracle(case, tmp_path):
+    units = [f"-site/{n:05d}" for n in range(8200)]
+    means = ["-0.50" if n % 2 else "0002.00" for n in range(len(units))]
+    maxima = ["1.20" if n % 2 else "-3" for n in range(len(units))]
+    path = tmp_path / "multibatch.parquet"
+    pq.write_table(pa.table({"unit": units, "mean": means, "max": maxima}), path)
+    daily_sha = _sha(path.read_bytes())
+    logical = b"".join(_answer(unit, claim, "SAT") for unit in units for claim in ("daily-max", "daily-mean"))
+    artifact = tmp_path / "multibatch.zst"
+    with pa.output_stream(str(artifact), compression="zstd") as output:
+        output.write(logical)
+    artifact_sha = _sha(artifact.read_bytes())
+    case.paths.update({daily_sha: path, artifact_sha: artifact})
+    case.records[:] = [
+        (
+            {"readers": [{"daily": daily_sha}]},
+            {"artifact": {"sha256": artifact_sha}, "decision_sha256": _sha(logical)},
+        )
+    ]
+    case.edition.parts = (
+        SimpleNamespace(part=SimpleNamespace(units=len(units), first=units[0], last=units[-1])),
+    )
+    case.edition.units = len(units)
+    rows = []
+    for claim in ("daily-max", "daily-mean"):
+        for unit, mean, maximum in zip(units, means, maxima, strict=True):
+            rows.append(
+                {
+                    "claim_id": claim,
+                    "unit_ref": unit,
+                    "verdict": "SAT",
+                    "reported.daily.max": rules._entry(case.field, maximum)["value"]
+                    if claim == "daily-max"
+                    else "not used",
+                    "reported.daily.mean": rules._entry(case.field, mean)["value"]
+                    if claim == "daily-mean"
+                    else "not used",
+                }
+            )
+    assert _pieces(case) == publication.build_evidence_csv(rows, case.contract["publication"]["csv_columns"])

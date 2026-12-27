@@ -170,6 +170,31 @@ def replay(
     reserve: Callable[[int], None],
 ) -> Row:
     """Verify the complete delivered identity. A portable copy has no live delivery directory."""
+    return _replay(
+        store,
+        ledger,
+        trust,
+        work,
+        inventory=inventory,
+        delivery=delivery,
+        workers=workers,
+        deadline=deadline,
+        reserve=reserve,
+    )[0]
+
+
+def _replay(
+    store: Store,
+    ledger: Ledger,
+    trust: Trust,
+    work: Path,
+    *,
+    inventory: str,
+    delivery: Path | None,
+    workers: int,
+    deadline: float,
+    reserve: Callable[[int], None],
+) -> tuple[Row, _Checked]:
     stream._private(work)
     _require(not any(work.iterdir()) and not work.is_relative_to(store.root) and _hash(inventory))
     if delivery is None:
@@ -229,4 +254,4 @@ def replay(
             "independent_sample_execution",
             "lean_execution",
         ],
-    }
+    }, checked
