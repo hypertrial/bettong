@@ -1511,6 +1511,10 @@ def register_sources(run: Run, registry_path: Path) -> PhaseResult:
             ),
             "native_binding_invalid",
         )
+        if "x_stream_truth" in run.contract["extensions"]:
+            truth = stream_plan.frozen_truth(run.contract, run.folder, inventory)
+            outputs["stream_truth"] = run.store.put_asset(truth)
+            native.require(outputs["stream_truth"] == run.contract["extensions"]["x_stream_truth"])
         outputs["stream_inventory"] = run.store.put_asset(inventory)
         native.require(outputs["stream_inventory"] == run.contract["extensions"]["x_stream_inventory"])
     restricted_docs = [doc for doc in run.contract["documents"] if doc.get("restricted")]
@@ -1562,6 +1566,10 @@ def acquire_sources(
         native.require(run.state.digests.get("stream_inventory") == pin, "native_binding_invalid")
         before = stream_plan.configuration(run.contract, run.folder)
         run.store.check_asset(pin)
+        if "x_stream_truth" in run.contract["extensions"]:
+            truth_pin = run.contract["extensions"]["x_stream_truth"]
+            native.require(run.state.digests.get("stream_truth") == truth_pin)
+            run.store.check_asset(truth_pin)
         expected = Counter(part[name]["id"] for part in before["parts"] for name in ("daily", "hourly"))
         native.require(expected == Counter(r["source_id"] for r in requests), "native_binding_invalid")
     sources: list[dict[str, str]] = []
@@ -1612,6 +1620,8 @@ def acquire_sources(
                 "engine": edition.engine,
             }
         )
+        if "x_stream_truth" in run.contract["extensions"]:
+            run.store.check_asset(run.contract["extensions"]["x_stream_truth"])
     return PhaseResult("acquire_sources", outputs, {"sources": len(sources)})
 
 

@@ -32,6 +32,11 @@ def retained_edition(contract: Mapping[str, Any], store: Store, pins: Mapping[st
     pin = contract["extensions"]["x_stream_inventory"]
     _require(pins.get("stream_inventory") == pin)
     inventory = store.get_asset(pin)
+    if "x_stream_truth" in contract["extensions"]:
+        _require(pins.get("stream_truth") == contract["extensions"]["x_stream_truth"])
+        stream_plan.validate_truth(contract, inventory, store.get_asset(pins["stream_truth"]))
+    else:
+        _require("stream_truth" not in pins)
     sources = store.get_asset(pins["sources"])
     edition = stream_plan.bind_edition(contract, inventory, sources, inventory_sha=pin)
     receipt = {

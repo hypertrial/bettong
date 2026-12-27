@@ -899,3 +899,42 @@ def test_streaming_kit_does_not_stage_a_legacy_export(setup, tmp_path):
             pipeline.export_kit(run, out)
         assert error.value.code == "native_unsupported"
         assert not out.exists()
+
+
+def test_stored_truth_damaged_during_acquisition_cannot_commit(setup, monkeypatch):
+    from bettong.canonical import load_json
+    from bettong.contracts import contract_content_sha256
+
+    lab, inventory, _ = setup
+    contract = load_json(lab.contract_path)
+    truth = {
+        "schema": "bettong.scale-truth/1",
+        "inventory": digest_of(inventory),
+        "unknown": 0,
+        "parts": [{"part": "p001", "decision_sha256": "8" * 64, "unknown": 0}],
+    }
+    pin = digest_of(truth)
+    contract["promotion"]["max_inconclusive"] = 0
+    contract["extensions"]["x_stream_truth"] = pin
+    contract["content_sha256"] = contract_content_sha256(contract)
+    lab.contract_path.write_bytes(canonical_json_bytes(contract))
+    (lab.contract_path.parent / "truth.json").write_bytes(canonical_json_bytes(truth))
+    with lab.open() as run:
+        lab.phase(run, "register_sources")
+        assert run.state.digests["stream_truth"] == pin
+        prior = dict(run.state.digests)
+        ingest = pipeline._ingest_local
+
+        def damage(current, path):
+            sha = ingest(current, path)
+            asset = current.store._object("assets", pin + ".json")
+            asset.chmod(0o600)
+            asset.write_bytes(b"{}")
+            return sha
+
+        monkeypatch.setattr(pipeline, "_ingest_local", damage)
+        with pytest.raises(BettongError) as error:
+            lab.phase(run, "acquire_sources")
+        assert error.value.code == "object_corrupt"
+        assert run.state.phase == "register_sources" and run.state.digests == prior
+        assert run.ledger.events()[-1]["status"] == "failed"

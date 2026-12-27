@@ -7,6 +7,7 @@
 - Improve public draft diagnostics and bound traversal memory for deeply nested inputs.
 - Add the wheel-bound development evaluator, exact reference checks and streaming tree primitives.
 - Run independent hourly readers in bounded groups and audit the first exposure by full replay.
+- Bind synthetic scale trials to independent answer digests and exact inconclusive counts before execution.
 - Separate focused, routine, native and full verification. Both memory tests run in full verification.
 
 This development build is unqualified. Keep released investigations in their original environments.

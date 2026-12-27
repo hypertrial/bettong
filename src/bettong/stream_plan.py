@@ -192,7 +192,9 @@ def _declared(
 
 
 def active(contract: Mapping[str, Any]) -> bool:
-    return "x_stream_inventory" in contract.get("extensions", {})
+    ext = contract.get("extensions", {})
+    native.require("x_stream_truth" not in ext or "x_stream_inventory" in ext, "native_binding_invalid")
+    return "x_stream_inventory" in ext
 
 
 def configuration(contract: Mapping[str, Any], folder: Path) -> dict[str, Any]:
@@ -208,4 +210,74 @@ def configuration(contract: Mapping[str, Any], folder: Path) -> dict[str, Any]:
         type(inventory) is dict and canonical_json_bytes(inventory) == data, "native_binding_invalid"
     )
     _declared(contract, inventory, pin)
+    if "x_stream_truth" in contract["extensions"]:
+        frozen_truth(contract, folder, inventory)
     return dict(inventory)
+
+
+def validate_truth(
+    contract: Mapping[str, Any], inventory: Mapping[str, Any], truth: Mapping[str, Any]
+) -> None:
+    """Validate synthetic expectations against the complete, already validated source inventory."""
+    ext = contract["extensions"]
+    code = "native_binding_invalid"
+    parts = inventory["parts"]
+    native.require(
+        type(truth) is dict
+        and truth.keys() == {"schema", "inventory", "unknown", "parts"}
+        and truth["schema"] == "bettong.scale-truth/1"
+        and truth["inventory"] == ext.get("x_stream_inventory") == digest_of(inventory)
+        and type(truth["parts"]) is list
+        and 0 < len(parts) == len(truth["parts"]) <= _MAX_PARTS
+        and type(truth["unknown"]) is int
+        and type(contract["promotion"]["max_inconclusive"]) is int
+        and type(contract["budgets"]["max_objects"]) is int
+        and contract["budgets"]["max_objects"] >= 2 * len(parts),
+        code,
+    )
+    total = 0
+    previous = ""
+    for source, item in zip(parts, truth["parts"], strict=True):
+        native.require(
+            type(item) is dict
+            and item.keys() == {"part", "decision_sha256", "unknown"}
+            and type(item["part"]) is str
+            and item["part"] == source["part"]
+            and item["part"] > previous
+            and _hash(item["decision_sha256"])
+            and type(item["unknown"]) is int
+            and 0 <= item["unknown"] <= 2 * source["units"],
+            code,
+        )
+        previous = item["part"]
+        total += item["unknown"]
+    native.require(
+        total == truth["unknown"] == contract["promotion"]["max_inconclusive"]
+        and digest_of(truth) == ext.get("x_stream_truth"),
+        code,
+    )
+
+
+def frozen_truth(contract: Mapping[str, Any], folder: Path, inventory: Mapping[str, Any]) -> dict[str, Any]:
+    pin = contract["extensions"]["x_stream_truth"]
+    native.require(_hash(pin), "native_binding_invalid")
+    raw = native._pinned(folder, "truth.json", pin)
+    truth = loads_strict(raw)
+    validate_truth(contract, inventory, truth)
+    native.require(canonical_json_bytes(truth) == raw, "native_binding_invalid")
+    return dict(truth)
+
+
+def check_truth(expected: Mapping[str, Any], result: Mapping[str, Any]) -> None:
+    """The logical hash covers both claims, exact reasons, readings, wider results and all flags."""
+    native.require(
+        result.get("part") == expected["part"]
+        and result.get("decision_sha256") == expected["decision_sha256"]
+    )
+    native.require(type(result.get("counts")) is dict and result["counts"])
+    unknown = 0
+    for key, n in result["counts"].items():
+        native.require(type(key) is str and type(n) is int and n > 0)
+        if "/UNKNOWN/" in key:
+            unknown += n
+    native.require(unknown == expected["unknown"])
