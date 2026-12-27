@@ -4405,7 +4405,8 @@ def promote_publication(
     """Record the attested candidate as the current edition and write it to publication_dir.
 
     Private hourly delivery needs allow_private, a trusted private_hourly request and a NEW absolute
-    child of an existing private directory outside the store. Its files are edition.json and evidence.csv.
+    child of an existing private directory outside the store. Delivery includes edition.json and, unless
+    the frozen synthetic contract commits to on-demand CSV delivery, evidence.csv.
     If interrupted after the ledger commit, reopen and use stream_edition.resume_delivery with the trusted
     promotion event. The private stream_latest pointer does not activate public distribution.
 
