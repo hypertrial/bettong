@@ -5,6 +5,7 @@ import time
 from bisect import insort
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,7 @@ class Selection:
         self.seen = 0
         self.deadline = deadline
         self.counts: Counter[Key] = Counter()
-        self.best: dict[Key, list[tuple[str, str, Row]]] = defaultdict(list)
+        self.best: dict[Key, list[tuple[str, str, Row, Row]]] = defaultdict(list)
         # Private disposable scratch, never a database opened from an investigation.
         cap = scratch_bytes(contradictions) // 4096
         path.touch(mode=0o600, exist_ok=False)
@@ -78,7 +79,7 @@ class Selection:
                         (self._category(key), bytes.fromhex(entry["entry"])),
                     )
                 top = self.best[key]
-                insort(top, (selection, entry["entry"], entry))
+                insort(top, (selection, entry["entry"], entry, record))
                 if len(top) > (20 if reason == "sample" else 100):
                     top.pop()
 
@@ -104,7 +105,7 @@ class Selection:
             claim, reason = key
             grouped = reason != "sample" and count > 100
             limit = 20 if grouped or reason == "sample" else count
-            result.extend(entry for _, _, entry in self.best[key][:limit])
+            result.extend(entry for _, _, entry, _ in self.best[key][:limit])
             if grouped:
                 membership = review._membership(reason, self._members(key))
                 bases = self.bases[claim]
@@ -115,4 +116,34 @@ class Selection:
         for entry in sorted(result, key=lambda item: (item["claim"], item["reason"], item["entry"])):
             unique.setdefault(entry["entry"], entry)
         _require(time.monotonic() < self.deadline)
-        return list(unique.values())
+        return deepcopy(list(unique.values()))
+
+    def selected_records(self, entries: list[Row]) -> list[Row]:
+        """Return bounded source records for precisely the current selected entries."""
+        expected = self.entries()
+        _require(len(entries) == len(expected))
+        by_id = {entry["entry"]: entry for entry in entries}
+        _require(len(by_id) == len(entries) and by_id == {entry["entry"]: entry for entry in expected})
+        retained: dict[tuple[str, str], Row] = {}
+        found: set[str] = set()
+        wanted = {entry["entry"]: entry for entry in entries if entry["unit"] is not None}
+        for top in self.best.values():
+            for _, entry_id, entry, record in top:
+                _require(time.monotonic() < self.deadline)
+                if entry_id not in wanted or entry != wanted[entry_id]:
+                    continue
+                claim = record["subject"]["grain"]["claim_id"]
+                unit = record["subject"]["ref"]
+                rows = review._rows(record)
+                _require(
+                    entry["claim"] == claim
+                    and entry["unit"] == unit
+                    and entry["rows"] == digest_of(rows)
+                    and entry == review._entry(entry["reason"], claim, self.bases[claim], unit, rows)
+                )
+                key = claim, unit
+                _require(key not in retained or retained[key] == record)
+                retained[key] = record
+                found.add(entry_id)
+        _require(found == set(wanted) and time.monotonic() < self.deadline)
+        return [deepcopy(retained[key]) for key in sorted(retained)]
