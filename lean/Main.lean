@@ -1,10 +1,38 @@
 import Bettong.Read
+import Bettong.Correspondence
 
-/-- Answer every line of the input with one line, `true` or `false`, in the same order. -/
-partial def main : IO Unit := do
+namespace Reports
+
+/-- Parse only the canonical decimal spelling produced by Lean's integer printer. -/
+def integer (s : String) : Option Int := do
+  let n ← s.toInt?
+  if toString n == s then some n else none
+
+def answer (line : String) : Bool := Id.run do
+  let fields := line.splitOn " "
+  let some values := fields.mapM integer | return false
+  let n :: width :: hit :: rest := values | return false
+  let some count := n.toNat? | return false
+  let some w := width.toNat? | return false
+  if count < 1 || count > 64 || w < 1 || w > count || (hit != 0 && hit != 1) || rest.length != 3 * count then
+    return false
+  let target := rest.take count
+  let candidate := (rest.drop count).take count
+  let differences := (rest.drop (2 * count)).take count
+  return BettongCorrespondence.reportCheck w (hit == 1) target candidate differences
+
+end Reports
+
+partial def loop (reports : Bool) : IO Unit := do
   let line ← (← IO.getStdin).getLine
   unless line.isEmpty do
     let output ← IO.getStdout
-    output.putStrLn (toString (Bettong.answer line))
+    let reportLine := if line.endsWith "\n" then (line.dropEnd 1).toString else line
+    output.putStrLn (toString (if reports then Reports.answer reportLine else Bettong.answer line))
     output.flush
-    main
+    loop reports
+
+def main (args : List String) : IO Unit := do
+  if args == [] then loop false
+  else if args == ["--reports-v1"] then loop true
+  else throw (IO.userError "unknown arguments")

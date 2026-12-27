@@ -32,6 +32,20 @@ theorem zeroPrefix_iff_joint (width : Nat) (target candidate : List Int) :
       apply Bool.eq_iff_iff.mpr <;>
       simp [zeroPrefix, joint, ih, Int.sub_eq_zero]
 
+/-- Acceptance checks every difference and the joint-prefix verdict. -/
+def reportCheck (width : Nat) (expected : Bool) (target candidate differences : List Int) : Bool :=
+  decide (differences = List.zipWith (· - ·) target candidate) &&
+    (zeroPrefix width target candidate == expected)
+
+theorem reportCheck_sound (width : Nat) (expected : Bool)
+    (target candidate differences : List Int)
+    (accepted : reportCheck width expected target candidate differences = true) :
+    differences = List.zipWith (· - ·) target candidate ∧
+      (expected = true ↔ target.take width = candidate.take width) := by
+  simp only [reportCheck, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at accepted
+  refine ⟨accepted.1, ?_⟩
+  rw [← joint_iff_prefix, ← zeroPrefix_iff_joint, accepted.2]
+
 structure Slot where
   occurrence : Nat
   subject : Nat

@@ -125,7 +125,7 @@ def installed_proof(engine: Engine) -> dict[str, Any]:
 
         if (
             type(proof) is not dict
-            or proof.keys()
+            or proof.keys() - {"reports"}
             != {
                 "checked",
                 "theorem",
@@ -159,6 +159,16 @@ def installed_proof(engine: Engine) -> dict[str, Any]:
             )
         ):
             raise _failure()
+        if "reports" in proof:
+            report = proof["reports"]
+            theorem = "BettongCorrespondence.reportCheck_sound"
+            line = f"'{theorem}' depends on axioms: [propext, Classical.choice, Quot.sound]\n"
+            if "lean/Bettong/Correspondence.lean" not in proof["lean"] or report != {
+                "protocol": "bettong.report-check/1",
+                "theorem": theorem,
+                "log": hashlib.sha256(line.encode()).hexdigest(),
+            }:
+                raise _failure()
         return proof
     except (OSError, ValueError, TypeError, metadata.PackageNotFoundError, ValidationError):
         raise PreconditionError(

@@ -12,6 +12,20 @@ source documents for the permitted interpretations, units, missing codes and tol
 When two statistics depend on the same underlying values, put their equations in one reading so one shared assignment
 must satisfy both. Checking the statistics as separate claims does not establish that joint condition.
 
+## Choose a comparison
+
+For an ordered search across every candidate at a timestamp, use
+[`population_run.run_search`](API.md#commit-an-ordered-population-search).
+It accepts up to 65,536 occurrences per minute in each table. Preserve empty
+candidate fields in the original TSV. A row with any empty measurement
+remains in the frame and cannot match. A blank target measurement is invalid.
+Keep duplicates and all ties. Splitting a group into smaller comparisons and
+taking the first match can give a false uniqueness result.
+
+Use the bounded report interface for a small panel with a separate proof of
+the signed differences. Its token rules and 1,024 limit apply to that interface.
+A population search alone does not establish a proof of raw source extraction.
+
 ## Tables
 
 A `reported` table holds what is published: one row for each unit, and an empty `key`. A `record` table holds the

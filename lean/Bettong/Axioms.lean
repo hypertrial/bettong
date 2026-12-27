@@ -56,3 +56,6 @@ import Bettong.Fast
 
 /-- info: 'BettongCorrespondence.selected_is_lower_plus_upper' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms BettongCorrespondence.selected_is_lower_plus_upper
+
+/-- info: 'BettongCorrespondence.reportCheck_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongCorrespondence.reportCheck_sound

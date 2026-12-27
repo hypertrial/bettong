@@ -219,12 +219,16 @@ The public API is `bettong.__all__`, plus the names of `bettong.pipeline`, `bett
 
 1. In one pull request, set the version in `pyproject.toml`, `src/bettong/__init__.py` and `docs/API.md`, run
    `uv lock`, and add the version to `CHANGELOG.md`.
-2. Run `make verify` and `make lean` on the commit to release. Nothing on GitHub runs the Lean proofs. Merge once both
-   pass and `main` has not moved. Then tag the merged commit on `main` and push the tag:
-   `git tag -a v<version> -m "Bettong <version>"`, then `git push origin v<version>`.
-3. `.github/workflows/release.yml` checks the tag against the version, runs `make verify`, builds, and publishes to
-   PyPI. It uses Trusted Publishing, so there is no token to store. PyPI never accepts the same version twice: fix a
-   bad release with a new version.
+2. Follow [the native release procedure](docs/RELEASE.md). On the exact release commit, run fresh
+   `make check`, `BETTONG_SLOW=1 make verify`, `make lean` and `make test-rust` serially. Complete consumer,
+   investigation and independent acceptance checks on the two installed wheels and test the source distribution.
+   Merge only after all required checks pass and main is unchanged. Recheck the exact merged commit.
+3. After scientific acceptance and explicit publication approval, stage only the tested public source distribution
+   and two wheels in a draft for the intended version. Bind their exact SHA-256 values and filenames in the
+   annotated tag at verified main as specified in the release procedure. Never use a free-text annotation.
+4. Pushing the approved tag triggers verification and Trusted Publishing of those exact files. Check the files
+   downloaded from PyPI, fresh installs and disconnected replay before switching consumers. Never replace
+   published files or move a release tag.
 
 The PyPI trusted publisher is the repository `hypertrial/bettong`, workflow `release.yml`, environment `pypi`. The
 GitHub environment `pypi` must accept only `v*` tags; otherwise any branch could publish.

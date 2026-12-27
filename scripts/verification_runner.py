@@ -180,6 +180,8 @@ def allowed_skip(nodeid, reason, slow, lean_required):
         not lean_required
         and (
             nodeid.startswith("tests/test_lean_checker.py::")
+            or nodeid
+            == "tests/test_report_proof.py::test_actual_lean_checker_rejects_swapped_and_substituted_answers"
             or nodeid == "tests/test_declared.py::test_the_proven_checker_accepts_a_whole_investigation"
             or nodeid.partition("[")[0]
             in {

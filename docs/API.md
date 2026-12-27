@@ -5,6 +5,20 @@ Each entry gives the signature, what the name does, what it returns, the errors 
 its side effects. The docstring of each name has the full contract; this file summarises it. The signatures
 match `inspect.signature`, with module prefixes removed from the annotations.
 
+## Choose a comparison
+
+For an ordered search across every candidate at a timestamp, use
+[`population_run.run_search`](API.md#commit-an-ordered-population-search).
+It accepts up to 65,536 occurrences per minute in each table. Preserve empty
+candidate fields in the original TSV. A row with any empty measurement
+remains in the frame and cannot match. A blank target measurement is invalid.
+Keep duplicates and all ties. Splitting a group into smaller comparisons and
+taking the first match can give a false uniqueness result.
+
+Use the bounded report interface for a small panel with a separate proof of
+the signed differences. Its token rules and 1,024 limit apply to that interface.
+A population search alone does not establish a proof of raw source extraction.
+
 ## Reading results
 
 - Errors are `BettongError` subclasses with `code`, `message`, `next_action` and `retryable`. Codes are stable
@@ -30,7 +44,7 @@ match `inspect.signature`, with module prefixes removed from the annotations.
 
 ### `__version__`
 
-The package version, `"3.0.0.dev0"`. It matches the version in `pyproject.toml`.
+The package version, `"3.0.0"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -2283,3 +2297,361 @@ the receipt digest externally before providing it to a verifier. The receipt
 checks agreement within the declared frame. Establish external coverage,
 source bytes, per-occurrence lineage and reader independence separately.
 This diagnostic cannot authorize supersession or promotion.
+
+## Private report evidence
+
+Use these module functions with a new private store and ledger. The input domain and completeness
+of the declared frame are the investigator's responsibility. A successful recheck has no publication authority.
+
+- `bettong.reports.freeze(store: Store, ledger: Ledger, actor: Actor, contract: bytes, pin: str, sources: tuple[bytes, ...]) -> str` authenticates canonical bytes against a separately trusted SHA-256, ingests every source and appends the first event as operator.
+- `bettong.reports.commit(store: Store, ledger: Ledger, actor: Actor, head: str, readers: tuple[bytes, bytes]) -> str` runs the two programs, commits agreement and records a candidate. The original operator can retry from the agreement head after interruption. Authenticate that head before retrying. Never edit an earlier event.
+- `bettong.reports.recheck(store: Store, ledger: Ledger, actor: Actor, head: str, readers: tuple[bytes, bytes]) -> str` requires a separate verifier identity and session. It draws a fresh salt, runs both readers again, checks every conversion and difference with rational arithmetic and records the result. Each of these three functions returns a new ledger head. Hold the store's writer context for each operation.
+- `bettong.reports.replay(store: Store, ledger: Ledger, head: str, readers: tuple[bytes, bytes]) -> dict[str, Any]` recomputes against an externally trusted checked head and returns the candidate, including all matching occurrence IDs and signed target minus candidate differences.
+- `bettong.reports.export(store: Store, ledger: Ledger, head: str, readers: tuple[bytes, bytes]) -> bytes` replays before serializing the ledger, four assets and original inputs. This private bundle may contain sensitive data. Keep its SHA-256 and the checked head outside the bundle.
+- `bettong.reports.replay_bundle(bundle: bytes, digest: str, head: str, readers: tuple[bytes, bytes]) -> dict[str, Any]` rebuilds a temporary store from data only, replays and removes the temporary copy. Supply the trusted reader scripts separately.
+
+The canonical contract has schema `bettong.reports.lean/1`, investigation slug, edition, ordered sources
+`[label, sha256, bytes]`, readers (two distinct script hashes), names and units for each column, fields
+(the number of leading columns to match jointly) and frame. Frame rows are
+`[occurrence, subject, locator, scales]`. Put the target first, followed by zero to 1,024 candidates.
+For each field declare a scale `[m, b, d]` giving the exact integer value `(token × m + b) / d`.
+The checker tests matches and differences for every candidate plus three fixed controls. The proof covers
+the integer relation. Extraction, conversion authority and completeness remain separate obligations.
+Active runs, export and default replay require the same pinned checker and proof. The legacy
+`bettong.reports/1` schema is a Python diagnostic.
+
+Only offline Lean bundle replay can use a separately qualified build. Pass
+`reports.replay_bundle(bundle, digest, head, readers, trusted_proofs=(original, local))`.
+Obtain each full `installed_proof(installed_engine())` receipt from an independently trusted installation
+and authenticate both distributions outside the evidence. Never take trust pins from a bundle.
+The checker hashes must differ. Only checker and engine hashes may differ between the receipts.
+The local checker repeats all questions and controls. The original candidate, verifier receipt and ledger
+remain intact. The return value includes an additional `offline_replay` entry with the trusted head,
+original candidate digest, both proof digests and local checker hash. Do not treat this annotated return
+value as the original candidate or infer binary equivalence from matching source hashes.
+
+Each reviewed Python script reads files `0.raw`, `1.raw` and so on from its private working directory
+and prints a JSON array of `[occurrence, subject, locator, original decimal strings, exact integers]` rows.
+Only run trusted scripts. Isolated Python with the standard library and a fresh working directory still has
+the caller's file and network privileges. Each reader has 60 seconds, less than 8 MiB output and a 1 GiB
+address-space limit on Linux or peak RSS watchdog on macOS. Monitor the complete investigation separately.
+At most 64 sources totaling 64 MiB are supported. Invalid bindings, disagreement and failed checks raise
+`reports_invalid`. Store, ledger, conversion and checker errors retain their own codes. Stop and reconcile the
+original pins and source bytes on refusal. A changed contract starts a new investigation.
+
+## Ordered population search
+
+`bettong.population.search(spec: Search, targets: tuple[BinaryIO, BinaryIO], candidates: tuple[BinaryIO, BinaryIO], agreed: Callable[[str], None], sink: BinaryIO) -> dict[str, int | str]`
+
+Supply independently derived, seekable binary streams for each table. Freeze
+`Search(provenance, targets, candidates, fields, shifts, output_bytes)` with a SHA-256 binding the raw
+source inventory, eligibility, units and projections. Each table uses `Projection(sha256, size, rows)`.
+The caller authenticates provenance and verifies reader independence. Input records are ASCII TSV with LF,
+signed UTC epoch minute, occurrence key, subject and 1–32 canonical integer fields. Sort by numeric minute then
+bytewise unique occurrence key within that minute. A blank candidate field makes the observation ineligible.
+Keep at most 65,536 records per minute, 4,096 bytes per record and 16 distinct increasing minute shifts.
+Use a private, readable, writable empty binary sink. The callback must durably record the supplied digest
+or raise. It runs only after complete byte agreement and validation of both tables.
+
+Each output line is a canonical JSON array of original minute, occurrence, subject, shift and all matching
+occurrence and subject pairs in source order. Results sort by shifted minute, shift and occurrence.
+The search excludes the target subject, retains repeated other subjects and emits empty matches.
+On success the receipt binds output bytes, length, coverage and multiplicities. Discard the entire sink on
+any exception, including `population_invalid` for invalid projections or limits. This calculation alone cannot
+attest a study. Recheck source completeness, recompute independently and verify the final receipt before use.
+
+### Run the synthetic panel
+
+Use the [panel driver](../examples/synthetic-comparison/checked_panel.py) from a source checkout with
+an isolated proof-bearing installation. Pass an absolute private working path that does not exist yet.
+Have the operator inspect and pin the declaration before running the readers. The verifier obtains the
+candidate head independently, inspects the actual evidence and supplies a different agent and session.
+The exporter and offline participant use the trusted checked head. Never infer approval from a role label.
+
+```sh
+driver=examples/synthetic-comparison/checked_panel.py
+python -I "$driver" declare "$work"
+python -I "$driver" operator "$work" --agent "$agent" --session "$session" --pin "$contract"
+python -I "$driver" verifier "$work" --agent "$verifier" --session "$other_session" --head "$candidate"
+python -I "$driver" export "$work" --head "$checked"
+python -I "$driver" replay "$work/bundle" --head "$checked" --pin "$digest"
+```
+
+The two matching instrument readings remain distinct. The third field is a control with signed differences
+of −10 and 0. For a disconnected repeat, copy just the bundle and supply the independently trusted
+driver, installation and two pins in a clean environment.
+
+## Independent population recount
+
+`bettong.population_check.recheck(spec, root, targets, candidates, investigation, candidate_head, verifier, destination)`
+
+Use a fresh verifier process with an independently supplied frozen `Search`, investigation name and
+candidate ledger hash. The verifier is an `Actor` with role `verifier`. Both its agent and session IDs
+must differ from the operator's. The caller must establish the identities and source provenance.
+Use private directories. Each pair of paths in `targets` and `candidates` must identify distinct
+regular files generated by independent readers. No symlinks or shared inodes.
+After syncing the verification ledger, the verifier checks the inputs and published event again.
+Only trust a head returned by a successful call. A failed final check can leave a file on disk.
+Preserve that attempt and use a new destination for a retry.
+
+The candidate directory contains canonical `contract.json` (schema `bettong.population/1` plus the
+fields of the frozen search), canonical `result.json` from search, the complete `results.jsonl` and
+a dedicated `history.jsonl`. Limit each JSON document to 8,192 bytes and history to 65,536 bytes.
+The three successful population events must have one operator and bind the contract digest in
+`inputs.contract`. Freeze records `outputs.provenance`, agreement records the contract digest in
+`outputs.agreement` and candidate records the result receipt digest in `outputs.candidate`.
+The agreement event must be durable before the search emits a result.
+
+The verifier compares both pairs to EOF, independently recomputes all occurrences for every shift,
+checks ordered result bytes and counters, and rechecks file identities and hashes. Supply a fresh path
+for the verifier ledger at `destination`. The return value is its recount event. Treat any exception,
+including a file error or `population_invalid`, as failure. Preserve failed attempts separately.
+This check establishes consistency with the trusted projections. Raw acquisition, exclusions, scientific
+review and promotion remain separate obligations.
+
+## Replay a projected search offline
+
+Use `bettong.population_transfer.projection_digest(files, deadline=...)` on a trusted inventory.
+Map the four candidate-directory filenames described above, the verifier ledger
+`verification.jsonl`, and `target-a.tsv`, `target-b.tsv`, `candidate-a.tsv` and `candidate-b.tsv`
+to separate regular files. Keep source files private (mode 0600) inside private directories
+(mode 0700). Retain the digest outside the delivery together with the frozen search,
+investigation name and independently trusted candidate and verifier event hashes.
+
+Call `bettong.population_transfer.export_projection(files, destination, trusted=digest,
+deadline=deadline, reserve=reserve)` with an absolute monotonic deadline. The callback
+must reserve the requested bytes against the whole investigation or raise. Charge outstanding
+staging until cleanup, and keep charging delivered files. Use an exclusively controlled private
+parent. Retrying a completed copy verifies all bytes and accepts only an identical delivery.
+A crash before the atomic rename can leave a private staging directory. Count it until cleanup
+and use the original trusted inputs to retry. Never promote staging as an export.
+
+In a fresh disconnected environment, check the delivered inventory against the external digest.
+Call `bettong.population_replay.replay_projection(spec, root, investigation, candidate_head,
+verifier_head, scratch)` with a separate private scratch directory. It compares both reader
+outputs, recomputes every result and checks the original verifier event. It returns that event
+without recording a new attestation. Reject any exception. This scope starts at the projections.
+It does not establish raw acquisition, scientific review, publication readiness or promotion.
+
+For a command-line recount, keep the SHA-256 of the canonical frozen contract and both
+ledger heads in the trusted record. The example uses a private parent and a separate scratch
+directory. Supply the trusted values from outside the kit.
+
+```sh
+bettong population "$KIT" --investigation "$STUDY" --contract-digest "$CONTRACT_SHA256" \
+    --candidate-head "$CANDIDATE_HEAD" --verifier-head "$VERIFIER_HEAD" \
+    --scratch "$SCRATCH" --json
+```
+
+The command verifies the contract before interpreting it and checks every projected
+occurrence against the committed evidence. A successful response reports
+`projected_population_only` and `recounted`. Retain the transport digest separately for
+inventory checks. A failed recount requires investigation. Never derive replacement trust
+values from a failed delivery.
+
+### Recounting a search with an independent review
+
+Call `bettong.population_replay.replay_reviewed(spec, root, investigation, candidate_head,
+verifier_head, scratch, operator=..., verifier=..., reviewer=..., review=...,
+review_digest=..., evidence=...)` to check a recorded review and repeat the complete
+projection recount. Supply all three authorized actors, both heads and the review digest
+from independent records. The operator, verifier and falsifier must have different
+agent and session IDs. The replay checks the operator and verifier against their ledgers.
+An actor declaration alone cannot authenticate a person or process.
+
+The falsifier supplies canonical JSON bytes with schema `bettong.population.review/1`.
+Include the exact `investigation`, `candidate_head`, frozen `contract` digest,
+`provenance`, both projection descriptions (`targets` and `candidates`), the
+`reviewer` actor dictionary, `decision` equal to `PASS` and an `evidence` map.
+Each of its six keys names the SHA-256 of the corresponding supplied bytes.
+The keys are `inventory`, `coverage`, `decoding`, `coordinates`, `findings` and
+`controls`. Keep the review within 65,536 bytes and each nonempty evidence item
+within 64 MiB. Keep these records separate from the nine-file projection kit.
+
+The coverage item is canonical JSON of at most 1 MiB. Its schema is
+`bettong.population.coverage/2`. Include a list of unique `documented_gaps`
+and two objects named `targets` and `candidates`. Each object has five nonnegative
+integer counts. Both `projection_rows` and `retained` equal the frozen row count.
+The sum of `retained` and `excluded` equals `raw_total`, and `unexplained` must be
+zero. Include an `exclusion_reasons` map of up to 1,024 mutually exclusive categories.
+Each nonblank printable name has at most 256 characters and a positive integer count.
+The counts must sum to `excluded`. Supply an empty map for zero exclusions. Classify
+each excluded occurrence once and retain the evidence for that classification.
+For example, excluding one report with two missing fields counts as one exclusion
+when the projection contains reports. Subtracting the retained count from the input
+count cannot establish why an occurrence was excluded.
+
+The return value binds the review, results and heads and sets `raw_recomputed` to
+`false`. This check authenticates the other five items as opaque bytes. A separate
+investigator must evaluate their contents. An error blocks acceptance. Full raw
+replay still requires the source objects, trusted programs and fresh decoding.
+This operation cannot promote or publish a result.
+
+Earlier development builds used `bettong.population.coverage/1` without categorized
+exclusions. Keep those checks in the isolated environment pinned to that investigation.
+A new review requires fresh classification and independent evaluation under version 2.
+Changing the version string on an old receipt cannot establish coverage.
+
+### Commit an ordered population search
+
+Use `bettong.population_run.run_search(spec, investigation, operator, destination,
+targets, candidates)` on macOS and Linux. Supply a frozen `Search`, a nonempty
+investigation name, an operator `Actor`, a new directory name under a private
+owner-only directory, and two pairs of independent input paths. Keep exclusive
+control of the directory and its ancestors. Reserve space for the result bound,
+metadata and any retained failed attempts before calling. The caller must enforce
+the deadline and resource limits.
+
+The runner records the freeze and synchronously commits agreement on both
+projections before computing any matches. It syncs the results, commits the
+candidate and installs the directory without replacing an existing destination.
+Keep the returned ledger hash independently for `population_check.recheck`.
+No raw acquisition, scientific judgment, promotion or publication is implied.
+
+An exception leaves the attempt unconfirmed. Preserve the private stage or
+destination, including any interrupted ledger. A failure after rename can leave
+a complete-looking directory. Never infer success from its presence. Retry with
+a fresh destination and independent checks. Do not recover a hash from an
+untrusted directory and then use that hash as its trust anchor.
+
+When the digest in `spec.provenance` refers to an extraction receipt, pass
+`provenance_path=path` to hold and authenticate that receipt through publication.
+It must be a nonempty regular file of at most 1 MiB, with one link and a
+distinct identity. Without this argument the runner binds only the supplied
+digest. The adapter still owns the receipt's meaning and source validation.
+
+### Bind independent evidence before computing results
+
+Use `bettong.population_bound.run_bound` with the six positional arguments of
+`run_search` and required keywords `provenance_path`, `evidence` and `trusted`.
+The adapter must first check the scientific meaning, completeness and shared
+identities of the receipts. Supply one to 32 evidence paths keyed by distinct
+names of one to 32 lowercase ASCII letters. Each file and the separate provenance
+receipt must be a nonempty regular file of at most 1 MiB with one link.
+Keep each receipt distinct from every target and candidate projection. The operator checks
+the opened file identities before recording `results_started`.
+
+Obtain the manifest digest from an independent record. Its construction uses
+the approved search and independently checked receipt hashes in this form.
+
+```python
+from dataclasses import asdict
+from bettong.canonical import digest_of
+
+contract = digest_of({"schema": "bettong.population/1", **asdict(spec)})
+trusted = digest_of({
+    "schema": "bettong.population-evidence/1",
+    "investigation": investigation,
+    "operator": operator.to_dict(),
+    "contract": contract,
+    "evidence": receipt_hashes,
+})
+```
+
+The operator stores the manifest and a lifecycle ledger alongside the
+`projection` directory. The lifecycle records `evidence_bound`, then
+`results_started` with the projection agreement hash before the first result,
+then `candidate` with the published projection head. Keep the **returned
+lifecycle head** independently. It differs from the projection head. An
+exception can leave all three events on disk. A retained directory without
+external confirmation must stay unconfirmed. Keep all original inputs and
+receipts for independent verification. This API authenticates recorded
+evidence and performs the search. It grants no scientific or publication
+approval.
+
+### Verify and replay a receipt-bound search
+
+Use `bettong.population_recount.recheck_bound(spec, root, targets, candidates,
+investigation, candidate_head, verifier, destination, *, operator, lifecycle_head,
+trusted, evidence, provenance_path)`. The root contains the lifecycle ledger,
+manifest and projection directory. The candidate head belongs to the projection.
+Keep the independently confirmed lifecycle head and manifest digest in separate
+trusted records. Use a distinct verifier and session, a fresh verification file
+in a private directory and both original pairs of inputs. Save the returned
+verification event's hash externally only after successful completion.
+
+`bettong.population_recount.replay_bound` takes the same arguments and requires
+the additional keywords `scratch` and `verifier_head`. Supply the existing
+verification file as `destination` and a private scratch directory. Replay
+performs a fresh independent recount, compares its content and returns the
+original authenticated verification event. It cannot confer a new verifier
+judgment. A legacy projection-only verification ledger is insufficient.
+
+Both checks require the supplied evidence files, full projection and externally
+trusted bindings. The adapter must independently verify the research inputs,
+their provenance and the scientific scope. Neither API establishes that
+original sources have been freshly read or that findings have been promoted.
+
+### Identify the exact verification a reviewer examined
+
+Use `population_recount.replay_review_bound` when the same candidate can have
+more than one verifier event. Supply the arguments to `replay_bound` plus
+`reviewer`, `review`, `review_digest` and `review_evidence`. The latter maps
+the six independent evidence labels described above to their exact bytes.
+Keep the reviewer's digest separate from the kit. The reviewer must examine
+the committed verification and supply the SHA-256 of these canonical bytes.
+
+```python
+review = canonical_json_bytes({
+    "schema": "bettong.population.review/2",
+    "review": judgment,
+    "operator": operator.to_dict(),
+    "verifier": verifier.to_dict(),
+    "lifecycle_head": lifecycle_head,
+    "verifier_head": verifier_head,
+    "manifest": manifest_digest,
+})
+```
+
+Here `judgment` is the complete version 1 review object, including its
+reviewer identity and evidence digests. The complete version 2 document is
+limited to 65,536 bytes. Changing the verification event requires a new
+review. Earlier version 1 reviews remain usable with `replay_reviewed`
+for the original projection scope.
+
+The function checks the judgment before and after the fresh recount. The
+returned receipt identifies the result, review and ledger heads. Its
+`raw_recomputed` field is false. Decoding the sources, authenticating the
+participants and approving publication remain separate responsibilities.
+
+### Transfer private raw sources
+
+Use `bettong.source_transfer.export_sources(files, manifest, trusted, destination,
+*, deadline, reserve)` to copy a frozen set of source bytes under a single
+reservation. `files` maps lowercase SHA-256 digests to canonical absolute paths
+of regular, single-link files. The domain adapter retains the ordered source
+identities separately. It must explicitly resolve any authorized historical
+locators before passing paths to Bettong.
+
+Construct the manifest from independently verified metadata. For example, an
+adapter can encode the contents of a frozen retrieval log as follows.
+
+```python
+from bettong.canonical import canonical_json_bytes
+
+manifest = canonical_json_bytes({
+    "schema": "bettong.sources/1",
+    "investigation": investigation,
+    "retrieval": approved_log_sha256,
+    "objects": approved_sizes_by_sha256,
+})
+```
+
+Supply the externally trusted SHA-256 of these canonical bytes as `trusted`.
+Keep the manifest within 1 MiB and include 1 to 1,024 distinct nonempty objects.
+Use a private parent directory and an absolute monotonic deadline. The caller
+must prevent concurrent modification and enforce the aggregate capacity limit
+across retained files, staging, failed attempts, concurrent workers and exports.
+The callback `reserve(bytes_needed)` must raise on refusal before staging starts.
+The return value is the final allocation in bytes. Retain the reservation until
+the supervisor has checked all writers and reconciled the durable allocation.
+A failure can leave a private stage that must still be charged. An existing
+destination is checked against all source bytes on retry.
+
+In a separate environment, call `verify_sources(destination, trusted,
+deadline=deadline)` to check the private directory, complete inventory,
+manifest and every object. It returns the verified manifest. Allow enough
+open descriptors for the whole inventory and, during export, its source files.
+Keep the verified inputs read-only through their subsequent use. This check
+establishes byte identity. The domain adapter must also verify the retrieval
+log, reconstruct the complete frame and repeat the scientific checks.

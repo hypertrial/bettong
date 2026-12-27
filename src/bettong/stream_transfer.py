@@ -58,6 +58,20 @@ def _read(
     check: Callable[[], None] | None = None,
     expected_size: int | None = None,
 ) -> tuple[dict[str, Any], tuple[int, int]]:
+    item, identity = _read_private(path, deadline, output, check, expected_size)
+    if name != "ledger.jsonl":
+        _require(name.split("/")[1].split(".")[0] == item["sha256"])
+    return item, identity
+
+
+def _read_private(
+    path: Path,
+    deadline: float,
+    output: Any = None,
+    check: Callable[[], None] | None = None,
+    expected_size: int | None = None,
+) -> tuple[dict[str, Any], tuple[int, int]]:
+    """Read one private file. The calling transport authenticates the returned digest."""
     _time(deadline)
     _directory(path.parent)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -97,10 +111,7 @@ def _read(
         )
         named = path.lstat()
         _require((named.st_dev, named.st_ino) == (after.st_dev, after.st_ino))
-        sha = digest.hexdigest()
-        if name != "ledger.jsonl":
-            _require(name.split("/")[1].split(".")[0] == sha)
-        return {"sha256": sha, "bytes": count}, (before.st_dev, before.st_ino)
+        return {"sha256": digest.hexdigest(), "bytes": count}, (before.st_dev, before.st_ino)
 
 
 def snapshot(files: Mapping[str, Path], *, deadline: float) -> dict[str, dict[str, Any]]:
@@ -147,17 +158,30 @@ def verify(root: Path, *, trusted: str, deadline: float) -> dict[str, dict[str, 
     return result
 
 
-def _publish(source: Path, target: Path) -> None:
+def _publish(source: Path, target: Path, *, parent_fd: int | None = None) -> None:
     """Atomic no-replace directory rename; refuse unsupported platforms."""
     libc = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin":
+    args: tuple[Any, ...]
+    if parent_fd is not None:
+        _require(
+            source.parent == target.parent
+            and source.name not in ("", ".", "..")
+            and target.name not in ("", ".", "..")
+        )
+        source, target = Path(source.name), Path(target.name)
+    if sys.platform == "darwin" and parent_fd is not None:
+        call = libc.renameatx_np
+        call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        args = (parent_fd, os.fsencode(source), parent_fd, os.fsencode(target), 4)
+    elif sys.platform == "darwin":
         call = libc.renamex_np
         call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
         args = (os.fsencode(source), os.fsencode(target), 0x00000004)  # RENAME_EXCL
     elif sys.platform.startswith("linux"):
         call = libc.renameat2
         call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        args = (-100, os.fsencode(source), -100, os.fsencode(target), 1)  # RENAME_NOREPLACE
+        fd = -100 if parent_fd is None else parent_fd
+        args = (fd, os.fsencode(source), fd, os.fsencode(target), 1)  # RENAME_NOREPLACE
     else:
         raise OSError(errno.ENOTSUP, "atomic no-replace rename unavailable")
     call.restype = ctypes.c_int

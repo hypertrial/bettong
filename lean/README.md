@@ -71,3 +71,20 @@ of every subset of selected substitutions separately for each component.
 `Bettong/Axioms.lean` checks these proofs. The model assumes agreed complete
 rows and common units. The Python implementation, receipt parser, source
 selection and unit conversions remain outside these proofs.
+
+
+## Reports protocol
+
+`bettong-check --reports-v1` accepts one ASCII, single-space-separated line per
+comparison: `n width expected_hit target[0:n] candidate[0:n] differences[0:n]`.
+Each field is a canonical decimal integer (no plus sign, leading zeros or `-0`);
+`1 ≤ width ≤ n ≤ 64` and `expected_hit` is 0 or 1. Differences are signed
+`target - candidate`. The checker returns `true` only when every difference is
+exact and the expected hit agrees with equality of the specified prefixes. It
+rejects malformed lines and missing or extra fields. One result is emitted per
+input line; without the option the original JSON protocol is unchanged.
+
+`BettongCorrespondence.reportCheck_sound` proves the vector-level acceptance
+implies both exact differences and the hit/prefix equivalence. The text parser,
+input provenance, and the translation from source records into vectors are not
+covered by that theorem. `Bettong/Axioms.lean` guards its proof assumptions.

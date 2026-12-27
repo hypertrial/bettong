@@ -282,6 +282,8 @@ def run_command(
             data = {"phases": [{"phase": phase["phase"], "data": phase["data"]} for phase in phases]}
         elif kit_command and data.get("private") is True:
             pass
+        elif name == "population" and not errors:
+            data = {key: data[key] for key in ("scope", "recounted")}
         elif name == "projection" and not errors:
             data = {key: data[key] for key in ("scope", "sha256", "candidate_count", "match_count")}
         elif name == "validate" and not errors:
@@ -519,7 +521,7 @@ def _contains_restricted(value: Any) -> bool:
 
 def _generic_sensitive(args: argparse.Namespace) -> bool:
     """Classify generic commands before they read potentially private inputs."""
-    if args.command in {"review", "kit", "projection"}:
+    if args.command in {"review", "kit", "projection", "population"}:
         return True
     if args.command == "validate":
         if args.kind == "manifest":
@@ -918,6 +920,24 @@ def _kit_result(kit: KitResult) -> CommandResult:
         "the kit could not be fully replayed", code="replay_inconclusive", next_action=action
     )
     return CommandResult(data, errors=[blocked])
+
+
+def _population(args: argparse.Namespace) -> CommandResult:
+    """Replay only the authenticated projected population. Never load kit code."""
+    from bettong.population_replay import replay_pinned
+
+    try:
+        replay_pinned(
+            Path(args.path),
+            args.investigation,
+            args.contract_digest,
+            args.candidate_head,
+            args.verifier_head,
+            Path(args.scratch),
+        )
+    except OSError as exc:
+        raise read_failure(Path(args.path), exc) from exc
+    return CommandResult({"scope": "projected_population_only", "recounted": True})
 
 
 def _projection(args: argparse.Namespace) -> CommandResult:
@@ -2364,6 +2384,20 @@ _KIT_FLAGS = (
 
 # The commands and their flags. The parser and capability_manifest() are both built from this table.
 COMMANDS: dict[str, _Command] = {
+    "population": _Command(
+        purpose="Recount a private population kit from trusted projections without verifying raw sources.",
+        run=_population,
+        arguments=(
+            (("path",), {"type": _path, "help": "private population kit directory"}),
+            (("--investigation",), {"required": True, "help": "trusted investigation ID"}),
+            (("--contract-digest",), {"required": True, "help": "trusted frozen search SHA-256"}),
+            (("--candidate-head",), {"required": True, "help": "trusted operator ledger head"}),
+            (("--verifier-head",), {"required": True, "help": "trusted independent recount head"}),
+            (("--scratch",), {"required": True, "type": _path, "help": "private scratch outside the kit"}),
+        ),
+        outputs=("scope", "recounted"),
+        exit_codes=(0, 1, 2, 5),
+    ),
     "projection": _Command(
         purpose="Recompute a diagnostic comparison of projected rows without attestation.",
         run=_projection,

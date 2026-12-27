@@ -129,7 +129,10 @@ class Ledger:
             validate_instance("ledger-event", record)
             if not events:
                 sync_directory(self.path.parent)  # the file may be new
-            _write_line(descriptor, canonical_json_bytes(record) + b"\n")
+            line = canonical_json_bytes(record) + b"\n"
+            if self._byte_limit is not None and os.fstat(descriptor).st_size + len(line) > self._byte_limit:
+                raise self._tampered("append would exceed the ledger byte limit")
+            _write_line(descriptor, line)
         return record
 
     def verify(self, expected_head: Mapping[str, Any] | None = None) -> None:
@@ -213,9 +216,13 @@ class Ledger:
                 next_action="Check that the path is a regular file, its permissions and the free disk space.",
             ) from error
 
+    _byte_limit: int | None = None
+
     def _read(self, descriptor: int) -> list[dict[str, Any]]:
         with open(descriptor, "rb", closefd=False) as handle:
-            data = handle.read()
+            data = handle.read() if self._byte_limit is None else handle.read(self._byte_limit + 1)
+            if self._byte_limit is not None and len(data) > self._byte_limit:
+                raise self._tampered("ledger exceeds byte limit")
         *lines, tail = data.split(b"\n")
         if tail:
             complete = len(data) - len(tail)

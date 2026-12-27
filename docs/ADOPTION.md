@@ -7,6 +7,20 @@ it before step 3, and follow it.
 Names in this guide: `<slug>` is the investigation, for example `widgets-check`. `<module>` is the slug with `_` in
 place of `-`, here `widgets_check`. `<VAR>` is the data-root variable, here `WIDGETS_CHECK_DATA_DIR`.
 
+## Choose a comparison
+
+For an ordered search across every candidate at a timestamp, use
+[`population_run.run_search`](API.md#commit-an-ordered-population-search).
+It accepts up to 65,536 occurrences per minute in each table. Preserve empty
+candidate fields in the original TSV. A row with any empty measurement
+remains in the frame and cannot match. A blank target measurement is invalid.
+Keep duplicates and all ties. Splitting a group into smaller comparisons and
+taking the first match can give a false uniqueness result.
+
+Use the bounded report interface for a small panel with a separate proof of
+the signed differences. Its token rules and 1,024 limit apply to that interface.
+A population search alone does not establish a proof of raw source extraction.
+
 ## Steps
 
 1. Pin Bettong. Use one exact version, not a range, from the first of these that is available:

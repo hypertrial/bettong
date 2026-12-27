@@ -1,33 +1,29 @@
 # Changelog
 
-## 3.0.0.dev0
+## 3.0.0
 
-- Compare ordered reports, retain ties and missing slots, and replay private projected comparisons from a trusted digest. Calculate strict mean tolerances and signed substitution effects.
+### Investigation and replay
 
-- Replay both hourly editions from a private kit and recover a corrected delivery after interruption.
+- Use `bettong compile` to route claims before reading the data and declare bounds for slow claims.
+- Require readers to agree on stored text, including surrounding spaces. Improve draft diagnostics and bound traversal memory for deeply nested inputs.
+- Freeze a report frame, compare original tokens and check exact differences with Lean. Calculate strict mean tolerances and signed substitution effects.
+- Search ordered populations across signed minute shifts. Keep tied occurrences, incomplete candidates and empty results. Account for exclusions separately for targets and candidates.
+- Commit reader agreement before results. Bind the search to extraction receipts and repeat the complete comparison from trusted digests.
+- Bind a version 2 review to a specific verification event, its participants and the search history. Existing version 1 projection reviews retain their original scope.
+- Transfer private source files with an authenticated object manifest and verify the delivered bytes.
 
-- Bind private corrected hourly candidates and their independent attestation to both editions.
+### Hourly investigations
 
-- Rebuild corrected hourly audits and contradiction reviews against both editions.
+- Package the development evaluator with exact reference checks and streaming evidence trees. Run independent readers in bounded groups and fully replay the first exposure.
+- Rebuild the audit during qualification and select contradiction reviews with bounded memory. Bind the original delivery to the attested CSV.
+- Freeze independent truth digests and exact inconclusive counts before synthetic scale trials. Opted-in synthetic contracts can serve exact CSV bytes on demand and reconstruct corrections from pinned sparse edits.
+- Archive and replay the original before opening a correction. Bind corrected audits, reviews, candidates and independent attestation to both editions.
+- Check every corrected decision against frozen truth. Recover interrupted deliveries and replay both editions from a private disconnected kit.
 
-- Recompute both private hourly editions and check every corrected decision against frozen truth.
+### Verification and packaging
 
-- Stage exact synthetic correction files from pinned sparse edits for independent reader comparison.
-
-- Stream exact evidence CSVs on demand for newly opted-in frozen synthetic hourly contracts.
-
-- Archive and fully replay the original private hourly edition before opening a data correction.
-
-- Bind private first-hourly delivery to an attested CSV and support recovery and disconnected replay.
-
-- Add `bettong compile` for data-independent routing and bounded slow-claim declarations.
-- Require both readers to agree on stored text including surrounding spaces.
-- Improve public draft diagnostics and bound traversal memory for deeply nested inputs.
-- Add the wheel-bound development evaluator, exact reference checks and streaming tree primitives.
-- Run independent hourly readers in bounded groups and audit the first exposure by full replay.
-- Bind synthetic scale trials to independent answer digests and exact inconclusive counts before execution.
-- Rebuild the first hourly audit during qualification and select contradiction reviews with bounded memory.
-- Separate focused, routine, native and full verification. Both memory tests run in full verification.
+- Separate focused, routine, native and full verification. Full verification runs both memory tests.
+- Include Lean build inputs in the source distribution. Check Linux compatibility after wheel repair and verify staged native distributions against an annotated release manifest.
 
 This development build is unqualified. Keep released investigations in their original environments.
 
