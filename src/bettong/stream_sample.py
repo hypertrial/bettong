@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import struct
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import groupby, islice
 from pathlib import Path
 from typing import Any
@@ -209,6 +209,8 @@ class Sample:
         salt: str,
         deadline: float,
         checker_engine: Engine | None,
+        *,
+        charge: Callable[[int], None] | None = None,
     ) -> None:
         _require(0 < deadline - time.monotonic() <= 3600 and edition.digest() == trusted)
         _require(
@@ -231,7 +233,7 @@ class Sample:
         self.next_index = next(self.draw, None)
         self.offset = self.completed = self.index = 0
         self.selected, self.answers = hashlib.sha256(), hashlib.sha256()
-        self.checks = CertificateChecks(checker_engine, deadline) if checker_engine else None
+        self.checks = CertificateChecks(checker_engine, deadline, charge=charge) if checker_engine else None
         self.closed = False
 
     def part(self, index: int, primary: ReaderOutput, path: Path, decision_sha256: str) -> None:

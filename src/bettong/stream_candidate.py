@@ -100,18 +100,66 @@ def build(
     }
 
 
-def resume(store: Store, ledger: Ledger, state: RunState, path: Path, events: list[Row]) -> RunState:
+def resume(
+    store: Store,
+    ledger: Ledger,
+    state: RunState,
+    path: Path,
+    events: list[Row],
+    *,
+    contract: Row | None = None,
+) -> RunState:
     """Complete only the state write of a uniquely identified, synced candidate."""
     prior = state.ledger_head
     if not prior or len(events) <= prior["seq"]:
         return state
     pending = events[prior["seq"] :]
-    committed = [e for e in pending if e["phase"] == "build_publication_candidate" and e["status"] == "ok"]
+    committed = [
+        e
+        for e in pending
+        if e["phase"] in ("build_publication_candidate", "attest_publication") and e["status"] == "ok"
+    ]
     if not committed:
         return state
     _require(len(pending) == 1)
     event = committed[0]
     outputs = event["outputs"]
+    if event["phase"] == "attest_publication":
+        from bettong import stream_subject
+
+        _require(
+            contract is not None
+            and state.phase == "build_publication_candidate"
+            and event["actor"]["role"] == "verifier"
+            and event["prev_hash"] == prior["hash"]
+            and event["inputs"] == {"contract": state.contract_content_sha256, **state.digests}
+            and outputs.keys() == {"stream_verification", "verification_checkpoint"}
+            and outputs["verification_checkpoint"] == digest_of(asdict(state))
+        )
+        assert contract is not None
+        pins = state.digests
+        manifest = store.get_asset(pins["stream_candidate"])
+        receipt = store.get_asset(outputs["stream_verification"])
+        trusted = {"seq": manifest["head"]["seq"] + 1, "hash": receipt["ledger_ref"]}
+        session = event["actor"]["session_id"]
+        subject = stream_subject.validate(
+            events[:-1], pins, contract, manifest, pins["claim"], trusted, session
+        )
+        rebuilt = verification_receipt(
+            manifest,
+            subject,
+            receipt["sample"],
+            receipt["reread"],
+            session,
+            prior,
+            contract["extensions"]["x_native"]["checker"],
+        )
+        _require(
+            event["engine"] == subject["engine"]
+            and event["investigation"] == state.investigation
+            and digest_of(rebuilt) == outputs["stream_verification"]
+        )
+        return _restore(store, ledger, state, path, event, pins)
     _require(
         event["actor"]["role"] == "operator"
         and event["prev_hash"] == prior["hash"]
@@ -138,6 +186,13 @@ def resume(store: Store, ledger: Ledger, state: RunState, path: Path, events: li
         and saved["claim"]["engine"] == event["engine"]
         and saved["claim"]["selection"] == pins["review"]
     )
+    return _restore(store, ledger, state, path, event, pins)
+
+
+def _restore(
+    store: Store, ledger: Ledger, state: RunState, path: Path, event: Row, pins: Mapping[str, str]
+) -> RunState:
+    outputs = event["outputs"]
     for name in ("stream_qualification", "review", "stream_audit"):
         store.check_asset(pins[name])
     head = {"seq": event["seq"], "hash": event["hash"]}
@@ -145,3 +200,111 @@ def resume(store: Store, ledger: Ledger, state: RunState, path: Path, events: li
     with ledger.unchanged(head):
         restored.save(path)
     return restored
+
+
+def verification_receipt(
+    manifest: Row,
+    event: Row,
+    sample: Row | None,
+    reread: Row,
+    session: str,
+    head: Row | None,
+    checker: str,
+) -> Row:
+    """Reconcile the fresh draw and the full pass before writing a private verification."""
+    from bettong.stream_sample import target
+
+    _require(sample is not None and head is not None)
+    assert sample is not None and head is not None
+    body, pins = manifest["claim"], manifest["bindings"]
+    audit = body["audit"]
+    population = audit["second_reader"]["rows"]["daily"]
+    size = target(population)
+    claims = {"daily-mean", "daily-max"}
+    bound = digest_of(
+        [
+            body["edition"],
+            manifest["claim_digest"],
+            event["hash"],
+            pins["stream_agreements"],
+            pins["results_started"],
+            pins["stream_results"],
+        ]
+    )
+    _require(
+        manifest["claim_digest"] == digest_of(body) == event["outputs"]["claim"]
+        and digest_of(manifest) == event["outputs"]["stream_candidate"]
+        and body["engine"] == event["engine"]
+        and sample["candidate"] == manifest["claim_digest"]
+        and sample["head"] == event["hash"]
+        and sample["binding"] == bound
+        and sample["population"] == body["edition"]
+        and sample["algorithm"] == "bettong.uniform-ordinal-shake256/1"
+        and all(_hash(sample[k]) for k in ("selected", "salt", "reference"))
+        and sample["exclusions"] == []
+        and type(sample["units"]) is int
+        and sample["units"] == size
+        and sample["pairs"] == 2 * size
+        and canonical_json_bytes(sample["by_claim"])
+        == canonical_json_bytes(
+            {name: {"attempted": size, "completed": size, "excluded": 0} for name in claims}
+        )
+        and reread["units"] == population
+        and reread["hourly_rows"] == audit["second_reader"]["rows"]["hourly"]
+        and audit["counts"]["processed"] == 2 * population
+        and audit["claims"].keys() == claims
+    )
+    lean = sample["lean"]
+    _require(
+        isinstance(lean, dict)
+        and lean["checker"] == checker
+        and lean["algorithm"] == "bettong.hourly-first-eligible/1"
+        and _hash(lean["selected"])
+        and _hash(lean["questions"])
+        and lean["by_claim"].keys() == claims
+        and type(lean["other_units"]) is int
+        and 0 <= lean["other_units"] <= min(10000, population)
+    )
+    total = other = 0
+    for name in claims:
+        entry = lean["by_claim"][name]
+        expected = min(10000, audit["claims"][name]["contradictory"])
+        # Only an opposing contradiction can disqualify a compatible unit.
+        opposite = "daily-mean" if name == "daily-max" else "daily-max"
+        minimum = audit["claims"][name]["compatible"] - audit["claims"][opposite]["contradictory"]
+        # At the cap, only an inconclusive or unavailable claim can be
+        # absent on a selected non-contradictory unit. Below it, all eligible
+        # units must have been selected.
+        claim_counts = audit["claims"][name]
+        undecided = population - claim_counts["compatible"] - claim_counts["contradictory"]
+        lower = lean["other_units"] - undecided
+        if lean["other_units"] < 10000:
+            lower = max(lower, minimum)
+        _require(
+            undecided >= 0
+            and lean["other_units"] >= min(10000, minimum)
+            and all(type(entry[key]) is int for key in ("attempted", "contradictions", "excluded"))
+            and type(entry["completed"]) is int
+            and entry["contradictions"] == expected
+            and entry["attempted"] == entry["completed"]
+            and entry["excluded"] == 0
+            and max(0, lower)
+            <= entry["completed"] - 2 * expected
+            <= min(lean["other_units"], claim_counts["compatible"])
+        )
+        total += entry["completed"]
+        other += entry["completed"] - 2 * expected
+    _require(lean["checked"] == total and other >= lean["other_units"])
+    return {
+        "schema": "bettong.hourly-verification/1",
+        "engine": body["engine"],
+        "claim": manifest["claim_digest"],
+        "candidate": digest_of(manifest),
+        "ledger_ref": event["hash"],
+        "head": head,
+        "session": session,
+        "recomputed": audit["counts"]["processed"],
+        "reread": reread,
+        "bindings": pins,
+        "sample": sample,
+    }

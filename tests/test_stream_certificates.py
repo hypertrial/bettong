@@ -220,3 +220,41 @@ def test_direct_max_refutations_match_legacy_and_reference(selected, published):
             legacy_cases.append({"combine": [[i, str(value)] for i, value in combination]})
         assert check_answer(problem, "UNSAT", {"cases": legacy_cases})
         assert len(payload["certificate"]["cases"]) == len(legacy_cases) == n
+
+
+@pytest.mark.parametrize("budget", [1, 2])
+def test_charge_every_question_before_execution_and_preserve_on_interrupt(tmp_path, monkeypatch, budget):
+    from dataclasses import replace
+    from functools import partial
+
+    from lab import Lab
+
+    from bettong.errors import PolicyDeniedError
+    from bettong.ledger import RunState
+    from bettong.pipeline import _charge_solver
+
+    monkeypatch.setattr(stream_lean, "installed_proof", lambda engine: {"checker": "a" * 64})
+    monkeypatch.setattr(stream_lean, "check_program", lambda *args: None)
+    launched = []
+    with Lab(tmp_path).open() as run:
+        run.policy = replace(run.policy, max_solver_calls=budget)
+        checks = stream_lean.CertificateChecks(
+            Engine(tmp_path / "bettong-engine", "test", "b" * 64),
+            time.monotonic() + 30,
+            charge=partial(_charge_solver, run),
+        )
+
+        def interrupt(command, timeout, lines):
+            launched.append(len(lines))
+            assert RunState.load(run.state_path).counters["solver_calls"] == len(lines) == 2
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(stream_lean, "check_lines", interrupt)
+        hourly = rows()
+        pair = reference("widget/day", "1.0", "1.2", hourly)
+        checks.submit("widget/day", "1.0", "1.2", hourly, pair, checks.allocate(*pair))
+        with pytest.raises(PolicyDeniedError if budget == 1 else KeyboardInterrupt):
+            checks.receipt()
+        assert launched == ([] if budget == 1 else [2])
+        assert run.usage.solver_calls == sum(launched)
+        assert checks.completed == [0, 0]

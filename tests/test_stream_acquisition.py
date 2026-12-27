@@ -780,7 +780,10 @@ def test_sampled_check_anchors_before_salt_and_recomputes_before_receipt(committ
         return "f" * 64
 
     class FakeSample:
-        def __init__(self, edition, trusted, evidence, candidate, committed_head, fresh, deadline, engine):
+        def __init__(
+            self, edition, trusted, evidence, candidate, committed_head, fresh, deadline, engine, *, charge
+        ):
+            assert charge is None
             assert order == ["anchor", "salt"]
             assert candidate == result_sha and committed_head == head["hash"] and fresh == "f" * 64
             assert trusted == edition.digest() and evidence.results == result_sha
@@ -837,8 +840,8 @@ def test_failed_full_recompute_cannot_return_sample_receipt(committed, monkeypat
     decisions.fail = True
 
     class FakeSample:
-        def __init__(self, *args):
-            pass
+        def __init__(self, *args, charge):
+            assert charge is None
 
         def part(self, *args):
             pytest.fail("sample cannot complete before recomputation")

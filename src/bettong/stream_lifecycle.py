@@ -12,7 +12,7 @@ from typing import Any
 from bettong import native, stream, stream_phase, stream_plan, stream_readers
 from bettong.canonical import canonical_json_bytes, digest_of
 from bettong.errors import PolicyDeniedError
-from bettong.store import Store
+from bettong.store import MAX_PACK_BYTES, Store
 from bettong.stream import _require
 from bettong.stream_phase import Edition
 
@@ -97,6 +97,35 @@ def _stage(
             after = raw.lstat()
             _require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns)
         _require(stream._digest(target, before.st_size) == sha)
+
+
+def _compare_pack(store: Store, pin: str, lines: Iterator[bytes]) -> None:
+    """Authenticate the retained pack around an exact, bounded fresh comparison."""
+    try:
+        _compare_pack_checked(store, pin, lines)
+    except OSError:
+        _require(False)
+
+
+def _compare_pack_checked(store: Store, pin: str, lines: Iterator[bytes]) -> None:
+    _require(stream._hash(pin))
+    path = store._object("assets", pin + ".jsonl")
+    _require(stream._digest(path, MAX_PACK_BYTES) == pin)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        before = os.fstat(handle.fileno())
+        _require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid() and before.st_nlink == 1)
+        _require(0 < before.st_size <= MAX_PACK_BYTES)
+        count = 0
+        for line in lines:
+            _require(type(line) is bytes and 0 < len(line) + 1 <= stream_phase._LINE)
+            _require(b"\n" not in line and b"\r" not in line)
+            expected = line + b"\n"
+            _require(handle.read(len(expected)) == expected)
+            count += 1
+        _require(count > 0 and not handle.read(1))
+        after = path.lstat()
+        _require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns)
+    _require(stream._digest(path, MAX_PACK_BYTES) == pin)
 
 
 def run_phase(
@@ -299,7 +328,11 @@ def run_phase(
             yield from lines
 
     if phase == "compare_readers":
-        outputs = {"stream_agreements": store.put_pack(process())}
+        if "stream_agreements" in pins:
+            _compare_pack(store, pins["stream_agreements"], process())
+            outputs = {"stream_agreements": pins["stream_agreements"]}
+        else:
+            outputs = {"stream_agreements": store.put_pack(process())}
     else:
         _require(next(process(), None) is None)
         if phase == "decode_population":

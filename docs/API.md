@@ -1600,7 +1600,7 @@ selection and satisfy the independent review gate. A blocked review can receive 
 findings before another attempt. The claim binds the frozen plan, inventory and frame,
 ordered logical results, audit counts and headline, regression and review history.
 The candidate separately binds the ledger head and physical evidence. No publication
-pointer is changed. Attestation and promotion of this format remain unavailable.
+pointer is changed. Promotion of this format remains unavailable.
 
 For evidence packs, the phase works as follows.
 
@@ -1613,8 +1613,20 @@ written outside the store. Raises `PolicyDeniedError` `preliminary_not_allowed`,
 ### `attest_publication`
 
 ```python
-attest_publication(run: Run, *, golden_path: Path) -> PhaseResult
+attest_publication(run: Run, *, golden_path: Path, trusted_claim: str | None = None,
+                   trusted_head: Mapping[str, Any] | None = None) -> PhaseResult
 ```
+
+The hourly development profile requires the independently obtained logical claim digest
+and successful candidate event head (sequence and hash). A fresh verifier session reruns
+the worked example, second reader, complete decision comparison, controls, golden cases,
+audit and review selection. The random draw uses the committed claim and event. Every
+Lean question consumes solver budget before its batch starts. A substantive disagreement
+prevents another draw. The private `stream_verification` receipt records the sample,
+reread and recomputation counts. No edition or publication pointer changes. After a
+checkpoint write failure, close and reopen the run to reconcile the ledger before retrying.
+
+For evidence packs, omit both trusted arguments.
 
 Verifier only. It runs every check again in the verifier's session, using this session's adapters: the audit, the
 replay of each decisive record and each `declared` record, the comparison of every record's rows with the packs of

@@ -83,7 +83,8 @@ def test_rebuild_checks_before_and_after_every_review(monkeypatch, fault):
     monkeypatch.setattr(pipeline, "_check_sources_on_disk", lambda *args: None)
     monkeypatch.setattr(pipeline, "_check_example_verdicts", lambda *args: None)
 
-    def evaluate(run, golden, *, qualified):
+    def evaluate(run, golden, *, qualified, verification):
+        assert verification is None
         assert golden == "golden" and qualified == bound
         rebuilt = deepcopy(receipt)
         if fault == "swapped_result":

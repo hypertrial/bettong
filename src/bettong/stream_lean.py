@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from collections.abc import Callable
 from typing import Any
 
 from bettong.canonical import canonical_json_bytes, loads_strict
@@ -69,7 +70,10 @@ def regression_coverage(records: list[dict[str, Any]]) -> dict[str, int]:
 
 
 class CertificateChecks:
-    def __init__(self, engine: Engine, deadline: float):
+    def __init__(
+        self, engine: Engine, deadline: float, *, charge: Callable[[int], None] | None = None
+    ) -> None:
+        self.charge = charge
         self.engine = engine
         self.deadline = deadline
         self.proof = installed_proof(engine)
@@ -130,6 +134,8 @@ class CertificateChecks:
         if not self.pending:
             return
         check_program(self.command, self.proof["checker"])
+        if self.charge is not None:
+            self.charge(len(self.pending))
         remaining = self.deadline - time.monotonic()
         _require(remaining > 0)
         answers = check_lines(self.command, min(120.0, remaining), [q for _, q in self.pending])

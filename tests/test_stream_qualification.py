@@ -116,7 +116,11 @@ def qualification(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "_time_left", lambda run: 30)
     monkeypatch.setattr(pipeline.stream_selection, "Selection", Selection)
     monkeypatch.setattr(
-        pipeline, "_stream_projection", lambda run, window, selection, reviewing=False: deepcopy(report)
+        pipeline,
+        "_stream_projection",
+        lambda run, window, selection, reviewing=False, verification=None: (
+            deepcopy(report) if verification is None else None
+        ),
     )
     monkeypatch.setattr(pipeline, "_publication_policy", lambda contract, policy: (True, []))
     monkeypatch.setattr(pipeline, "_regression_failures", lambda results, contract: [])
@@ -332,3 +336,47 @@ def test_ordinary_contradiction_cannot_hide_missing_wider_proof(wider):
     with pytest.raises(ValidationError) as error:
         regression_coverage([complete, record(wider)])
     assert error.value.code == "stream_mismatch"
+
+
+@pytest.mark.parametrize(("cap", "expected"), [(1, 0), (2, 1), (3, 1), (4, 2)])
+def test_hourly_regression_charges_ordinary_and_wider_before_each_checker(
+    tmp_path, monkeypatch, cap, expected
+):
+    from dataclasses import replace
+
+    from lab import Lab
+
+    from bettong.canonical import canonical_json_bytes
+    from bettong.errors import PolicyDeniedError
+    from bettong.ledger import RunState
+
+    reading = {
+        "id": "kept-hours",
+        "result": "fails",
+        "certificate": {"test": True},
+        "wider": {"result": "fits", "certificate": {"test": True}},
+    }
+    payload = canonical_json_bytes({"verdict": "UNSAT", "readings": [reading]}).decode()
+    records = [{"verdict": "UNSAT", "derivation": {"payload": payload}}]
+    with Lab(tmp_path).open() as run:
+        run.policy = replace(run.policy, max_solver_calls=cap)
+        run.contract["extensions"] = {"x_native": {"checker": "a" * 64}}
+        monkeypatch.setattr(pipeline.stream_plan, "active", lambda _: True)
+        monkeypatch.setattr(pipeline.native, "binding", lambda _: SimpleNamespace(path=tmp_path / "engine"))
+        monkeypatch.setattr(pipeline, "check_program", lambda *a: None)
+        monkeypatch.setattr(pipeline, "_time_left", lambda _: 100)
+        under = SimpleNamespace(second=True, _replace=lambda **kwargs: SimpleNamespace(**kwargs))
+        calls = []
+
+        def ask(*args):
+            calls.append(RunState.load(run.state_path).counters["solver_calls"])
+            return {}
+
+        monkeypatch.setattr(pipeline, "ask_second", ask)
+        if cap < 4:
+            with pytest.raises(PolicyDeniedError) as err:
+                pipeline._check_certificates(run, under, records, "golden")
+            assert err.value.code == "budget_exceeded"
+        else:
+            pipeline._check_certificates(run, under, records, "golden")
+        assert calls == [2, 4][:expected] and run.usage.solver_calls == 2 * expected

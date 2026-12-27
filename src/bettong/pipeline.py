@@ -33,6 +33,7 @@ from bettong import (
     native,
     privacy,
     review,
+    stream_audit,
     stream_decisions,
     stream_lifecycle,
     stream_plan,
@@ -421,7 +422,7 @@ class Run:
             if stream_plan.active(contract):
                 from bettong import stream_candidate
 
-                state = stream_candidate.resume(store, ledger, state, state_path, events)
+                state = stream_candidate.resume(store, ledger, state, state_path, events, contract=contract)
         except BaseException:
             store.close()
             raise
@@ -679,6 +680,7 @@ def _phase[**P](
                             "review_sheets",
                             "review_contradictions",
                             "build_publication_candidate",
+                            "attest_publication",
                         ),
                         "native_unsupported",
                     )
@@ -691,6 +693,7 @@ def _phase[**P](
                     "review_sheets",
                     "review_contradictions",
                     "build_publication_candidate",
+                    "attest_publication",
                 )
                 if phase in ("build_audit_report", "qualify_investigation") or reviewing:
                     _check_second_identity(run)
@@ -711,11 +714,16 @@ def _phase[**P](
             finally:
                 _charge_runtime(run)
             _require_contract_identity(run)
+            checkpoint = None
             if phase == "build_publication_candidate" and "stream_candidate" in result.outputs:
+                checkpoint = "stream_checkpoint"
+            elif phase == "attest_publication" and "stream_verification" in result.outputs:
+                checkpoint = "verification_checkpoint"
+            if checkpoint:
                 # Persist the charged predecessor before the single durable commitment.
                 run.state = replace(run.state, counters=run.usage.to_dict(), ledger_head=run._judged_on)
                 run.state.save(run.state_path)
-                result.outputs["stream_checkpoint"] = digest_of(asdict(run.state))
+                result.outputs[checkpoint] = digest_of(asdict(run.state))
                 prepared = dict(result.outputs)
                 run._commit_pending = True
             head = append(result.outputs)
@@ -730,9 +738,7 @@ def _phase[**P](
                 digests = {**inputs, **result.outputs}
                 del digests["contract"]
                 state = replace(state, phase=phase, digests=digests)
-            if run._stream_marker is not None or (
-                phase == "build_publication_candidate" and "stream_candidate" in result.outputs
-            ):
+            if run._stream_marker is not None or prepared is not None:
                 committed = state
             state.save(run.state_path)
             run.state = state
@@ -3360,16 +3366,22 @@ def _stream_first_audit(run: Run, window: str) -> PhaseResult:
 
 
 def _stream_projection(
-    run: Run, window: str, *, selection: stream_selection.Selection | None = None, reviewing: bool = False
+    run: Run,
+    window: str,
+    *,
+    selection: stream_selection.Selection | None = None,
+    reviewing: bool = False,
+    verification: stream_audit.Verification | None = None,
 ) -> dict[str, Any]:
-    from bettong import stream_audit
-
     terminal = next(_proofs(run, "check_population"), None)
     native.require(terminal is not None and run._judged_on is not None, "native_unsupported")
     assert terminal is not None
+    events = run.ledger.events()
+    if verification is not None:
+        events = verification.before(events)
     suffix = stream_audit.review_suffix if reviewing else stream_audit.qualification_suffix
     native.require(
-        (stream_audit.audit_suffix if selection is None else suffix)(run.ledger.events(), terminal["seq"]),
+        (stream_audit.audit_suffix if selection is None else suffix)(events, terminal["seq"]),
         "native_unsupported",
     )
     deadline = time.monotonic() + min(3600.0, _time_left(run))
@@ -3398,6 +3410,7 @@ def _stream_projection(
                 restrictions=restrictions,
                 select=selection.part if selection is not None else None,
                 reviewing=reviewing,
+                verification=verification,
             )
     native.require(
         report["contract_content_sha256"] == run.state.contract_content_sha256
@@ -3421,7 +3434,11 @@ def _stream_qualify(run: Run, golden_path: Path) -> PhaseResult:
 
 
 def _stream_evaluate(
-    run: Run, golden_path: Path, *, qualified: dict[str, Any] | None = None
+    run: Run,
+    golden_path: Path,
+    *,
+    qualified: dict[str, Any] | None = None,
+    verification: stream_audit.Verification | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     native.require("x_stream_truth" in run.contract["extensions"], "native_unsupported")
     prior = next(_proofs(run, "build_audit_report"), None)
@@ -3445,7 +3462,11 @@ def _stream_evaluate(
             ) as selection,
         ):
             report = _stream_projection(
-                run, signed["frame"]["window"], selection=selection, reviewing=qualified is not None
+                run,
+                signed["frame"]["window"],
+                selection=selection,
+                reviewing=qualified is not None,
+                verification=verification,
             )
             native.require(
                 digest_of(report) == receipt and canonical_json_bytes(report) == canonical_json_bytes(signed),
@@ -3478,7 +3499,7 @@ def _stream_evaluate(
 
 
 def _stream_selected(
-    run: Run, *, for_candidate: bool = False
+    run: Run, *, for_candidate: bool = False, verification: stream_audit.Verification | None = None
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Rebuild a successful qualification under the current independent review session."""
     events = run.ledger.events()
@@ -3497,7 +3518,8 @@ def _stream_selected(
     prior = events[proof["seq"] - 2]
     bound = {"seq": prior["seq"], "hash": prior["hash"]}
     expected = {**proof["inputs"], **proof["outputs"]}
-    for event in events[proof["seq"] :]:
+    prefix = events if verification is None else verification.before(events)
+    for event in prefix[proof["seq"] :]:
         if event["phase"] == "build_publication_candidate":
             from bettong.stream_audit import retryable_candidate
 
@@ -3517,7 +3539,7 @@ def _stream_selected(
     _check_sources_on_disk(run.folder, run.contract)
     _check_example_verdicts(run)
     golden = run.store.raw_path(run.contract["regression"]["golden_sha256"])
-    rebuilt, current, records = _stream_evaluate(run, golden, qualified=bound)
+    rebuilt, current, records = _stream_evaluate(run, golden, qualified=bound, verification=verification)
     native.require(
         digest_of(rebuilt) == pins["stream_qualification"]
         and canonical_json_bytes(receipt) == canonical_json_bytes(rebuilt)
@@ -3842,15 +3864,17 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
 
 def _check_certificates(run: Run, under: Replayer, declared: list[dict[str, Any]], kind: str) -> None:
     """Check example and golden certificates with the same independent program and solver budget."""
+    calls = len(declared)
     if stream_plan.active(run.contract):
         from bettong.stream_lean import regression_coverage
 
         coverage = regression_coverage(declared)
+        calls = coverage["ordinary"] + coverage["wider"]
         engine = native.binding(run.contract)
         command = (str(engine.path.with_name("bettong-check")),)
         checker = run.contract["extensions"]["x_native"]["checker"]
         check_program(command, checker)
-        _charge_solver(run, len(declared))
+        _charge_solver(run, calls)
         pinned = under._replace(
             second=(command, run.contract["solver"]["timeout_seconds"], time.monotonic() + _time_left(run))
         )
@@ -3860,7 +3884,7 @@ def _check_certificates(run: Run, under: Replayer, declared: list[dict[str, Any]
         native.require(native.binding(run.contract) == engine)
         run._stream_lean[kind] = coverage
     if under.second is not None and declared:
-        _charge_solver(run, len(declared))
+        _charge_solver(run, calls)
         for refused in ask_second(dict(enumerate(declared)), under).values():
             raise refused
 
@@ -4089,8 +4113,82 @@ def _require_succession(run: Run, claim: str | None = None) -> None:
         )
 
 
+def _stream_attest(
+    run: Run, golden: Path, trusted_claim: str | None, trusted_head: Mapping[str, Any] | None
+) -> PhaseResult:
+    """Verify the exact private hourly commitment in a fresh verifier session."""
+    from bettong import stream_candidate, stream_subject
+
+    run._action = "check hourly commitment"
+    native.require(trusted_claim is not None and trusted_head is not None, "candidate_mismatch")
+    assert trusted_claim is not None and trusted_head is not None
+    events = run.ledger.events()
+    pins = run.state.digests
+    saved = _load(run, "stream_candidate")
+    native.require(
+        trusted_claim == pins["claim"]
+        and type(saved["head"]["seq"]) is int
+        and 0 < saved["head"]["seq"] < len(events)
+        and trusted_head == {"seq": saved["head"]["seq"] + 1, "hash": events[saved["head"]["seq"]]["hash"]},
+        "candidate_mismatch",
+    )
+    event = stream_subject.validate(
+        events, pins, run.contract, saved, trusted_claim, trusted_head, run.actor.session_id
+    )
+    run._action = "verify hourly evidence"
+    verification = stream_audit.Verification(events, event, partial(_charge_solver, run))
+    native.require(
+        run._judged_on == run.state.ledger_head == run.ledger.head()
+        and _current(run) is None
+        and run.store.get_pointer("latest") is None
+        and run.store.get_pointer("candidate") is None
+        and not _restrictions(run)
+        and file_sha256(golden) == run.contract["regression"]["golden_sha256"],
+        "candidate_mismatch",
+    )
+    _hash_sources(run)
+    _check_sources_on_disk(run.folder, run.contract)
+    facts, program = _read_example_twice(run)
+    native.require(digest_of(facts) == pins["example"] and program == pins["second_reader_program"])
+    reread = _stream_phase(run, "compare_readers")
+    native.require(reread.outputs == {"stream_agreements": pins["stream_agreements"]}, "readers_disagree")
+    entries, records = _stream_selected(run, for_candidate=True, verification=verification)
+    reviews = findings.judge_first_hourly(
+        run.store, events, run.contract, records, entries, actor=run.actor.session_id
+    )
+    rebuilt = stream_candidate.build(
+        run.store, run.contract, pins, reviews, saved["head"], time.monotonic() + _time_left(run)
+    )
+    native.require(
+        canonical_json_bytes(saved) == canonical_json_bytes(rebuilt)
+        and digest_of(rebuilt) == pins["stream_candidate"]
+        and not _restrictions(run)
+        and events == run.ledger.events(),
+        "stream_mismatch",
+    )
+    _hash_sources(run)
+    _check_sources_on_disk(run.folder, run.contract)
+    run.store.check_asset(pins["stream_candidate"])
+    receipt = stream_candidate.verification_receipt(
+        rebuilt,
+        event,
+        verification.sample,
+        reread.data,
+        run.actor.session_id,
+        run._judged_on,
+        run.contract["extensions"]["x_native"]["checker"],
+    )
+    return PhaseResult("attest_publication", {"stream_verification": run.store.put_asset(receipt)}, receipt)
+
+
 @_phase
-def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
+def attest_publication(
+    run: Run,
+    *,
+    golden_path: Path,
+    trusted_claim: str | None = None,
+    trusted_head: Mapping[str, Any] | None = None,
+) -> PhaseResult:
     """Run every check again in the verifier's session, then sign the candidate's claim digest.
 
     Computed again, with this session's adapters: the audit from the evidence and the pairs the reader expects
@@ -4111,6 +4209,9 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
     verdicts_disagree, audit_mismatch when the program now leaves other pairs undecided), and the errors of
     compare_readers, qualify_investigation, validate_manifest and every phase.
     """
+    if stream_plan.active(run.contract):
+        return _stream_attest(run, golden_path, trusted_claim, trusted_head)
+    native.require(trusted_claim is None and trusted_head is None, "native_unsupported")
     if run.actor.session_id in _operating_sessions(run) | {_maker_session(run)}:
         raise PolicyDeniedError(
             "this session also took part in another role, or ran another phase",
