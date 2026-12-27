@@ -23,6 +23,46 @@ def _rows(record: Mapping[str, Any]) -> dict[str, list[dict[str, str]]]:
     }
 
 
+def _encoded_rows(record: Mapping[str, Any], cache: dict[tuple[Any, ...], bytes]) -> bytes:
+    """Encode the streaming schema once, falling back to the general review encoder.
+
+    The caller owns the bounded cache; keys contain values, never mutable row objects.
+    """
+    tables = record.get("rows")
+    if type(tables) is not dict or set(tables) != {"daily", "hourly"}:
+        return canonical_json_bytes(_rows(record))
+    encoded: dict[str, list[bytes]] = {}
+    for table, fields in (("daily", ("max", "mean")), ("hourly", ("flag", "hour", "value"))):
+        rows = tables[table]
+        if type(rows) is not list:
+            return canonical_json_bytes(_rows(record))
+        items = []
+        for row in rows:
+            if type(row) is not dict or set(row) != {"values"}:
+                return canonical_json_bytes(_rows(record))
+            values = row["values"]
+            if (
+                type(values) is not dict
+                or set(values) != set(fields)
+                or any(type(values[field]) not in (str, type(None)) for field in fields)
+            ):
+                return canonical_json_bytes(_rows(record))
+            key = tuple(values[field] for field in fields)
+            if table == "hourly":
+                item = cache.get(key)
+                if item is None:
+                    item = canonical_json_bytes(values)
+                    if len(cache) < 4096:
+                        cache[key] = item
+            else:
+                item = canonical_json_bytes(values)
+            items.append(item)
+        encoded[table] = sorted(items)
+    return (
+        b'{"daily":[' + b",".join(encoded["daily"]) + b'],"hourly":[' + b",".join(encoded["hourly"]) + b"]}"
+    )
+
+
 def row_hash(record: Mapping[str, Any]) -> str:
     """Hash row texts without source or row references, in canonical order."""
     return digest_of(_rows(record))
