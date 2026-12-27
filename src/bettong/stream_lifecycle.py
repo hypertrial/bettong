@@ -44,12 +44,18 @@ def _directory(root: Path, name: str) -> Path:
     return path
 
 
+def _raw(store: Store, sha: str) -> Path:
+    """Locate a raw object. Callers authenticate its content while copying or via _digest."""
+    _require(stream._hash(sha))
+    return store._object("raw", sha)
+
+
 def _stage(store: Store, path: Path, files: dict[str, str], deadline: float) -> None:
     """Never expose the raw store inode or other parts to a reader via its inputs."""
     staged = 0
     for name, sha in files.items():
         _require(name in stream._TABLES and time.monotonic() < deadline)
-        raw = store.raw_path(sha)
+        raw = _raw(store, sha)
         target = path / (name + ".parquet")
         with os.fdopen(os.open(raw, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
             before = os.fstat(src.fileno())
@@ -58,13 +64,15 @@ def _stage(store: Store, path: Path, files: dict[str, str], deadline: float) -> 
             staged += before.st_size
             store._reserve(staged)
             with target.open("xb") as dst:
+                digest = hashlib.sha256()
                 remaining = before.st_size
                 while remaining:
                     chunk = src.read(min(remaining, 1 << 20))
                     _require(chunk and time.monotonic() < deadline)
+                    digest.update(chunk)
                     dst.write(chunk)
                     remaining -= len(chunk)
-                _require(not src.read(1))
+                _require(not src.read(1) and digest.hexdigest() == sha)
             after = raw.lstat()
             _require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns)
         _require(stream._digest(target, before.st_size) == sha)
@@ -108,7 +116,7 @@ def run_phase(
             # The pack may still be a growing temporary file, outside Store._used.
             pending = len(edition.parts) * stream_phase._LINE if phase == "compare_readers" else 0
             work_bytes = 2 * 65536 + stream_phase._LINE
-            raw_bytes = sum(store.raw_path(sha).stat().st_size for sha in sources.values())
+            raw_bytes = sum(_raw(store, sha).lstat().st_size for sha in sources.values())
             store._reserve(pending + work_bytes + raw_bytes)
             with tempfile.TemporaryDirectory(dir=scratch) as temp:
                 root = Path(temp)
@@ -144,7 +152,7 @@ def run_phase(
                         continue
                 retained = columns[index]
                 _require(retained == {**sources, "frame": retained["frame"]})
-                frame_size = store.raw_path(retained["frame"]).stat().st_size
+                frame_size = _raw(store, retained["frame"]).lstat().st_size
                 if phase == "validate_population":
                     store._reserve(work_bytes + raw_bytes + frame_size)
                 else:
@@ -187,7 +195,7 @@ def run_phase(
     _require(len(columns) == len(edition.parts))
     for files in columns:
         for sha in files.values():
-            _require(stream._digest(store.raw_path(sha), stream._LIMIT - 1) == sha)
+            _require(stream._digest(_raw(store, sha), stream._LIMIT - 1) == sha)
     for key in ("stream_columns", "stream_frame"):
         if key in pins:
             store.check_asset(pins[key])
