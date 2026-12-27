@@ -357,11 +357,11 @@ Store.get_pack(self, digest: str) -> list[Any]
 Store.sorted_lines(self, items: Iterable[tuple[bytes, bytes]]) -> Iterator[tuple[bytes, bytes]]
 Store.set_pointer(
     self,
-    name: Literal['latest', 'candidate'],
+    name: Literal['latest', 'candidate', 'stream_latest'],
     digest: str,
     validate: Callable[[Any], bool | None],
 ) -> None
-Store.get_pointer(self, name: Literal['latest', 'candidate']) -> str | None
+Store.get_pointer(self, name: Literal['latest', 'candidate', 'stream_latest']) -> str | None
 ```
 
 - `close` releases the lock. It is safe to call twice. Reads still work afterwards.
@@ -397,7 +397,7 @@ Store.get_pointer(self, name: Literal['latest', 'candidate']) -> str | None
   the iterator ends, is closed or fails. It needs a writer. A run is hashed as it is merged, so the caller must
   exhaust the iterator before it trusts anything that came from it. It raises only when iterated: `object_corrupt`
   for a changed run and the write errors below. Errors raised by the items pass through.
-- `set_pointer` points `latest` or `candidate` at an asset after `validate` accepts it. The swap is atomic. A
+- `set_pointer` points `latest`, `candidate` or the private `stream_latest` at an asset after `validate` accepts it. The swap is atomic. A
   failure leaves the old pointer in place. Raises `ValidationError` `invalid_pointer` or `pointer_refused`.
 - `get_pointer` returns the digest a pointer names, or None. Raises `ValidationError` `invalid_pointer`,
   `pointer_corrupt` or `invalid_json`.
@@ -1598,9 +1598,10 @@ The hourly development profile returns a private `bettong.hourly-candidate/1` as
 `stream_candidate` and its logical `claim` digest. The operator must rebuild the qualified
 selection and satisfy the independent review gate. A blocked review can receive further
 findings before another attempt. The claim binds the frozen plan, inventory and frame,
-ordered logical results, audit counts and headline, regression and review history.
-The candidate separately binds the ledger head and physical evidence. No publication
-pointer is changed. Promotion of this format remains unavailable.
+ordered logical results, audit counts and headline, regression, review history and the
+exact evidence CSV digest and byte length. The candidate separately binds the ledger
+head and physical evidence. No publication pointer changes. Remove a custom formatter
+after a `stream_formatter_unsupported` preflight refusal before retrying.
 
 For evidence packs, the phase works as follows.
 
@@ -1623,7 +1624,9 @@ the worked example, second reader, complete decision comparison, controls, golde
 audit and review selection. The random draw uses the committed claim and event. Every
 Lean question consumes solver budget before its batch starts. A substantive disagreement
 prevents another draw. The private `stream_verification` receipt records the sample,
-reread and recomputation counts. No edition or publication pointer changes. After a
+reread and recomputation counts, plus the attestation about that exact subject. Older
+private diagnostics without the CSV commitment remain ineligible for delivery.
+No edition or publication pointer changes. After a
 checkpoint write failure, close and reopen the run to reconcile the ledger before retrying.
 
 For evidence packs, omit both trusted arguments.
@@ -1650,10 +1653,28 @@ and the errors of `qualify_investigation`, `validate_manifest` and every phase.
 ### `promote_publication`
 
 ```python
-promote_publication(run: Run, *, publication_dir: Path, allow_private: bool = False) -> PhaseResult
+promote_publication(run: Run, *, publication_dir: Path, allow_private: bool = False,
+                    private_hourly: bettong.stream_edition.Request | None = None) -> PhaseResult
 ```
 
-Records the attested candidate as the current edition in the ledger, then writes it to `publication_dir`, which
+For a first private hourly edition, an operator supplies `allow_private=True` and
+`bettong.stream_edition.Request(trust, deadline, reserve)`. Obtain the three SHA-256
+values for `bettong.stream_kit.Trust(claim, candidate, verification)` independently.
+The last two identify the successful ledger events. Use the original absolute monotonic
+deadline. The reservation callback must admit each additional byte allowance against
+the shared budget and keep it charged throughout the operation. It must raise on refusal.
+
+Choose an unused absolute child of an existing private directory outside the store.
+An occupied destination fails preflight with `stream_delivery_preflight`. A fresh
+path may then be supplied. Successful delivery installs `edition.json` and
+`evidence.csv` and sets only `stream_latest`. Subsequent phase calls refuse with
+`edition_committed`. For an interrupted delivery after the ledger commit, reopen
+the run and call `bettong.stream_edition.resume_delivery(run, destination, request,
+trusted_event=promotion_hash)` against the independently retained promotion event.
+A changed destination, failed binding or damaged file blocks recovery. The profile
+does not support corrections or public distribution.
+
+For evidence packs, omit `private_hourly`. The call records the attested candidate as the current edition in the ledger, then writes it to `publication_dir`, which
 must exist. The ledger event comes first, and it is added only if no other event was added since the gates were
 judged. The edition is `<slug>-<claim16>.json` and its files are `<slug>-<claim16>-<name>`. A superseded edition
 gets `<slug>-<old16>-retired.json`. Files already there must hold the same bytes. Running the call again finishes a

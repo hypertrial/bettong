@@ -422,7 +422,7 @@ each artifact, then authenticates the ordered manifest and inputs again before r
 after a start leaves possible exposure in the ledger. A state-write failure after success can retry only that
 state write under the committed head.
 
-Repeated exposure, correction, audit and promotion remain blocked for this profile. Separate development
+Repeated exposure, correction and public distribution remain blocked for this profile. Separate development
 operations exercise reference and certificate checks and replay. Their receipts carry
 no promotion authority. The optional version 2 batch envelope schedules up to eight concurrent native jobs
 within the supplied byte reservation. It returns ordered replies after joining each wave. The external
@@ -440,3 +440,29 @@ allocation to Lean. While selecting those checks, the coordinator hashes the com
 decision stream for every part against its committed digest, including unselected records. It returns
 a receipt only after complete replay and final reconciliation. A publication attestation needs its own
 independent draw after the publication candidate has been committed.
+
+## Private hourly delivery and replay
+
+A frozen independent answer digest for each part covers every reason, verdict and flag.
+The exact inconclusive count must agree with those answers. The first audit recomputes
+the decisions and checks coverage. Qualification binds controls, golden examples and
+the deterministic contradiction selection. After independent review, a candidate commits
+the exact CSV projection. A separate verifier session repeats the second read, rebuilds
+the results and checks the selection, findings, examples, controls, fresh reference
+draw and bounded Lean certificates. The verification receipt includes the attestation.
+
+The operator archives the verified ledger prefix and rebuilds the edition before staging
+its files. The expected-head promotion event binds the edition, private destination and
+charged checkpoint. Delivery installs the verified directory without replacement, then
+updates the private pointer and saved state. Recovery requires the independently trusted
+event and the exact predecessor, including failure charges. It never appends a second
+promotion.
+
+The inner replay inventory uses the verifier prefix as its ledger. The outer transport
+inventory contains the full ledger through promotion, the prefix, edition, delivery
+checkpoint and all required replay assets. `stream_promoted` authenticates the separate
+claim, candidate, verification, edition and promotion digests. Local issuance checks the
+actual delivery and final state. A portable replay rebuilds the decisions, audit, review
+selection, findings, CSV and edition from the authenticated files. Reader execution,
+session identity, source fidelity, independent checks and prior history remain outside
+that offline proof. This first-edition development flow has no correction authority.
