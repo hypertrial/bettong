@@ -115,6 +115,10 @@ def _validate(
             and (
                 (e.get("error") or {}).get("code") in ("interrupted", "write_failed")
                 or (
+                    e.get("action") == "check hourly formatter"
+                    and (e.get("error") or {}).get("code") == "stream_formatter_unsupported"
+                )
+                or (
                     e.get("action") == "check hourly commitment"
                     and (e.get("error") or {}).get("code") in ("candidate_mismatch", "same_session")
                 )

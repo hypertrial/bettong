@@ -123,7 +123,10 @@ def test_exact_candidate_is_returned():
     assert check(args) == args[0][-1]
 
 
-@pytest.mark.parametrize("code", ["interrupted", "write_failed", "candidate_mismatch", "same_session"])
+@pytest.mark.parametrize(
+    "code",
+    ["interrupted", "write_failed", "candidate_mismatch", "same_session", "stream_formatter_unsupported"],
+)
 def test_refused_attestation_retry_may_follow_candidate(code):
     events, pins, contract, manifest, claim, head, session = subject()
     events.append(
@@ -131,7 +134,9 @@ def test_refused_attestation_retry_may_follow_candidate(code):
             "phase": "attest_publication",
             "status": "failed",
             "error": {"code": code},
-            "action": "check hourly commitment",
+            "action": "check hourly formatter"
+            if code == "stream_formatter_unsupported"
+            else "check hourly commitment",
             "actor": {"role": "verifier", "session_id": "previous-verifier"},
             "inputs": {"contract": contract["content_sha256"], **pins},
             "outputs": {},
@@ -141,7 +146,7 @@ def test_refused_attestation_retry_may_follow_candidate(code):
     )
     args = events, pins, contract, manifest, claim, head, session
     assert check(args) == events[-2]
-    if code in ("candidate_mismatch", "same_session"):
+    if code in ("candidate_mismatch", "same_session", "stream_formatter_unsupported"):
         events[-1]["action"] = "verify hourly evidence"
         with pytest.raises(BettongError):
             check(args)

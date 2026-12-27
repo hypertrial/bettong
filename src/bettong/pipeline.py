@@ -695,6 +695,17 @@ def _phase[**P](
                     "build_publication_candidate",
                     "attest_publication",
                 )
+                if (
+                    reviewing
+                    and phase in ("build_publication_candidate", "attest_publication")
+                    and run.adapters.formatter is not None
+                ):
+                    run._action = "check hourly formatter"
+                    raise ValidationError(
+                        "The streaming profile requires the built-in CSV projection.",
+                        code="stream_formatter_unsupported",
+                        next_action="Reopen the investigation without a custom formatter.",
+                    )
                 if phase in ("build_audit_report", "qualify_investigation") or reviewing:
                     _check_second_identity(run)
                 _time_left(run)
@@ -4005,7 +4016,7 @@ def _stream_candidate(run: Run) -> PhaseResult:
     reviews = findings.judge_first_hourly(
         run.store, run.ledger.events(), run.contract, records, entries, actor=run.actor.session_id
     )
-    native.require(not _restrictions(run), "native_unsupported")
+    native.require(not _restrictions(run) and run.adapters.formatter is None, "native_unsupported")
     manifest = stream_candidate.build(
         run.store,
         run.contract,
@@ -4140,6 +4151,8 @@ def _stream_attest(
     native.require(
         run._judged_on == run.state.ledger_head == run.ledger.head()
         and _current(run) is None
+        and "evidence_csv" in saved["claim"]
+        and run.adapters.formatter is None
         and run.store.get_pointer("latest") is None
         and run.store.get_pointer("candidate") is None
         and not _restrictions(run)
@@ -4178,6 +4191,7 @@ def _stream_attest(
         run._judged_on,
         run.contract["extensions"]["x_native"]["checker"],
     )
+    receipt = stream_candidate.attest(receipt, rebuilt, run.actor)
     return PhaseResult("attest_publication", {"stream_verification": run.store.put_asset(receipt)}, receipt)
 
 

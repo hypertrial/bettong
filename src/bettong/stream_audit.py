@@ -122,13 +122,21 @@ def retryable_candidate(event: dict[str, Any]) -> bool:
     return (
         event["phase"] == "build_publication_candidate"
         and event.get("outputs") == {}
-        and (event.get("status"), (event.get("error") or {}).get("code"))
-        in {
-            ("blocked", "contradictions_unreviewed"),
-            ("blocked", "contradiction_in_doubt"),
-            ("failed", "interrupted"),
-            ("failed", "write_failed"),
-        }
+        and (
+            (
+                event.get("action") == "check hourly formatter"
+                and event.get("status") == "failed"
+                and (event.get("error") or {}).get("code") == "stream_formatter_unsupported"
+                and event.get("actor", {}).get("role") == "operator"
+            )
+            or (event.get("status"), (event.get("error") or {}).get("code"))
+            in {
+                ("blocked", "contradictions_unreviewed"),
+                ("blocked", "contradiction_in_doubt"),
+                ("failed", "interrupted"),
+                ("failed", "write_failed"),
+            }
+        )
     )
 
 

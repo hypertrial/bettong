@@ -8,7 +8,7 @@ from typing import Any
 
 from bettong import stream_decisions
 from bettong.canonical import canonical_json_bytes, digest_of
-from bettong.ledger import Ledger, RunState
+from bettong.ledger import STATEMENTS, Actor, Ledger, RunState, build_attestation, verify_attestation
 from bettong.store import Store
 from bettong.stream import _hash, _require
 from bettong.stream_lifecycle import retained_edition
@@ -63,7 +63,14 @@ def claim(audit: Row, qualification: Row, reviews: Row, root: str) -> Row:
 
 
 def build(
-    store: Store, contract: Row, pins: Mapping[str, str], reviews: Row, head: Row, deadline: float
+    store: Store,
+    contract: Row,
+    pins: Mapping[str, str],
+    reviews: Row,
+    head: Row,
+    deadline: float,
+    *,
+    include_csv: bool = True,
 ) -> Row:
     """Bind a freshly revalidated selection and adjudication to the complete edition."""
     audit = store.get_asset(pins["stream_audit"])
@@ -87,6 +94,10 @@ def build(
         stream_decisions._pack(store, pins["stream_results"], edition, deadline), len(edition.parts)
     )
     body = claim(audit, qualification, reviews, root)
+    if include_csv:
+        from bettong import stream_csv
+
+        body["evidence_csv"] = stream_csv.descriptor(store, contract, pins, deadline=deadline)
     return {
         "schema": "bettong.hourly-candidate/1",
         "status": "candidate",
@@ -154,6 +165,7 @@ def resume(
             prior,
             contract["extensions"]["x_native"]["checker"],
         )
+        check_attested(rebuilt, receipt, manifest, events, subject)
         _require(
             event["engine"] == subject["engine"]
             and event["investigation"] == state.investigation
@@ -308,3 +320,40 @@ def verification_receipt(
         "bindings": pins,
         "sample": sample,
     }
+
+
+def attest(receipt: Row, manifest: Row, actor: Actor) -> Row:
+    """Bind the required statements to the exact independent verification event payload."""
+    _require("evidence_csv" in manifest["claim"] and actor.session_id == receipt["session"])
+    _require(receipt["candidate"] == digest_of(manifest) and receipt["claim"] == manifest["claim_digest"])
+    statements = build_attestation(
+        subject_digest=receipt["claim"],
+        actor=actor,
+        statements=STATEMENTS,
+        ledger_ref=receipt["ledger_ref"],
+        finding_counts=manifest["claim"]["reviews"]["counts"],
+    )
+    return {**receipt, "attestation": statements}
+
+
+def check_attested(rebuilt: Row, receipt: Row, manifest: Row, events: list[Row], candidate: Row) -> None:
+    """Check the verifier's recorded identity. Older private diagnostics confer no authority."""
+    if "evidence_csv" in manifest["claim"]:
+        event = events[-1]
+        signed = receipt.get("attestation")
+        _require(type(signed) is dict and "native" not in signed)
+        assert isinstance(signed, dict)
+        verify_attestation(
+            signed,
+            subject_digest=manifest["claim_digest"],
+            operator_session_ids={e["actor"]["session_id"] for e in events[:-1]},
+        )
+        _require(
+            signed["ledger_ref"] == candidate["hash"] == rebuilt["ledger_ref"]
+            and signed["actor"] == event["actor"]
+            and signed["finding_counts"] == manifest["claim"]["reviews"]["counts"]
+            and signed["statements"] == list(STATEMENTS)
+            and event["engine"] == rebuilt["engine"]
+        )
+        rebuilt["attestation"] = signed
+    _require(canonical_json_bytes(rebuilt) == canonical_json_bytes(receipt))
