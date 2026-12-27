@@ -60,3 +60,14 @@ several:
 - All five keys are required and no others are allowed. Numbers are text in lowest terms, at most 1,000 characters.
 - Anything malformed gives `false`. So does JSON nested more than 10,000 deep, whatever
   `max_splits` allows. If a key is repeated, the last one counts, as in Python.
+
+## Projected comparisons
+
+`Bettong/Correspondence.lean` proves that a zero signed difference in every
+compared component gives joint prefix equality and conversely. It proves that
+the ordered slot model preserves occurrences and that a hit against a complete
+target cannot be missing a compared value. It also bounds the signed effect
+of every subset of selected substitutions separately for each component.
+`Bettong/Axioms.lean` checks these proofs. The model assumes agreed complete
+rows and common units. The Python implementation, receipt parser, source
+selection and unit conversions remain outside these proofs.

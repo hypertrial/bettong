@@ -20,6 +20,7 @@ import stat
 import sys
 import time
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -121,22 +122,30 @@ def _read_group(p: Any, group: int) -> Any:
     return result
 
 
-def _shape(t: Any, table: str, previous: str) -> str:
+@cache
+def _hour_layout() -> tuple[Any, Any, Any]:
+    """Fixed indices for a full row group. Never retain source data or validation results."""
     import pyarrow as pa
+    import pyarrow.compute as pc
+
+    first = pa.array(range(0, _MAX_GROUP, 24), type=pa.int32())
+    rows = pa.array(range(_MAX_GROUP), type=pa.int32())
+    daily = pc.divide(rows, pa.scalar(24, type=pa.int32()))
+    hours = pa.array([f"{h:02d}" for h in range(24)] * (_MAX_GROUP // 24))
+    return first, daily, hours
+
+
+def _shape(t: Any, table: str, previous: str) -> str:
     import pyarrow.compute as pc
 
     _check(all(c.null_count == 0 for c in t.columns))
     ids = t.column("unit").combine_chunks()
     if table == "hourly":
-        _check(len(ids) % 24 == 0)
-        indices = pa.array(range(len(ids)), type=pa.int32())
-        starts = pc.multiply(pc.divide(indices, 24), 24)
-        keys = pc.take(ids, pa.array(range(0, len(ids), 24), type=pa.int32()))
-        _check(pc.all(pc.equal(ids, pc.take(ids, starts))).as_py())
-        expected_hours = pa.array([f"{i:02d}" for i in range(24)])
-        _check(
-            pc.all(pc.equal(t.column("hour"), pc.take(expected_hours, pc.subtract(indices, starts)))).as_py()
-        )
+        _check(0 < len(ids) <= _MAX_GROUP and len(ids) % 24 == 0)
+        first, daily, hours = _hour_layout()
+        keys = pc.take(ids, first.slice(0, len(ids) // 24))
+        _check(ids.equals(pc.take(keys, daily.slice(0, len(ids)))))
+        _check(t.column("hour").combine_chunks().equals(hours.slice(0, len(ids))))
     else:
         keys = ids
     _check(len(keys) > 0 and pc.max(pc.binary_length(keys)).as_py() <= 128)
@@ -339,7 +348,7 @@ def reconstruct(
                     values = t.column("value").combine_chunks()
                     start = group * (_MAX_GROUP // 24)
                     end = start + len(values) // 24
-                    positions: list[int] = []
+                    bits = bytearray((len(values) + 7) // 8)
                     replacements: list[str] = []
                     while at < len(edits) and edits[at][0] < end:
                         n, value = edits[at]
@@ -348,12 +357,13 @@ def reconstruct(
                         key = t.column("unit")[position].as_py()
                         _check("\n" not in key and "\r" not in key)
                         selected.update((key + "\n").encode("ascii"))
-                        positions.append(position)
+                        # Edits are strictly increasing and _shape requires 24 rows
+                        # per unit. Arrow consumes replacements in this same order.
+                        bits[position // 8] |= 1 << (position % 8)
                         replacements.append(value)
                         at += 1
-                    if positions:
-                        indices = pa.array(range(len(values)), type=pa.int32())
-                        mask = pc.is_in(indices, value_set=pa.array(positions, type=pa.int32()))
+                    if replacements:
+                        mask = pa.Array.from_buffers(pa.bool_(), len(values), [None, pa.py_buffer(bits)])
                         replaced = pc.replace_with_mask(
                             values, mask, pa.array(replacements, type=pa.string())
                         )

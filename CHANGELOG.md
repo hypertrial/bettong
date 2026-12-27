@@ -2,6 +2,8 @@
 
 ## 3.0.0.dev0
 
+- Compare ordered reports, retain ties and missing slots, and replay private projected comparisons from a trusted digest. Calculate strict mean tolerances and signed substitution effects.
+
 - Replay both hourly editions from a private kit and recover a corrected delivery after interruption.
 
 - Bind private corrected hourly candidates and their independent attestation to both editions.

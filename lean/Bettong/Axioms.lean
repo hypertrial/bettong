@@ -1,3 +1,4 @@
+import Bettong.Correspondence
 import Bettong.Fast
 
 /-! The build fails if a proof is unfinished (`sorryAx`) or rests on anything but Lean's usual three axioms. -/
@@ -31,3 +32,27 @@ import Bettong.Fast
 
 /-- info: 'Bettong.Fast.normalizeTerms_unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Bettong.Fast.normalizeTerms_unique
+
+/-- info: 'BettongCorrespondence.joint_iff_prefix' depends on axioms: [propext] -/
+#guard_msgs in #print axioms BettongCorrespondence.joint_iff_prefix
+
+/-- info: 'BettongCorrespondence.zeroPrefix_iff_joint' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongCorrespondence.zeroPrefix_iff_joint
+
+/-- info: 'BettongCorrespondence.positions_length' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongCorrespondence.positions_length
+
+/-- info: 'BettongCorrespondence.positions_occurrences' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongCorrespondence.positions_occurrences
+
+/-- info: 'BettongCorrespondence.position_hit_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongCorrespondence.position_hit_iff
+
+/-- info: 'BettongCorrespondence.hit_not_missing' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongCorrespondence.hit_not_missing
+
+/-- info: 'BettongCorrespondence.subset_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongCorrespondence.subset_bounds
+
+/-- info: 'BettongCorrespondence.selected_is_lower_plus_upper' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms BettongCorrespondence.selected_is_lower_plus_upper
