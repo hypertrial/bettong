@@ -308,7 +308,7 @@ def test_a_number_that_is_equal_in_value_but_not_in_text_differs(tmp_path: Path,
     assert differences(lab)["rows"]["counts"] == {"published": both(1, 1)}
 
 
-def test_spaces_at_the_ends_of_a_value_do_not_count(tmp_path: Path) -> None:
+def test_spaces_at_the_ends_of_a_value_block_decisions(tmp_path: Path) -> None:
     lab = make(tmp_path / "lab")
     lab.adapters["reader"] = first_reader(
         lambda rows: [
@@ -319,7 +319,10 @@ def test_spaces_at_the_ends_of_a_value_do_not_count(tmp_path: Path) -> None:
     said["rows"]["widget-1"]["published"] = [{"mean": "  2"}]
     tell(lab.root, said)
 
-    lab.reach(COMPARE)
+    found = differences(lab)
+    assert found["rows"]["counts"] == {"published": both(3, 3), "readings": both(3, 3)}
+    assert found["pairs"] == {"counts": {}, "first": []}
+    assert all(event["phase"] != "results_started" for event in lab.ledger.events())
 
 
 @pytest.mark.parametrize(("theirs", "agrees"), [("NA", True), ("", False), ("0", False), ("na", False)])

@@ -1220,6 +1220,10 @@ def test_the_budget_of_runtime_ends_while_the_packs_are_read(
     at: Stage, eager: None, started: list[Any], monkeypatch: pytest.MonkeyPatch, phase: str, workers: int
 ) -> None:
     lab = at({AUDIT: CHECK, CANDIDATE: REVIEW}[phase])
+    # A cold module fixture can start workers while preparing earlier phases.
+    assert all(process.returncode is not None for process in started)
+    assert not has_children()
+    started.clear()
     clock = Clock()
     monkeypatch.setattr(pipeline.time, "monotonic", clock)
     with opened(lab, workers) as run:

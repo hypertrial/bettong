@@ -452,7 +452,7 @@ def test_points_that_hold(point):
         [],
         "00",
         {"0": 1, "1": 2},
-        {"0", "1"},
+        pytest.param({"0", "1"}, id="unordered-set"),
         None,
         0,
         [0, 0],
