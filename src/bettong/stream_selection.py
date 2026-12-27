@@ -7,7 +7,10 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from bettong.stream_review import HistoricalRows
 
 from bettong import review
 from bettong.canonical import digest_of, loads_strict
@@ -32,6 +35,7 @@ class Selection:
         _require(set(self.bases) == set(_CLAIMS) and all(len(b) == 1 for b in self.bases.values()))
         self.expected = contradictions
         self.seen = 0
+        self.history: HistoricalRows | None = None
         self.deadline = deadline
         self.counts: Counter[Key] = Counter()
         self.best: dict[Key, list[tuple[str, str, Row, Row]]] = defaultdict(list)
@@ -61,7 +65,12 @@ class Selection:
     def part(self, directory: Path, artifact: Path, result: Row) -> None:
         from bettong import stream_review
 
-        for record in stream_review.records(directory, artifact, result, self.deadline):
+        records = (
+            stream_review.records(directory, artifact, result, self.deadline, history=self.history)
+            if self.history is not None
+            else stream_review.records(directory, artifact, result, self.deadline)
+        )
+        for record in records:
             self.seen += 1
             _require(self.seen <= self.expected and time.monotonic() < self.deadline)
             unit = record["subject"]["ref"]

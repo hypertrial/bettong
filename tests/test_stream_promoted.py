@@ -50,7 +50,12 @@ def test_replay_requires_matching_inventory_edition_and_stable_head(tmp_path, mo
         policy=object(),
         events=events,
     )
-    monkeypatch.setattr(stream_promoted, "_checked", lambda *args: checked)
+
+    def local(*args, archived):
+        assert archived is False
+        return checked
+
+    monkeypatch.setattr(stream_promoted, "_checked", local)
     monkeypatch.setattr(stream_promoted.stream_transfer, "snapshot", lambda *args, **kwargs: {})
     rebuilt = edition if fault != "edition" else {"claim": {"evidence_csv": {"sha256": "f" * 64, "bytes": 4}}}
     monkeypatch.setattr(stream_promoted.stream_edition, "prepare", lambda *args, **kwargs: rebuilt)

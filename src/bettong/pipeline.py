@@ -37,9 +37,11 @@ from bettong import (
     stream_correction,
     stream_decisions,
     stream_edition,
+    stream_followup,
     stream_lifecycle,
     stream_plan,
     stream_readers,
+    stream_replacement,
     stream_selection,
     stream_successor,
 )
@@ -435,7 +437,7 @@ class Run:
                     next_action="Restore the state file saved for this contract, or remove it to start clean.",
                 )
             usage = Usage.from_dict(state.counters)
-            if stream_plan.active(contract):
+            if stream_plan.active(contract) and not stream_plan.delta_mode(contract):
                 from bettong import stream_candidate
 
                 state = stream_candidate.resume(store, ledger, state, state_path, events, contract=contract)
@@ -629,9 +631,34 @@ def _phase[**P](
         opening = stream_plan.active(run._opened_contract) and phase == "open_correction"
         continuing = not opening and stream_plan.delta_mode(run._opened_contract)
         successor = continuing and phase == "check_population"
-        if not successor and not opening:
+        replacement = continuing and phase == "promote_publication"
+        followup = continuing and phase in (
+            "build_audit_report",
+            "qualify_investigation",
+            "review_sheets",
+            "review_contradictions",
+            "build_publication_candidate",
+            "attest_publication",
+        )
+        if not successor and not opening and not followup and phase != "promote_publication":
             native.require(kwargs.get("private_hourly") is None, "native_unsupported")
-        if successor:
+        if replacement:
+            delivery = kwargs.get("private_hourly")
+            native.require(
+                isinstance(delivery, stream_replacement.Request) and kwargs.get("allow_private") is True,
+                "native_unsupported",
+            )
+            assert isinstance(delivery, stream_replacement.Request)
+            stream_replacement.preflight(run, delivery)
+        elif followup:
+            receipt = kwargs.get("private_hourly")
+            native.require(isinstance(receipt, stream_followup.Request), "native_unsupported")
+            assert isinstance(receipt, stream_followup.Request)
+            stream_followup.require(run, receipt, phase)
+            if phase == "attest_publication":
+                _corrected_subject(run, kwargs.get("trusted_claim"), kwargs.get("trusted_head"))
+            native.require(run.state.counters == run.usage.to_dict())
+        elif successor:
             request = kwargs.get("private_hourly")
             native.require(isinstance(request, stream_correction.Request), "native_unsupported")
             assert isinstance(request, stream_correction.Request)
@@ -655,6 +682,13 @@ def _phase[**P](
         run._kept, run._judged_on, run._then, run._aside, run._program = {}, None, None, False, None
         run._stream_lean = {}
         inputs = {"contract": run.state.contract_content_sha256}
+        bind_early = (
+            replacement or followup and phase in ("build_publication_candidate", "attest_publication")
+        )
+        if bind_early:
+            # Even an interruption during the first example check must leave
+            # a retry bound to the same qualified inputs.
+            inputs.update(_established(run, phase))
         if phase in (
             "review_contradictions",
             "record_finding",
@@ -672,6 +706,12 @@ def _phase[**P](
         run._started = time.monotonic()
 
         def append(outputs: Mapping[str, str], error: BettongError | None = None) -> dict[str, Any]:
+            # Bind the operator-supplied inventory even on an early failure. It
+            # belongs to the attempt, not the verifier's saved predecessor state.
+            event_inputs = inputs
+            if replacement:
+                assert isinstance(delivery, stream_replacement.Request)
+                event_inputs = {**inputs, "paired_inventory": delivery.inventory}
             if run._stream_marker is not None:
                 inputs["results_started"] = run._stream_marker
                 if error is not None:
@@ -688,7 +728,7 @@ def _phase[**P](
                 run.actor,
                 phase,
                 run._action,
-                inputs=inputs,
+                inputs=event_inputs,
                 outputs=outputs,
                 error=error,
                 expected_head=run._judged_on if error is None or continuing else None,
@@ -730,7 +770,7 @@ def _phase[**P](
                     run._judged_on = run.ledger.head() or {}
                 if stream_plan.active(run.contract) and phase == "review_sheets":
                     inputs.update(_established(run, "review_contradictions"))
-                else:
+                elif not bind_early:
                     inputs.update(_established(run, phase))
                 reviewing = stream_plan.active(run.contract) and phase in (
                     "review_sheets",
@@ -768,7 +808,17 @@ def _phase[**P](
             finally:
                 _charge_runtime(run)
             _require_contract_identity(run)
-            if continuing and not successor:
+            if replacement:
+                assert isinstance(delivery, stream_replacement.Request)
+                native.require(
+                    run.ledger.head() == run._judged_on == run.state.ledger_head
+                    and run.store.get_pointer("stream_latest") == delivery.paired.previous.edition
+                    and time.monotonic() < delivery.deadline
+                )
+            elif followup:
+                assert isinstance(receipt, stream_followup.Request)
+                stream_followup.require(run, receipt, phase)
+            elif continuing and not successor:
                 stream_correction.require_opening(run, phase)
             if successor:
                 native.require(
@@ -777,9 +827,13 @@ def _phase[**P](
                     and run.store.get_pointer("stream_latest") == run.state.digests["supersedes"]
                 )
             checkpoint = phase + "_charge" if continuing else None
-            if phase == "build_publication_candidate" and "stream_candidate" in result.outputs:
+            if (
+                not continuing
+                and phase == "build_publication_candidate"
+                and "stream_candidate" in result.outputs
+            ):
                 checkpoint = "stream_checkpoint"
-            elif phase == "attest_publication" and "stream_verification" in result.outputs:
+            elif not continuing and phase == "attest_publication" and "stream_verification" in result.outputs:
                 checkpoint = "verification_checkpoint"
             elif phase == "open_correction" and "stream_history" in result.outputs:
                 checkpoint = "correction_checkpoint"
@@ -872,7 +926,14 @@ def _phase[**P](
                 run.state = replace(run.state, counters=run.usage.to_dict())
                 run.state.save(run.state_path)
                 charge = run.store.put_asset(asdict(run.state))
-                run._kept = {phase + "_charge": charge}
+                kept = (
+                    run._kept
+                    if phase == "qualify_investigation"
+                    and isinstance(error, BlockedError)
+                    and error.code == "not_qualified"
+                    else {}
+                )
+                run._kept = {**kept, phase + "_charge": charge}
                 run._commit_pending = True
             try:
                 run.state = replace(run.state, ledger_head=append(run._kept, error))
@@ -3504,7 +3565,9 @@ def _hash_sources(run: Run) -> None:
 
 
 @_phase
-def build_audit_report(run: Run, *, window: str) -> PhaseResult:
+def build_audit_report(
+    run: Run, *, window: str, private_hourly: stream_followup.Request | None = None
+) -> PhaseResult:
     """Audit the evidence against the pairs of the frame, and store the asset "audit".
 
     Params: window describes the period covered. The frame kind follows the contract mode. Low coverage is
@@ -3520,7 +3583,7 @@ def build_audit_report(run: Run, *, window: str) -> PhaseResult:
     and the errors of build_audit, the reader and every phase.
     """
     if stream_plan.active(run.contract):
-        return _stream_first_audit(run, window)
+        return _stream_report(run, window, private_hourly)
     outputs: dict[str, str] = {}
     if _needs_verdicts(run):
         _, outputs["second_verdicts"] = _read_again(
@@ -3532,9 +3595,9 @@ def build_audit_report(run: Run, *, window: str) -> PhaseResult:
     return PhaseResult("build_audit_report", outputs, data)
 
 
-def _stream_first_audit(run: Run, window: str) -> PhaseResult:
-    """Rebuild only the initial hourly exposure. Keep the legacy pack path separate."""
-    report = _stream_projection(run, window)
+def _stream_report(run: Run, window: str, request: stream_followup.Request | None) -> PhaseResult:
+    """Rebuild the complete private exposure, including prior evidence on correction."""
+    report = _stream_projection(run, window, request=request)
     outputs = {"stream_audit": run.store.put_asset(report)}
     return PhaseResult(
         "build_audit_report",
@@ -3548,6 +3611,7 @@ def _stream_projection(
     window: str,
     *,
     selection: stream_selection.Selection | None = None,
+    request: stream_followup.Request | None = None,
     reviewing: bool = False,
     verification: stream_audit.Verification | None = None,
 ) -> dict[str, Any]:
@@ -3557,12 +3621,20 @@ def _stream_projection(
     events = run.ledger.events()
     if verification is not None:
         events = verification.before(events)
-    suffix = stream_audit.review_suffix if reviewing else stream_audit.qualification_suffix
+    suffix = (
+        partial(stream_audit.review_suffix, corrected=request is not None)
+        if reviewing
+        else stream_audit.qualification_suffix
+    )
     native.require(
         (stream_audit.audit_suffix if selection is None else suffix)(events, terminal["seq"]),
         "native_unsupported",
     )
     deadline = time.monotonic() + min(3600.0, _time_left(run))
+    if request is not None:
+        active = verification.events if verification else events
+        native.require(request.terminal == terminal["hash"] and request.head == active[-1]["hash"])
+        deadline = min(deadline, request.prior.deadline)
     _check_sources_on_disk(run.folder, run.contract)
     spec = stream_readers.validate(run.contract, run.folder)
     example = _worked_facts(run)
@@ -3587,6 +3659,7 @@ def _stream_projection(
                 example=example,
                 restrictions=restrictions,
                 select=selection.part if selection is not None else None,
+                prior=request.prior if request else None,
                 reviewing=reviewing,
                 verification=verification,
             )
@@ -3600,9 +3673,11 @@ def _stream_projection(
     return report
 
 
-def _stream_qualify(run: Run, golden_path: Path) -> PhaseResult:
-    """Check the first hourly exposure. A passing receipt cannot authorize publication."""
-    results, entries, _ = _stream_evaluate(run, golden_path)
+def _stream_qualify(
+    run: Run, golden_path: Path, request: stream_followup.Request | None = None
+) -> PhaseResult:
+    """Check an hourly exposure. A passing receipt cannot authorize publication."""
+    results, entries, _ = _stream_evaluate(run, golden_path, request=request)
     review_digest = run.store.put_asset(entries)
     native.require(review_digest == results["review"])
     failures = results["failures"]
@@ -3616,6 +3691,8 @@ def _stream_evaluate(
     golden_path: Path,
     *,
     qualified: dict[str, Any] | None = None,
+    history: Any = None,
+    request: stream_followup.Request | None = None,
     verification: stream_audit.Verification | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     native.require("x_stream_truth" in run.contract["extensions"], "native_unsupported")
@@ -3625,9 +3702,15 @@ def _stream_evaluate(
     native.require("stream_audit" in run.state.digests, "audit_mismatch")
     receipt = run.state.digests["stream_audit"]
     latest = next(e for e in reversed(run.ledger.events()) if e["phase"] == "build_audit_report")
-    native.require(prior == latest and prior["outputs"] == {"stream_audit": receipt})
+    audit_outputs = {"stream_audit": receipt}
+    if request is not None:
+        audit_outputs["build_audit_report_charge"] = run.state.digests["build_audit_report_charge"]
+    native.require(prior == latest and prior["outputs"] == audit_outputs)
     signed = _load(run, "stream_audit")
-    native.require(signed["schema"] == "bettong.hourly-first-audit/1")
+    native.require(
+        signed["schema"]
+        == ("bettong.hourly-corrected-audit/1" if request else "bettong.hourly-first-audit/1")
+    )
     results, _, _ = _regression_checks(run, golden_path)
     expected = signed["verdict_totals"]["UNSAT"]
     run.store._reserve(stream_selection.scratch_bytes(expected))
@@ -3639,10 +3722,14 @@ def _stream_evaluate(
                 stream_selection.Selection(run.contract, Path(temp) / "review.sqlite", expected, deadline)
             ) as selection,
         ):
+            if history is not None:
+                native.require(request is not None and qualified is not None)
+                selection.history = history
             report = _stream_projection(
                 run,
                 signed["frame"]["window"],
                 selection=selection,
+                request=request,
                 reviewing=qualified is not None,
                 verification=verification,
             )
@@ -3664,7 +3751,9 @@ def _stream_evaluate(
     native.require(run.store.get_asset(receipt) == signed)
     review_digest = digest_of(entries)
     results.update(
-        schema="bettong.hourly-first-qualification/1",
+        schema="bettong.hourly-corrected-qualification/1"
+        if request
+        else "bettong.hourly-first-qualification/1",
         contract=run.state.contract_content_sha256,
         audit=receipt,
         results=report["inputs"]["stream_results"],
@@ -3677,7 +3766,12 @@ def _stream_evaluate(
 
 
 def _stream_selected(
-    run: Run, *, for_candidate: bool = False, verification: stream_audit.Verification | None = None
+    run: Run,
+    *,
+    for_candidate: bool = False,
+    history: Any = None,
+    verification: stream_audit.Verification | None = None,
+    request: stream_followup.Request | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Rebuild a successful qualification under the current independent review session."""
     events = run.ledger.events()
@@ -3687,10 +3781,11 @@ def _stream_selected(
     native.require(proof is not None and run._judged_on == run.ledger.head(), "findings_missing")
     assert proof is not None
     pins = run.state.digests
+    names = {"review", "stream_qualification"}
+    if request is not None:
+        names.add("qualify_investigation_charge")
     native.require(
-        proof["seq"] >= 2
-        and proof["outputs"].keys() == {"review", "stream_qualification"}
-        and proof["outputs"].items() <= pins.items(),
+        proof["seq"] >= 2 and proof["outputs"].keys() == names and proof["outputs"].items() <= pins.items(),
         "findings_missing",
     )
     prior = events[proof["seq"] - 2]
@@ -3701,7 +3796,10 @@ def _stream_selected(
         if event["phase"] == "build_publication_candidate":
             from bettong.stream_audit import retryable_candidate
 
-            native.require(retryable_candidate(event) and event["inputs"] == expected, "findings_missing")
+            native.require(
+                retryable_candidate(event, corrected=request is not None) and event["inputs"] == expected,
+                "findings_missing",
+            )
             continue
         native.require(event["phase"] in ("review_sheets", "review_contradictions"), "findings_missing")
         if event["status"] == "ok":
@@ -3717,7 +3815,14 @@ def _stream_selected(
     _check_sources_on_disk(run.folder, run.contract)
     _check_example_verdicts(run)
     golden = run.store.raw_path(run.contract["regression"]["golden_sha256"])
-    rebuilt, current, records = _stream_evaluate(run, golden, qualified=bound, verification=verification)
+    rebuilt, current, records = _stream_evaluate(
+        run,
+        golden,
+        qualified=bound,
+        verification=verification,
+        request=request,
+        **({"history": history} if history is not None else {}),
+    )
     native.require(
         digest_of(rebuilt) == pins["stream_qualification"]
         and canonical_json_bytes(receipt) == canonical_json_bytes(rebuilt)
@@ -3845,7 +3950,9 @@ def _checked_audit(run: Run) -> dict[str, Any]:
 
 
 @_phase
-def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
+def qualify_investigation(
+    run: Run, *, golden_path: Path, private_hourly: stream_followup.Request | None = None
+) -> PhaseResult:
     """Run every gate that needs no attestation, and store the asset "qualification".
 
     The gates are those of can_promote, on an audit rebuilt from the evidence, and a replay of every decisive
@@ -3878,7 +3985,7 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     if _has_example(run.contract):
         _check_example_verdicts(run)
     if stream_plan.active(run.contract):
-        return _stream_qualify(run, golden_path)
+        return _stream_qualify(run, golden_path, private_hourly)
     results = _evaluate(run, "qualification", golden_path)
     entries = review.select_entries(run.contract, _review_records(run, _load(run, "audit")))
     run._kept["review"] = run.store.put_asset(entries)
@@ -4122,7 +4229,9 @@ def _replay(run: Run, record: Mapping[str, Any], under: Replayer, *, raw_lab: bo
 
 
 @_phase
-def build_publication_candidate(run: Run) -> PhaseResult:
+def build_publication_candidate(
+    run: Run, *, private_hourly: stream_followup.Request | None = None
+) -> PhaseResult:
     """Build the manifest and its files from the evidence, which must be that of the audit, and store the asset
     "manifest". The CSV is written in pieces.
 
@@ -4137,6 +4246,8 @@ def build_publication_candidate(run: Run) -> PhaseResult:
     build_manifest, Store and every phase.
     """
     if stream_plan.active(run.contract):
+        if private_hourly is not None:
+            return _corrected_candidate(run, private_hourly)
         return _stream_candidate(run)
     preliminary = run.contract["mode"] == "exploratory"
     if preliminary and not run.contract["publication"]["allow_preliminary"]:
@@ -4168,6 +4279,69 @@ def build_publication_candidate(run: Run) -> PhaseResult:
     check = partial(validate_manifest, contract=run.contract)
     run._then = partial(run.store.set_pointer, "candidate", outputs["manifest"], check)
     return PhaseResult("build_publication_candidate", outputs, {"manifest": manifest})
+
+
+def _corrected_candidate(run: Run, request: stream_followup.Request) -> PhaseResult:
+    """Build a new claim after fresh review, including changed historical row relevance."""
+    manifest = _corrected_manifest(run, stream_followup.with_capacity(request))
+    outputs = {"stream_candidate": run.store.put_asset(manifest), "claim": manifest["claim_digest"]}
+    return PhaseResult("build_publication_candidate", outputs, {"manifest": manifest})
+
+
+def _corrected_manifest(
+    run: Run,
+    request: stream_followup.Request,
+    verification: stream_audit.Verification | None = None,
+) -> dict[str, Any]:
+    """Rebuild the same logical claim at its original review head for both sessions."""
+    from bettong import stream_corrected, stream_review
+
+    events = run.ledger.events()
+    head = run._judged_on
+    native.require(head == run.ledger.head() and head is not None and head["hash"] == request.head)
+    assert head is not None
+    terminal = next(_proofs(run, "check_population"), None)
+    native.require(terminal is not None and terminal["hash"] == request.terminal)
+    assert terminal is not None
+    if verification:
+        before = verification.before(events)
+        head = {"seq": len(before), "hash": before[-1]["hash"]}
+    history = stream_review.HistoricalRows(
+        {
+            ruling.item["target"]["unit"]
+            for ruling in findings.rulings(run.store, events[: terminal["seq"]]).values()
+            if ruling.item["target"]["unit"] is not None
+        }
+    )
+    entries, records = _stream_selected(
+        run, for_candidate=True, request=request, history=history, verification=verification
+    )
+    reviews = findings.judge_corrected_hourly(
+        run.store,
+        events,
+        run.contract,
+        records,
+        entries,
+        actor=run.actor.session_id,
+        terminal={"hash": request.terminal, "seq": terminal["seq"]},
+        historical_rows=history.complete(),
+    )
+    native.require(not _restrictions(run) and run.adapters.formatter is None, "native_unsupported")
+    pins = _established(run, "build_publication_candidate")
+    deadline = min(request.prior.deadline, time.monotonic() + _time_left(run))
+    with tempfile.TemporaryDirectory(dir=run.store.root.parent) as temp:
+        manifest = stream_corrected.build(
+            run.store,
+            run.contract,
+            pins,
+            reviews,
+            head,
+            deadline,
+            work=Path(temp),
+            reserve=request.prior.reserve,
+        )
+    native.require(run.ledger.events() == events and time.monotonic() < deadline)
+    return manifest
 
 
 def _stream_candidate(run: Run) -> PhaseResult:
@@ -4291,6 +4465,94 @@ def _require_succession(run: Run, claim: str | None = None) -> None:
         )
 
 
+def _corrected_subject(run: Run, trusted_claim: object, trusted_head: object) -> dict[str, Any]:
+    from bettong import stream_corrected_subject
+
+    if not isinstance(trusted_claim, str) or not isinstance(trusted_head, dict):
+        raise ValidationError("Corrected candidate trust is missing.", code="candidate_mismatch")
+    return stream_corrected_subject.validate(
+        run.ledger.events(),
+        run.state.digests,
+        run.contract,
+        _load(run, "stream_candidate"),
+        trusted_claim,
+        trusted_head,
+        run.actor.session_id,
+    )
+
+
+def _attest_correction(
+    run: Run,
+    golden: Path,
+    trusted_claim: str | None,
+    trusted_head: Mapping[str, Any] | None,
+    request: stream_followup.Request,
+) -> PhaseResult:
+    """Independently reread, recompute and attest an already committed correction."""
+    from bettong import stream_candidate, stream_corrected
+
+    request = stream_followup.with_capacity(request)
+    event = _corrected_subject(run, trusted_claim, trusted_head)
+    events = run.ledger.events()
+    pins = run.state.digests
+    saved = _load(run, "stream_candidate")
+    head = run._judged_on
+    deadline = min(request.prior.deadline, time.monotonic() + _time_left(run))
+    native.require(
+        head is not None
+        and head == run.state.ledger_head == run.ledger.head()
+        and head["hash"] == request.head
+        and run.adapters.formatter is None
+        and not _restrictions(run)
+        and file_sha256(golden) == run.contract["regression"]["golden_sha256"],
+        "candidate_mismatch",
+    )
+    assert head is not None
+    run._action = "verify corrected hourly evidence"
+    verification = stream_audit.Verification(events, event, partial(_charge_solver, run))
+    sources = stream_lifecycle.source_map(run.contract, run.store, pins)
+    native.require(sources and set(sources) == {source["sha256"] for source in _load(run, "sources")})
+    for source in sources.values():
+        source.check(run.store, deadline)
+    _check_sources_on_disk(run.folder, run.contract)
+    facts, program = _read_example_twice(run)
+    native.require(digest_of(facts) == pins["example"] and program == pins["second_reader_program"])
+    outputs, reread = stream_lifecycle.run_phase(
+        "compare_readers",
+        run.contract,
+        run.folder,
+        run.store,
+        pins,
+        workers=run.workers.count,
+        deadline=min(deadline, time.monotonic() + run.contract["second_reader"]["timeout_seconds"]),
+    )
+    native.require(outputs == {"stream_agreements": pins["stream_agreements"]}, "readers_disagree")
+    rebuilt = _corrected_manifest(run, request, verification)
+    native.require(
+        canonical_json_bytes(saved) == canonical_json_bytes(rebuilt)
+        and digest_of(rebuilt) == pins["stream_candidate"]
+        and not _restrictions(run)
+        and events == run.ledger.events()
+        and sources == stream_lifecycle.source_map(run.contract, run.store, pins)
+    )
+    for source in sources.values():
+        source.check(run.store, deadline)
+    _check_sources_on_disk(run.folder, run.contract)
+    run.store.check_asset(pins["stream_candidate"])
+    receipt = stream_corrected.verification_receipt(
+        rebuilt,
+        event,
+        verification.sample,
+        reread,
+        run.actor.session_id,
+        head,
+        run.contract["extensions"]["x_native"]["checker"],
+    )
+    receipt = stream_candidate.attest(receipt, rebuilt, run.actor)
+    native.require(time.monotonic() < deadline)
+    return PhaseResult("attest_publication", {"stream_verification": run.store.put_asset(receipt)}, receipt)
+
+
 def _stream_attest(
     run: Run, golden: Path, trusted_claim: str | None, trusted_head: Mapping[str, Any] | None
 ) -> PhaseResult:
@@ -4369,6 +4631,7 @@ def attest_publication(
     golden_path: Path,
     trusted_claim: str | None = None,
     trusted_head: Mapping[str, Any] | None = None,
+    private_hourly: stream_followup.Request | None = None,
 ) -> PhaseResult:
     """Run every check again in the verifier's session, then sign the candidate's claim digest.
 
@@ -4391,6 +4654,8 @@ def attest_publication(
     compare_readers, qualify_investigation, validate_manifest and every phase.
     """
     if stream_plan.active(run.contract):
+        if private_hourly is not None:
+            return _attest_correction(run, golden_path, trusted_claim, trusted_head, private_hourly)
         return _stream_attest(run, golden_path, trusted_claim, trusted_head)
     native.require(trusted_claim is None and trusted_head is None, "native_unsupported")
     if run.actor.session_id in _operating_sessions(run) | {_maker_session(run)}:
@@ -4525,15 +4790,15 @@ def promote_publication(
     *,
     publication_dir: Path,
     allow_private: bool = False,
-    private_hourly: stream_edition.Request | None = None,
+    private_hourly: stream_edition.Request | stream_replacement.Request | None = None,
 ) -> PhaseResult:
     """Record the attested candidate as the current edition and write it to publication_dir.
 
     Private hourly delivery needs allow_private, a trusted private_hourly request and a NEW absolute
     child of an existing private directory outside the store. Delivery includes edition.json and, unless
     the frozen synthetic contract commits to on-demand CSV delivery, evidence.csv.
-    If interrupted after the ledger commit, reopen and use stream_edition.resume_delivery with the trusted
-    promotion event. The private stream_latest pointer does not activate public distribution.
+    After a ledger commit interruption, reopen with the trusted promotion event. Use
+    stream_edition.resume_delivery for originals and stream_replacement.resume_delivery for corrections. The private stream_latest pointer does not activate public distribution.
 
     For the small-frame format publication_dir must already exist.
 
@@ -4568,6 +4833,9 @@ def promote_publication(
                 code="stream_delivery_preflight",
                 next_action="Provide the independent trust anchor, deadline and reservation.",
             )
+        if isinstance(private_hourly, stream_replacement.Request):
+            native.require(stream_plan.delta_mode(run.contract), "native_unsupported")
+            return stream_replacement.stage(run, publication_dir, private_hourly)
         return stream_edition.stage(run, publication_dir, private_hourly)
     native.require(private_hourly is None, "native_unsupported")
     run._judged_on = run.ledger.head()  # read before anything is judged
@@ -5104,9 +5372,9 @@ def _fresh(run: Run, manifest: Mapping[str, Any], *, event: Mapping[str, Any] | 
         )
 
 
-def _selected(run: Run) -> list[dict[str, Any]]:
+def _selected(run: Run, request: stream_followup.Request | None = None) -> list[dict[str, Any]]:
     if stream_plan.active(run.contract):
-        return _stream_selected(run)[0]
+        return _stream_selected(run, request=request)[0]
     if not next(_proofs(run, "qualify_investigation"), None):
         raise PreconditionError(
             "contradiction review requires qualification",
@@ -5123,7 +5391,9 @@ def _selected(run: Run) -> list[dict[str, Any]]:
     return entries
 
 
-def _submit(run: Run, path: Path, *, rule: bool) -> PhaseResult:
+def _submit(
+    run: Run, path: Path, *, rule: bool, request: stream_followup.Request | None = None
+) -> PhaseResult:
     events = _events_of(run.ledger, run.contract["investigation"])
     submitted = findings.submitted(
         run.store,
@@ -5132,7 +5402,7 @@ def _submit(run: Run, path: Path, *, rule: bool) -> PhaseResult:
         run.folder,
         path,
         run.actor.session_id,
-        None if rule else _selected(run),
+        None if rule else _selected(run, request),
     )
     run._aside = rule or "manifest" in run.state.digests
     return PhaseResult(
@@ -5143,13 +5413,15 @@ def _submit(run: Run, path: Path, *, rule: bool) -> PhaseResult:
 
 
 @_phase
-def review_contradictions(run: Run, findings_path: Path) -> PhaseResult:
+def review_contradictions(
+    run: Run, findings_path: Path, *, private_hourly: stream_followup.Request | None = None
+) -> PhaseResult:
     """Record one falsifier session's JSON list of findings for a qualified run.
 
     Partial lists count only for their entries. Raises finding_invalid, citation_not_found, same_session,
     findings_missing and the errors of every phase. Stores the complete findings privately and logs their digest.
     """
-    return _submit(run, findings_path, rule=False)
+    return _submit(run, findings_path, rule=False, request=private_hourly)
 
 
 @_phase
@@ -5163,7 +5435,9 @@ def record_finding(run: Run, finding_path: Path) -> PhaseResult:
 
 
 @_phase
-def review_sheets(run: Run, directory: Path) -> PhaseResult:
+def review_sheets(
+    run: Run, directory: Path, *, private_hourly: stream_followup.Request | None = None
+) -> PhaseResult:
     """Write private JSON review sheets for a qualified run outside Git, in a new or empty directory.
 
     The session must be an independent falsifier. Raises same_session, restricted_source, phase_out_of_order,
@@ -5174,7 +5448,7 @@ def review_sheets(run: Run, directory: Path) -> PhaseResult:
     findings.independent(events, run.actor.session_id)
     selected_rows = None
     if stream_plan.active(run.contract):
-        entries, selected_rows = _stream_selected(run)
+        entries, selected_rows = _stream_selected(run, request=private_hourly)
     else:
         entries = _selected(run)
     prior = findings.rulings(run.store, events)

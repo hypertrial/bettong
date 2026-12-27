@@ -2,6 +2,12 @@
 
 ## 3.0.0.dev0
 
+- Replay both hourly editions from a private kit and recover a corrected delivery after interruption.
+
+- Bind private corrected hourly candidates and their independent attestation to both editions.
+
+- Rebuild corrected hourly audits and contradiction reviews against both editions.
+
 - Recompute both private hourly editions and check every corrected decision against frozen truth.
 
 - Stage exact synthetic correction files from pinned sparse edits for independent reader comparison.

@@ -118,8 +118,8 @@ def qualification(tmp_path, monkeypatch):
     monkeypatch.setattr(
         pipeline,
         "_stream_projection",
-        lambda run, window, selection, reviewing=False, verification=None: (
-            deepcopy(report) if verification is None else None
+        lambda run, window, selection, reviewing=False, verification=None, request=None: (
+            deepcopy(report) if verification is None and request is None else None
         ),
     )
     monkeypatch.setattr(pipeline, "_publication_policy", lambda contract, policy: (True, []))

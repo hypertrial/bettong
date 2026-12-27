@@ -87,6 +87,7 @@ def replay_predecessor(
     workers: int,
     deadline: float,
     reserve: Callable[[int], None],
+    archived: bool = False,
 ) -> Row:
     """Recompute the exact trusted first edition, then bind its exposure and complete prefix."""
     report, checked = stream_promoted._replay(
@@ -99,6 +100,7 @@ def replay_predecessor(
         workers=workers,
         deadline=deadline,
         reserve=reserve,
+        archived=archived,
     )
     exposure = _exposure(checked, report)
     _require(ledger.events() == checked.events and time.monotonic() < deadline)

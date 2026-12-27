@@ -6,15 +6,19 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bettong import audit, stream_decisions
 from bettong.headline import Headline
 from bettong.ledger import Ledger
 from bettong.second import listed_sha256
 from bettong.store import Store
-from bettong.stream import _CLAIMS, _require
+from bettong.stream import _CLAIMS, _hash, _require
 from bettong.stream_lifecycle import retained_edition
+
+if TYPE_CHECKING:
+    from bettong.stream_correction import Request
+    from bettong.stream_successor import Archive
 
 
 @dataclass
@@ -117,17 +121,28 @@ def qualification_suffix(events: list[dict[str, Any]], seq: int) -> bool:
     return bool(suffix and suffix[-1]["status"] == "ok" and audit_suffix(suffix, 0))
 
 
-def retryable_candidate(event: dict[str, Any]) -> bool:
+def retryable_candidate(event: dict[str, Any], *, corrected: bool = False) -> bool:
     """The caller separately requires an exact match of the qualified input set."""
     return (
         event["phase"] == "build_publication_candidate"
-        and event.get("outputs") == {}
+        and (
+            event.get("outputs", {}).keys() == {"build_publication_candidate_charge"}
+            and _hash(event["outputs"]["build_publication_candidate_charge"])
+            and event.get("actor", {}).get("role") == "operator"
+            if corrected
+            else event.get("outputs") == {}
+        )
         and (
             (
                 event.get("action") == "check hourly formatter"
                 and event.get("status") == "failed"
                 and (event.get("error") or {}).get("code") == "stream_formatter_unsupported"
                 and event.get("actor", {}).get("role") == "operator"
+            )
+            or (
+                corrected
+                and event.get("status") == "failed"
+                and (event.get("error") or {}).get("code") == "store_cap_exceeded"
             )
             or (event.get("status"), (event.get("error") or {}).get("code"))
             in {
@@ -140,11 +155,12 @@ def retryable_candidate(event: dict[str, Any]) -> bool:
     )
 
 
-def review_suffix(events: list[dict[str, Any]], seq: int) -> bool:
+def review_suffix(events: list[dict[str, Any]], seq: int, *, corrected: bool = False) -> bool:
     """Review attempts may follow a successful qualification, including partial submissions."""
     suffix = _attempts(events, seq)
     while suffix and (
-        suffix[-1]["phase"] in ("review_sheets", "review_contradictions") or retryable_candidate(suffix[-1])
+        suffix[-1]["phase"] in ("review_sheets", "review_contradictions")
+        or retryable_candidate(suffix[-1], corrected=corrected)
     ):
         suffix.pop()
     return bool(
@@ -186,12 +202,36 @@ def build(
     reviewing: bool = False,
     verification: Verification | None = None,
     replay: tuple[str, str, dict[str, Any]] | None = None,
+    prior: "Request | Archive | None" = None,
 ) -> dict[str, Any]:
-    """Build a private first-exposure projection, with no claim about prior editions."""
+    """Build a private audit from recomputation and verify the transition for a correction."""
     _require(type(window) is str and bool(window.strip()) and len(window) <= 4096)
     _require(not restrictions)
     events = ledger.events()
     contract, pins, marker, manifest = stream_decisions._anchor(store, events, terminal)
+    terminal_event = events[terminal["seq"] - 1]
+    corrected = "stream_history" in pins
+    _require((prior is not None) == corrected)
+    earlier = None
+    if corrected:
+        from bettong import stream_successor
+
+        assert prior is not None
+        _require(isinstance(prior, stream_successor.Archive) == (replay is not None))
+        if verification is not None:
+            committed = verification.commitment
+            _require(
+                committed["inputs"]["stream_history"] == pins["stream_history"]
+                and committed["inputs"]["supersedes"] == prior.trust.edition
+                and committed["inputs"]["stream_transition"] == terminal_event["outputs"]["stream_transition"]
+                and committed["inputs"]["stream_selection"] == pins["stream_selection"]
+                and "build_publication_candidate_charge" in committed["outputs"]
+            )
+        _require(stream_successor.anchor(store, events, terminal) == (contract, pins, marker, manifest))
+        deadline = min(deadline, prior.deadline)
+        earlier = stream_successor.predecessor(
+            store, events[: terminal["seq"] - 2], contract, pins, prior, workers, deadline
+        )
     prefix = events
     if replay is not None:
         candidate_hash, verifier_hash, receipt = replay
@@ -218,7 +258,11 @@ def build(
     _require(
         audit_suffix(prefix, terminal["seq"])
         if select is None
-        else (review_suffix if reviewing else qualification_suffix)(prefix, terminal["seq"])
+        else (
+            review_suffix(prefix, terminal["seq"], corrected=corrected)
+            if reviewing
+            else qualification_suffix(prefix, terminal["seq"])
+        )
     )
     edition = retained_edition(contract, store, pins)
     headline = Headline(contract)
@@ -267,6 +311,7 @@ def build(
         charge=verification.charge if verification else None,
         observe=account,
         select=select,
+        **({"reserve": prior.reserve} if corrected and prior is not None else {}),
     )
     _require(count == edition.units * 2 and ledger.events() == events)
     for name in _CLAIMS:
@@ -305,6 +350,24 @@ def build(
         "documents": audit._documents(contract),
         "example": dict(example),
     }
+    if corrected:
+        from bettong import stream_successor
+
+        assert earlier is not None
+        transition = stream_successor.transition(
+            store,
+            earlier,
+            {**pins, "results_started": marker, "stream_results": manifest},
+            contract,
+            deadline,
+        )
+        _require(store.get_asset(terminal_event["outputs"]["stream_transition"]) == transition)
+        _require(ledger.events() == events and events[terminal["seq"] - 1] == terminal_event)
+        report["schema"] = "bettong.hourly-corrected-audit/1"
+        report["transition"] = transition
+        report["inputs"].update(
+            {key: terminal_event["outputs"][key] for key in ("stream_transition", "check_population_charge")}
+        )
     report["failures"] = audit.gate_failures(report, contract, claims)
     _require(time.monotonic() < deadline)
     if verification is not None:
@@ -329,16 +392,17 @@ def admit(
 ) -> int:
     """Bound simultaneous private input, compressed answer and protocol file copies."""
     from bettong.errors import PolicyDeniedError
-    from bettong.stream_lifecycle import _raw, _size
+    from bettong.stream_lifecycle import _raw, _size, source_map
 
     store.require_writer()
     edition = retained_edition(contract, store, pins)
+    sparse = source_map(contract, store, pins)
     columns = store.get_asset(pins["stream_columns"])["parts"]
     _require(0 < len(columns) <= 100_000 and type(workers) is int and workers > 0)
     maximum = 0
     for files in columns:
         _require(time.monotonic() < deadline)
-        maximum = max(maximum, _size(store, files))
+        maximum = max(maximum, _size(store, files, sparse))
     # The writer lock keeps other store operations out until replay scratch is released.
     answer = 0
     for row in stream_decisions._pack(store, pins["stream_results"], edition, deadline):
@@ -347,7 +411,8 @@ def admit(
     width = min(workers, len(columns), 8)
     while True:
         try:
-            store._reserve(extra + width * (maximum + answer + 131072) + 131072)
+            native = max(part.part.units for part in edition.parts) * 4096 if sparse else 0
+            store._reserve(extra + width * (maximum + max(answer, native) + 131072) + 131072)
             return width
         except PolicyDeniedError as error:
             if error.code != "store_cap_exceeded" or width == 1:

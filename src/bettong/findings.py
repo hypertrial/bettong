@@ -347,3 +347,51 @@ def _adjudicate(
         if any(entry["entry"] not in covered for entry in entries):
             raise BlockedError("contradictions need review", code="contradictions_unreviewed")
     return result
+
+
+def judge_corrected_hourly(
+    store: Store,
+    events: Sequence[Mapping[str, Any]],
+    contract: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]],
+    entries: list[dict[str, Any]],
+    *,
+    actor: str,
+    terminal: Mapping[str, Any],
+    historical_rows: Mapping[str, str],
+) -> dict[str, Any]:
+    """Reconcile fresh findings and prior rulings after both exposures were authenticated.
+
+    The caller must validate the predecessor, transition, complete suffix and selection.
+    Historical rows are current row hashes for all previously reviewed units, including
+    those that no longer contradict. Historical votes cannot provide current coverage.
+    """
+    seq = terminal.get("seq")
+    if type(seq) is not int or not 1 <= seq <= len(events):
+        raise _error("findings_missing")
+    end = events[seq - 1]
+    if (
+        end["hash"] != terminal["hash"]
+        or end["phase"] != "check_population"
+        or end["status"] != "ok"
+        or end["inputs"]["contract"] != contract_content_sha256(contract)
+        or "stream_transition" not in end["outputs"]
+    ):
+        raise _error("findings_missing")
+    prior = rulings(store, events[:seq])
+    wanted = {r.item["target"]["unit"] for r in prior.values() if r.item["target"]["unit"] is not None}
+    if wanted != historical_rows.keys():
+        raise _error("findings_missing")
+    current = judge_first_hourly(store, events[seq:], contract, records, entries, actor=actor)
+    found = rulings(store, events)
+    if any(r.session == actor for r in found.values()):
+        raise PolicyDeniedError("reviewer cannot attest their own work", code="same_session")
+    bases = {basis for claims in reading_bases(contract).values() for basis in claims.values()}
+    rows = dict(historical_rows)
+    for record in records:
+        unit = record["subject"]["ref"]
+        digest = row_hash(record)
+        if rows.setdefault(unit, digest) != digest:
+            raise _error("findings_missing")
+    combined = _adjudicate(found, bases, set(rows.items()), entries, restricted=False)
+    return {**combined, "current": current}

@@ -37,7 +37,15 @@ class _Checked:
     events: list[Row]
 
 
-def _checked(store: Store, ledger: Ledger, trust: Trust, delivery: Path | None, deadline: float) -> _Checked:
+def _checked(
+    store: Store,
+    ledger: Ledger,
+    trust: Trust,
+    delivery: Path | None,
+    deadline: float,
+    *,
+    archived: bool = False,
+) -> _Checked:
     _require(
         store.readonly
         and isinstance(trust, Trust)
@@ -48,7 +56,10 @@ def _checked(store: Store, ledger: Ledger, trust: Trust, delivery: Path | None, 
     )
     stream._private(store.root)
     stream._private(ledger.path.parent)
-    stream._digest(ledger.path, 16 << 20)
+    ledger_digest = stream._digest(ledger.path, 16 << 20)
+    _require(type(archived) is bool)
+    if archived:
+        _require(delivery is None and ledger.path == store._object("assets", ledger_digest + ".jsonl"))
     events = ledger.events()
     _require(len(events) > 1 and events[-1]["hash"] == trust.promotion)
     event = events[-1]
@@ -73,8 +84,8 @@ def _checked(store: Store, ledger: Ledger, trust: Trust, delivery: Path | None, 
         and _hash(outputs["delivery_checkpoint"])
     )
     stream_edition.retries(events[:-1], verified, pins)
-    archived, pin = stream_edition.prefix(store, events[: verified["seq"]], create=False)
-    inputs = stream_kit._inputs(store, archived, trust.subject, deadline)
+    verifier_prefix, pin = stream_edition.prefix(store, events[: verified["seq"]], create=False)
+    inputs = stream_kit._inputs(store, verifier_prefix, trust.subject, deadline)
     actor = Actor(**event["actor"])
     policy = Policy.from_contract(inputs.contract)
     stream_edition._gates(inputs, policy, actor)
@@ -114,13 +125,21 @@ def _checked(store: Store, ledger: Ledger, trust: Trust, delivery: Path | None, 
             )
         )
         stream_delivery.check(delivery, edition, deadline=deadline)
-    else:
+    elif not archived:
         _require(ledger.path == store.root / "ledger.jsonl")
-    files = {**inputs.files, "ledger.jsonl": ledger.path, "assets/" + archived.path.name: archived.path}
+    files = {
+        **inputs.files,
+        "ledger.jsonl": ledger.path,
+        "assets/" + verifier_prefix.path.name: verifier_prefix.path,
+    }
     for digest in (trust.edition, outputs["delivery_checkpoint"]):
         files["assets/" + digest + ".json"] = store._object("assets", digest + ".json")
-    _require(ledger.events() == events and time.monotonic() < deadline)
-    return _Checked(inputs, archived, files, edition, actor, policy, events)
+    _require(
+        ledger.events() == events
+        and stream._digest(ledger.path, 16 << 20) == ledger_digest
+        and time.monotonic() < deadline
+    )
+    return _Checked(inputs, verifier_prefix, files, edition, actor, policy, events)
 
 
 def _check_projection(store: Store, checked: _Checked, deadline: float) -> None:
@@ -207,12 +226,14 @@ def _replay(
     workers: int,
     deadline: float,
     reserve: Callable[[int], None],
+    archived: bool = False,
 ) -> tuple[Row, _Checked]:
     stream._private(work)
     _require(not any(work.iterdir()) and not work.is_relative_to(store.root) and _hash(inventory))
-    if delivery is None:
+    _require(type(archived) is bool and (not archived or delivery is None))
+    if delivery is None and not archived:
         stream_transfer.verify(store.root, trusted=inventory, deadline=deadline)
-    checked = _checked(store, ledger, trust, delivery, deadline)
+    checked = _checked(store, ledger, trust, delivery, deadline, archived=archived)
     _require(digest_of(stream_transfer.snapshot(checked.files, deadline=deadline)) == inventory)
     rebuilt = stream_edition.prepare(
         store,
@@ -234,10 +255,10 @@ def _replay(
         and ledger.events() == checked.events
         and not any(work.iterdir())
     )
-    if delivery is None:
+    if delivery is None and not archived:
         stream_transfer.verify(store.root, trusted=inventory, deadline=deadline)
     else:
-        again = _checked(store, ledger, trust, delivery, deadline)
+        again = _checked(store, ledger, trust, delivery, deadline, archived=archived)
         _require(digest_of(stream_transfer.snapshot(again.files, deadline=deadline)) == inventory)
     _require(time.monotonic() < deadline)
     audit = checked.inputs.audit
@@ -254,7 +275,7 @@ def _replay(
         "verdicts": audit["verdict_totals"],
         "reasons": audit["reasons"],
         "evidence_csv": rebuilt["claim"]["evidence_csv"],
-        "portable": delivery is None,
+        "portable": delivery is None and not archived,
         "unproven": 0,
         "unchecked": [
             "history",

@@ -2,8 +2,8 @@
 
 import tempfile
 import time
-from collections.abc import Mapping
-from dataclasses import asdict, replace
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -137,13 +137,25 @@ def anchor(store: Store, events: list[Row], trusted: Mapping[str, Any]) -> tuple
     return contract, pins, start["hash"], outputs["stream_results"]
 
 
+@dataclass(frozen=True)
+class Archive:
+    """Caller-verified enclosing inventory with a nested predecessor ledger."""
+
+    trust: stream_promoted.Trust
+    inventory: str
+    head: str
+    deadline: float
+    reserve: Callable[[int], None]
+    work: Path
+
+
 @stream_kit._guard
 def predecessor(
     store: Store,
     events: list[Row],
     contract: Row,
     pins: Pins,
-    request: stream_correction.Request,
+    request: stream_correction.Request | Archive,
     workers: int,
     deadline: float,
 ) -> tuple[Row, Row]:
@@ -174,14 +186,19 @@ def predecessor(
         _require(
             all(key < edition.parts[0].part.first or key > edition.parts[-1].part.last for key in expected)
         )
-    with tempfile.TemporaryDirectory(dir=store.root.parent) as work:
+    if isinstance(request, Archive):
+        parent, delivery = request.work, None
+    else:
+        parent, delivery = store.root.parent, request.delivery
+    with tempfile.TemporaryDirectory(dir=parent) as work:
         result = stream_history.replay_predecessor(
             store,
             archived,
             request.trust,
             Path(work),
             inventory=request.inventory,
-            delivery=request.delivery,
+            delivery=delivery,
+            archived=isinstance(request, Archive),
             workers=min(6, workers),
             deadline=deadline,
             reserve=request.reserve,
