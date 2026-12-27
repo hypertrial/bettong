@@ -392,3 +392,117 @@ def test_refuse_dot_units_at_all_positions(stream_engine, tmp_path, unit, bounda
     payload = request(tmp_path / "one", tmp_path / "two", "compare")
     payload.update(first=ids[0], last=ids[-1], units=len(ids), rows=0)
     refused(stream_engine, tmp_path / "run", payload)
+
+
+@pytest.mark.parametrize("level", [1, 3, 5])
+def test_compressed_decisions_replay_and_damage(stream_engine: Path, tmp_path: Path, level: int) -> None:
+    rows = {
+        "frame": [("widget/2023-01-19", claim) for claim in ("daily-max", "daily-mean")],
+        "daily": [("widget/2023-01-19", "1.0", "1.2")],
+        "hourly": [
+            ("widget/2023-01-19", f"{i:02}", "" if i == 0 else "1.0", "M" if i == 0 else "V")
+            for i in range(24)
+        ],
+    }
+    write_tables(tmp_path / "one", rows)
+    write_tables(tmp_path / "two", rows, row_group=11)
+    payload = request(tmp_path / "one", tmp_path / "two", "compare")
+    payload.update(units=1, first="widget/2023-01-19", last="widget/2023-01-19", compression=level)
+    comparison = success(stream_engine, tmp_path / "compare", payload)
+    roots = {name: expected_root(name, values) for name, values in rows.items()}
+    assert comparison["roots"] == roots
+    payload.update(operation="decide", second=None, roots=roots)
+    result = success(stream_engine, tmp_path / "decide", payload)
+    expected_rows = [
+        ("widget/2023-01-19", "daily-max", "UNSAT", "", "fails", "", "fits", "", "fits_wider,with_gaps", ""),
+        ("widget/2023-01-19", "daily-mean", "SAT", "", "fits", "", "", "", "with_gaps", ""),
+    ]
+    expected = b"".join(("\t".join(row) + "\n").encode() for row in expected_rows)
+    compressed = (tmp_path / "decide" / "decisions.tsv.zst").read_bytes()
+    assert compressed[:4] == b"\x28\xb5\x2f\xfd" and compressed[4] & 4
+    assert pa.decompress(compressed, decompressed_size=len(expected), codec="zstd").to_pybytes() == expected
+    assert result["decisions"] == expected_root("decisions", expected_rows)
+    assert result["decision_sha256"] == hashlib.sha256(expected).hexdigest()
+    assert result["counts"] == {
+        "daily-max/UNSAT/": 1,
+        "daily-mean/SAT/": 1,
+        "daily-max/decided_with_gaps": 1,
+        "daily-mean/decided_with_gaps": 1,
+    }
+    payload["operation"] = "replay"
+    variants = [
+        compressed,
+        compressed[:-1],
+        compressed + b"x",
+        compressed + compressed,
+        compressed[:-1] + bytes([compressed[-1] ^ 1]),
+    ]
+    for i, data in enumerate(variants):
+        work = tmp_path / f"replay-{i}"
+        work.mkdir()
+        (work / "decisions.tsv.zst").write_bytes(data)
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        (work / "request.json").write_bytes(raw)
+        proc = subprocess.run(
+            [str(stream_engine), str(work / "request.json"), str(work / "reply.json")],
+            capture_output=True,
+            text=True,
+        )
+        if i == 0:
+            assert proc.returncode == 0, proc.stderr
+            reply = json.loads((work / "reply.json").read_text())
+            assert reply["decisions"] == result["decisions"]
+            assert reply["decision_sha256"] == result["decision_sha256"]
+        else:
+            assert proc.returncode != 0
+            assert not (work / "reply.json").exists()
+        assert (work / "decisions.tsv.zst").read_bytes() == data
+
+
+@pytest.mark.parametrize("level", [0, 2, 4, 6, -1, True, "3", None])
+def test_invalid_compression_refused(stream_engine: Path, tmp_path: Path, level: object) -> None:
+    rows = fixture_rows()
+    write_tables(tmp_path / "one", rows)
+    write_tables(tmp_path / "two", rows)
+    payload = request(tmp_path / "one", tmp_path / "two", "compare")
+    payload["compression"] = level
+    refused(stream_engine, tmp_path / "run", payload)
+
+
+@pytest.mark.parametrize(
+    "unit", ["S0000001/2023-01-19", "S0000001/2023-01-19-000000000001", "stress/" + "a" * 121, "a/b"]
+)
+def test_unit_keys_accept_valid_components(stream_engine: Path, tmp_path: Path, unit: str) -> None:
+    rows = {
+        "frame": [(unit, claim) for claim in ("daily-max", "daily-mean")],
+        "daily": [(unit, "1.0", "1.0")],
+        "hourly": [],
+    }
+    write_tables(tmp_path / "one", rows)
+    write_tables(tmp_path / "two", rows)
+    payload = request(tmp_path / "one", tmp_path / "two", "compare")
+    payload.update(units=1, rows=0, first=unit, last=unit)
+    reply = success(stream_engine, tmp_path / "run", payload)
+    assert reply["roots"] == {name: expected_root(name, values) for name, values in rows.items()}
+
+
+@pytest.mark.parametrize("unit", ["/a", "a/", "a/b/c", "../a", "a/..", "a b/c", "a/" + "b" * 127])
+def test_unsafe_unit_keys_refused(stream_engine: Path, tmp_path: Path, unit: str) -> None:
+    rows = {
+        "frame": [(unit, claim) for claim in ("daily-max", "daily-mean")],
+        "daily": [(unit, "1.0", "1.0")],
+        "hourly": [],
+    }
+    write_tables(tmp_path / "one", rows)
+    write_tables(tmp_path / "two", rows)
+    payload = request(tmp_path / "one", tmp_path / "two", "compare")
+    payload.update(units=1, rows=0, first=unit, last=unit)
+    refused(stream_engine, tmp_path / "run", payload)
+
+
+def test_part_id_cannot_contain_slash(stream_engine: Path, tmp_path: Path) -> None:
+    write_tables(tmp_path / "one", fixture_rows())
+    write_tables(tmp_path / "two", fixture_rows())
+    payload = request(tmp_path / "one", tmp_path / "two", "compare")
+    payload["part"] = "a/b"
+    refused(stream_engine, tmp_path / "run", payload)

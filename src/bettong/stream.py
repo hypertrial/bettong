@@ -54,6 +54,12 @@ def _hashes(value: Any, names: set[str]) -> bool:
     return type(value) is dict and value.keys() == names and all(map(_hash, value.values()))
 
 
+def _segment(key: str) -> bool:
+    return (
+        type(key) is str and key not in (".", "..") and re.fullmatch("[A-Za-z0-9_.-]{1,128}", key) is not None
+    )
+
+
 @dataclass(frozen=True)
 class Part:
     plan: str
@@ -68,9 +74,13 @@ class Part:
 
     def fields(self) -> dict[str, Any]:
         _require(all(_hash(v) for v in (self.plan, self.daily, self.hourly)))
-        for key in (self.part, self.first, self.last):
+        _require(_segment(self.part))
+        for key in (self.first, self.last):
             _require(
-                type(key) is str and re.fullmatch("[A-Za-z0-9_.-]{1,128}", key) and key not in (".", "..")
+                type(key) is str
+                and len(key) <= 128
+                and key.count("/") <= 1
+                and all(_segment(s) for s in key.split("/"))
             )
         _require(type(self.units) is int and 0 < self.units < 2**63)
         _require(type(self.rows) is int and 0 <= self.rows < 2**64)
@@ -149,7 +159,9 @@ def _bound_agreement(part: Part, agreement: Mapping[str, Any]) -> None:
     _require(canonical_json_bytes(agreement) == canonical_json_bytes({**body, "digest": digest_of(body)}))
 
 
-def _validate(reply: Any, part: Part, request: bytes, comparing: bool, decisions: Path) -> dict[str, Any]:
+def _validate(
+    reply: Any, part: Part, request: bytes, comparing: bool, decisions: Path, compression: int | None = None
+) -> dict[str, Any]:
     _require(
         type(reply) is dict
         and reply.keys()
@@ -177,14 +189,39 @@ def _validate(reply: Any, part: Part, request: bytes, comparing: bool, decisions
     else:
         _counts(reply["counts"], part.units)
         _require(_hash(reply["decisions"]))
-        _require(reply["decision_sha256"] == _digest(decisions, min(_LIMIT - 1, part.units * 2048)))
+        _require(_hash(reply["decision_sha256"]))
+        if compression is None:
+            _require(reply["decision_sha256"] == _digest(decisions, min(_LIMIT - 1, part.units * 2048)))
         body.update(
             schema="bettong.stream-result/1",
             decisions=reply["decisions"],
             decision_sha256=reply["decision_sha256"],
             counts=reply["counts"],
         )
-    return {**body, "digest": digest_of(body)}
+    result = {**body, "digest": digest_of(body)}
+    if not comparing and compression is not None:
+        maximum = min(_LIMIT - 1, part.units * 2048)
+        physical = _digest(decisions, maximum)
+        # The engine writes exactly one frame and checks its boundary on replay.
+        # Independently hash the bounded logical bytes before admitting a new file.
+        if loads_strict(request)["operation"] == "decide":
+            import pyarrow as pa
+
+            digest = hashlib.sha256()
+            total = 0
+            with pa.input_stream(str(decisions), compression="zstd") as src:
+                while data := src.read(min((1 << 20), maximum + 1 - total)):
+                    total += len(data)
+                    _require(total <= maximum)
+                    digest.update(data)
+            _require(total > 0 and digest.hexdigest() == reply["decision_sha256"])
+        result["artifact"] = {
+            "encoding": "zstd",
+            "level": compression,
+            "sha256": physical,
+            "bytes": decisions.stat().st_size,
+        }
+    return result
 
 
 def _run(engine: Engine, folder: Path, data: bytes, deadline: float) -> Any:
@@ -223,16 +260,20 @@ def execute_part(
     second: ReaderOutput | None = None,
     agreement: Mapping[str, Any] | None = None,
     replay: tuple[Path, str] | None = None,
+    compression: int | None = None,
+    trusted_artifact: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare two readers, decide after a trusted agreement, or replay a trusted result.
 
     Supply a new, private work directory for each call. On success, only a
-    decision operation installs decisions.tsv there. The ledger owner supplies
+    decision operation installs decisions.tsv or decisions.tsv.zst. The ledger owner supplies
     the committed agreement and a separately trusted digest for replay.
     """
     _require(0 < deadline - time.monotonic() <= 3600)
     _require((second is None) == (agreement is not None))
     _require(replay is None or agreement is not None)
+    _require(compression is None or type(compression) is int and compression in (1, 3, 5))
+    _require((trusted_artifact is not None) == (compression is not None and replay is not None))
     installed_proof(engine)
     operation = "compare" if second else "replay" if replay is not None else "decide"
     try:
@@ -254,17 +295,31 @@ def execute_part(
                 "primary": str(primary.directory),
                 "second": str(second.directory) if second else None,
                 "roots": roots,
+                **({"compression": compression} if compression is not None else {}),
             }
         )
         with tempfile.TemporaryDirectory(dir=work) as scratch:
             stage = Path(scratch)
-            decisions = stage / "decisions.tsv"
+            filename = "decisions.tsv" if compression is None else "decisions.tsv.zst"
+            decisions = stage / filename
             if replay is not None:
                 path, trusted = replay
                 _require(_hash(trusted))
                 _private(path.parent)
                 size = min(_LIMIT - 1, part.units * 2048)
                 original = _digest(path, size)
+                if trusted_artifact is not None:
+                    _require(
+                        canonical_json_bytes(trusted_artifact)
+                        == canonical_json_bytes(
+                            {
+                                "encoding": "zstd",
+                                "level": compression,
+                                "sha256": original,
+                                "bytes": path.stat().st_size,
+                            }
+                        )
+                    )
                 with path.open("rb") as src, decisions.open("xb") as dst:
                     while block := src.read(1 << 20):
                         _require(dst.tell() + len(block) <= size)
@@ -273,21 +328,26 @@ def execute_part(
             reply = _run(engine, stage, request, deadline)
             files = {"request.json", "response.json"}
             if agreement is not None:
-                files.add("decisions.tsv")
+                files.add(filename)
             _require({item.name for item in stage.iterdir()} == files)
-            result = _validate(reply, part, request, second is not None, decisions)
+            result = _validate(reply, part, request, second is not None, decisions, compression)
             if agreement is not None:
                 _require(result["roots"] == roots and result["largest"] == agreement["largest"])
             if replay is not None:
                 _require(
                     result["digest"] == trusted
-                    and result["decision_sha256"] == _digest(path, size) == original
+                    and _digest(path, size) == original
+                    and (
+                        result["decision_sha256"] == original
+                        if compression is None
+                        else result["artifact"] == trusted_artifact
+                    )
                 )
             _require(before == [reader.inventory(part) for reader in inputs])
             _require(time.monotonic() <= deadline)
             if operation == "decide":
                 decisions.chmod(0o400)
-                os.link(decisions, work / "decisions.tsv")
+                os.link(decisions, work / filename)
                 decisions.unlink()
                 sync_directory(work)
             return result

@@ -412,12 +412,13 @@ fn run(input: &Path, output: &Path) -> R<()> {
         };
         if written.is_err() {
             if schema.get("operation").and_then(|v| v.as_str()) == Some("decide") {
-                let _ = std::fs::remove_file(
-                    output
-                        .parent()
-                        .unwrap_or(Path::new("/"))
-                        .join("decisions.tsv"),
-                );
+                let _ = std::fs::remove_file(output.parent().unwrap_or(Path::new("/")).join(
+                    if schema.get("compression").is_some() {
+                        "decisions.tsv.zst"
+                    } else {
+                        "decisions.tsv"
+                    },
+                ));
             }
             return Err(Error("output_error"));
         }

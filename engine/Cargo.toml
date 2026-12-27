@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+zstd = "0.14.6"
 anyhow = "1"
 arrow-array = "=60.2.0"
 arrow-schema = "=60.2.0"

@@ -20,6 +20,8 @@ pub struct Request {
     plan: String,
     part: String,
     profile: String,
+    #[serde(default, deserialize_with = "compression_value")]
+    compression: Option<i32>,
     sources: Sources,
     units: u64,
     rows: u64,
@@ -35,6 +37,11 @@ fn required_option<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     Option::deserialize(d)
+}
+fn compression_value<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<i32>, D::Error> {
+    i32::deserialize(d).map(Some)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +81,19 @@ fn valid_name(s: &str) -> bool {
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+fn valid_unit(s: &str) -> bool {
+    if s.len() > 128 {
+        return false;
+    }
+    let mut parts = s.split('/');
+    let first = parts.next().unwrap_or("");
+    let valid = |v: &str| valid_name(v) && v != "." && v != "..";
+    valid(first)
+        && match parts.next() {
+            None => true,
+            Some(second) => valid(second) && parts.next().is_none(),
+        }
 }
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
@@ -337,16 +357,40 @@ impl Paired {
     }
 }
 
+fn checked_decoder(
+    mut file: File,
+) -> Result<zstd::stream::read::Decoder<'static, BufReader<File>>> {
+    let mut header = [0u8; 5];
+    file.read_exact(&mut header)?;
+    ensure!(
+        header[..4] == [0x28, 0xb5, 0x2f, 0xfd] && header[4] & 0x04 != 0,
+        "invalid compressed frame"
+    );
+    file.seek(SeekFrom::Start(0))?;
+    let mut decoder =
+        zstd::stream::read::Decoder::with_buffer(BufReader::new(file))?.single_frame();
+    decoder.window_log_max(27)?;
+    Ok(decoder)
+}
+
 enum Sink {
     None,
     Decide(BufWriter<File>),
     Replay(BufReader<File>),
+    CompressedWrite(Option<zstd::stream::write::Encoder<'static, BufWriter<File>>>),
+    CompressedRead(zstd::stream::read::Decoder<'static, BufReader<File>>),
 }
 impl Sink {
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
         match self {
             Self::None => {}
             Self::Decide(w) => w.write_all(bytes)?,
+            Self::CompressedWrite(w) => w.as_mut().context("finished encoder")?.write_all(bytes)?,
+            Self::CompressedRead(r) => {
+                let mut b = vec![0; bytes.len()];
+                r.read_exact(&mut b)?;
+                ensure!(b == bytes, "decision mismatch");
+            }
             Self::Replay(r) => {
                 let mut b = vec![0; bytes.len()];
                 r.read_exact(&mut b)?;
@@ -363,6 +407,15 @@ impl Sink {
                 w.get_ref().sync_all()?
             }
             Self::Replay(r) => ensure!(r.read(&mut [0])? == 0, "extra decisions"),
+            Self::CompressedWrite(w) => {
+                let mut writer = w.take().context("finished encoder")?.finish()?;
+                writer.flush()?;
+                writer.get_ref().sync_all()?;
+            }
+            Self::CompressedRead(r) => {
+                ensure!(r.read(&mut [0])? == 0, "extra decisions");
+                ensure!(r.get_mut().read(&mut [0])? == 0, "trailing compressed data");
+            }
         };
         Ok(())
     }
@@ -383,8 +436,10 @@ pub fn execute(bytes: &[u8], output: &Path) -> Result<Vec<u8>> {
             && valid_hash(&q.sources.daily)
             && valid_hash(&q.sources.hourly)
             && valid_name(&q.part)
-            && valid_name(&q.first)
-            && valid_name(&q.last)
+            && q.part != "."
+            && q.part != ".."
+            && valid_unit(&q.first)
+            && valid_unit(&q.last)
             && q.first <= q.last
             && q.units > 0
             && q.units.checked_mul(2).is_some(),
@@ -395,6 +450,10 @@ pub fn execute(bytes: &[u8], output: &Path) -> Result<Vec<u8>> {
             && std::fs::symlink_metadata(&q.primary)?.file_type().is_dir()
             && output.is_absolute(),
         "invalid path"
+    );
+    ensure!(
+        q.compression.is_none_or(|n| [1, 3, 5].contains(&n)),
+        "invalid compression"
     );
     let compare = q.operation == "compare";
     ensure!(
@@ -418,26 +477,56 @@ pub fn execute(bytes: &[u8], output: &Path) -> Result<Vec<u8>> {
             "invalid root"
         );
     }
-    let dest = output
-        .parent()
-        .context("missing output directory")?
-        .join("decisions.tsv");
-    let mut sink = match q.operation.as_str() {
-        "compare" => Sink::None,
-        "decide" => Sink::Decide(BufWriter::new(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dest)?,
-        )),
-        _ => {
-            ensure!(
-                std::fs::symlink_metadata(&dest)?.file_type().is_file(),
-                "invalid decisions file"
-            );
-            Sink::Replay(BufReader::new(File::open(&dest)?))
-        }
+    let dest =
+        output
+            .parent()
+            .context("missing output directory")?
+            .join(if q.compression.is_some() {
+                "decisions.tsv.zst"
+            } else {
+                "decisions.tsv"
+            });
+    let make_sink = || -> Result<Sink> {
+        Ok(match q.operation.as_str() {
+            "compare" => Sink::None,
+            "decide" => {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dest)?;
+                if let Some(level) = q.compression {
+                    let encoder = (|| -> Result<_> {
+                        let mut encoder =
+                            zstd::stream::write::Encoder::new(BufWriter::new(file), level)?;
+                        encoder.include_checksum(true)?;
+                        Ok(encoder)
+                    })();
+                    match encoder {
+                        Ok(w) => Sink::CompressedWrite(Some(w)),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&dest);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    Sink::Decide(BufWriter::new(file))
+                }
+            }
+            _ => {
+                ensure!(
+                    std::fs::symlink_metadata(&dest)?.file_type().is_file(),
+                    "invalid decisions file"
+                );
+                let file = File::open(&dest)?;
+                if q.compression.is_some() {
+                    Sink::CompressedRead(checked_decoder(file)?)
+                } else {
+                    Sink::Replay(BufReader::new(file))
+                }
+            }
+        })
     };
+    let mut sink = make_sink()?;
     let res = process(&q, &mut sink).and_then(|mut r| {
         sink.finish()?;
         r.request_sha256 = hex(Sha256::digest(bytes));
@@ -470,7 +559,7 @@ fn process(q: &Request, sink: &mut Sink) -> Result<Reply> {
         number(&mean)?;
         number(&max)?;
         ensure!(
-            valid_name(&unit) && unit > last && (units > 0 || unit == q.first),
+            valid_unit(&unit) && unit > last && (units > 0 || unit == q.first),
             "daily order"
         );
         dt.push(&record(&vals))?;
@@ -609,6 +698,46 @@ mod tests {
                 tree.push(b"abc").unwrap();
             }
             assert_eq!(tree.root().unwrap(), expected);
+        }
+    }
+    #[test]
+    fn compressed_replay_refuses_truncation_and_trailing_bytes() {
+        let path = std::env::temp_dir().join(format!("bettong-zstd-{}", std::process::id()));
+        let file = File::create(&path).unwrap();
+        let mut enc = zstd::stream::write::Encoder::new(BufWriter::new(file), 3).unwrap();
+        enc.include_checksum(true).unwrap();
+        let mut sink = Sink::CompressedWrite(Some(enc));
+        sink.write(b"row\n").unwrap();
+        sink.finish().unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let mut no_checksum = good[..good.len() - 4].to_vec();
+        no_checksum[4] &= !0x04;
+        let mut wrong_magic = good.clone();
+        wrong_magic[0] ^= 1;
+        for (data, success) in [
+            (good.clone(), true),
+            (good[..good.len() - 1].to_vec(), false),
+            ([good.as_slice(), b"extra"].concat(), false),
+            ([good.as_slice(), good.as_slice()].concat(), false),
+            (no_checksum, false),
+            (wrong_magic, false),
+        ] {
+            std::fs::write(&path, data).unwrap();
+            let result = checked_decoder(File::open(&path).unwrap()).and_then(|decoder| {
+                let mut sink = Sink::CompressedRead(decoder);
+                sink.write(b"row\n").and_then(|_| sink.finish())
+            });
+            assert_eq!(result.is_ok(), success);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn unit_components_and_part_grammar() {
+        for unit in ["a", "S/2023-01-19", "a.b/c-d"] {
+            assert!(valid_unit(unit));
+        }
+        for unit in ["a/", "/a", "a/b/c", "a/..", "./x", "..", "a//b"] {
+            assert!(!valid_unit(unit));
         }
     }
     #[test]

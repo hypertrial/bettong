@@ -280,3 +280,22 @@ def test_symlinked_reader_directory_is_refused(boundary: SimpleNamespace) -> Non
         boundary.execute("compare", second=boundary.readers[1])
     assert error.value.code == "restricted_source"
     assert boundary.state.calls == 0
+
+
+@pytest.mark.parametrize(
+    "unit", ["S0000001/2023-01-19", "S0000001/2023-01-19-000000000001", "stress/" + "a" * 121, "a/b"]
+)
+def test_part_accepts_slash_unit_boundaries(unit: str) -> None:
+    part = stream.Part("a" * 64, "p01", "series", 1, 0, unit, unit, "b" * 64, "c" * 64)
+    assert part.fields()["first"] == unit
+
+
+@pytest.mark.parametrize("unit", ["/a", "a/", "a/b/c", "../a", "a/..", "a b/c", "a/" + "b" * 127])
+def test_part_refuses_unsafe_unit_boundaries(unit: str) -> None:
+    part = stream.Part("a" * 64, "p01", "series", 1, 0, unit, unit, "b" * 64, "c" * 64)
+    assert_refused(part.fields)
+
+
+def test_part_refuses_slash_in_part_id() -> None:
+    part = stream.Part("a" * 64, "a/b", "series", 1, 0, "a", "a", "b" * 64, "c" * 64)
+    assert_refused(part.fields)
