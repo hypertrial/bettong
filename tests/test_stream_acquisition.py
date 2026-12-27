@@ -94,17 +94,6 @@ def test_changed_source_refused_without_advancing_acquisition(setup):
         assert run.state.phase == "register_sources"
 
 
-def test_decode_refused_before_reader_invocation(setup, monkeypatch):
-    lab, _, _ = setup
-    with lab.open() as run:
-        lab.phase(run, "register_sources")
-        lab.phase(run, "acquire_sources")
-        monkeypatch.setattr(pipeline, "_population_lines", lambda *args: pytest.fail("reader invoked"))
-        with pytest.raises(BettongError) as error:
-            lab.phase(run, "decode_population")
-        assert error.value.code == "native_unsupported"
-
-
 def test_ledger_head_change_during_acquisition_blocks_commit(setup, monkeypatch):
     lab, _, _ = setup
     bind = stream_plan.bind_edition
@@ -238,3 +227,217 @@ def test_wrong_registered_source_multiplicity_refused_before_transfer(setup, mon
             lab.phase(run, "acquire_sources")
         assert run.state.phase == "register_sources"
         assert run.state.digests == prior
+
+
+@pytest.fixture
+def lifecycle(monkeypatch):
+    from bettong import stream, stream_phase, stream_readers
+
+    state = SimpleNamespace(calls=[], mismatch=False)
+    roots = {"frame": "a" * 64, "daily": "2" * 64, "hourly": "3" * 64}
+
+    def execute(contract, folder, source, output, *, role, part, deadline):
+        state.calls.append(role)
+        for name in ("daily", "hourly"):
+            data = (source / f"{name}.parquet").read_bytes()
+            if state.mismatch and role == "second" and name == "daily":
+                data += b"different"
+            (output / f"{name}.parquet").write_bytes(data)
+        (output / "frame.parquet").write_bytes(b"synthetic complete frame")
+        return stream.ReaderOutput(output, part.fields()["sources"])
+
+    def inspect(engine, part, primary, work, *, deadline):
+        state.calls.append("inspect")
+        primary.inventory(part)
+        return roots.copy(), 0
+
+    def compare(engine, edition, trusted, readers, work, *, deadline):
+        state.calls.append("compare")
+        primary, second = list(readers)[0]
+        part = edition.parts[0].part
+        first, other = primary.inventory(part), second.inventory(part)
+        stream._require(first == other)
+        body = stream._agreement(part, roots, 0)
+        row = {
+            "edition": trusted,
+            "agreement": {**body, "digest": digest_of(body)},
+            "readers": [first, other],
+        }
+        data = canonical_json_bytes(row) + b"\n"
+        (work / "agreement.jsonl").write_bytes(data)
+        return hashlib.sha256(data).hexdigest()
+
+    monkeypatch.setattr(stream_readers, "launch_bytes", lambda *args: 65536, raising=False)
+    monkeypatch.setattr(stream_readers, "execute", execute)
+    monkeypatch.setattr(stream_readers, "validate", lambda *args: {"second": {"executable": "4" * 64}})
+    monkeypatch.setattr(stream, "inspect_primary", inspect)
+    monkeypatch.setattr(stream_phase, "compare", compare)
+    monkeypatch.setattr(pipeline, "_population_lines", lambda *args: pytest.fail("legacy decoder invoked"))
+    return state
+
+
+def prepare(lab, run):
+    lab.phase(run, "register_sources")
+    lab.phase(run, "acquire_sources")
+
+
+def test_reader_lifecycle_persists_and_reregistration_invalidates(setup, lifecycle):
+    lab, _, _ = setup
+    with lab.open() as run:
+        prepare(lab, run)
+        for phase, asset_name in (
+            ("decode_population", "stream_columns"),
+            ("validate_population", "stream_frame"),
+            ("compare_readers", "stream_agreements"),
+        ):
+            lab.phase(run, phase)
+            assert asset_name in run.state.digests
+        saved = dict(run.state.digests)
+        assert lifecycle.calls == ["primary", "inspect", "second", "compare"]
+        with pytest.raises(BettongError) as error:
+            lab.phase(run, "check_population")
+        assert error.value.code == "native_unsupported"
+        assert not any(e["phase"] == "results_started" for e in run.ledger.events())
+    with lab.open() as run:
+        assert all(run.state.digests[k] == v for k, v in saved.items())
+        lab.phase(run, "register_sources")
+        assert all(
+            name not in run.state.digests for name in ("stream_columns", "stream_frame", "stream_agreements")
+        )
+
+
+def test_second_reader_mismatch_refused_before_marker(setup, lifecycle):
+    lab, _, _ = setup
+    with lab.open() as run:
+        prepare(lab, run)
+        lab.phase(run, "decode_population")
+        lab.phase(run, "validate_population")
+        prior = dict(run.state.digests)
+        lifecycle.mismatch = True
+        with pytest.raises(BettongError):
+            lab.phase(run, "compare_readers")
+        assert run.state.digests == prior
+        assert lifecycle.calls[-2:] == ["second", "compare"]
+        assert not any(e["phase"] == "results_started" for e in run.ledger.events())
+
+
+def test_missing_raw_source_refuses_decode_before_marker(setup, lifecycle):
+    lab, inventory, _ = setup
+    with lab.open() as run:
+        prepare(lab, run)
+        run.store.raw_path(inventory["parts"][0]["daily"]["sha256"]).unlink()
+        with pytest.raises((BettongError, OSError)):
+            lab.phase(run, "decode_population")
+        assert "stream_columns" not in run.state.digests
+        assert not any(e["phase"] == "results_started" for e in run.ledger.events())
+
+
+def test_inventory_drift_refused_before_reader(setup, lifecycle, monkeypatch):
+    lab, inventory, _ = setup
+    with lab.open() as run:
+        prepare(lab, run)
+        monkeypatch.setattr(stream_plan, "configuration", lambda *args: {**inventory, "units": 2})
+        with pytest.raises(BettongError):
+            lab.phase(run, "decode_population")
+        assert lifecycle.calls == []
+        assert "stream_columns" not in run.state.digests
+        assert not any(e["phase"] == "results_started" for e in run.ledger.events())
+
+
+def test_damaged_columns_asset_refused_before_validation(setup, lifecycle):
+    lab, _, _ = setup
+    with lab.open() as run:
+        prepare(lab, run)
+        lab.phase(run, "decode_population")
+        digest = run.state.digests["stream_columns"]
+        path = run.store._object("assets", digest + ".json")
+        path.chmod(0o600)
+        path.write_bytes(b"{}")
+        with pytest.raises(BettongError):
+            lab.phase(run, "validate_population")
+        assert lifecycle.calls == ["primary"]
+        assert "stream_frame" not in run.state.digests
+        assert not any(e["phase"] == "results_started" for e in run.ledger.events())
+
+
+@pytest.mark.parametrize("role", ["primary", "second"])
+def test_reader_program_reservation_refuses_before_launch(setup, lifecycle, monkeypatch, role):
+    from bettong import stream_readers
+
+    lab, _, _ = setup
+    with lab.open() as run:
+        prepare(lab, run)
+        if role == "second":
+            lab.phase(run, "decode_population")
+            lab.phase(run, "validate_population")
+        before = list(lifecycle.calls)
+        prior = dict(run.state.digests)
+        run.store.max_total_bytes = run.store._used + 45_000_000
+        reservations = []
+
+        def launch_bytes(contract, folder, requested_role, output, names):
+            reservations.append(requested_role)
+            return 10_000_000
+
+        monkeypatch.setattr(stream_readers, "launch_bytes", launch_bytes)
+        with pytest.raises(BettongError) as error:
+            lab.phase(run, "decode_population" if role == "primary" else "compare_readers")
+        assert error.value.code == "store_cap_exceeded"
+        assert reservations == [role]
+        assert lifecycle.calls == before
+        assert run.state.digests == prior
+        assert not any(e["phase"] == "results_started" for e in run.ledger.events())
+
+
+@pytest.mark.parametrize("fault", ["primary", "attribution"])
+def test_stream_example_rejects_wrong_rows_without_legacy_reader(setup, lifecycle, monkeypatch, fault):
+    from bettong import stream_readers
+
+    lab, _, _ = setup
+    one, two = "1" * 64, "2" * 64
+    example = {
+        "cases": [
+            {
+                "claim": "daily-mean",
+                "unit_ref": "u1",
+                "files": [{"sha256": one}],
+                "rows": {"daily": [{"mean": "1.00"}]},
+            },
+            {
+                "claim": "daily-mean",
+                "unit_ref": "u2",
+                "files": [{"sha256": two}],
+                "rows": {"daily": [{"mean": "2.00"}]},
+            },
+        ]
+    }
+    if fault == "attribution":
+        for case in example["cases"]:
+            case["files"] = [{"sha256": one}, {"sha256": two}]
+    rules = SimpleNamespace(
+        claim_tables=lambda claim: ["daily"], tables={"daily": SimpleNamespace(fields=["mean"])}
+    )
+    correct = {one: [("u1", "daily", ["1.00"])], two: [("u2", "daily", ["2.00"])]}
+    wrong_primary = {one: [("u1", "daily", ["wrong"])], two: correct[two]}
+    swapped = {one: correct[two], two: correct[one]}
+    roles = []
+    monkeypatch.setattr(pipeline, "_time_left", lambda *args: 60)
+    monkeypatch.setattr(pipeline, "_read_example", lambda *args: example)
+    monkeypatch.setattr(pipeline, "_example_sources", lambda *args: [one, two])
+    monkeypatch.setattr(pipeline, "_rules", lambda *args: rules)
+    monkeypatch.setattr(pipeline, "_ingest_example", lambda *args: pytest.fail("legacy primary was invoked"))
+
+    def rows(contract, folder, store, digests, role, deadline):
+        roles.append(role)
+        if role == "primary" and fault == "primary":
+            return wrong_primary
+        if role == "second" and fault == "attribution":
+            return swapped
+        return correct
+
+    monkeypatch.setattr(stream_readers, "example_rows", rows, raising=False)
+    with lab.open() as run:
+        with pytest.raises(BettongError) as error:
+            pipeline._read_example_twice(run)
+        assert error.value.code == "worked_example_mismatch"
+    assert roles == ["primary", "second"]

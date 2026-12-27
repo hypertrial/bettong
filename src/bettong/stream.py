@@ -251,6 +251,38 @@ def _run(engine: Engine, folder: Path, data: bytes, deadline: float) -> Any:
     return loads_strict(_read(output, 65536))
 
 
+def inspect_primary(
+    engine: Engine, part: Part, primary: ReaderOutput, work: Path, *, deadline: float
+) -> tuple[dict[str, str], int]:
+    """Read a primary part through EOF without producing decisions or agreement evidence."""
+    _require(0 < deadline - time.monotonic() <= 3600)
+    _private(work)
+    _require(not any(work.iterdir()))
+    proof = installed_proof(engine)
+    before = primary.inventory(part)
+    request = canonical_json_bytes(
+        {
+            "schema": "bettong.stream/1",
+            "operation": "inspect",
+            **part.fields(),
+            "primary": str(primary.directory),
+            "second": None,
+            "roots": None,
+        }
+    )
+    try:
+        reply = _run(engine, work, request, deadline)
+    except subprocess.TimeoutExpired:
+        raise PreconditionError(
+            "Primary inspection timed out.", code="engine_timeout", next_action="Check the work budget."
+        ) from None
+    _require({p.name for p in work.iterdir()} == {"request.json", "response.json"})
+    checked = _validate(reply, part, request, True, work / "decisions.tsv")
+    _require(primary.inventory(part) == before and installed_proof(engine) == proof)
+    _require(time.monotonic() < deadline)
+    return checked["roots"], checked["largest"]
+
+
 def execute_part(
     engine: Engine,
     part: Part,

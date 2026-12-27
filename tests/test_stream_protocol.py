@@ -506,3 +506,89 @@ def test_part_id_cannot_contain_slash(stream_engine: Path, tmp_path: Path) -> No
     payload = request(tmp_path / "one", tmp_path / "two", "compare")
     payload["part"] = "a/b"
     refused(stream_engine, tmp_path / "run", payload)
+
+
+def test_inspection_reads_primary_without_agreement_or_decisions(stream_engine, tmp_path):
+    rows = fixture_rows()
+    primary = tmp_path / "one"
+    write_tables(primary, rows)
+    payload = request(primary, None, "inspect")
+    reply = success(stream_engine, tmp_path / "inspect", payload)
+    assert reply["roots"] == {name: expected_root(name, values) for name, values in rows.items()}
+    assert reply["largest"] == 24
+    assert reply["counts"] == {} and reply["decisions"] is None and reply["decision_sha256"] is None
+    assert not (tmp_path / "inspect" / "decisions.tsv").exists()
+    for i, changes in enumerate(({"second": str(primary)}, {"roots": reply["roots"]})):
+        refused(stream_engine, tmp_path / f"invalid-inspect-{i}", {**payload, **changes})
+
+
+def test_inspection_rejects_bad_primary_without_comparison(stream_engine, tmp_path):
+    rows = fixture_rows()
+    rows["hourly"][0], rows["hourly"][1] = rows["hourly"][1], rows["hourly"][0]
+    primary = tmp_path / "one"
+    write_tables(primary, rows)
+    refused(stream_engine, tmp_path / "inspect", request(primary, None, "inspect"))
+    assert not (tmp_path / "inspect" / "decisions.tsv").exists()
+
+
+@pytest.mark.parametrize(
+    "damage", ["none", "input", "proof", "decision_file", "decision_reply", "wrong_request"]
+)
+def test_inspect_primary_wrapper_rechecks_inputs_and_refuses_decisions(tmp_path, monkeypatch, damage):
+    import time
+
+    from bettong import stream
+    from bettong.errors import ValidationError
+
+    primary_dir = tmp_path / "primary"
+    write_tables(primary_dir, fixture_rows())
+    primary_dir.chmod(0o700)
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    part = stream.Part(PLAN, PART, "hourly", 2, 24, "a", "b", "b" * 64, "c" * 64)
+    primary = stream.ReaderOutput(primary_dir, part.fields()["sources"])
+    proof = {"digest": "proof"}
+    monkeypatch.setattr(stream, "installed_proof", lambda _: dict(proof))
+    roots = {name: expected_root(name, values) for name, values in fixture_rows().items()}
+
+    def run(engine, directory, data, deadline):
+        payload = json.loads(data)
+        assert payload == {
+            **part.fields(),
+            "schema": "bettong.stream/1",
+            "operation": "inspect",
+            "primary": str(primary_dir),
+            "second": None,
+            "roots": None,
+        }
+        (directory / "request.json").write_bytes(data)
+        (directory / "response.json").write_bytes(b"response")
+        if damage == "input":
+            (primary_dir / "daily.parquet").write_bytes(b"changed")
+        if damage == "proof":
+            proof["digest"] = "changed"
+        if damage == "decision_file":
+            (directory / "decisions.tsv").write_bytes(b"decision")
+        return {
+            "schema": "bettong.stream-reply/1",
+            "request_sha256": "0" * 64 if damage == "wrong_request" else hashlib.sha256(data).hexdigest(),
+            "plan": PLAN,
+            "roots": roots,
+            "units": 2,
+            "rows": 24,
+            "pairs": 4,
+            "largest": 24,
+            "decisions": "f" * 64 if damage == "decision_reply" else None,
+            "decision_sha256": None,
+            "counts": {},
+        }
+
+    monkeypatch.setattr(stream, "_run", run)
+    if damage == "none":
+        assert stream.inspect_primary(object(), part, primary, work, deadline=time.monotonic() + 30) == (
+            roots,
+            24,
+        )
+    else:
+        with pytest.raises(ValidationError):
+            stream.inspect_primary(object(), part, primary, work, deadline=time.monotonic() + 30)
