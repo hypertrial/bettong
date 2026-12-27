@@ -658,6 +658,7 @@ def _phase[**P](
                             "acquire_sources",
                             *stream_lifecycle.PHASES,
                             "check_population",
+                            "build_audit_report",
                         ),
                         "native_unsupported",
                     )
@@ -3260,6 +3261,8 @@ def build_audit_report(run: Run, *, window: str) -> PhaseResult:
     "disagreement" of the failed event), frame_mismatch when the reader now expects other pairs than the frame,
     and the errors of build_audit, the reader and every phase.
     """
+    if stream_plan.active(run.contract):
+        return _stream_first_audit(run, window)
     outputs: dict[str, str] = {}
     if _needs_verdicts(run):
         _, outputs["second_verdicts"] = _read_again(
@@ -3269,6 +3272,54 @@ def build_audit_report(run: Run, *, window: str) -> PhaseResult:
     data = {"counts": audit["counts"], "claims": audit["claims"], "headline": audit["headline"]}
     outputs["audit"] = run.store.put_asset(audit)
     return PhaseResult("build_audit_report", outputs, data)
+
+
+def _stream_first_audit(run: Run, window: str) -> PhaseResult:
+    """Rebuild only the initial hourly exposure. Keep the legacy pack path separate."""
+    from bettong import stream_audit
+
+    terminal = next(_proofs(run, "check_population"), None)
+    native.require(terminal is not None and run._judged_on is not None, "native_unsupported")
+    assert terminal is not None
+    native.require(
+        stream_audit.audit_suffix(run.ledger.events(), terminal["seq"]),
+        "native_unsupported",
+    )
+    deadline = time.monotonic() + min(3600.0, _time_left(run))
+    _check_sources_on_disk(run.folder, run.contract)
+    spec = stream_readers.validate(run.contract, run.folder)
+    example = _worked_facts(run)
+    native.require(example is not None and not _needs_verdicts(run), "native_unsupported")
+    assert example is not None
+    restrictions = _restrictions(run)
+    head = {"seq": terminal["seq"], "hash": terminal["hash"]}
+    with Store(run.store.root, readonly=True) as reader:
+        workers = stream_audit.admit(run.store, run.contract, run.state.digests, run.workers.count, deadline)
+        with tempfile.TemporaryDirectory(dir=run.store.root.parent) as temp:
+            report = stream_audit.build(
+                reader,
+                run.ledger,
+                head,
+                Path(temp),
+                workers=workers,
+                deadline=deadline,
+                window=window,
+                example=example,
+                restrictions=restrictions,
+            )
+    native.require(
+        report["contract_content_sha256"] == run.state.contract_content_sha256
+        and report["inputs"].items() <= run.state.digests.items()
+        and spec == stream_readers.validate(run.contract, run.folder)
+        and time.monotonic() < deadline
+    )
+    _check_sources_on_disk(run.folder, run.contract)
+    outputs = {"stream_audit": run.store.put_asset(report)}
+    return PhaseResult(
+        "build_audit_report",
+        outputs,
+        {name: report[name] for name in ("counts", "claims", "headline", "failures")},
+    )
 
 
 def _needs_verdicts(run: Run) -> bool:
@@ -4621,6 +4672,7 @@ def export_kit(
     from bettong.replaykit import _build_replay_kit
 
     run.store.require_writer()
+    native.require(not stream_plan.active(run.contract), "native_unsupported")
     head = run.ledger.head() or {}
     run.ledger.verify(run.state.ledger_head)
     pins = run.state.digests

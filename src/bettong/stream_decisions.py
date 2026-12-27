@@ -319,6 +319,7 @@ def _recompute(
     deadline: float,
     *,
     sample: bool,
+    observe: Callable[[Row, Path], None] | None = None,
 ) -> tuple[int, Row | None]:
     _require(store.readonly and 0 < deadline - time.monotonic() <= 3600)
     stream._private(work)
@@ -376,6 +377,8 @@ def _recompute(
             for (index, (row, result)), job, reply in zip(group, jobs, replies, strict=True):
                 _require(canonical_json_bytes(reply) == canonical_json_bytes(result))
                 count += reply["pairs"]
+                if observe is not None:
+                    observe(reply, _raw(store, result["artifact"]["sha256"]))
                 if sampling is not None:
                     artifact = _raw(store, result["artifact"]["sha256"])
                     sampling.part(index, job.primary, artifact, result["decision_sha256"])
