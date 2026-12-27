@@ -16,7 +16,17 @@ from bettong.contracts import contract_content_sha256
 from bettong.ledger import Ledger
 from bettong.store import Store
 from bettong.stream import _require
-from bettong.stream_lifecycle import _directory, _edition, _manifest, _raw, _stage, retained_edition
+from bettong.stream_lifecycle import (
+    Sources,
+    _directory,
+    _edition,
+    _manifest,
+    _raw,
+    _size,
+    _stage,
+    retained_edition,
+    source_map,
+)
 from bettong.stream_phase import _LINE, Edition
 
 type Pins = Mapping[str, str]
@@ -40,14 +50,36 @@ def marker_outputs(contract: Mapping[str, Any], pins: Pins, started: str, compar
     if "x_stream_truth" in contract["extensions"]:
         names.add("stream_truth")
         _require(pins.get("stream_truth") == contract["extensions"]["x_stream_truth"])
+    if stream_plan.delta_mode(contract):
+        names.update(
+            {
+                "register_sources_charge",
+                "acquire_sources_charge",
+                "decode_population_charge",
+                "validate_population_charge",
+                "compare_readers_charge",
+                "correction_checkpoint",
+                "stream_delta",
+                "stream_selection",
+                "stream_history",
+                "supersedes",
+            }
+        )
     _require(pins.keys() == names and all(stream._hash(v) for v in pins.values()))
     _require(stream._hash(started) and stream._hash(comparison))
-    return {
+    result = {
         **pins,
         "started": started,
         "comparison": comparison,
         "plan": stream_plan.hourly_plan(contract)["digest"],
     }
+    if stream_plan.delta_mode(contract):
+        from bettong.stream_successor import marker
+
+        extra = marker(contract, pins, started, comparison)
+        _require(type(extra) is dict and "successor" in extra and not (result.keys() & extra.keys()))
+        result.update(extra)
+    return result
 
 
 def _pack(store: Store, sha: str, edition: Edition, deadline: float) -> Iterator[Row]:
@@ -68,7 +100,9 @@ def _pack(store: Store, sha: str, edition: Edition, deadline: float) -> Iterator
     _require(stream_phase._complete(path, edition, deadline) == sha)
 
 
-def agreements(store: Store, pins: Pins, edition: Edition, deadline: float) -> Iterator[Row]:
+def agreements(
+    store: Store, pins: Pins, edition: Edition, deadline: float, *, sparse: Sources | None = None
+) -> Iterator[Row]:
     """Bind every row to both retained manifests, the acquisition and the complete frozen frame."""
     trusted = edition.digest()
     columns = store.get_asset(pins["stream_columns"])
@@ -77,6 +111,12 @@ def agreements(store: Store, pins: Pins, edition: Edition, deadline: float) -> I
         _require(
             saved == _manifest(label, trusted, saved["parts"]) and len(saved["parts"]) == len(edition.parts)
         )
+    sparse_pins = "stream_delta" in pins or "stream_selection" in pins
+    _require(("stream_delta" in pins) == ("stream_selection" in pins))
+    _require(bool(sparse) == sparse_pins)
+    if sparse:
+        expected = {part[name] for part in columns["parts"] for name in ("daily", "hourly")}
+        _require(set(sparse) == expected)
     rows = _pack(store, pins["stream_agreements"], edition, deadline)
     for i, (frozen, row) in enumerate(zip(edition.parts, rows, strict=True)):
         _require(row.keys() == {"edition", "agreement", "readers"} and row["edition"] == trusted)
@@ -92,8 +132,17 @@ def agreements(store: Store, pins: Pins, edition: Edition, deadline: float) -> I
         )
         files = readers[0]
         _require(files == columns["parts"][i] == {**frozen.part.fields()["sources"], "frame": files["frame"]})
-        for sha in files.values():
-            _require(stream._digest(_raw(store, sha), stream._LIMIT - 1) == sha)
+        for name, sha in files.items():
+            if sparse and name in ("daily", "hourly"):
+                _require(
+                    sha in sparse
+                    and sparse[sha].table == name
+                    and sparse[sha].part == frozen.part.part
+                    and sparse[sha].units == frozen.part.units
+                )
+                sparse[sha].check(store, deadline)
+            else:
+                _require(stream._digest(_raw(store, sha), stream._LIMIT - 1) == sha)
         yield row
     store.check_asset(pins["stream_columns"])
     store.check_asset(pins["stream_frame"])
@@ -116,21 +165,22 @@ def decide(
     pins = dict(digests)
     edition = _edition(contract, folder, store, pins)
     trusted = edition.digest()
+    sparse = source_map(contract, store, pins)
     engine = native.binding(contract)
     _require(engine.sha256 == edition.engine)
     width = min(workers, 8, len(edition.parts))
     parallel = stream.Parallelism(width, width * 1_000_000_000)
     truth = store.get_asset(pins["stream_truth"])["parts"] if "stream_truth" in pins else None
     # Exhaust this independent first pass, including exact EOF, before syncing a marker.
-    for _ in agreements(store, pins, edition, deadline):
+    for _ in agreements(store, pins, edition, deadline, sparse=sparse):
         pass
-    _require(digests == pins and time.monotonic() < deadline)
+    _require(digests == pins and source_map(contract, store, pins) == sparse and time.monotonic() < deadline)
     marker = begin()
     _require(stream._hash(marker))
     header = {"edition": trusted, "marker": marker, "agreements": pins["stream_agreements"]}
 
     def results() -> Iterator[bytes]:
-        rows = enumerate(agreements(store, pins, edition, deadline))
+        rows = enumerate(agreements(store, pins, edition, deadline, sparse=sparse))
         for group in batched(rows, width):
             start = group[0][0]
             with tempfile.TemporaryDirectory(dir=scratch) as temp:
@@ -140,7 +190,7 @@ def decide(
                 # each verdict artifact while installing it in the raw store.
                 reserve = len(edition.parts) * _LINE + 131072
                 for index, row in group:
-                    reserve += sum(_raw(store, sha).lstat().st_size for sha in row["readers"][0].values())
+                    reserve += _size(store, row["readers"][0], sparse)
                     reserve += 2 * edition.parts[index].part.units * 2048 + 131072
                 store._reserve(reserve)
                 jobs = []
@@ -148,7 +198,7 @@ def decide(
                     part = edition.parts[index].part
                     path = _directory(root, f"input-{index}")
                     files = row["readers"][0]
-                    _stage(store, path, files, deadline)
+                    _stage(store, path, files, deadline, sparse=sparse)
                     primary = stream.ReaderOutput(path, part.fields()["sources"])
                     _require(primary.inventory(part) == files)
                     jobs.append(stream.Job(part, primary, agreement=row["agreement"], compression=3))
@@ -166,10 +216,11 @@ def decide(
                     yield line
 
     sha = store.put_pack(results())
-    for _ in _records(store, pins, edition, marker, sha, deadline):
+    for _ in _records(store, pins, edition, marker, sha, deadline, sparse=sparse):
         pass
     _require(
         digests == pins
+        and source_map(contract, store, pins) == sparse
         and _edition(contract, folder, store, pins).digest() == trusted
         and time.monotonic() < deadline
     )
@@ -181,7 +232,14 @@ def decide(
 
 
 def _records(
-    store: Store, pins: Pins, edition: Edition, marker: str, sha: str, deadline: float
+    store: Store,
+    pins: Pins,
+    edition: Edition,
+    marker: str,
+    sha: str,
+    deadline: float,
+    *,
+    sparse: Sources | None = None,
 ) -> Iterator[tuple[Row, Row]]:
     header = {"edition": edition.digest(), "marker": marker, "agreements": pins["stream_agreements"]}
     truth = store.get_asset(pins["stream_truth"])["parts"] if "stream_truth" in pins else None
@@ -189,7 +247,7 @@ def _records(
         zip(
             edition.parts,
             _pack(store, sha, edition, deadline),
-            agreements(store, pins, edition, deadline),
+            agreements(store, pins, edition, deadline, sparse=sparse),
             strict=True,
         )
     ):
@@ -233,6 +291,10 @@ def _anchor(store: Store, events: list[Row], trusted: Mapping[str, Any]) -> tupl
     assert type(seq) is int
     terminal = events[seq - 1]
     marker = events[seq - 2]
+    if "successor" in marker.get("outputs", {}):
+        from bettong.stream_successor import anchor
+
+        return anchor(store, events, trusted)
     _require(
         terminal["hash"] == trusted["hash"]
         and terminal["phase"] == "check_population"
@@ -334,6 +396,7 @@ def _recompute(
     charge: Callable[[int], None] | None = None,
     observe: Callable[[Row, Path], None] | None = None,
     select: Callable[[Path, Path, Row], None] | None = None,
+    reserve: Callable[[int], None] | None = None,
 ) -> tuple[int, Row | None]:
     _require(store.readonly and 0 < deadline - time.monotonic() <= 3600)
     stream._private(work)
@@ -342,6 +405,18 @@ def _recompute(
     events = ledger.events()
     contract, pins, marker, sha = _anchor(store, events, snapshot)
     edition = retained_edition(contract, store, pins)
+    sparse = source_map(contract, store, pins)
+    if sparse:
+        _require(reserve is not None)
+        columns = store.get_asset(pins["stream_columns"])["parts"]
+        width = min(workers, 8, len(edition.parts))
+        _require(width > 0 and len(columns) == len(edition.parts))
+        budgets = [
+            _size(store, row, sparse) + 2 * part.part.units * 2048 + 131072
+            for row, part in zip(columns, edition.parts, strict=True)
+        ]
+        assert reserve is not None
+        reserve(sum(sorted(budgets, reverse=True)[:width]))
     engine = native.binding(contract)
     _require(engine.sha256 == edition.engine)
     sampling = None
@@ -378,7 +453,7 @@ def _recompute(
     width = min(workers, 8, len(edition.parts))
     parallel = stream.Parallelism(width, width * 1_000_000_000)
     count = 0
-    records = enumerate(_records(store, pins, edition, marker, sha, deadline))
+    records = enumerate(_records(store, pins, edition, marker, sha, deadline, sparse=sparse))
     for group in batched(records, width):
         with tempfile.TemporaryDirectory(dir=work) as temp:
             root = Path(temp)
@@ -387,7 +462,7 @@ def _recompute(
                 part = edition.parts[index].part
                 path = _directory(root, f"input-{index}")
                 files = row["readers"][0]
-                _stage(store, path, files, deadline)
+                _stage(store, path, files, deadline, sparse=sparse)
                 primary = stream.ReaderOutput(path, part.fields()["sources"])
                 _require(primary.inventory(part) == files)
                 artifact = result["artifact"]
@@ -418,8 +493,9 @@ def _recompute(
                     _require(job.primary.inventory(job.part) == row["readers"][0])
                     _require(stream._digest(artifact, job.part.units * 2048) == result["artifact"]["sha256"])
     receipt = sampling.receipt() if sampling is not None else None
-    for _ in _records(store, pins, edition, marker, sha, deadline):
+    for _ in _records(store, pins, edition, marker, sha, deadline, sparse=sparse):
         pass
+    _require(source_map(contract, store, pins) == sparse)
     _require(retained_edition(contract, store, pins).digest() == edition.digest())
     _require(_anchor(store, events, snapshot) == (contract, pins, marker, sha))
     _require(ledger.events() == events and trusted == snapshot and count == 2 * edition.units)

@@ -340,8 +340,6 @@ def reserve_acquisition(run: "Run", objects: int, size: int) -> None:
 @stream_kit._guard
 def require_opening(run: "Run", phase: str | None) -> None:
     """Admit only a complete, charged successor of the exact archived promotion."""
-    from bettong import native
-
     events = run.ledger.events()
     pins = run.state.digests
     _require(
@@ -354,42 +352,51 @@ def require_opening(run: "Run", phase: str | None) -> None:
         and run.actor.role == "operator"
         and run.contract["content_sha256"] == run.state.contract_content_sha256
     )
+    validate_intake(run.store, events, run.contract, run.state, run.actor.session_id, phase)
+    _require(run.ledger.head() == {"seq": len(events), "hash": events[-1]["hash"]})
+
+
+def validate_intake(
+    store: Store, events: list[Row], contract: Row, state: RunState, session: str, phase: str | None
+) -> None:
+    """Check a complete intake prefix, including all charged attempts, without a live pointer."""
+    from bettong import native
+
+    pins = state.digests
+    _require(state.ledger_head == {"seq": len(events), "hash": events[-1]["hash"]})
     openings = [e for e in events if e["phase"] == "open_correction" and e["status"] == "ok"]
     _require(len(openings) == 1)
     event = openings[0]
-    opening = run.store.get_asset(pins["stream_history"])
+    opening = store.get_asset(pins["stream_history"])
     exposure = opening["predecessor"]
     subject = exposure["subject"]
-    prefix = _setup(events[: event["seq"] - 1], run.contract, subject["promotion"], event["prev_hash"])
-    _, archived = stream_edition.prefix(run.store, prefix, create=False)
+    prefix = _setup(events[: event["seq"] - 1], contract, subject["promotion"], event["prev_hash"])
+    _, archived = stream_edition.prefix(store, prefix, create=False)
     prior = prefix[-1]
-    edition = run.store.get_asset(pins["supersedes"])
-    checkpoint = run.store.get_asset(pins["correction_checkpoint"])
+    edition = store.get_asset(pins["supersedes"])
+    checkpoint = store.get_asset(pins["correction_checkpoint"])
     _require(
-        event["inputs"] == {"contract": run.state.contract_content_sha256}
+        event["inputs"] == {"contract": state.contract_content_sha256}
         and event["outputs"]
         == {k: pins[k] for k in ("supersedes", "stream_history", "correction_checkpoint")}
         and event["action"] == _ACTION
         and event["actor"]["role"] == "operator"
-        and event["engine"] == native.binding(run.contract).sha256 == prior["engine"]
-        and event["investigation"] == run.contract["investigation"]
+        and event["engine"] == native.binding(contract).sha256 == prior["engine"]
+        and event["investigation"] == contract["investigation"]
         and opening["schema"] == "bettong.hourly-correction-opening/1"
-        and opening["contract"] == run.state.contract_content_sha256
-        and opening["version"] == run.contract["version"]
+        and opening["contract"] == state.contract_content_sha256
+        and opening["version"] == contract["version"]
         and opening["prefix"] == archived
         and opening["setup_head"] == event["prev_hash"]
         and checkpoint["ledger_head"] == {"hash": event["prev_hash"], "seq": event["seq"] - 1}
-        and checkpoint["contract_content_sha256"] == run.state.contract_content_sha256
+        and checkpoint["contract_content_sha256"] == state.contract_content_sha256
         and not checkpoint["phase"]
         and not checkpoint["digests"]
         and subject["edition"] == prior["outputs"]["edition"] == pins["supersedes"]
         and subject["claim"] == prior["outputs"]["claim"] == edition["claim_digest"]
         and exposure["bindings"] == edition["bindings"]
         and exposure["head"] == {"seq": prior["seq"], "hash": prior["hash"]}
-        and all(
-            e["actor"]["role"] == "operator" or e["actor"]["session_id"] != run.actor.session_id
-            for e in events
-        )
+        and all(e["actor"]["role"] == "operator" or e["actor"]["session_id"] != session for e in events)
     )
     # Reconstruct the whole successful suffix rather than accepting a state
     # assembled from authenticated events belonging to different attempts.
@@ -407,10 +414,16 @@ def require_opening(run: "Run", phase: str | None) -> None:
     counters = Usage.from_dict(checkpoint["counters"]).to_dict()
     for item in events[event["seq"] :]:
         _require(
-            pos < len(phases)
-            and (
-                item["phase"] == phases[pos]
-                or (phases[pos] == "acquire_sources" and item["phase"] == _RESERVE)
+            (
+                pos == len(phases)
+                and item["phase"] == "check_population"
+                and item["status"] in ("blocked", "failed")
+                and "results_started" not in item["inputs"]
+                or pos < len(phases)
+                and (
+                    item["phase"] == phases[pos]
+                    or (phases[pos] == "acquire_sources" and item["phase"] == _RESERVE)
+                )
             )
             and item["actor"]["role"] == "operator"
             and item["engine"] == event["engine"]
@@ -418,14 +431,14 @@ def require_opening(run: "Run", phase: str | None) -> None:
             and item["status"] in ("ok", "failed", "blocked")
         )
         key = item["phase"] + "_charge"
-        saved = run.store.get_asset(item["outputs"][key])
+        saved = store.get_asset(item["outputs"][key])
         charged = Usage.from_dict(saved["counters"]).to_dict()
         _require(
             all(charged[k] >= v for k, v in counters.items())
             and saved
             == asdict(
                 RunState(
-                    run.state.investigation,
+                    state.investigation,
                     known["contract"],
                     previous,
                     {k: v for k, v in known.items() if k != "contract"},
@@ -451,7 +464,7 @@ def require_opening(run: "Run", phase: str | None) -> None:
             _require(item["phase"] != "acquire_sources" or reserved)
             expected = dict(known)
             if item["phase"] == "compare_readers":
-                expected["example_file"] = run.contract["example"]["sha256"]
+                expected["example_file"] = contract["example"]["sha256"]
             _require(item["inputs"] == expected and known.keys().isdisjoint(item["outputs"]))
             known.update(item["inputs"])
             known.update(item["outputs"])
@@ -460,11 +473,10 @@ def require_opening(run: "Run", phase: str | None) -> None:
         else:
             _require(item["outputs"].keys() == {key} and item["inputs"].get("contract") == known["contract"])
         reserved = False
-    _require(all(run.state.counters[k] >= v for k, v in counters.items()))
+    _require(all(state.counters[k] >= v for k, v in counters.items()))
     if phase is not None:
         _require(pos < len(phases) and phases[pos] == phase)
-    _require(previous == run.state.phase and known == {"contract": run.state.contract_content_sha256, **pins})
-    _require(run.ledger.head() == {"seq": len(events), "hash": events[-1]["hash"]})
+    _require(previous == state.phase and known == {"contract": state.contract_content_sha256, **pins})
 
 
 @stream_kit._guard
@@ -496,6 +508,15 @@ def resume_phase(run: "Run", *, trusted_event: str) -> None:
             "decode_population",
             "validate_population",
             "compare_readers",
+            "check_population",
+        )
+        and (
+            phase != "check_population"
+            or (
+                event["status"] in ("blocked", "failed")
+                and "results_started" not in event["inputs"]
+                and state.phase == "compare_readers"
+            )
         )
         and run.store.get_asset(outputs[phase + "_charge"]) == asdict(state)
         and run.usage.to_dict() == state.counters
