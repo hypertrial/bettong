@@ -27,7 +27,7 @@ from types import TracebackType
 from typing import Any, Concatenate, Protocol, Self, cast
 
 import bettong
-from bettong import findings, native, privacy, review
+from bettong import findings, native, privacy, review, stream_plan
 from bettong.audit import FRAME_KIND, build_audit, gate_failures
 from bettong.canonical import (
     canonical_json_bytes,
@@ -304,6 +304,11 @@ class Run:
     # The re-decider's program, as this phase resolved and hashed it; None until the phase first starts it.
     _program: str | None = field(default=None, init=False, repr=False)
     _attempt: _Attempt | None = field(default=None, init=False, repr=False)
+    _opened_contract: dict[str, Any] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # A failed phase still belongs to the investigation and engine we opened.
+        self._opened_contract = _copy(self.contract)
 
     @classmethod
     def open(
@@ -348,7 +353,9 @@ class Run:
         processes = Workers(worker_count(workers))
         contract = load_contract(contract_path)
         policy = Policy.from_contract(contract)
-        if native.active(contract):
+        if stream_plan.active(contract):
+            stream_plan.configuration(contract, contract_path.absolute().parent)
+        elif native.active(contract):
             native.binding(contract)
             native.plan_for(contract)
             native.configuration(contract, contract_path.absolute().parent)
@@ -578,7 +585,7 @@ def _phase[**P](
     def run_phase(run: Run, *args: P.args, **kwargs: P.kwargs) -> PhaseResult:
         run.store.require_writer()  # a closed run has no lock, so it must not touch the state file
         run.ledger.verify(run.state.ledger_head)
-        run._action = f"run {run.contract['mode']}"  # exploratory findings are tagged in the ledger
+        run._action = f"run {run._opened_contract['mode']}"  # exploratory findings are tagged in the ledger
         run._kept, run._judged_on, run._then, run._aside, run._program = {}, None, None, False, None
         inputs = {"contract": run.state.contract_content_sha256}
         if phase in (
@@ -602,7 +609,7 @@ def _phase[**P](
                     outputs = {**outputs, "decided": run.store.put_asset({"decided": decided})}
             return _append(
                 run.ledger,
-                run.contract,
+                run._opened_contract,
                 run.actor,
                 phase,
                 run._action,
@@ -614,6 +621,7 @@ def _phase[**P](
 
         def attempt() -> PhaseResult:
             try:
+                _require_contract_identity(run)
                 if _has_example(run.contract):
                     if phase in ("compare_readers", "qualify_investigation"):
                         inputs["example_file"] = run.contract["example"]["sha256"]
@@ -623,6 +631,11 @@ def _phase[**P](
                         if pinned and pinned[1]["actor"]["session_id"] == run.actor.session_id:
                             raise _separate_session()
                 _require_role(phase, run.actor)
+                if stream_plan.active(run.contract):
+                    # The new profile has no supported evidence, history or
+                    # promotion route yet. Never fall through to the small reader.
+                    native.require(phase in ("register_sources", "acquire_sources"), "native_unsupported")
+                    run._judged_on = run.ledger.head() or {}
                 inputs.update(_established(run, phase))
                 if phase in ("build_audit_report", "qualify_investigation"):
                     _check_second_identity(run)
@@ -640,6 +653,7 @@ def _phase[**P](
                 _time_left(run)
             finally:
                 _charge_runtime(run)
+            _require_contract_identity(run)
             head = append(result.outputs)
             if run._then is not None:
                 if phase in ("promote_publication", "export_summary", "review_sheets"):
@@ -796,7 +810,9 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     sealed = _sealed(draft)
     sha256 = sealed["content_sha256"]
     validate_contract(sealed)
-    if native.active(sealed):
+    if stream_plan.active(sealed):
+        stream_plan.configuration(sealed, contract_path.absolute().parent)
+    elif native.active(sealed):
         native.binding(sealed)
         native.plan_for(sealed)
         native.configuration(sealed, contract_path.absolute().parent)
@@ -1416,6 +1432,17 @@ def register_sources(run: Run, registry_path: Path) -> PhaseResult:
         _require_succession(run)
     registry = load_registry(registry_path)
     outputs = {"registry": run.store.put_asset(registry)}
+    if stream_plan.active(run.contract):
+        inventory = stream_plan.configuration(run.contract, run.folder)
+        registered = {source["id"] for source in registry["sources"]}
+        native.require(
+            all(
+                part[name]["id"] in registered for part in inventory["parts"] for name in ("daily", "hourly")
+            ),
+            "native_binding_invalid",
+        )
+        outputs["stream_inventory"] = run.store.put_asset(inventory)
+        native.require(outputs["stream_inventory"] == run.contract["extensions"]["x_stream_inventory"])
     restricted_docs = [doc for doc in run.contract["documents"] if doc.get("restricted")]
     if restricted_docs:
         outputs["restricted_documents"] = run.store.put_asset(restricted_docs)
@@ -1460,6 +1487,13 @@ def acquire_sources(
             code="source_not_registered",
             next_action="Add the sources to the registry and run register_sources again.",
         )
+    if stream_plan.active(run.contract):
+        pin = run.contract["extensions"]["x_stream_inventory"]
+        native.require(run.state.digests.get("stream_inventory") == pin, "native_binding_invalid")
+        before = stream_plan.configuration(run.contract, run.folder)
+        run.store.check_asset(pin)
+        expected = Counter(part[name]["id"] for part in before["parts"] for name in ("daily", "hourly"))
+        native.require(expected == Counter(r["source_id"] for r in requests), "native_binding_invalid")
     sources: list[dict[str, str]] = []
     for request in requests:
         source_id = request["source_id"]
@@ -1481,6 +1515,7 @@ def acquire_sources(
         else:
             url, sha256 = public_url(f"local:{source_id}"), _ingest_local(run, Path(request["path"]))
         sources.append({"id": source_id, "url": url, "sha256": sha256})
+    _require_contract_identity(run)
     if len({source["sha256"] for source in sources}) < len(sources):
         raise ValidationError(
             "two requests gave the same bytes",
@@ -1489,6 +1524,24 @@ def acquire_sources(
         )
     sources.sort(key=lambda source: (source["id"], source["url"], source["sha256"]))
     outputs = {"sources": run.store.put_asset(sources)}
+    if stream_plan.active(run.contract):
+        inventory_sha = run.contract["extensions"]["x_stream_inventory"]
+        native.require(run.state.digests.get("stream_inventory") == inventory_sha, "native_binding_invalid")
+        inventory = _load(run, "stream_inventory")
+        native.require(stream_plan.configuration(run.contract, run.folder) == inventory)
+        edition = stream_plan.bind_edition(run.contract, inventory, sources, inventory_sha=inventory_sha)
+        for source in sources:
+            run.store.raw_path(source["sha256"])
+        outputs["stream_edition"] = run.store.put_asset(
+            {
+                "schema": "bettong.hourly-acquisition/1",
+                "edition": edition.digest(),
+                "inventory": inventory_sha,
+                "plan": edition.plan,
+                "sources": outputs["sources"],
+                "engine": edition.engine,
+            }
+        )
     return PhaseResult("acquire_sources", outputs, {"sources": len(sources)})
 
 
@@ -1554,13 +1607,17 @@ def _rules(run: Run) -> Rules:
     """Compile the contract's rules, once per phase. The contract must still be the one the run opened, because
     evidence is built without validating it again. Raises ValidationError (contract_drift).
     """
+    _require_contract_identity(run)
+    return compile_contract(run.contract)
+
+
+def _require_contract_identity(run: Run) -> None:
     if contract_content_sha256(run.contract) != run.state.contract_content_sha256:
         raise ValidationError(
             "the contract was changed after the run was opened",
             code="contract_drift",
             next_action="Do not change run.contract. Open the run again from the contract file.",
         )
-    return compile_contract(run.contract)
 
 
 def _population_lines(run: Run, rules: Rules) -> Iterator[tuple[bytes, bytes]]:

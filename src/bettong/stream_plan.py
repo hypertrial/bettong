@@ -5,10 +5,11 @@ plan digests remain specific to the investigation, including its documentation.
 """
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from bettong import native
-from bettong.canonical import canonical_json_bytes, digest_of
+from bettong.canonical import canonical_json_bytes, digest_of, loads_strict
 from bettong.engine import installed_proof
 from bettong.plan import check_frame
 from bettong.stream import Part, _hash
@@ -131,6 +132,17 @@ def bind_edition(
     edition digest, which commits to source bytes rather than registry names.
     This function does not validate reader execution, permissions or raw files.
     """
+    edition, expected = _declared(contract, inventory, inventory_sha)
+    # A registry entry may serve multiple files. Acquisition identifies each
+    # physical source by its digest and forbids duplicate bytes.
+    acquired = {sha: name for name, sha in map(_source, sources)}
+    native.require(len(acquired) == len(sources) and acquired == expected, "native_binding_invalid")
+    return edition
+
+
+def _declared(
+    contract: Mapping[str, Any], inventory: Mapping[str, Any], inventory_sha: str
+) -> tuple[Edition, dict[str, str]]:
     plan = hourly_plan(contract)
     native.require(
         type(inventory) is dict
@@ -138,18 +150,11 @@ def bind_edition(
         and inventory["schema"] == "bettong.hourly-inventory/1"
         and type(inventory["parts"]) is list
         and 0 < len(inventory["parts"]) <= _MAX_PARTS
-        and len(sources) == 2 * len(inventory["parts"])
         and _hash(inventory_sha)
         and digest_of(inventory) == inventory_sha,
         "native_binding_invalid",
     )
-    # A registry entry may serve multiple files. Acquisition identifies each
-    # physical source by its digest and forbids duplicate bytes.
-    acquired = {sha: name for name, sha in map(_source, sources)}
-    native.require(
-        len(acquired) == len(sources),
-        "native_binding_invalid",
-    )
+    expected: dict[str, str] = {}
     parts: list[FrozenPart] = []
     for item in inventory["parts"]:
         native.require(
@@ -161,9 +166,10 @@ def bind_edition(
             source = item[table]
             name, sha = _source(source)
             native.require(
-                source.keys() == {"id", "sha256"} and acquired.pop(sha, None) == name,
+                source.keys() == {"id", "sha256"} and sha not in expected,
                 "native_binding_invalid",
             )
+            expected[sha] = name
         part = Part(
             plan["digest"],
             item["part"],
@@ -176,10 +182,30 @@ def bind_edition(
             item["hourly"]["sha256"],
         )
         parts.append(FrozenPart(part, item["frame"]))
-    native.require(not acquired and digest_of(inventory) == inventory_sha, "native_binding_invalid")
+    native.require(digest_of(inventory) == inventory_sha, "native_binding_invalid")
     edition = Edition(
         plan["digest"], _engine_digest(contract), tuple(parts), inventory["units"], inventory["rows"]
     )
     edition.digest()  # Validate the entire ordered range, frame roots and totals.
     check_frame(plan, {"daily-mean": edition.units, "daily-max": edition.units})
-    return edition
+    return edition, expected
+
+
+def active(contract: Mapping[str, Any]) -> bool:
+    return "x_stream_inventory" in contract.get("extensions", {})
+
+
+def configuration(contract: Mapping[str, Any], folder: Path) -> dict[str, Any]:
+    """Authenticate a bounded pre-reader inventory independently of the compiled plan."""
+    from bettong.stream_readers import validate
+
+    pin = contract["extensions"]["x_stream_inventory"]
+    native.require(native.active(contract) and _hash(pin), "native_binding_invalid")
+    validate(contract, folder)
+    data = native._pinned(folder, "stream.json", pin)
+    inventory = loads_strict(data)
+    native.require(
+        type(inventory) is dict and canonical_json_bytes(inventory) == data, "native_binding_invalid"
+    )
+    _declared(contract, inventory, pin)
+    return dict(inventory)

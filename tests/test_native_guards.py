@@ -3,13 +3,12 @@
 from types import SimpleNamespace
 
 import pytest
+from test_native_history import attempt as attempt  # noqa: F401
 
 from bettong import pipeline
 from bettong.errors import BettongError
 from bettong.ledger import RunState
 from bettong.policy import Policy, Usage
-
-pytest_plugins = ["test_native_history"]
 
 
 @pytest.mark.parametrize("damage", ["missing_parquet", "stale_comparison"])
