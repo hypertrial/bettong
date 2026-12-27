@@ -16,17 +16,17 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Request {
     schema: String,
-    operation: String,
-    plan: String,
-    part: String,
-    profile: String,
+    pub(crate) operation: String,
+    pub(crate) plan: String,
+    pub(crate) part: String,
+    pub(crate) profile: String,
     #[serde(default, deserialize_with = "compression_value")]
-    compression: Option<i32>,
+    pub(crate) compression: Option<i32>,
     sources: Sources,
     units: u64,
     rows: u64,
-    first: String,
-    last: String,
+    pub(crate) first: String,
+    pub(crate) last: String,
     primary: PathBuf,
     #[serde(deserialize_with = "required_option")]
     second: Option<PathBuf>,

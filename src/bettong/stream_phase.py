@@ -18,6 +18,7 @@ from typing import Any
 from bettong.canonical import canonical_json_bytes, loads_strict, sync_directory
 from bettong.engine import Engine
 from bettong.stream import (
+    Job,
     Part,
     ReaderOutput,
     _bound_agreement,
@@ -26,6 +27,7 @@ from bettong.stream import (
     _hashes,
     _private,
     _require,
+    execute_batch,
     execute_part,
 )
 
@@ -126,6 +128,47 @@ def _complete(path: Path, edition: Edition, deadline: float) -> str:
     return digest
 
 
+def _groups(edition: Edition, size: int) -> Iterator[range]:
+    for start in range(0, len(edition.parts), size):
+        yield range(start, min(start + size, len(edition.parts)))
+
+
+def _dispatch(
+    engine: Engine, jobs: tuple[Job, ...], work: Path, start: int, deadline: float
+) -> list[dict[str, Any]]:
+    if len(jobs) == 1:
+        job = jobs[0]
+        return [
+            execute_part(
+                engine,
+                job.part,
+                job.primary,
+                _stage(work, start),
+                deadline=deadline,
+                second=job.second,
+                agreement=job.agreement,
+                replay=job.replay,
+                compression=job.compression,
+                trusted_artifact=job.trusted_artifact,
+            )
+        ]
+    batch = work / f"batch-{start:06d}"
+    batch.mkdir(mode=0o700)
+    replies = execute_batch(engine, jobs, batch, deadline=deadline)
+    _require(len(replies) == len(jobs))
+    if jobs[0].operation == "decide":
+        for index in range(len(jobs)):
+            source = batch / f"part-{index:06d}"
+            _private(source)
+            destination = work / f"part-{start + index:06d}"
+            _require(not destination.exists())
+            source.rename(destination)
+        sync_directory(batch)
+        sync_directory(work)
+    batch.rmdir()
+    return replies
+
+
 def compare(
     engine: Engine,
     edition: Edition,
@@ -134,26 +177,30 @@ def compare(
     work: Path,
     *,
     deadline: float,
+    batch_size: int = 1,
 ) -> str:
     """Compare complete independent readers against a previously frozen inventory."""
+    _require(type(batch_size) is int and 1 <= batch_size <= 100)
     _start(engine, edition, trusted, work, deadline)
     path = work / "agreement.jsonl"
     pairs = iter(readers)
     checked = []
     with _manifest(path, deadline) as (output, expected):
-        for index, frozen in enumerate(edition.parts):
-            pair = _take(pairs)
-            primary, second = pair
-            part = frozen.part
-            inventories = [reader.inventory(part) for reader in pair]
-            result = execute_part(
-                engine, part, primary, _stage(work, index), deadline=deadline, second=second
+        for group in _groups(edition, batch_size):
+            group_pairs = [_take(pairs) for _ in group]
+            jobs = tuple(
+                Job(edition.parts[i].part, *pair) for i, pair in zip(group, group_pairs, strict=True)
             )
-            _bound_agreement(part, result)
-            _require(result["roots"]["frame"] == frozen.frame)
-            _require(inventories == [reader.inventory(part) for reader in pair])
-            checked.append((part, pair, inventories))
-            output({"edition": trusted, "agreement": result, "readers": inventories})
+            snapshots = [job.inventory() for job in jobs]
+            replies = _dispatch(engine, jobs, work, group.start, deadline)
+            for i, pair, inventories, result in zip(group, group_pairs, snapshots, replies, strict=True):
+                frozen = edition.parts[i]
+                part = frozen.part
+                _bound_agreement(part, result)
+                _require(result["roots"]["frame"] == frozen.frame)
+                _require(inventories == [reader.inventory(part) for reader in pair])
+                checked.append((part, pair, inventories))
+                output({"edition": trusted, "agreement": result, "readers": inventories})
         _require(next(pairs, _END) is _END and edition.digest() == trusted)
         for part, pair, inventories in checked:
             _require(
@@ -225,12 +272,14 @@ def decide(
     agreements: Path,
     agreement_sha: str,
     begin: Callable[[], str],
+    batch_size: int = 1,
 ) -> str:
     """Begin exactly once after checking the whole committed agreement inventory.
 
     The callback must sync the investigation marker under the expected head.
     The owner retains that marker on *any* subsequent failure.
     """
+    _require(type(batch_size) is int and 1 <= batch_size <= 100)
     _start(engine, edition, trusted, work, deadline)
     entries = _validated(edition, trusted, readers, agreements, agreement_sha, deadline)
     path = work / "results.jsonl"
@@ -239,15 +288,17 @@ def decide(
     marker = begin()
     _require(_hash(marker) and time.monotonic() < deadline)
     with _manifest(path, deadline) as (output, expected):
-        for index, (primary, row) in enumerate(entries):
-            part = edition.parts[index].part
-            _require(primary.inventory(part) == row["readers"][0])
-            stage = _stage(work, index)
-            result = execute_part(
-                engine, part, primary, stage, deadline=deadline, agreement=row["agreement"], compression=3
-            )
-            files.append((stage / "decisions.tsv.zst", result["artifact"]["sha256"]))
-            output({"edition": trusted, "marker": marker, "agreements": agreement_sha, "result": result})
+        for group in _groups(edition, batch_size):
+            jobs = []
+            for i in group:
+                primary, row = entries[i]
+                part = edition.parts[i].part
+                _require(primary.inventory(part) == row["readers"][0])
+                jobs.append(Job(part, primary, agreement=row["agreement"], compression=3))
+            replies = _dispatch(engine, tuple(jobs), work, group.start, deadline)
+            for i, result in zip(group, replies, strict=True):
+                files.append((work / f"part-{i:06d}" / "decisions.tsv.zst", result["artifact"]["sha256"]))
+                output({"edition": trusted, "marker": marker, "agreements": agreement_sha, "result": result})
         _reconcile(edition, entries, files, deadline)
         _require(_complete(agreements, edition, deadline) == agreement_sha and edition.digest() == trusted)
     _require(_complete(path, edition, deadline) == expected())
@@ -274,6 +325,7 @@ def replay(
     agreements: Path,
     results: Path,
     evidence: Evidence,
+    batch_size: int = 1,
     reread: tuple[Path, str] | None = None,
 ) -> int:
     """Recompute and compare every result, requiring exact EOF across all streams.
@@ -283,6 +335,7 @@ def replay(
     During offline replay, supply the original authenticated primary files.
     This returns the number of recomputed pairs, including inconclusive results.
     """
+    _require(type(batch_size) is int and 1 <= batch_size <= 100)
     _start(engine, edition, trusted, work, deadline)
     _require(all(_hash(h) for h in (evidence.agreements, evidence.marker, evidence.results)))
     _private(agreements.parent)
@@ -299,43 +352,51 @@ def replay(
         os.fdopen(os.open(results, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as records,
         os.fdopen(os.open(agreements, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as original,
     ):
-        for index, (primary, row) in enumerate(entries):
-            part = edition.parts[index].part
-            old = original.readline(_LINE + 1)
-            _require(0 < len(old) <= _LINE)
-            agreement_hash.update(old)
-            saved = loads_strict(old)
-            _require(type(saved) is dict and saved.get("edition") == trusted)
-            _require(canonical_json_bytes(saved.get("agreement")) == canonical_json_bytes(row["agreement"]))
-            line = records.readline(_LINE + 1)
-            _require(0 < len(line) <= _LINE)
-            result_hash.update(line)
-            record = loads_strict(line)
-            _require(type(record) is dict and type(record.get("result")) is dict)
-            expected = record["result"]
-            _require(_hash(expected.get("digest")) and type(expected.get("artifact")) is dict)
-            _require(primary.inventory(part) == row["readers"][0])
-            file = results.parent / f"part-{index:06d}" / "decisions.tsv.zst"
-            recomputed = execute_part(
-                engine,
-                part,
-                primary,
-                _stage(work, index),
-                deadline=deadline,
-                agreement=row["agreement"],
-                replay=(file, expected["digest"]),
-                compression=3,
-                trusted_artifact=expected["artifact"],
-            )
-            body = {
-                "edition": trusted,
-                "marker": evidence.marker,
-                "agreements": evidence.agreements,
-                "result": recomputed,
-            }
-            _require(canonical_json_bytes(body) + b"\n" == line)
-            files.append((file, recomputed["artifact"]["sha256"]))
-            verified += recomputed["pairs"]
+        for group in _groups(edition, batch_size):
+            jobs = []
+            records_in_group = []
+            for index in group:
+                primary, row = entries[index]
+                part = edition.parts[index].part
+                old = original.readline(_LINE + 1)
+                _require(0 < len(old) <= _LINE)
+                agreement_hash.update(old)
+                saved = loads_strict(old)
+                _require(type(saved) is dict and saved.get("edition") == trusted)
+                _require(
+                    canonical_json_bytes(saved.get("agreement")) == canonical_json_bytes(row["agreement"])
+                )
+                line = records.readline(_LINE + 1)
+                _require(0 < len(line) <= _LINE)
+                result_hash.update(line)
+                record = loads_strict(line)
+                _require(type(record) is dict and type(record.get("result")) is dict)
+                expected = record["result"]
+                _require(_hash(expected.get("digest")) and type(expected.get("artifact")) is dict)
+                _require(primary.inventory(part) == row["readers"][0])
+                file = results.parent / f"part-{index:06d}" / "decisions.tsv.zst"
+                jobs.append(
+                    Job(
+                        part,
+                        primary,
+                        agreement=row["agreement"],
+                        replay=(file, expected["digest"]),
+                        compression=3,
+                        trusted_artifact=expected["artifact"],
+                    )
+                )
+                records_in_group.append((file, line))
+            replies = _dispatch(engine, tuple(jobs), work, group.start, deadline)
+            for (file, line), recomputed in zip(records_in_group, replies, strict=True):
+                body = {
+                    "edition": trusted,
+                    "marker": evidence.marker,
+                    "agreements": evidence.agreements,
+                    "result": recomputed,
+                }
+                _require(canonical_json_bytes(body) + b"\n" == line)
+                files.append((file, recomputed["artifact"]["sha256"]))
+                verified += recomputed["pairs"]
         _require(not records.read(1) and not original.read(1))
     _reconcile(edition, entries, files, deadline)
     _require(verified == 2 * edition.units and edition.digest() == trusted)
