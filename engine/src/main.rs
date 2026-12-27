@@ -1,3 +1,5 @@
+mod stream;
+mod stream_rules;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -391,6 +393,35 @@ fn run(input: &Path, output: &Path) -> R<()> {
         .map_err(|_| Error("input_error"))?;
     if bytes.len() as u64 > MAX_FILE {
         return Err(Error("input_too_large"));
+    }
+    let schema: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| Error("invalid_request"))?;
+    if schema.get("schema").and_then(|v| v.as_str()) == Some("bettong.stream/1") {
+        let data = stream::execute(&bytes, output).map_err(|_| Error("stream_error"))?;
+        let opened = OpenOptions::new().write(true).create_new(true).open(output);
+        let written = match opened {
+            Ok(mut file) => {
+                let result = file.write_all(&data).and_then(|_| file.sync_all());
+                if result.is_err() {
+                    drop(file);
+                    let _ = std::fs::remove_file(output);
+                }
+                result
+            }
+            Err(error) => Err(error),
+        };
+        if written.is_err() {
+            if schema.get("operation").and_then(|v| v.as_str()) == Some("decide") {
+                let _ = std::fs::remove_file(
+                    output
+                        .parent()
+                        .unwrap_or(Path::new("/"))
+                        .join("decisions.tsv"),
+                );
+            }
+            return Err(Error("output_error"));
+        }
+        return Ok(());
     }
     let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error("invalid_request"))?;
     let mut result = execute(request)?;
