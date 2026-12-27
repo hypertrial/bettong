@@ -6,7 +6,6 @@ before accepting any output. This projection does not authorize a review.
 
 from __future__ import annotations
 
-import hashlib
 import time
 from collections.abc import Iterator
 from itertools import groupby, islice
@@ -14,12 +13,14 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from bettong.canonical import canonical_json_bytes
 from bettong.stream import _CLAIMS, _hash, _require
+from bettong.stream_pairs import Pairs
 from bettong.stream_reference import reference
-from bettong.stream_sample import _Hours, _lines
+from bettong.stream_sample import _Hours
 
 
 def records(
@@ -43,7 +44,6 @@ def records(
         _require(type(count) is int and 0 <= count <= units)
         expected_unsat[claim] = count
     actual_unsat = dict.fromkeys(_CLAIMS, 0)
-    digest = hashlib.sha256()
     seen = 0
     previous = ""
     with (
@@ -53,29 +53,17 @@ def records(
     ):
         _require(daily.schema_arrow.names == ["unit", "mean", "max"])
         _require(hourly.schema_arrow.names == ["unit", "hour", "value", "flag"])
-        decisions = _lines(source, digest)
+        decisions = Pairs(source, units, digest_expected, deadline)
         cursor = _Hours(hourly, deadline)
         for batch in daily.iter_batches(batch_size=8192, use_threads=False):
             _require(time.monotonic() < deadline and seen + len(batch) <= units)
-            requests = []
-            for i, unit in enumerate(batch.column(0).to_pylist()):
-                _require(isinstance(unit, str) and previous < unit)
-                previous = unit
-                first, second = next(decisions, None), next(decisions, None)
-                if first is None or second is None:
-                    _require(False)
-                    raise AssertionError
-                pair = (first, second)
-                for claim, line in zip(_CLAIMS, pair, strict=True):
-                    fields = line.split(b"\t")
-                    _require(
-                        len(fields) == 10
-                        and fields[0] == unit.encode("utf-8")
-                        and fields[1] == claim.encode("ascii")
-                        and fields[2] in (b"SAT", b"UNSAT", b"UNKNOWN", b"UNAVAILABLE")
-                    )
-                if any(line.split(b"\t", 3)[2] == b"UNSAT" for line in pair):
-                    requests.append((i, unit, pair))
+            daily_keys = batch.column(0)
+            answers = decisions.take(daily_keys)
+            previous = daily_keys[-1].as_py()
+            selected = pc.indices_nonzero(
+                pc.or_(pc.equal(answers.maximum, "UNSAT"), pc.equal(answers.mean, "UNSAT"))
+            ).to_pylist()
+            requests = [(i, daily_keys[i].as_py(), answers.raw(i)) for i in selected]
             keys = [unit for _, unit, _ in requests]
             groups = groupby(cursor.through(previous, keys, batch.column(0)), key=lambda row: row[0])
             current = next(groups, None)
@@ -114,11 +102,10 @@ def records(
                 current = next(groups, None)
             _require(current is None)
             seen += len(batch)
+        decisions.finish()
         _require(
             time.monotonic() < deadline
             and seen == units
             and cursor.block is None
-            and next(decisions, None) is None
-            and digest.hexdigest() == digest_expected
             and actual_unsat == expected_unsat
         )
