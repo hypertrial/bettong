@@ -353,24 +353,24 @@ def test_hourly_roundtrip_across_real_row_group_boundary(tmp_path):
     units = [f"S{i:07}/2023-01-01" for i in range(1, 10101)]
     unit_column = [unit for unit in units for _ in range(24)]
     hour_column = [f"{hour:02}" for _ in units for hour in range(24)]
-    schema = pa.schema(
-        [pa.field(name, pa.string(), nullable=False) for name in ("unit", "hour", "value", "flag")],
-        metadata={b"step0": b'{"mode":"normal"}'},
-    )
     for side in ("old", "new"):
+        schema = pa.schema(
+            [pa.field(name, pa.string(), nullable=False) for name in ("unit", "hour", "value", "flag")],
+            metadata={b"step0": (b'{"corrected":true}' if side == "new" else b'{"corrected":false}')},
+        )
         folder = tmp_path / side
         folder.mkdir()
         values = ["1.0"] * len(unit_column)
         if side == "new":
-            values[9999 * 24] = "1.1"
-            values[10000 * 24] = "1.1"
+            for ordinal in (0, 1, 2, 9998, 9999, 10000, 10001, 10099):
+                values[ordinal * 24] = "1.1"
         columns = (unit_column, hour_column, values, ["V"] * len(unit_column))
         data = pa.Table.from_arrays([pa.array(col, type=pa.string()) for col in columns], schema=schema)
         pq.write_table(data, folder / "hourly.parquet", compression="zstd", row_group_size=240000)
     old, new, options = args(tmp_path, "hourly")
     options["units"] = 10100
     patch = stream_delta.encode(old, new, **options)
-    assert json.loads(patch)["edits"] == [[9999, "1.1"], [10000, "1.1"]]
+    assert json.loads(patch)["edits"] == [[i, "1.1"] for i in (0, 1, 2, 9998, 9999, 10000, 10001, 10099)]
     assert restore(tmp_path, patch, old, options).read_bytes() == new.read_bytes()
 
 
@@ -440,3 +440,18 @@ def test_interrupted_rename_is_retryable(generated, monkeypatch):
         restore(generated, patch, old, options).read_bytes()
         == (generated / "new/hourly.parquet").read_bytes()
     )
+
+
+@pytest.mark.parametrize("ordinals", [[True], [0.0], ["0"], [-1], [100], [0, 0], [1, 0]])
+def test_reconstruction_rejects_invalid_edit_ordinals(generated, ordinals):
+    patch, old, options = encode(generated, "hourly")
+    payload = json.loads(patch)
+    payload["edits"] = [[i, "1.1"] for i in ordinals]
+    # Expand the allowance to test ordering validation rather than only its count limit.
+    if len(ordinals) > 1:
+        options["units"] = payload["units"] = 200
+    altered = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    with pytest.raises(BettongError) as error:
+        restore(generated, altered, old, options)
+    assert error.value.code == "stream_mismatch"
+    assert not (generated / "result.parquet").exists()

@@ -101,22 +101,26 @@ def compare(
             for batch in table.iter_batches(batch_size=8192, columns=["unit"], use_threads=False):
                 units = batch.column(0)
                 left, right = p.take(units), q.take(units)
-                for i in range(len(units)):
-                    changed = index < len(edits) and edits[index][0] == seen + i
-                    old_lines, new_lines = left.raw(i), right.raw(i)
-                    if changed:
-                        unit = units[i].as_py()
-                        require(type(unit) is str and "\n" not in unit and "\r" not in unit)
-                        selected.update((unit + "\n").encode("ascii"))
-                        index += 1
+                # Compare every unchanged pair in spans between successive edits.
+                start = 0
+                while index < len(edits):
+                    ordinal = edits[index][0]
+                    require(type(ordinal) is int and seen + start <= ordinal < a.units)
+                    if ordinal >= seen + len(units):
+                        break
+                    i = ordinal - seen
+                    require(left.same_rows(right, start, i))
+                    unit = units[i].as_py()
+                    require(type(unit) is str and "\n" not in unit and "\r" not in unit)
+                    selected.update((unit + "\n").encode("ascii"))
                     for j, claim in enumerate(stream._CLAIMS):
-                        if changed:
-                            counts[claim]["data_changed"] += 1
-                            x = left.maximum if j == 0 else left.mean
-                            y = right.maximum if j == 0 else right.mean
-                            counts[claim]["verdict_changed"] += int(x[i].as_py() != y[i].as_py())
-                        else:
-                            require(old_lines[j] == new_lines[j])
+                        counts[claim]["data_changed"] += 1
+                        x = left.maximum if j == 0 else left.mean
+                        y = right.maximum if j == 0 else right.mean
+                        counts[claim]["verdict_changed"] += int(x[i].as_py() != y[i].as_py())
+                    index += 1
+                    start = i + 1
+                require(left.same_rows(right, start, len(units)))
                 seen += len(units)
             p.finish()
             q.finish()

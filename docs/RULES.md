@@ -238,3 +238,139 @@ The audit says for each claim whether it is `linear` or `lab`.
 - `lab`: the verdict rests on the lab's code. A second method re-decides what the checker wrote, not whether the
   checker wrote the right thing. A replay kit cannot find a `lab` verdict that was changed to `UNAVAILABLE` or
   `UNKNOWN`, or one that carries another unit's formula.
+
+## Compare a bounded set of reports
+
+Use `bettong.correspondence.compare` to diagnose exact matches in an externally
+defined frame. Freeze the target ID followed by the complete ordered list of 1 to
+1,024 candidate report IDs. Give repeated reports distinct IDs. Each reader
+supplies a tuple of ID, original field strings, and integers converted to the same
+scale per field. Declare units and conversions in the calling study. The helper
+checks reader agreement. It cannot validate the conversions, source identity,
+reader independence or completeness of the caller's frame.
+
+```python
+from bettong.correspondence import compare
+
+frame = ("target", "a", "b")
+left = (
+    ("target", ("1.0", "2.0", "3.0"), (10, 20, 30)),
+    ("a", ("1.0", "2.0", "4.0"), (10, 20, 40)),
+    ("b", ("1.0", "2.0", "3.0"), (10, 20, 30)),
+)
+# A second fixture illustrates the interface. Use a separate reader in a study.
+right = tuple(reversed(tuple(reversed(left))))
+result = compare(frame, left, right, fields=2)
+assert result.matches == ("a", "b")
+assert result.differences == ((0, 0, -10), (0, 0, 0))
+```
+
+The first two fields must agree on the same report. The third is a control.
+Differences use target minus candidate. Zero matches, one match and a tie are
+distinct. Missing candidates, reordered rows, altered spelling and extra reports
+raise `correspondence_invalid`. Withhold uniqueness when any candidate remains
+unresolved. This diagnostic produces no attestation or formal proof.
+
+For a declared frame containing only a target, set `allow_empty=True` if the
+search has independently established that its candidate set is empty. Both
+readers must still provide the target and reach EOF. Never set this option to
+work around a missing input.
+
+### Preserve positions in an ordered group
+
+Use `bettong.correspondence.compare_positions(frame, primary, secondary, fields=3)`
+when same-subject reports must stay in the sequence but cannot be hits. Freeze a
+target followed by 1 to 1,024 candidates as pairs of unique occurrence ID and
+subject ID. Each reader yields (occurrence ID, subject ID, raw tuple, converted
+tuple). Represent missing measurements with the actual nonblank ASCII source
+token and a converted value of `None`. An incomplete target prefix is invalid.
+
+Each candidate yields a one-based position, subject, missing flag and hit flag.
+A hit requires a different subject and agreement on every compared field in
+the same slot. Missing prefix values prevent a hit. Tail fields are controls.
+Preserve the returned order when testing specific positions, including every
+miss and tie. Never renumber after dropping a missing measurement. The caller
+defines group boundaries, order, subject identity, denominators and prediction
+rules. These diagnostics carry the same limitations as the comparison above.
+
+### Measure the effect of paired substitutions
+
+Use `bettong.sensitivity.substitution` on a frozen population of 1 to 1,024
+distinct ordered keys. Each reader supplies (key, original integer tuple,
+alternative integer tuple, selected boolean). Use the same scale for each
+field across inputs and scale each field so the common tolerance applies.
+For example, two assays change by a combined five scaled units if the first
+is replaced and the second stays unchanged.
+
+```python
+from bettong.sensitivity import substitution
+
+sample_frame = ("first", "second")
+a = (("first", (10,), (15,), True), ("second", (12,), (16,), False))
+b = (("first", (10,), (15,), True), ("second", (12,), (16,), False))
+result = substitution(sample_frame, a, b, published=(10,), tolerance=1)
+assert result.shift == (5,) and result.count == 2
+assert not result.agrees  # The original mean is exactly one unit away.
+```
+
+The example uses two fixtures. A real study must independently establish
+source bytes, coverage, eligibility and the selection rule. Both projections
+must agree through the last key and EOF. The original mean in **every** field
+must differ from its published value by strictly less than the tolerance.
+The test uses exact cross multiplication. Divide shift by count, including
+unchanged rows, for the mean change. Lower and upper are signed sums over
+negative and positive selected changes per field. Different subsets can
+give each extreme. This calculation alone provides no attestation.
+
+### Replay a private comparison without running study code
+
+`bettong.projection.record` takes the same frame, reader rows, comparison width
+and empty-frame policy as `compare`. Supply distinct field names, their units
+and labeled SHA-256 source digests. It returns canonical JSON bytes up to 8 MiB.
+Keep these bytes private. They contain the raw fields and identifiers.
+
+```python
+from bettong.projection import record
+
+receipt = record(
+    frame, left, right, fields=2,
+    names=("length", "width", "control"),
+    units=("mm", "mm", "mm"),
+    sources=(("synthetic fixture", "a" * 64),),
+)
+```
+
+Use an actual source digest in a study. Save the bytes without a newline.
+Obtain the receipt SHA-256 separately from the trusted investigation record.
+Run `bettong projection receipt.json --digest "$TRUSTED_SHA256" --json`
+or call `bettong.projection.replay(receipt, trusted_digest)`. The command
+reports counts. The API returns matches and signed differences. Both reject
+untrusted or inconsistent records. No study code runs. Source digests are
+declarations. This check covers the projected rows alone. Verify the source
+bytes, conversion rules, reader independence and search boundaries separately.
+Use the full investigation process for attestation and publication.
+
+### Try the comparison before migrating a study
+
+With the package installed, run these commands from the repository root in
+a private working copy. Choose an unused destination. The synthetic fixture
+has two matches even though only one candidate matches the control.
+
+```sh
+python -I -B examples/synthetic-comparison/compare_reports.py panel.json
+bettong projection panel.json --digest fc3e14e527f4e377235e5b31a7fc4619cdffc14405f9573b9d37d8eee0f9d7c4 --json
+```
+
+Before adapting the example, inventory the entire candidate universe and
+pin the expected report order independently of the matches. Replace both
+fixture parsers with separate readers and verify the identity and bytes of
+each source. Preserve original strings alongside each conversion. Test a
+missing partition, a repeated occurrence and a one-space difference. Reject
+incomplete searches before interpreting the match count.
+
+If the readers disagree, retain both outputs and compare occurrence IDs,
+spelling, missing-value codes and units against the frozen input. On a digest
+failure, recover the original receipt or start a new documented edition.
+Never replace the trusted digest with one computed from a disputed file.
+Keep the previous procedure available until independent investigation,
+attestation and offline replay have passed.

@@ -1,5 +1,6 @@
 """Deterministic contradiction review during a checked hourly replay."""
 
+import hashlib
 import sqlite3
 import time
 from bisect import insort
@@ -13,7 +14,7 @@ if TYPE_CHECKING:
     from bettong.stream_review import HistoricalRows
 
 from bettong import review
-from bettong.canonical import digest_of, loads_strict
+from bettong.canonical import canonical_json_bytes, digest_of, loads_strict
 from bettong.contracts import reading_bases
 from bettong.stream import _CLAIMS, _require
 
@@ -70,19 +71,34 @@ class Selection:
             if self.history is not None
             else stream_review.records(directory, artifact, result, self.deadline)
         )
+        row_cache: dict[tuple[Any, ...], bytes] = {}
         for record in records:
             self.seen += 1
             _require(self.seen <= self.expected and time.monotonic() < self.deadline)
             unit = record["subject"]["ref"]
             claim = record["subject"]["grain"]["claim_id"]
             bases = self.bases[claim]
-            rows = review._rows(record)
-            selection = digest_of([bases, unit, rows])
+            rows = review._encoded_rows(record, row_cache)
+            encoded_bases = canonical_json_bytes(bases)
+            suffix = b"," + canonical_json_bytes(unit) + b"," + rows + b"]"
+            selection = hashlib.sha256(b"[" + encoded_bases + suffix).hexdigest()
+            rows_hash = hashlib.sha256(rows).hexdigest()
             flags = loads_strict(record["derivation"]["payload"])["review"]
             _require(all(flag in ("fits_wider", "with_gaps") for flag in flags))
             for reason in flags or ["sample"]:
                 key = claim, reason
-                entry = review._entry(reason, claim, bases, unit, rows)
+                entry = {
+                    "entry": hashlib.sha256(
+                        b"[" + canonical_json_bytes(reason) + b"," + encoded_bases + suffix
+                    ).hexdigest(),
+                    "reason": reason,
+                    "claim": claim,
+                    "bases": bases,
+                    "unit": unit,
+                    "rows": rows_hash,
+                    "group": 0,
+                    "members": None,
+                }
                 self.counts[key] += 1
                 if reason != "sample":
                     self.db.execute(

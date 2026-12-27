@@ -2184,3 +2184,102 @@ StubTransport.__call__(self, url: str, headers: Mapping[str, str], timeout: floa
 A transport for `fetch_url` that serves its script in order, and records each request in `requests`. An exception in
 the script is raised. A call past the end of the script raises `AssertionError`, which `fetch_url` reports as
 `fetch_failed`, so check the number of requests as well.
+
+## Private projected comparisons
+
+These module functions operate on ordered, bounded projections. They do not
+open files or attest an investigation. See [the examples](RULES.md#compare-a-bounded-set-of-reports)
+for row shapes, selection and interpretation.
+
+`bettong.correspondence.compare(frame: tuple[str, ...], primary: Iterable[tuple[str, tuple[str, ...], tuple[int, ...]]], secondary: Iterable[tuple[str, tuple[str, ...], tuple[int, ...]]], *, fields: int, allow_empty: bool = False) -> Comparison`
+
+Checks two ordered streams and returns every joint match and signed difference.
+
+`bettong.correspondence.compare_positions(frame: tuple[tuple[str, str], ...], primary: Iterable[tuple[str, str, tuple[str, ...], tuple[int | None, ...]]], secondary: Iterable[tuple[str, str, tuple[str, ...], tuple[int | None, ...]]], *, fields: int) -> tuple[Position, ...]`
+
+Checks both streams, retaining missing slots and excluding same-subject hits.
+
+`bettong.sensitivity.substitution(frame: tuple[str, ...], primary: Iterable[tuple[str, tuple[int, ...], tuple[int, ...], bool]], secondary: Iterable[tuple[str, tuple[int, ...], tuple[int, ...], bool]], *, published: tuple[int, ...], tolerance: int) -> Sensitivity`
+
+Returns the original totals, selected shifts, component bounds and strict mean comparison. Invalid inputs raise `sensitivity_invalid`.
+
+`bettong.projection.record(frame: tuple[str, ...], primary: Iterable[tuple[str, tuple[str, ...], tuple[int, ...]]], secondary: Iterable[tuple[str, tuple[str, ...], tuple[int, ...]]], *, names: tuple[str, ...], units: tuple[str, ...], sources: tuple[tuple[str, str], ...], fields: int, allow_empty: bool = False) -> bytes`
+
+Encodes a private comparison in canonical JSON with the field and source declarations.
+
+`bettong.projection.replay(data: bytes, trusted_digest: str) -> Comparison`
+
+Verifies a separately trusted SHA-256 digest and recomputes all differences and matches. No consumer code or source paths are loaded.
+
+Invalid comparison rows and frame disagreements raise `correspondence_invalid`.
+Invalid receipt metadata, trust failures and inconsistent results raise
+`projection_invalid`. Canonical encoding can raise `not_canonical`.
+Reader exceptions propagate.
+
+The command `bettong projection PATH --digest SHA256 --json` reads a single
+private receipt of at most 8 MiB. The success envelope contains scope,
+SHA-256, candidate count and match count. Error messages redact private paths.
+Exit codes are 0 for success, 2 for invalid inputs including a missing or
+non-file path, 5 for errors opening or reading a file and 1 for unexpected
+errors. Trust the digest through a separate channel.
+Replay covers the supplied rows only. It cannot establish the conversions,
+reader independence or search coverage.
+
+### Verify exact unit conversions
+
+Call `bettong.conversion.verify(rows, rules)` on each reader's report rows
+before comparison. Each rule is an occurrence ID paired with a tuple of
+integer triples, one per field. A triple `(m, b, d)` requires the converted
+integer to equal `(raw * m + b) / d` exactly. Use a nonzero multiplier and
+positive divisor. For example, `(10, 0, 1)` converts the original spelling
+`"-0.5"` to `-5` tenths. The function returns `None` on success and raises
+`conversion_invalid` on disagreement. Reader errors propagate.
+
+Freeze the rules independently of the readings. Supply 1 to 1,025 distinct,
+ordered nonblank string IDs of at most 128 characters with a common width
+of 1 to 64 fields. Integers have a 4,096-bit magnitude limit. Decimal tokens
+are at most 640 characters, with optional minus, ASCII digits and an optional
+point followed by digits. Preserve the original token for reader comparison.
+The verifier checks arithmetic. It cannot establish whether the study chose
+the correct source unit or whether a supplied token came from the source.
+
+### Compare two report editions without dropping unmatched keys
+
+`bettong.editions.record(plan, plan_digest, primary, secondary)` returns
+canonical receipt bytes. `bettong.editions.replay(receipt, digest, plan_digest)`
+checks the two independently trusted SHA-256 digests and returns a tuple
+of results, one per key. Pass canonical UTF-8 JSON bytes without a newline
+using `bettong.canonical.canonical_json_bytes`. Each input and the receipt
+must fit 8 MiB. Invalid data raises `editions_invalid`.
+
+Freeze the plan independently of the comparisons. Its exact object has
+these fields.
+
+| Field | Required contents |
+| --- | --- |
+| schema | `bettong.editions.plan.v1` |
+| editions | Two distinct labels, earlier then later |
+| sources | Two inventories in edition order, each with 1 to 1,024 unique name and SHA-256 pairs |
+| fields | 1 to 64 distinct measurement labels |
+| components | 1 to 16 distinct component labels such as value, flag and report type |
+| frame | 1 to 1,024 ordered triples of composite key, earlier occurrence IDs and later occurrence IDs |
+
+Keys have a common width of 1 to 16 labels and must be unique. All labels and
+IDs are printable nonblank strings up to 128 characters. An occurrence list
+can be empty. IDs must be unique within each key and edition. Allow at most
+1,024 observations in total on each side.
+
+Each reader supplies an array of two arrays of rows, one per edition. Follow
+the frame order and then occurrence order. Each row is an array containing the
+key array, the occurrence ID and a field-by-component matrix of strings up to
+640 characters or null. A null is distinct from an empty string and from
+whitespace. The complete reader projections must agree.
+
+Results contain `key`, earlier and later `counts`, `status` and `changes`.
+A count above one makes the key `ambiguous`. Otherwise status is `empty`,
+`earlier_only`, `later_only` or `paired`. Only paired observations yield
+changed cells, listed as zero-based field and component coordinates. Record
+the receipt digest externally before providing it to a verifier. The receipt
+checks agreement within the declared frame. Establish external coverage,
+source bytes, per-occurrence lineage and reader independence separately.
+This diagnostic cannot authorize supersession or promotion.

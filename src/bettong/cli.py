@@ -282,6 +282,8 @@ def run_command(
             data = {"phases": [{"phase": phase["phase"], "data": phase["data"]} for phase in phases]}
         elif kit_command and data.get("private") is True:
             pass
+        elif name == "projection" and not errors:
+            data = {key: data[key] for key in ("scope", "sha256", "candidate_count", "match_count")}
         elif name == "validate" and not errors:
             data = {key: data[key] for key in ("kind", "valid") if key in data}
         elif name in {"check", "doctor"}:
@@ -517,7 +519,7 @@ def _contains_restricted(value: Any) -> bool:
 
 def _generic_sensitive(args: argparse.Namespace) -> bool:
     """Classify generic commands before they read potentially private inputs."""
-    if args.command in {"review", "kit"}:
+    if args.command in {"review", "kit", "projection"}:
         return True
     if args.command == "validate":
         if args.kind == "manifest":
@@ -916,6 +918,29 @@ def _kit_result(kit: KitResult) -> CommandResult:
         "the kit could not be fully replayed", code="replay_inconclusive", next_action=action
     )
     return CommandResult(data, errors=[blocked])
+
+
+def _projection(args: argparse.Namespace) -> CommandResult:
+    """Check private diagnostic rows without loading any consumer code or sources."""
+    from bettong.projection import LIMIT, replay
+
+    path = Path(args.path)
+    try:
+        if not path.is_file():
+            raise ValidationError("Expected a projection file.", code="projection_invalid")
+        with path.open("rb") as stream:
+            data = stream.read(LIMIT + 1)
+    except OSError as exc:
+        raise read_failure(path, exc) from exc
+    result = replay(data, args.digest)
+    return CommandResult(
+        {
+            "scope": "projected_rows_only",
+            "sha256": args.digest,
+            "candidate_count": len(result.differences),
+            "match_count": len(result.matches),
+        }
+    )
 
 
 def _replay(args: argparse.Namespace) -> CommandResult:
@@ -2339,6 +2364,16 @@ _KIT_FLAGS = (
 
 # The commands and their flags. The parser and capability_manifest() are both built from this table.
 COMMANDS: dict[str, _Command] = {
+    "projection": _Command(
+        purpose="Recompute a diagnostic comparison of projected rows without attestation.",
+        run=_projection,
+        arguments=(
+            (("path",), {"type": _path, "help": "private diagnostic receipt"}),
+            (("--digest",), {"required": True, "help": "independently trusted receipt SHA-256"}),
+        ),
+        outputs=("scope", "sha256", "candidate_count", "match_count"),
+        exit_codes=(0, 1, 2, 5),
+    ),
     "review": _Command(
         purpose="Write private review sheets or submit findings.",
         run=_review,

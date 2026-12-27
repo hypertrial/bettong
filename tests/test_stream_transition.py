@@ -100,7 +100,15 @@ def transition(tmp_path, monkeypatch):
         )
 
     return SimpleNamespace(
-        run=run, hourly=hourly, daily=daily_desc, paths=paths, results=results, units=units, new=new
+        run=run,
+        hourly=hourly,
+        daily=daily_desc,
+        paths=paths,
+        results=results,
+        units=units,
+        old=old,
+        new=new,
+        sources=sources,
     )
 
 
@@ -132,9 +140,12 @@ def test_rejects_wrong_transition_bindings(transition, fault):
         transition.run()
 
 
-def test_rejects_unselected_decision_change_even_when_verdict_is_unchanged(transition, tmp_path):
+@pytest.mark.parametrize("changed", [0, 18, 20, 99])
+def test_rejects_unselected_decision_change_even_when_verdict_is_unchanged(transition, tmp_path, changed):
     data = b"".join(
-        line(u, c, "UNSAT" if i == 19 and c == "daily-max" else "SAT", gaps=i == 20 and c == "daily-mean")
+        line(
+            u, c, "UNSAT" if i == 19 and c == "daily-max" else "SAT", gaps=i == changed and c == "daily-mean"
+        )
         for i, u in enumerate(transition.units)
         for c in ("daily-max", "daily-mean")
     )
@@ -153,3 +164,66 @@ def test_rejects_physical_daily_tampering(transition):
     path.write_bytes(path.read_bytes() + b"x")
     with pytest.raises(ValidationError):
         transition.run()
+
+
+def test_sparse_edits_straddle_daily_batch_boundary(transition, tmp_path):
+    count = 8300
+    units = [f"site-{i:05d}/2023-01-01" for i in range(count)]
+    # Exactly one percent, including adjacent edits at both sides of the batch.
+    edits = list(range(79)) + [8190, 8191, 8192, 8193]
+    daily = tmp_path / "batch-daily.parquet"
+    pq.write_table(pa.table({"unit": units, "mean": ["1"] * count, "max": ["1"] * count}), daily)
+    daily_sha = sha(daily.read_bytes())
+    transition.paths[daily_sha] = daily
+    transition.daily.base = daily_sha
+    transition.sources[daily_sha] = transition.daily
+    transition.hourly._patch = lambda *_: json.dumps({"edits": [[i, "x"] for i in edits]}).encode()
+    transition.hourly.selected = sha(
+        b"bettong.changed-sites/1\n" + b"".join((units[i] + "\n").encode() for i in edits)
+    )
+    for edition in (transition.old, transition.new):
+        edition.units, edition.rows = count, count * 24
+        part = edition.parts[0].part
+        part.units, part.rows, part.first, part.last, part.daily = (
+            count,
+            count * 24,
+            units[0],
+            units[-1],
+            daily_sha,
+        )
+    # The fixture's reader row is shared with the records stub.
+    # Its daily binding is adjusted by replacing the records function in this test.
+    row = {"readers": [{"daily": daily_sha}]}
+
+    def records(store, pins, edition, marker, pack, deadline, **kwargs):
+        result = transition.results[0 if pins["results_started"] == "marker" else 1]
+        return iter([(row, result)])
+
+    from pytest import MonkeyPatch
+
+    with MonkeyPatch.context() as patch:
+        patch.setattr(stream_transition.stream_decisions, "_records", records)
+        for which in (0, 1):
+            data = b"".join(
+                line(u, c, "UNSAT" if which and i in edits and c == "daily-max" else "SAT")
+                for i, u in enumerate(units)
+                for c in ("daily-max", "daily-mean")
+            )
+            path = tmp_path / f"batch-{which}.zst"
+            with pa.output_stream(str(path), compression="zstd") as out:
+                out.write(data)
+            digest = sha(path.read_bytes())
+            transition.paths[digest] = path
+            transition.results[which].update(artifact={"sha256": digest}, decision_sha256=sha(data))
+        assert transition.run() == {
+            "daily-max": {"data_changed": 83, "verdict_changed": 83},
+            "daily-mean": {"data_changed": 83, "verdict_changed": 0},
+        }
+
+
+@pytest.mark.parametrize("ordinals", [[True], [19.0], ["19"], [-1], [100], [19, 19], [20, 19]])
+def test_rejects_invalid_sparse_ordinals_with_stream_mismatch(transition, ordinals):
+    transition.hourly._patch = lambda *_: json.dumps({"edits": [[i, "x"] for i in ordinals]}).encode()
+    with pytest.raises(ValidationError) as error:
+        transition.run()
+    assert error.value.code == "stream_mismatch"

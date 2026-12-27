@@ -54,6 +54,11 @@ class Batch:
     mean: pa.Array
     _lines: list[bytes]
 
+    def same_rows(self, other: Batch, start: int, stop: int) -> bool:
+        """Compare both complete decision lines for the half-open span of units."""
+        _require(0 <= start <= stop <= len(self.maximum) == len(other.maximum))
+        return self._lines[2 * start : 2 * stop] == other._lines[2 * start : 2 * stop]
+
     def raw(self, index: int) -> tuple[bytes, bytes]:
         _require(type(index) is int and 0 <= index < len(self.maximum))
         return self._lines[2 * index], self._lines[2 * index + 1]

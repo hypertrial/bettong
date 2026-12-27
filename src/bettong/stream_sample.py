@@ -11,6 +11,7 @@ import hashlib
 import struct
 import time
 from collections.abc import Callable, Iterable, Iterator
+from functools import cache
 from itertools import groupby, islice
 from pathlib import Path
 from typing import Any
@@ -70,18 +71,62 @@ def ordinals(population: int, candidate: str, salt: str) -> Iterator[int]:
             yield index
 
 
+_DAILY_BATCH = 8192
+
+
+@cache
+def _positions() -> tuple[pa.Array, pa.Array]:
+    """Only the constant 24-hour layout is shared. No observation or decision is cached."""
+    positions = pa.array(range(24 * _DAILY_BATCH), type=pa.int32())
+    daily = pc.divide(positions, pa.scalar(24, type=pa.int32()))
+    hours = pa.array([f"{h:02d}" for h in range(24)] * _DAILY_BATCH)
+    return daily, hours
+
+
 class _Hours:
     """Bounded merge cursor, filtering only the chosen units into Python."""
 
     def __init__(self, source: pq.ParquetFile, deadline: float):
-        self.blocks = iter(source.iter_batches(batch_size=65536, use_threads=False))
+        self.blocks = iter(source.iter_batches(batch_size=24 * _DAILY_BATCH, use_threads=False))
+        self.pending = None
         self.block = next(self.blocks, None)
         self.deadline = deadline
 
     def through(
         self, last: str, selected: list[str], daily_keys: pa.Array | None = None
     ) -> Iterator[tuple[str, str, str, str]]:
+        _require(time.monotonic() < self.deadline)
         keys = pa.array(selected, type=pa.string())
+        if daily_keys is not None:
+            _require(
+                0 < len(daily_keys) <= _DAILY_BATCH
+                and daily_keys.null_count == 0
+                and daily_keys[-1].as_py() == last
+                and (len(daily_keys) == 1 or pc.all(pc.less(daily_keys[:-1], daily_keys[1:])).as_py() is True)
+            )
+        # Verify every position, including unselected hours. Missing and repeated
+        # records still require the general cursor and its original reason codes.
+        if daily_keys is not None and self.block is not None and len(self.block) == 24 * len(daily_keys):
+            batch = self.block
+            daily_index, expected_hours = _positions()
+            regular = batch.column(1).equals(expected_hours.slice(0, len(batch))) and batch.column(0).equals(
+                pc.take(daily_keys, daily_index.slice(0, len(batch)))
+            )
+            if regular:
+                following = self.pending if self.pending is not None else next(self.blocks, None)
+                self.pending = following
+                if following is None or following.column(0)[0].as_py() > last:
+                    _require(time.monotonic() < self.deadline)
+                    self.block = following
+                    self.pending = None
+                    if selected:
+                        offsets = pc.indices_nonzero(pc.is_in(daily_keys, value_set=keys)).to_pylist()
+                        chosen = pa.array(
+                            [24 * offset + h for offset in offsets for h in range(24)], type=pa.int32()
+                        )
+                        kept = batch.take(chosen)
+                        yield from zip(*(c.to_pylist() for c in kept.columns), strict=True)
+                    return
         while self.block is not None:
             _require(time.monotonic() < self.deadline)
             batch = self.block
@@ -96,7 +141,11 @@ class _Hours:
             if selected:
                 kept = batch.slice(0, n).filter(pc.is_in(ids.slice(0, n), value_set=keys))
                 yield from zip(*(c.to_pylist() for c in kept.columns), strict=True)
-            self.block = next(self.blocks, None) if n == len(ids) else batch.slice(n)
+            if n == len(ids):
+                self.block = self.pending if self.pending is not None else next(self.blocks, None)
+                self.pending = None
+            else:
+                self.block = batch.slice(n)
 
 
 def _lines(source: Any, digest: Any = None) -> Iterator[bytes]:
@@ -137,7 +186,7 @@ def _check_part(
     ):
         decisions = _lines(source, digest)
         cursor = _Hours(hourly, deadline)
-        for batch in daily.iter_batches(batch_size=8192, use_threads=False):
+        for batch in daily.iter_batches(batch_size=_DAILY_BATCH, use_threads=False):
             _require(time.monotonic() < deadline and rows + len(batch) <= expected)
             last = batch.column(0)[len(batch) - 1].as_py()
             offsets = []
@@ -157,7 +206,7 @@ def _check_part(
                     requests.append((i, first, second, lean))
             daily_rows = batch.take(pa.array([r[0] for r in requests], type=pa.int64()))
             keys = daily_rows.column(0).to_pylist()
-            groups = groupby(cursor.through(last, keys), key=lambda row: row[0])
+            groups = groupby(cursor.through(last, keys, batch.column(0)), key=lambda row: row[0])
             current = next(groups, None)
             for offset, (i, first, second, lean) in enumerate(requests):
                 unit = keys[offset]
