@@ -10,6 +10,7 @@ from bettong.canonical import digest_of
 from bettong.errors import PolicyDeniedError
 from bettong.ledger import RunState
 from bettong.policy import Usage
+from bettong.store import Store
 from bettong.stream import _hash, _require
 
 if TYPE_CHECKING:
@@ -48,19 +49,23 @@ def _role(phase: str) -> str:
 
 
 def _attested(
-    run: "Run", events: list[dict[str, Any]], pins: dict[str, str], candidate: dict[str, Any]
+    store: Store,
+    contract: dict[str, Any],
+    events: list[dict[str, Any]],
+    pins: dict[str, str],
+    candidate: dict[str, Any],
 ) -> None:
     """Reconcile a charged verifier event before accepting recovery of its state."""
     from bettong import stream_candidate, stream_corrected, stream_corrected_subject
 
     event = events[-1]
-    receipt = run.store.get_asset(event["outputs"]["stream_verification"])
-    manifest = run.store.get_asset(pins["stream_candidate"])
+    receipt = store.get_asset(event["outputs"]["stream_verification"])
+    manifest = store.get_asset(pins["stream_candidate"])
     session = event["actor"]["session_id"]
     expected = stream_corrected_subject.validate(
         events[:-1],
         pins,
-        run.contract,
+        contract,
         manifest,
         pins["claim"],
         {"seq": candidate["seq"], "hash": candidate["hash"]},
@@ -68,7 +73,7 @@ def _attested(
     )
     _require(expected == candidate)
     audit = manifest["claim"]["audit"]
-    inventory = run.store.get_asset(pins["stream_inventory"])
+    inventory = store.get_asset(pins["stream_inventory"])
     counts = {
         "units": audit["second_reader"]["rows"]["daily"],
         "hourly_rows": audit["second_reader"]["rows"]["hourly"],
@@ -81,7 +86,7 @@ def _attested(
         counts,
         session,
         {"seq": event["seq"] - 1, "hash": event["prev_hash"]},
-        run.contract["extensions"]["x_native"]["checker"],
+        contract["extensions"]["x_native"]["checker"],
     )
     stream_candidate.check_attested(rebuilt, receipt, manifest, events, candidate)
 
@@ -114,44 +119,96 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
         and events
         and run.state.ledger_head == run.ledger.head() == {"seq": len(events), "hash": request.head}
     )
-    terminals = [e for e in events if e["hash"] == request.terminal]
+    state = validate_suffix(
+        run.store,
+        events,
+        run.contract,
+        request.prior.trust,
+        request.prior.inventory,
+        request.prior.head,
+        request.terminal,
+    )
+    current_phase, known, counters = state.phase, state.digests, state.counters
+    _require(
+        current_phase == run.state.phase
+        and known == run.state.digests
+        and all(run.state.counters[k] >= v for k, v in counters.items())
+    )
+    if phase is not None:
+        _require(phase in _STAGES)
+        role = _role(phase)
+        _require(run.actor.role == role)
+        if role == "falsifier":
+            findings.independent(events, run.actor.session_id)
+        elif role == "verifier":
+            _require(all(e["actor"]["session_id"] != run.actor.session_id for e in events))
+        else:
+            _require(
+                not any(
+                    e["actor"]["session_id"] == run.actor.session_id and e["actor"]["role"] != "operator"
+                    for e in events
+                )
+            )
+        if phase == "build_audit_report":
+            _require(current_phase == "check_population")
+        elif phase == "attest_publication":
+            _require(current_phase == "build_publication_candidate")
+        elif phase == "qualify_investigation":
+            _require(current_phase == "build_audit_report")
+        else:
+            _require(current_phase in ("qualify_investigation", "review_contradictions"))
+
+
+_STAGES = {
+    "build_audit_report": {"stream_audit"},
+    "qualify_investigation": {"review", "stream_qualification"},
+    "review_sheets": {"review"},
+    "review_contradictions": {"findings"},
+    "build_publication_candidate": {"claim", "stream_candidate"},
+    "attest_publication": {"stream_verification"},
+}
+
+
+def validate_suffix(
+    store: Store,
+    events: list[dict[str, Any]],
+    frozen: dict[str, Any],
+    trust: stream_promoted.Trust,
+    inventory: str,
+    comparison: str,
+    terminal_hash: str,
+) -> RunState:
+    """Rebuild the charged correction from the externally anchored verified ledger."""
+    nonoperators = {e["actor"]["session_id"] for e in events if e["actor"]["role"] != "operator"}
+    terminals = [e for e in events if e["hash"] == terminal_hash]
     _require(len(terminals) == 1)
     terminal = terminals[0]
     seq = terminal["seq"]
     contract, pins, marker, results = stream_successor.anchor(
-        run.store, events, {"seq": seq, "hash": request.terminal}
+        store, events, {"seq": seq, "hash": terminal_hash}
     )
     _require(
-        contract == run.contract
-        and events[seq - 2]["prev_hash"] == request.prior.head
-        and pins["supersedes"] == request.prior.trust.edition
+        contract == frozen
+        and events[seq - 2]["prev_hash"] == comparison
+        and pins["supersedes"] == trust.edition
     )
-    opening = run.store.get_asset(pins["stream_history"])
+    opening = store.get_asset(pins["stream_history"])
     subject = opening["predecessor"]["subject"]
     _require(
-        subject["edition"] == request.prior.trust.edition
-        and subject["promotion"] == request.prior.trust.promotion
-        and subject["inventory"] == request.prior.inventory
-        and all(subject[k] == v for k, v in asdict(request.prior.trust.subject).items())
+        subject["edition"] == trust.edition
+        and subject["promotion"] == trust.promotion
+        and subject["inventory"] == inventory
+        and all(subject[k] == v for k, v in asdict(trust.subject).items())
     )
-    base = run.store.get_asset(terminal["outputs"]["check_population_charge"])
+    base = store.get_asset(terminal["outputs"]["check_population_charge"])
     counters = Usage.from_dict(base["counters"]).to_dict()
     known = {**pins, "results_started": marker, **terminal["outputs"]}
     current_phase = "check_population"
     qualified = None
     candidate = None
-    stages = {
-        "build_audit_report": {"stream_audit"},
-        "qualify_investigation": {"review", "stream_qualification"},
-        "review_sheets": {"review"},
-        "review_contradictions": {"findings"},
-        "build_publication_candidate": {"claim", "stream_candidate"},
-        "attest_publication": {"stream_verification"},
-    }
-    nonoperators = {e["actor"]["session_id"] for e in events if e["actor"]["role"] != "operator"}
     for event in events[seq:]:
         name = event["phase"]
-        _require(name in stages and event["status"] in ("ok", "failed", "blocked"))
+        _require(name in _STAGES and event["status"] in ("ok", "failed", "blocked"))
         _require(
             event["engine"] == terminal["engine"] and event["investigation"] == contract["investigation"]
         )
@@ -186,15 +243,15 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
         charge = name + "_charge"
         outputs = event["outputs"]
         _require(charge in outputs and all(_hash(x) for x in outputs.values()))
-        saved = run.store.get_asset(outputs[charge])
+        saved = store.get_asset(outputs[charge])
         charged = Usage.from_dict(saved["counters"]).to_dict()
         _require(
             all(charged[k] >= v for k, v in counters.items())
             and saved
             == asdict(
                 RunState(
-                    run.state.investigation,
-                    run.state.contract_content_sha256,
+                    frozen["investigation"],
+                    frozen["content_sha256"],
                     current_phase,
                     known,
                     charged,
@@ -203,18 +260,18 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
             )
         )
         counters = charged
-        expected_inputs = {"contract": run.state.contract_content_sha256, **expected}
+        expected_inputs = {"contract": frozen["content_sha256"], **expected}
         if event["status"] == "ok":
-            _require(event["inputs"] == expected_inputs and outputs.keys() == stages[name] | {charge})
+            _require(event["inputs"] == expected_inputs and outputs.keys() == _STAGES[name] | {charge})
             for key, pin in outputs.items():
                 if key != "claim":
-                    run.store.check_asset(pin)
+                    store.check_asset(pin)
             if name == "attest_publication":
                 assert candidate is not None
-                _attested(run, events[: event["seq"]], known, candidate)
+                _attested(store, frozen, events[: event["seq"]], known, candidate)
             if name == "build_publication_candidate":
                 candidate = event
-                manifest = run.store.get_asset(outputs["stream_candidate"])
+                manifest = store.get_asset(outputs["stream_candidate"])
                 claim = manifest["claim"]
                 _require(
                     manifest["schema"] == "bettong.hourly-corrected-candidate/1"
@@ -242,10 +299,10 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
                 event["status"] == "blocked"
                 and event["error"]["code"] == "not_qualified"
                 and event["inputs"] == expected_inputs
-                and outputs.keys() == stages[name] | {charge}
+                and outputs.keys() == _STAGES[name] | {charge}
             )
-            report = run.store.get_asset(outputs["stream_qualification"])
-            run.store.check_asset(outputs["review"])
+            report = store.get_asset(outputs["stream_qualification"])
+            store.check_asset(outputs["review"])
             _require(
                 report["schema"] == "bettong.hourly-corrected-qualification/1"
                 and report["contract"] == contract["content_sha256"]
@@ -264,33 +321,16 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
                     name not in ("build_publication_candidate", "attest_publication")
                     or event["inputs"] == expected_inputs
                 )
-                and event["inputs"].get("contract") == run.state.contract_content_sha256
+                and event["inputs"].get("contract") == frozen["content_sha256"]
             )
-    _require(
-        current_phase == run.state.phase
-        and known == run.state.digests
-        and all(run.state.counters[k] >= v for k, v in counters.items())
+    return RunState(
+        frozen["investigation"],
+        frozen["content_sha256"],
+        current_phase,
+        known,
+        counters,
+        {"seq": len(events), "hash": events[-1]["hash"]},
     )
-    if phase is not None:
-        _require(phase in stages)
-        role = _role(phase)
-        _require(run.actor.role == role)
-        if role == "falsifier":
-            findings.independent(events, run.actor.session_id)
-        elif role == "verifier":
-            _require(all(e["actor"]["session_id"] != run.actor.session_id for e in events))
-        else:
-            _require(run.actor.session_id not in nonoperators)
-        if phase == "build_audit_report":
-            _require(current_phase == "check_population")
-        elif phase == "attest_publication":
-            _require(current_phase == "build_publication_candidate" and candidate is not None)
-        elif phase == "qualify_investigation":
-            _require(current_phase == "build_audit_report")
-        else:
-            _require(
-                qualified is not None and current_phase in ("qualify_investigation", "review_contradictions")
-            )
 
 
 @stream_kit._guard

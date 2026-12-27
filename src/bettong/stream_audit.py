@@ -18,6 +18,7 @@ from bettong.stream_lifecycle import retained_edition
 
 if TYPE_CHECKING:
     from bettong.stream_correction import Request
+    from bettong.stream_successor import Archive
 
 
 @dataclass
@@ -201,7 +202,7 @@ def build(
     reviewing: bool = False,
     verification: Verification | None = None,
     replay: tuple[str, str, dict[str, Any]] | None = None,
-    prior: "Request | None" = None,
+    prior: "Request | Archive | None" = None,
 ) -> dict[str, Any]:
     """Build a private audit from recomputation and verify the transition for a correction."""
     _require(type(window) is str and bool(window.strip()) and len(window) <= 4096)
@@ -216,7 +217,7 @@ def build(
         from bettong import stream_successor
 
         assert prior is not None
-        _require(replay is None)
+        _require(isinstance(prior, stream_successor.Archive) == (replay is not None))
         if verification is not None:
             committed = verification.commitment
             _require(

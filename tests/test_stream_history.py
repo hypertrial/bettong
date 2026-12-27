@@ -92,6 +92,7 @@ def test_replay_projects_the_checked_exposure_and_forwards_replay_inputs(replay_
             {
                 "inventory": "inventory",
                 "delivery": None,
+                "archived": False,
                 "workers": 2,
                 "deadline": 11.0,
                 "reserve": c.reserve,
