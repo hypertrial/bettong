@@ -889,3 +889,13 @@ def test_reader_wave_shrinks_before_launch_under_joint_cap(setup, lifecycle, mon
         assert decode(2) == decode(1)
         assert lifecycle.calls == ["primary"] * 4
         assert not any((run.store.root / "scratch").iterdir())
+
+
+def test_streaming_kit_does_not_stage_a_legacy_export(setup, tmp_path):
+    lab, _, _ = setup
+    out = tmp_path / "export"
+    with lab.open() as run:
+        with pytest.raises(BettongError) as error:
+            pipeline.export_kit(run, out)
+        assert error.value.code == "native_unsupported"
+        assert not out.exists()

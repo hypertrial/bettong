@@ -1487,7 +1487,17 @@ and the errors of
 build_audit_report(run: Run, *, window: str) -> PhaseResult
 ```
 
-Audits the evidence against the pairs of the stored `frame`, and refuses (`frame_mismatch`) when the reader now
+In the development hourly profile with a frozen `x_stream_inventory`, the operator can audit the
+first exposure of the daily mean and maximum. The private `stream_audit` asset uses
+`bettong.hourly-first-audit/1`. It binds the decision event, ordered manifests, contract, engine,
+documents and worked example. A fresh replay verifies each pair before the report counts verdicts,
+reasons, wider fits and decisions with gaps. The phase returns counts, claims, headline and gate
+failures. A successful audit can report a failed gate. Only audit retries may follow the decision
+before a rebuild. Streaming corrections, restricted sources, qualification, promotion and kit export
+remain unsupported. Reader staging uses at most six separate sandboxed processes and reduces
+concurrency when the joint reservation exceeds the store cap.
+
+For pack-based investigations, this phase audits the evidence against the pairs of the stored `frame`, and refuses (`frame_mismatch`) when the reader now
 expects others, and stores the asset `audit`. `window` describes the
 period covered. The frame kind follows the contract's mode. Low coverage is recorded here and stops
 `qualify_investigation`. The audit's `headline` counts units, fits, contradictions, undecided and unavailable
