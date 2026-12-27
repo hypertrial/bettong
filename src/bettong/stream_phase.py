@@ -1,0 +1,230 @@
+"""Ordered part manifests for the Python investigation owner.
+
+The caller supplies the independently frozen edition digest and frame roots,
+the trusted reader outputs, and the ledger transaction which starts exposure.
+No verdict-bearing operation runs during agreement. An interrupted output
+directory is never a resumable or committed phase.
+"""
+
+import hashlib
+import os
+import time
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from bettong.canonical import canonical_json_bytes, loads_strict, sync_directory
+from bettong.engine import Engine
+from bettong.stream import (
+    Part,
+    ReaderOutput,
+    _bound_agreement,
+    _digest,
+    _hash,
+    _hashes,
+    _private,
+    _require,
+    execute_part,
+)
+
+_MAX_PARTS = 100_000
+_LINE = 16384
+_TABLES = {"daily", "hourly", "frame"}
+
+
+@dataclass(frozen=True)
+class FrozenPart:
+    part: Part
+    frame: str
+
+
+@dataclass(frozen=True)
+class Edition:
+    plan: str
+    engine: str
+    parts: tuple[FrozenPart, ...]
+    units: int
+    rows: int
+
+    def digest(self) -> str:
+        _require(_hash(self.plan) and _hash(self.engine))
+        _require(type(self.parts) is tuple and 0 < len(self.parts) <= _MAX_PARTS)
+        _require(type(self.units) is int and 0 < self.units < 2**63)
+        _require(type(self.rows) is int and 0 <= self.rows < 2**64)
+        header = ["bettong.stream-edition/1", self.plan, self.engine, len(self.parts), self.units, self.rows]
+        digest = hashlib.sha256(canonical_json_bytes(header) + b"\n")
+        units = rows = 0
+        previous = last = ""
+        for frozen in self.parts:
+            part = frozen.part
+            fields = part.fields()
+            _require(_hash(frozen.frame) and part.plan == self.plan)
+            _require(
+                part.profile == self.parts[0].part.profile and part.part > previous and part.first > last
+            )
+            previous, last = part.part, part.last
+            units += part.units
+            rows += part.rows
+            digest.update(canonical_json_bytes([fields, frozen.frame]) + b"\n")
+        _require(units == self.units and rows == self.rows)
+        return digest.hexdigest()
+
+
+def _start(engine: Engine, edition: Edition, trusted: str, work: Path, deadline: float) -> None:
+    _require(0 < deadline - time.monotonic() <= 3600)
+    _require(edition.digest() == trusted and engine.sha256 == edition.engine)
+    _private(work)
+    _require(not any(work.iterdir()))
+
+
+def _stage(work: Path, index: int) -> Path:
+    path = work / f"part-{index:06d}"
+    path.mkdir(mode=0o700)
+    return path
+
+
+_END = object()
+
+
+def _take[T](items: Iterator[T]) -> T:
+    try:
+        return next(items)
+    except StopIteration:
+        _require(False)
+        raise AssertionError from None
+
+
+@contextmanager
+def _manifest(path: Path, deadline: float) -> Iterator[Callable[[dict[str, Any]], None]]:
+    stage = path.with_suffix(".pending")
+    digest = hashlib.sha256()
+    with stage.open("xb", buffering=0) as output:
+
+        def emit(record: dict[str, Any]) -> None:
+            line = canonical_json_bytes(record) + b"\n"
+            _require(len(line) <= _LINE and output.write(line) == len(line))
+            digest.update(line)
+
+        yield emit
+        os.fchmod(output.fileno(), 0o400)
+        os.fsync(output.fileno())
+    _require(_digest(stage, _MAX_PARTS * _LINE) == digest.hexdigest())
+    _require(time.monotonic() < deadline)
+    os.link(stage, path)
+    stage.unlink()
+    sync_directory(path.parent)
+    _require(_digest(path, _MAX_PARTS * _LINE) == digest.hexdigest())
+
+
+def _complete(path: Path, edition: Edition, deadline: float) -> str:
+    digest = _digest(path, len(edition.parts) * _LINE)
+    _require(time.monotonic() < deadline)
+    return digest
+
+
+def compare(
+    engine: Engine,
+    edition: Edition,
+    trusted: str,
+    readers: Iterable[tuple[ReaderOutput, ReaderOutput]],
+    work: Path,
+    *,
+    deadline: float,
+) -> str:
+    """Compare complete independent readers against a previously frozen inventory."""
+    _start(engine, edition, trusted, work, deadline)
+    path = work / "agreement.jsonl"
+    pairs = iter(readers)
+    with _manifest(path, deadline) as output:
+        for index, frozen in enumerate(edition.parts):
+            pair = _take(pairs)
+            primary, second = pair
+            part = frozen.part
+            inventories = [reader.inventory(part) for reader in pair]
+            result = execute_part(
+                engine, part, primary, _stage(work, index), deadline=deadline, second=second
+            )
+            _bound_agreement(part, result)
+            _require(result["roots"]["frame"] == frozen.frame)
+            _require(inventories == [reader.inventory(part) for reader in pair])
+            output({"edition": trusted, "agreement": result, "readers": inventories})
+        _require(next(pairs, _END) is _END and edition.digest() == trusted)
+    return _complete(path, edition, deadline)
+
+
+def _validated(
+    edition: Edition,
+    trusted: str,
+    readers: Iterable[ReaderOutput],
+    path: Path,
+    sha: str,
+    deadline: float,
+) -> list[tuple[ReaderOutput, dict[str, Any]]]:
+    _private(path.parent)
+    _require(_hash(sha) and _complete(path, edition, deadline) == sha)
+    entries = []
+    source = iter(readers)
+    digest = hashlib.sha256()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        for frozen in edition.parts:
+            line = handle.readline(_LINE + 1)
+            _require(0 < len(line) <= _LINE and time.monotonic() < deadline)
+            digest.update(line)
+            row = loads_strict(line)
+            _require(type(row) is dict and row.keys() == {"edition", "agreement", "readers"})
+            _require(row["edition"] == trusted and line == canonical_json_bytes(row) + b"\n")
+            agreement = row["agreement"]
+            _require(type(agreement) is dict)
+            _bound_agreement(frozen.part, agreement)
+            _require(agreement["roots"]["frame"] == frozen.frame)
+            inventories = row["readers"]
+            _require(
+                type(inventories) is list
+                and len(inventories) == 2
+                and all(_hashes(d, _TABLES) for d in inventories)
+            )
+            primary = _take(source)
+            _require(primary.inventory(frozen.part) == inventories[0])
+            entries.append((primary, row))
+        _require(not handle.read(1) and digest.hexdigest() == sha and next(source, _END) is _END)
+    _require(_complete(path, edition, deadline) == sha and edition.digest() == trusted)
+    return entries
+
+
+def decide(
+    engine: Engine,
+    edition: Edition,
+    trusted: str,
+    readers: Iterable[ReaderOutput],
+    work: Path,
+    *,
+    deadline: float,
+    agreements: Path,
+    agreement_sha: str,
+    begin: Callable[[], str],
+) -> str:
+    """Begin exactly once after checking the whole committed agreement inventory.
+
+    The callback must sync the investigation marker under the expected head.
+    The owner retains that marker on *any* subsequent failure.
+    """
+    _start(engine, edition, trusted, work, deadline)
+    entries = _validated(edition, trusted, readers, agreements, agreement_sha, deadline)
+    path = work / "results.jsonl"
+    _require(time.monotonic() < deadline)
+    marker = begin()
+    _require(_hash(marker) and time.monotonic() < deadline)
+    with _manifest(path, deadline) as output:
+        for index, (primary, row) in enumerate(entries):
+            part = edition.parts[index].part
+            _require(primary.inventory(part) == row["readers"][0])
+            stage = _stage(work, index)
+            result = execute_part(
+                engine, part, primary, stage, deadline=deadline, agreement=row["agreement"], compression=3
+            )
+            _require(result["artifact"]["sha256"] == _digest(stage / "decisions.tsv.zst", part.units * 2048))
+            output({"edition": trusted, "marker": marker, "agreements": agreement_sha, "result": result})
+        _require(_complete(agreements, edition, deadline) == agreement_sha and edition.digest() == trusted)
+    return _complete(path, edition, deadline)
