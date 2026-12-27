@@ -128,3 +128,85 @@ def test_other_allocation_crosses_batches_and_uses_only_first_eligible_units():
     lean["by_claim"]["daily-mean"]["completed"] -= 1
     with pytest.raises(ValidationError):
         allocation.reconcile(lean)
+
+
+def _attested():
+    from bettong.ledger import Actor
+    from bettong.stream_candidate import attest
+
+    args = verification(100)
+    manifest, event, sample = args[:3]
+    manifest["claim"]["reviews"] = {"counts": {"rule-holds": 2}}
+    manifest["claim"]["evidence_csv"] = {"bytes": 200, "sha256": digest_of("csv")}
+    claim = digest_of(manifest["claim"])
+    manifest["claim_digest"] = sample["candidate"] = event["outputs"]["claim"] = claim
+    event["outputs"]["stream_candidate"] = digest_of(manifest)
+    sample["binding"] = digest_of(
+        [sample["population"], claim, event["hash"], *manifest["bindings"].values()]
+    )
+    actor = Actor("verifier", "independent", args[4])
+    event["actor"] = Actor("operator", "lead", "original").to_dict()
+    events = [event, {"actor": actor.to_dict(), "engine": event["engine"]}]
+    rebuilt = verification_receipt(*args)
+    return rebuilt, attest(rebuilt, manifest, actor), manifest, events, event
+
+
+def test_attestation_includes_every_required_statement_and_the_exact_subject():
+    from bettong.ledger import STATEMENTS
+    from bettong.stream_candidate import check_attested
+
+    args = _attested()
+    check_attested(*args)
+    rebuilt, receipt, manifest = args[:3]
+    assert rebuilt == receipt
+    assert receipt["attestation"]["statements"] == list(STATEMENTS)
+    assert receipt["attestation"]["subject_digest"] == digest_of(manifest["claim"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "actor",
+        "session",
+        "prior",
+        "engine",
+        "counts",
+        "statement",
+        "candidate",
+        "subject",
+        "receipt",
+        "absent",
+        "native",
+    ],
+)
+def test_invalid_attestation_cannot_survive_recovery_or_replay(change):
+    from bettong.errors import BettongError
+    from bettong.stream_candidate import check_attested
+
+    args = _attested()
+    _, receipt, _, events, _ = args
+    signed = receipt["attestation"]
+    if change == "actor":
+        signed["actor"]["agent_id"] = "other"
+    elif change == "session":
+        events[0]["actor"]["session_id"] = receipt["session"]
+    elif change == "prior":
+        signed["ledger_ref"] = digest_of("other")
+    elif change == "engine":
+        events[-1]["engine"] = digest_of("other")
+    elif change == "counts":
+        signed["finding_counts"]["rule-holds"] -= 1
+    elif change == "statement":
+        signed["statements"].pop()
+    elif change == "candidate":
+        receipt["candidate"] = digest_of("other")
+    elif change == "subject":
+        signed["subject_digest"] = digest_of("other")
+    elif change == "receipt":
+        receipt["recomputed"] -= 1
+    elif change == "absent":
+        del receipt["attestation"]
+    else:
+        signed["native"] = {}
+    with pytest.raises(BettongError):
+        check_attested(*args)

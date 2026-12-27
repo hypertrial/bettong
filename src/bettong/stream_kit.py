@@ -154,6 +154,7 @@ def _inputs(store: Store, ledger: Ledger, trust: Trust, deadline: float) -> _Inp
         prior,
         contract["extensions"]["x_native"]["checker"],
     )
+    stream_candidate.check_attested(checked, receipt, manifest, events, candidate)
     _require(
         digest_of(checked) == last["outputs"]["stream_verification"]
         and last["engine"] == candidate["engine"]
@@ -294,7 +295,13 @@ def replay(
                 actor=inputs.receipt["session"],
             )
     rebuilt = stream_candidate.build(
-        store, contract, pins, findings_checked, inputs.manifest["head"], deadline
+        store,
+        contract,
+        pins,
+        findings_checked,
+        inputs.manifest["head"],
+        deadline,
+        include_csv="evidence_csv" in inputs.manifest["claim"],
     )
     _require(
         canonical_json_bytes(rebuilt) == canonical_json_bytes(inputs.manifest)

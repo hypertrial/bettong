@@ -321,3 +321,23 @@ def test_recovery_needs_exact_durable_candidate_and_predecessor(tmp_path, fault)
             stream_candidate.resume(store, ledger, saved, path, events)
         assert error.value.code == "stream_mismatch"
         assert RunState.load(path).ledger_head == prior
+
+
+def test_only_an_empty_operator_formatter_preflight_may_retry():
+    attempt = {
+        "phase": "build_publication_candidate",
+        "status": "failed",
+        "action": "check hourly formatter",
+        "actor": {"role": "operator"},
+        "outputs": {},
+        "error": {"code": "stream_formatter_unsupported"},
+    }
+    assert stream_audit.retryable_candidate(attempt)
+    for replacement in (
+        {"actor": {"role": "verifier"}},
+        {"action": "run frozen"},
+        {"outputs": {"claim": digest_of("unexpected")}},
+        {"error": {"code": "native_unsupported"}},
+        {"status": "blocked"},
+    ):
+        assert not stream_audit.retryable_candidate({**attempt, **replacement})
