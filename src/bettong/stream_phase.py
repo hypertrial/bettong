@@ -19,6 +19,7 @@ from bettong.canonical import canonical_json_bytes, loads_strict, sync_directory
 from bettong.engine import Engine
 from bettong.stream import (
     Job,
+    Parallelism,
     Part,
     ReaderOutput,
     _bound_agreement,
@@ -134,9 +135,14 @@ def _groups(edition: Edition, size: int) -> Iterator[range]:
 
 
 def _dispatch(
-    engine: Engine, jobs: tuple[Job, ...], work: Path, start: int, deadline: float
+    engine: Engine,
+    jobs: tuple[Job, ...],
+    work: Path,
+    start: int,
+    deadline: float,
+    parallel: Parallelism | None,
 ) -> list[dict[str, Any]]:
-    if len(jobs) == 1:
+    if len(jobs) == 1 and parallel is None:
         job = jobs[0]
         return [
             execute_part(
@@ -154,7 +160,7 @@ def _dispatch(
         ]
     batch = work / f"batch-{start:06d}"
     batch.mkdir(mode=0o700)
-    replies = execute_batch(engine, jobs, batch, deadline=deadline)
+    replies = execute_batch(engine, jobs, batch, deadline=deadline, parallel=parallel)
     _require(len(replies) == len(jobs))
     if jobs[0].operation == "decide":
         for index in range(len(jobs)):
@@ -178,9 +184,11 @@ def compare(
     *,
     deadline: float,
     batch_size: int = 1,
+    parallel: Parallelism | None = None,
 ) -> str:
     """Compare complete independent readers against a previously frozen inventory."""
     _require(type(batch_size) is int and 1 <= batch_size <= 100)
+    _require(parallel is None or type(parallel) is Parallelism)
     _start(engine, edition, trusted, work, deadline)
     path = work / "agreement.jsonl"
     pairs = iter(readers)
@@ -201,7 +209,7 @@ def compare(
                 for i, (primary, second) in zip(group, group_pairs, strict=True)
             )
             snapshots = [job.inventory() for job in jobs]
-            replies = _dispatch(engine, jobs, work, group.start, deadline)
+            replies = _dispatch(engine, jobs, work, group.start, deadline, parallel)
             for i, pair, inventories, result in zip(group, group_pairs, snapshots, replies, strict=True):
                 frozen = edition.parts[i]
                 part = frozen.part
@@ -282,6 +290,7 @@ def decide(
     agreement_sha: str,
     begin: Callable[[], str],
     batch_size: int = 1,
+    parallel: Parallelism | None = None,
 ) -> str:
     """Begin exactly once after checking the whole committed agreement inventory.
 
@@ -289,6 +298,7 @@ def decide(
     The owner retains that marker on *any* subsequent failure.
     """
     _require(type(batch_size) is int and 1 <= batch_size <= 100)
+    _require(parallel is None or type(parallel) is Parallelism)
     _start(engine, edition, trusted, work, deadline)
     entries = _validated(edition, trusted, readers, agreements, agreement_sha, deadline)
     path = work / "results.jsonl"
@@ -304,7 +314,7 @@ def decide(
                 part = edition.parts[i].part
                 _require(primary.inventory(part) == row["readers"][0])
                 jobs.append(Job(part, primary, agreement=row["agreement"], compression=3))
-            replies = _dispatch(engine, tuple(jobs), work, group.start, deadline)
+            replies = _dispatch(engine, tuple(jobs), work, group.start, deadline, parallel)
             for i, result in zip(group, replies, strict=True):
                 files.append((work / f"part-{i:06d}" / "decisions.tsv.zst", result["artifact"]["sha256"]))
                 output({"edition": trusted, "marker": marker, "agreements": agreement_sha, "result": result})
@@ -335,6 +345,7 @@ def replay(
     results: Path,
     evidence: Evidence,
     batch_size: int = 1,
+    parallel: Parallelism | None = None,
     reread: tuple[Path, str] | None = None,
 ) -> int:
     """Recompute and compare every result, requiring exact EOF across all streams.
@@ -345,6 +356,7 @@ def replay(
     This returns the number of recomputed pairs, including inconclusive results.
     """
     _require(type(batch_size) is int and 1 <= batch_size <= 100)
+    _require(parallel is None or type(parallel) is Parallelism)
     _start(engine, edition, trusted, work, deadline)
     _require(all(_hash(h) for h in (evidence.agreements, evidence.marker, evidence.results)))
     _private(agreements.parent)
@@ -395,7 +407,7 @@ def replay(
                     )
                 )
                 records_in_group.append((file, line))
-            replies = _dispatch(engine, tuple(jobs), work, group.start, deadline)
+            replies = _dispatch(engine, tuple(jobs), work, group.start, deadline, parallel)
             for (file, line), recomputed in zip(records_in_group, replies, strict=True):
                 body = {
                     "edition": trusted,

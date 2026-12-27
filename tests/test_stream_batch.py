@@ -49,8 +49,8 @@ def batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream_engine: Path):
         path.mkdir(mode=0o700)
         return path
 
-    def run(jobs, path):
-        return stream.execute_batch(engine, tuple(jobs), path, deadline=time.monotonic() + 120)
+    def run(jobs, path, **kwargs):
+        return stream.execute_batch(engine, tuple(jobs), path, deadline=time.monotonic() + 120, **kwargs)
 
     def scalar(item, path):
         return stream.execute_part(
@@ -284,4 +284,63 @@ def test_real_child_death_or_timeout_refuses_and_leaves_no_decisions(batch, monk
     with pytest.raises(BettongError) as error:
         run(jobs, folder)
     assert error.value.code == ("engine_timeout" if failure == "timeout" else "stream_mismatch")
+    no_decisions(folder)
+
+
+@pytest.mark.parametrize(
+    "workers,budget",
+    [
+        (0, 1_000_000_000),
+        (9, 9_000_000_000),
+        (True, 1_000_000_000),
+        (1.0, 1_000_000_000),
+        (2, 1_999_999_999),
+        (1, 16_000_000_000),
+        (1, True),
+        (1, 1_000_000_000.0),
+    ],
+)
+def test_invalid_parallel_schedule_is_rejected(workers, budget):
+    with pytest.raises(BettongError):
+        stream.Parallelism(workers, budget)
+
+
+def test_parallel_partial_wave_matches_sequential_for_all_operations(batch):
+    job, work, run, _ = batch
+    schedule = stream.Parallelism(2, 2_000_000_000)
+    compare = [job(i, second=True) for i in range(5)]
+    expected = run(compare, work("serial-compare"))
+    actual = run(compare, work("parallel-compare"), parallel=schedule)
+    assert actual == expected
+    jobs = [job(i, agreement=a, compression=3) for i, a in enumerate(actual)]
+    serial_folder, parallel_folder = work("serial-decide"), work("parallel-decide")
+    serial = run(jobs, serial_folder)
+    parallel = run(jobs, parallel_folder, parallel=schedule)
+    assert parallel == serial
+    for i in range(5):
+        assert (parallel_folder / f"part-{i:06}" / "decisions.tsv.zst").read_bytes() == (
+            serial_folder / f"part-{i:06}" / "decisions.tsv.zst"
+        ).read_bytes()
+    replay = [
+        job(
+            i,
+            agreement=actual[i],
+            compression=3,
+            replay=(parallel_folder / f"part-{i:06}" / "decisions.tsv.zst", result["digest"]),
+            trusted_artifact=result["artifact"],
+        )
+        for i, result in enumerate(parallel)
+    ]
+    assert run(replay, work("parallel-replay"), parallel=schedule) == serial
+
+
+def test_parallel_real_mid_wave_failure_publishes_no_decisions(batch):
+    job, work, run, _ = batch
+    agreements = run([job(i, second=True) for i in range(5)], work("compare"))
+    jobs = [job(i, agreement=a, compression=3) for i, a in enumerate(agreements)]
+    # Valid inventories contain invalid Parquet: validation reaches the real engine.
+    (jobs[3].primary.directory / "hourly.parquet").write_bytes(b"not parquet")
+    folder = work("failed-wave")
+    with pytest.raises(BettongError):
+        run(jobs, folder, parallel=stream.Parallelism(2, 2_000_000_000))
     no_decisions(folder)

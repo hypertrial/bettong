@@ -11,10 +11,16 @@ use std::{
 const LIMIT: u64 = 65_536;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Batch {
-    schema: String,
-    requests: Vec<String>,
+#[serde(tag = "schema", deny_unknown_fields)]
+enum Batch {
+    #[serde(rename = "bettong.stream-batch/1")]
+    V1 { requests: Vec<String> },
+    #[serde(rename = "bettong.stream-batch/2")]
+    V2 {
+        requests: Vec<String>,
+        workers: usize,
+        budget_bytes: u64,
+    },
 }
 
 #[derive(Serialize)]
@@ -60,10 +66,22 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn execute(input: &Path, output: &Path, bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() as u64 <= LIMIT, "batch too large");
     let batch: Batch = serde_json::from_slice(bytes)?;
-    ensure!(
-        batch.schema == "bettong.stream-batch/1" && (1..=100).contains(&batch.requests.len()),
-        "invalid batch"
-    );
+    let (requests, workers, reply_schema) = match batch {
+        Batch::V1 { requests } => (requests, 1, "bettong.stream-batch-reply/1"),
+        Batch::V2 {
+            requests,
+            workers,
+            budget_bytes,
+        } => {
+            ensure!((1..=8).contains(&workers), "invalid workers");
+            ensure!(
+                budget_bytes >= workers as u64 * 1_000_000_000 && budget_bytes < 16_000_000_000,
+                "invalid budget"
+            );
+            (requests, workers, "bettong.stream-batch-reply/2")
+        }
+    };
+    ensure!((1..=100).contains(&requests.len()), "invalid batch");
     ensure!(
         input.is_absolute() && output.is_absolute(),
         "paths must be absolute"
@@ -94,15 +112,15 @@ pub fn execute(input: &Path, output: &Path, bytes: &[u8]) -> Result<()> {
         let name = name.to_string_lossy();
         if name.starts_with("job-") {
             ensure!(
-                (0..batch.requests.len()).any(|i| name == format!("job-{i:03}")),
+                (0..requests.len()).any(|i| name == format!("job-{i:03}")),
                 "extra job"
             );
         }
     }
-    let mut jobs: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(batch.requests.len());
+    let mut jobs: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(requests.len());
     let mut binding: Option<(String, String, String, Option<i32>)> = None;
     let mut previous: Option<(String, String)> = None;
-    for (i, expected) in batch.requests.iter().enumerate() {
+    for (i, expected) in requests.iter().enumerate() {
         ensure!(
             expected.len() == 64
                 && expected
@@ -161,14 +179,43 @@ pub fn execute(input: &Path, output: &Path, bytes: &[u8]) -> Result<()> {
         jobs.push((job, request));
     }
     let mut responses = Vec::with_capacity(jobs.len());
-    for (job, request) in jobs {
-        let path = job.join("response.json");
-        let response = stream::execute(&request, &path)?;
-        write_new(&path, &response)?;
-        responses.push(hash(&response));
+    if reply_schema == "bettong.stream-batch-reply/1" {
+        for (job, request) in &jobs {
+            let path = job.join("response.json");
+            let response = stream::execute(request, &path)?;
+            write_new(&path, &response)?;
+            responses.push(hash(&response));
+        }
+    } else {
+        for wave in jobs.chunks(workers) {
+            let results = std::thread::scope(|scope| {
+                let handles: Vec<_> = wave
+                    .iter()
+                    .map(|(job, request)| {
+                        scope.spawn(move || {
+                            let path = job.join("response.json");
+                            let response = stream::execute(request, &path)?;
+                            write_new(&path, &response)?;
+                            Ok::<_, anyhow::Error>(hash(&response))
+                        })
+                    })
+                    .collect();
+                // Join every worker even when one fails or panics.
+                handles
+                    .into_iter()
+                    .map(|handle| match handle.join() {
+                        Ok(result) => result,
+                        Err(_) => Err(anyhow::anyhow!("batch worker panicked")),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for result in results {
+                responses.push(result?);
+            }
+        }
     }
     let reply = Reply {
-        schema: "bettong.stream-batch-reply/1",
+        schema: reply_schema,
         request_sha256: hash(bytes),
         responses,
     };
@@ -194,6 +241,9 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
+            Self::with_count(2)
+        }
+        fn with_count(count: usize) -> Self {
             let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
                 "bettong-batch-{}-{}",
                 std::process::id(),
@@ -202,7 +252,7 @@ mod tests {
             fs::create_dir(&dir).unwrap();
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
             let mut requests = Vec::new();
-            for (i, unit) in ["a", "b"].iter().enumerate() {
+            for (i, unit) in ["a", "b", "c"].iter().take(count).enumerate() {
                 let job = dir.join(format!("job-{i:03}"));
                 fs::create_dir(&job).unwrap();
                 for name in ["left", "right"] {
@@ -328,6 +378,63 @@ mod tests {
         f.replace(1, "rows", serde_json::json!(42));
         assert!(f.run(&f.requests).is_err());
         assert!(f.dir.join("job-000/response.json").exists());
+        assert!(!f.dir.join("reply.json").exists());
+    }
+    #[test]
+    fn v2_validates_envelope_strictly() {
+        let f = Fixture::new();
+        let digests: Vec<_> = f.requests.iter().map(|r| hash(r)).collect();
+        let input = f.dir.join("batch.json");
+        for (workers, budget) in [
+            (serde_json::json!(0), serde_json::json!(1_000_000_000u64)),
+            (serde_json::json!(9), serde_json::json!(9_000_000_000u64)),
+            (serde_json::json!(2), serde_json::json!(1_999_999_999u64)),
+            (serde_json::json!(1), serde_json::json!(16_000_000_000u64)),
+            (serde_json::Value::Null, serde_json::json!(1_000_000_000u64)),
+            (serde_json::json!(1.0), serde_json::json!(1_000_000_000u64)),
+            (serde_json::json!(1), serde_json::Value::Null),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({"schema":"bettong.stream-batch/2", "requests":digests, "workers":workers, "budget_bytes":budget})).unwrap();
+            fs::write(&input, &bytes).unwrap();
+            assert!(execute(&input, &f.dir.join("reply.json"), &bytes).is_err());
+        }
+        for bytes in [
+            br#"{"schema":"bettong.stream-batch/2","requests":[],"workers":1}"#.as_slice(),
+            br#"{"schema":"bettong.stream-batch/2","requests":[],"budget_bytes":1000000000}"#,
+            br#"{"schema":"bettong.stream-batch/2","requests":[],"workers":1,"budget_bytes":1000000000,"extra":1}"#,
+            br#"{"schema":"bettong.stream-batch/1","requests":[],"workers":1}"#,
+            br#"{"schema":"bettong.stream-batch/1","requests":[],"budget_bytes":1000000000}"#,
+        ] {
+            assert!(serde_json::from_slice::<Batch>(bytes).is_err());
+        }
+    }
+    #[test]
+    fn v2_order_and_scalar_equivalence_with_short_wave() {
+        let f = Fixture::with_count(3);
+        let input = f.dir.join("batch.json");
+        let bytes = serde_json::to_vec(&serde_json::json!({"schema":"bettong.stream-batch/2", "requests":f.requests.iter().map(|r| hash(r)).collect::<Vec<_>>(), "workers":8, "budget_bytes":8_000_000_000u64})).unwrap();
+        fs::write(&input, &bytes).unwrap();
+        execute(&input, &f.dir.join("reply.json"), &bytes).unwrap();
+        let reply: serde_json::Value =
+            serde_json::from_slice(&fs::read(f.dir.join("reply.json")).unwrap()).unwrap();
+        assert_eq!(reply["schema"], "bettong.stream-batch-reply/2");
+        for i in 0..3 {
+            let path = f.dir.join(format!("job-{i:03}/response.json"));
+            let actual = fs::read(&path).unwrap();
+            assert_eq!(actual, stream::execute(&f.requests[i], &path).unwrap());
+            assert_eq!(reply["responses"][i], hash(&actual));
+        }
+    }
+    #[test]
+    fn v2_failure_joins_wave_and_stops_before_next() {
+        let mut f = Fixture::with_count(3);
+        f.replace(1, "rows", serde_json::json!(42));
+        let input = f.dir.join("batch.json");
+        let bytes = serde_json::to_vec(&serde_json::json!({"schema":"bettong.stream-batch/2", "requests":f.requests.iter().map(|r| hash(r)).collect::<Vec<_>>(), "workers":2, "budget_bytes":2_000_000_000u64})).unwrap();
+        fs::write(&input, &bytes).unwrap();
+        assert!(execute(&input, &f.dir.join("reply.json"), &bytes).is_err());
+        assert!(f.dir.join("job-000/response.json").exists());
+        assert!(!f.dir.join("job-002/response.json").exists());
         assert!(!f.dir.join("reply.json").exists());
     }
 }
