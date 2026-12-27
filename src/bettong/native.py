@@ -7,7 +7,7 @@ deliberately unavailable for frames beyond the declared integration bounds.
 import re
 import secrets
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ from bettong.rules import (
     check_decision,
     checker_questions,
     decide,
+    solver_work,
 )
 from bettong.trees import root
 
@@ -233,6 +234,8 @@ def verify_records(
     records: Iterable[Doc],
     *,
     checker: Path | None = None,
+    remaining: Callable[[], float] | None = None,
+    spent: list[int] | None = None,
 ) -> int:
     """Check complete evidence, including every source and nondecisive reading."""
     under = replayer(contract)
@@ -240,7 +243,15 @@ def verify_records(
     groups = grouped(columns)
     require(len(decisions) == len(columns["frame"]))
     questions = []
-    for pair, result, record in zip(columns["frame"], decisions, records, strict=True):
+    iterator = iter(records)
+    for pair, result in zip(columns["frame"], decisions, strict=True):
+        record = next(iterator, None)
+        if record is None:
+            raise ValidationError(
+                "Native evidence is incomplete.",
+                code="native_mismatch",
+                next_action="Restore the complete set of evidence packs.",
+            )
         name, unit = pair
         check_evidence(record)
         require(not replay_declared(record, under, timeout_seconds=None).unproven)
@@ -261,18 +272,29 @@ def verify_records(
         require(result["decision"] == _without_proof(stored))
         if checker:
             values = {k: [r["values"] for r in v] for k, v in record["rows"].items()}
-            fresh = decide(rules, name, values, timeout_seconds=contract["solver"]["timeout_seconds"])
+            timeout = contract["solver"]["timeout_seconds"]
+            fresh = decide(
+                rules, name, values, timeout_seconds=min(timeout, remaining()) if remaining else timeout
+            )
+            if spent is not None:
+                spent.append(solver_work(fresh)[0])
             require(
                 check_decision(rules, name, values, fresh) and _without_proof(fresh) == result["decision"]
             )
             lines = list(checker_questions(rules, name, values, fresh))
             require(bool(lines) or result["verdict"] not in ("SAT", "UNSAT"))
             questions.extend(lines)
+    require(next(iterator, None) is None)
     if checker:
         expected = contract["extensions"]["x_native"]["checker"]
         require(file_sha256(checker) == expected)
         for start in range(0, len(questions), 128):
-            require(all(check_lines([str(checker.resolve())], 60, questions[start : start + 128])))
+            batch = questions[start : start + 128]
+            require(
+                all(check_lines([str(checker.resolve())], min(60, remaining()) if remaining else 60, batch))
+            )
+            if spent is not None:
+                spent.append(len(batch))
         require(file_sha256(checker) == expected)
     return len(questions)
 

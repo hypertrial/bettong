@@ -96,7 +96,7 @@ from bettong.evidence import (
 )
 from bettong.example import check_example, example_files, expand_example, missing_cases, own_problems, places
 from bettong.fetch import Transport, fetch_url
-from bettong.history import History, Marks, marker_outputs
+from bettong.history import History, Marks, _check_native_marker, marker_outputs
 from bettong.leanbridge import LeanBridge, check_agreement, check_program
 from bettong.ledger import (
     ROLES,
@@ -2066,6 +2066,18 @@ def _begin_results(run: Run) -> _Attempt:
     started = run.store.put_asset(
         {"version": bettong.__version__, "contract": run.contract, "sources": inputs["sources"]}
     )
+    outputs = marker_outputs(run.contract, inputs, started)
+    if native.active(run.contract):
+        _check_native_marker(
+            run.store,
+            events,
+            {
+                "inputs": {"contract": run.state.contract_content_sha256},
+                "outputs": outputs,
+                "engine": native.binding(run.contract).sha256,
+            },
+            run.contract,
+        )
     marker = _append(
         run.ledger,
         run.contract,
@@ -2073,7 +2085,7 @@ def _begin_results(run: Run) -> _Attempt:
         "results_started",
         run._action,
         inputs={"contract": run.state.contract_content_sha256},
-        outputs=marker_outputs(run.contract, inputs, started),
+        outputs=outputs,
         expected_head=head,
     )
     run._attempt = _Attempt(marker["hash"], history)
@@ -3963,6 +3975,11 @@ def replay_evidence_records(run: Run) -> PhaseResult:
             next_action="Run check_population first.",
         )
     run._aside = True
+    if native.active(run.contract):
+        event = next(_proofs(run, "check_population"), None)
+        if event is None:
+            raise _packs_disagree("no current native evidence")
+        _replay_native_attempt(run, event)
     report: dict[str, Any] = {
         "verified": 0,
         "inconclusive": 0,
@@ -4055,6 +4072,8 @@ def _find_record(run: Run, digest: str) -> dict[str, Any]:
                 end = data.find(b"\n", at)
                 record: dict[str, Any] = loads_strict(data[data.rfind(b"\n", 0, at) + 1 : end])
                 if record.get("digest") == digest:
+                    if native.active(run.contract):
+                        _replay_native_attempt(run, event)
                     return record
                 at = data.find(needle, end)
     if damage is not None:  # the record may be in what could not be read
@@ -4537,18 +4556,22 @@ def _native_attest(run: Run) -> dict[str, Any]:
     native.require(results == _load(run, "native_results"))
     spec, edition = native.input_set(run.contract, run.folder, _load(run, "sources"))
     truth = native.check_truth(results, run.folder, edition, salt=salt)
-    _charge_solver(
-        run,
-        sum(2 * len(claim["readings"]) for claim in run.contract["claims"])
-        * len({u for _, u in fresh["frame"]}),
-    )
+    # Each reading may need a solve and a Lean certificate check at both radii.
+    readings = {c["id"]: len(c["readings"]) for c in run.contract["claims"]}
+    reserved = sum(4 * readings[c] for c, _ in fresh["frame"])
+    _charge_solver(run, reserved)
+    spent: list[int] = []
     checked = native.verify_records(
         run.contract,
         fresh,
         results,
         _native_records(run, _load(run, "evidence")["packs"]),
         checker=Path(spec["checker"]),
+        spent=spent,
+        remaining=lambda: _time_left(run),
     )
+    native.require(sum(spent) <= reserved, "native_limit")
+    run.usage.solver_calls += sum(spent) - reserved
     summary = native.roots(run.contract, fresh, results)
     native.require(summary == _load(run, "audit")["native"])
     pin = run.contract["extensions"]["x_native"]
@@ -4561,3 +4584,23 @@ def _native_attest(run: Run) -> dict[str, Any]:
         "roots": digest_of(summary),
         "sample": sample,
     }
+
+
+def _replay_native_attempt(run: Run, event: Mapping[str, Any]) -> None:
+    """Recompute the complete bounded attempt that supplied the requested evidence."""
+    from bettong.columns import read_columns
+
+    events = _events_of(run.ledger, run.contract["investigation"])
+    inputs = event["inputs"]
+    native.require(inputs["contract"] == run.state.contract_content_sha256, "native_unsupported")
+    History.at(run.store, events, run.contract, inputs)
+    held = run.store.get_asset(inputs["native_columns"])
+    with tempfile.TemporaryDirectory(dir=run.store.root / "scratch") as tmp:
+        for name in ("frame.parquet", "rows.parquet"):
+            (Path(tmp) / name).write_bytes(run.store.get_asset_bytes(held["files"][name]))
+        columns = read_columns(Path(tmp), keys={t["id"]: t["key"] for t in run.contract["tables"]})
+    native.require(columns == {k: v for k, v in held.items() if k != "files"})
+    results = native.compute(run.contract, columns)
+    native.require(results == run.store.get_asset(event["outputs"]["native_results"]))
+    index = _index(run, event["outputs"]["evidence"])
+    native.verify_records(run.contract, columns, results, _native_records(run, index["packs"]))
