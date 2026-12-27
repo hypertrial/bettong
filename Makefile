@@ -1,7 +1,7 @@
 # Hypertrial Make v0.1.0: https://github.com/hypertrial/standards/blob/v0.1.0/standards/make.md
 
 .DEFAULT_GOAL := help
-.PHONY: help setup build test test-dev test-engine test-rust lint format format-check typecheck check smoke demo verify lean ci clean
+.PHONY: help setup build test test-dev test-engine test-rust lint format format-check typecheck check smoke demo verify lean ci clean _check _verify
 
 PY_SOURCES := src tests scripts hatch_build.py $(wildcard examples)
 RUN := uv run --no-sync
@@ -45,7 +45,10 @@ format-check: setup ## ruff format --check; no writes, fails on any difference
 typecheck: setup ## mypy src; writes .mypy_cache/
 	$(RUN) mypy src
 
-check: format-check lint typecheck test ## Runs format-check, lint, typecheck and test
+check: ## Fresh format-check, lint, typecheck and routine tests
+	python3 scripts/verified.py check --direct
+
+_check: format-check lint typecheck test
 
 smoke: setup ## Scaffolds a repo in a new temp dir and checks it; leaves the dir there
 	@set -e; dir=$$(mktemp -d); mkdir "$$dir/repo" "$$dir/data"; \
@@ -55,7 +58,10 @@ smoke: setup ## Scaffolds a repo in a new temp dir and checks it; leaves the dir
 demo: setup ## Runs the synthetic example in a new temp dir; leaves the dir there
 	@$(RUN) python examples/synthetic-widgets/run_demo.py --out "$$(mktemp -d)" --json
 
-verify: format-check lint typecheck test-engine build smoke demo ## Fresh full suite, build, smoke and demo
+verify: ## Fresh full suite, build, smoke and demo
+	python3 scripts/verified.py verify --direct
+
+_verify: format-check lint typecheck test-engine build smoke demo
 	$(RUN) python scripts/verification_runner.py --tier full --workers $(VERIFY_WORKERS)
 
 lean: setup ## Builds and proves the Lean checker, then compares it with linear.py; needs Lean

@@ -89,7 +89,15 @@ toolchain supporting edition 2024, rustfmt and Clippy. The first engine build ne
 Routine tests skip the two resource tests unless `BETTONG_SLOW=1`. Full verification always requires them.
 The additional local command `python scripts/verified.py check` or `verify` may reuse a matching clean
 checkout pass where toolchain identity is available. Use `--status` to check and `--fresh` to force execution.
-Cached results cannot satisfy merge or release checks. Run the scale qualification separately.
+Direct `make check` and `make verify` share a lock with this wrapper and invalidate both local passes before
+running. They always run fresh. Proof builds also always run fresh. Cached results cannot satisfy merge or
+release checks. Run the scale qualification separately.
+
+Use `VERIFY_WORKERS=1` through `8` to bound the number of parallel pytest workers. At three workers or
+more the two memory cases each get a dedicated worker, cache and temporary tree while ordinary cases run.
+Each measurement still runs in its own fresh child process. At one or two workers these cases run serially.
+Timing-sensitive second-reader tests run alone. Every worker checks the same collection before filtering.
+The runner checks complete, disjoint coverage and rejects missing outcomes and unexpected skips.
 
 Run `make check` before handing a change over. All checks run on your machine: GitHub runs none on a pull
 request. So run `make verify` once, at the end, on the exact commit to merge, and `make lean` as well when `lean/`,

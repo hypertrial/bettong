@@ -62,6 +62,7 @@ def test_identity_binds_commit_deps_env_and_selection(cache, tmp_path, monkeypat
     monkeypatch.setattr(cache, "native_inputs", lambda env: [compiler])
     initial = cache.identity("check", {})
     assert initial is not None
+    assert cache.identity("verify", {"BETTONG_PROOF_BUILD": "1"}) is None
     compiler.write_bytes(b"compiler-2")
     assert cache.identity("check", {}) != initial
     compiler.write_bytes(b"compiler-1")
@@ -85,3 +86,35 @@ def test_run_that_changes_inputs_cannot_leave_a_stamp(cache, tmp_path, monkeypat
     monkeypatch.setattr(cache.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0))
     assert cache.verified("verify", tmp_path, fresh=False, status=False) == 1
     assert not (tmp_path / "verify.json").exists()
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_direct_verification_invalidates_both_tiers_without_reusing(cache, tmp_path, monkeypatch, exit_code):
+    calls = []
+    monkeypatch.setenv("BETTONG_PROOF_BUILD", "1")
+    monkeypatch.setenv("VERIFY_WORKERS", "8")
+    monkeypatch.setattr(cache, "identity", lambda tier, env: "same")
+
+    def run(args, **kwargs):
+        calls.append((args, kwargs["env"]))
+        return subprocess.CompletedProcess(args, 0 if len(calls) == 1 else exit_code)
+
+    monkeypatch.setattr(cache.subprocess, "run", run)
+    assert cache.verified("verify", tmp_path, fresh=False, status=False) == 0
+    assert cache.verified("verify", tmp_path, fresh=False, status=True) == 0
+    assert cache.verified("check", tmp_path, fresh=False, status=False, direct=True) == exit_code
+    assert cache.verified("verify", tmp_path, fresh=False, status=True) == 1
+    assert cache.verified("check", tmp_path, fresh=False, status=True) == 1
+    assert [cmd[-1] for cmd, _ in calls] == ["_verify", "_check"]
+    for _, env in calls:
+        assert env["BETTONG_PROOF_BUILD"] == "1"
+        assert env["VERIFY_WORKERS"] == "8"
+
+
+def test_lock_cannot_be_substituted(cache, tmp_path):
+    other = tmp_path / "other"
+    other.write_text("unchanged")
+    (tmp_path / "lock").symlink_to(other)
+    with pytest.raises(OSError):
+        cache.verified("check", tmp_path, fresh=False, status=False, direct=True)
+    assert other.read_text() == "unchanged"

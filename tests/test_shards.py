@@ -66,3 +66,37 @@ def test_partition_rejects_missing_duplicate_or_extra(shards: list[list[str]]) -
 def test_partition_rejects_duplicate_collection() -> None:
     with pytest.raises(RuntimeError):
         _runner.audit_partition(["a", "a"], [["a", "a"]], [])
+
+
+def test_expensive_module_fixtures_are_bounded() -> None:
+    demo = [f"tests/test_demo.py::test_{i}" for i in range(16)]
+    packs = [f"tests/test_evidence_packs.py::test_{i}" for i in range(20)]
+    shards, isolated = _runner.schedule(demo + packs, 8)
+    assert not isolated
+    assert sum(any(node in group for node in demo) for group in shards) == 1
+    assert sum(any(node in group for node in packs) for group in shards) <= 2
+    _runner.audit_partition(demo + packs, shards, isolated)
+
+
+def test_outliers_affect_balancing_without_dropping_work() -> None:
+    heavy = [
+        f"tests/test_can_promote.py::test_junk_at_any_depth_never_raises[{case}]"
+        for case in ("audit", "evidence", "contract", "attestation")
+    ]
+    nodes = heavy + [f"tests/test_cli.py::test_{i}" for i in range(30)]
+    shards, isolated = _runner.schedule(nodes, 4)
+    _runner.audit_partition(nodes, shards, isolated)
+    assert all(sum(node in shard for node in heavy) == 1 for shard in shards)
+
+
+@pytest.mark.parametrize("workers", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("slow", [False, True])
+def test_memory_processes_have_dedicated_slots_and_timing_runs_alone(workers, slow):
+    timing = "tests/test_second_timing.py::test_time"
+    nodes = [f"tests/test_cli.py::test_{i}" for i in range(20)] + [timing, *sorted(_runner.SLOW)]
+    shards, isolated = _runner.execution_plan(nodes, workers, slow)
+    assert len(shards) <= workers
+    assert [timing] in isolated
+    for node in _runner.SLOW:
+        assert [node] in (shards if slow and workers > 2 else isolated)
+    _runner.audit_partition(nodes, shards, isolated)

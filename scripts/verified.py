@@ -1,5 +1,7 @@
 """Opt-in local reuse of completed checks. Direct make targets always run fresh."""
 
+from __future__ import annotations
+
 import argparse
 import fcntl
 import hashlib
@@ -7,6 +9,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -81,6 +84,10 @@ def native_inputs(env: dict[str, str]) -> list[Path] | None:
 
 def identity(tier: str, env: dict[str, str]) -> str | None:
     """A dirty tree can run checks but cannot produce or reuse a pass."""
+    # A proof build invokes Lake and the resolved Lean toolchain. Their full
+    # dependency graph is outside this local cache's identity.
+    if env.get("BETTONG_PROOF_BUILD") == "1":
+        return None
     if git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
         return None
     native = native_inputs(env)
@@ -135,6 +142,7 @@ def environment() -> dict[str, str]:
         "VERIFY_WORKERS",
         "BETTONG_SLOW",
         "BETTONG_LEAN_REQUIRED",
+        "BETTONG_PROOF_BUILD",
         "DEVELOPER_DIR",
         "SDKROOT",
     )
@@ -144,16 +152,20 @@ def environment() -> dict[str, str]:
     return env
 
 
-def verified(tier: str, directory: Path, *, fresh: bool, status: bool) -> int:
+def verified(tier: str, directory: Path, *, fresh: bool, status: bool, direct: bool = False) -> int:
     if tier not in ("check", "verify"):
         raise ValueError(tier)
-    env = environment()
+    env = os.environ.copy() if direct else environment()
     stamp = directory / f"{tier}.json"
     if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o022:
         return 1
-    with (directory / "lock").open("a") as lock:
+    fd = os.open(directory / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lock:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            return 1
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        key = identity(tier, env)
+        key = None if direct else identity(tier, env)
         expected = {"schema": 1, "tier": tier, "key": key, "completed": True}
         if key and not fresh and stamp.is_file() and not stamp.is_symlink():
             if stamp.read_bytes() == json.dumps(expected, sort_keys=True).encode():
@@ -164,7 +176,7 @@ def verified(tier: str, directory: Path, *, fresh: bool, status: bool) -> int:
         for name in ("check.json", "verify.json"):
             (directory / name).unlink(missing_ok=True)
         start = time.monotonic()
-        code = subprocess.run(["make", "-f", "Makefile", tier], cwd=ROOT, env=env).returncode
+        code = subprocess.run(["make", "-f", "Makefile", f"_{tier}"], cwd=ROOT, env=env).returncode
         print(f"Fresh {tier} completed in {time.monotonic() - start:.2f}s with exit {code}")
         if code != 0:
             return code
@@ -186,10 +198,20 @@ def main() -> int:
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--fresh", action="store_true")
     action.add_argument("--status", action="store_true")
+    action.add_argument(
+        "--direct", action="store_true", help="always run fresh without recording a reusable pass"
+    )
     args = parser.parse_args()
-    directory = Path(os.fsdecode(git("rev-parse", "--absolute-git-dir").strip())) / "bettong-passes"
+    try:
+        base = Path(os.fsdecode(git("rev-parse", "--absolute-git-dir").strip()))
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        if not args.direct or (ROOT / ".git").exists():
+            raise
+        base = ROOT / ".pytest_cache"
+        base.mkdir(exist_ok=True)
+    directory = base / "bettong-passes"
     directory.mkdir(mode=0o700, exist_ok=True)
-    return verified(args.tier, directory, fresh=args.fresh, status=args.status)
+    return verified(args.tier, directory, fresh=args.fresh, status=args.status, direct=args.direct)
 
 
 if __name__ == "__main__":

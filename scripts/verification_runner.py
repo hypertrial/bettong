@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 
 SLOW = {
@@ -48,7 +49,24 @@ FILE_SECONDS = {
     "test_processes.py": 39,
 }
 # Cargo is a module-scoped fixture: keep its tests in one process.
-FILE_GROUPS = {"test_engine_protocol.py"}
+FILE_GROUPS = {"test_engine_protocol.py", "test_demo.py"}
+# These individual cases dominated both 4- and 8-worker runs. Values are
+# conservative scheduling estimates, not performance assertions.
+OUTLIER_SECONDS = {
+    "tests/test_can_promote.py::test_junk_at_any_depth_never_raises[audit]": 25,
+    "tests/test_can_promote.py::test_junk_at_any_depth_never_raises[evidence]": 21,
+    "tests/test_can_promote.py::test_junk_at_any_depth_never_raises[contract]": 8,
+    "tests/test_can_promote.py::test_junk_at_any_depth_never_raises[attestation]": 4,
+    "tests/test_can_promote.py::test_junk_at_any_depth_never_raises[regression_results]": 3,
+    "tests/test_processes.py::test_damage_gives_the_same_error_with_1_2_and_8_workers": 14,
+    "tests/test_processes.py::test_any_number_of_workers_writes_the_same": 9,
+    "tests/test_second.py::test_memory_does_not_grow_with_the_population": 9,
+    "tests/test_input_diagnostics.py::test_float_paths_use_depth_bounded_workspace_and_keep_paths": 6,
+    "tests/test_lean_checker.py::test_good_and_altered_certificates_agree": 5,
+}
+# Two buckets retain module-fixture locality without making the large file
+# an indivisible shard.
+BUCKETED_FILES = {"test_evidence_packs.py": 2}
 SERIAL_FILES = {"test_second_timing.py"}
 
 
@@ -62,11 +80,23 @@ def schedule(collection, workers):
     ordinary = [node for node in collection if node not in SLOW and node not in serial]
     counts = Counter(PurePosixPath(node.split("::", 1)[0]).name for node in ordinary)
     groups = {}
+    bucket_counts = Counter()
+    bucket_for = {}
     for index, node in enumerate(ordinary):
         path = node.split("::", 1)[0]
         filename = PurePosixPath(path).name
-        key = path if filename in FILE_GROUPS else node.split("[", 1)[0]
-        groups.setdefault(key, []).append((index, node, FILE_SECONDS.get(filename, 1.0) / counts[filename]))
+        function = node.split("[", 1)[0]
+        if filename in FILE_GROUPS:
+            key = path
+        elif filename in BUCKETED_FILES:
+            if function not in bucket_for:
+                bucket_for[function] = bucket_counts[path] % BUCKETED_FILES[filename]
+                bucket_counts[path] += 1
+            key = (path, bucket_for[function])
+        else:
+            key = node if node in OUTLIER_SECONDS else function
+        cost = OUTLIER_SECONDS.get(key, FILE_SECONDS.get(filename, 1.0) / counts[filename])
+        groups.setdefault(key, []).append((index, node, cost))
     bins = [[] for _ in range(workers)]
     loads = [0.0] * workers
     for group in sorted(groups.values(), key=lambda g: (-sum(x[2] for x in g), g[0][0])):
@@ -75,6 +105,19 @@ def schedule(collection, workers):
         loads[target] += sum(item[2] for item in group)
     shards = [[item[1] for item in sorted(group)] for group in bins if group]
     isolated = ([serial] if serial else []) + [[node] for node in collection if node in SLOW]
+    return shards, isolated
+
+
+def execution_plan(collection, workers, slow):
+    # The two memory tests measure their own fresh child processes, each in
+    # a private tree. Only share the ordinary wave when both fit the cap.
+    overlap = slow and workers > len(SLOW)
+    shards, isolated = schedule(collection, workers - len(SLOW) if overlap else workers)
+    if overlap:
+        memory = [group for group in isolated if set(group) <= SLOW]
+        isolated = [group for group in isolated if group not in memory]
+        shards = memory + shards
+    audit_partition(collection, shards, isolated)
     return shards, isolated
 
 
@@ -145,7 +188,10 @@ def run(tier, workers):
     directory_fd = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         lock_fd = os.open(
-            "bettong-verification.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd
+            "bettong-verification.lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory_fd,
         )
     finally:
         os.close(directory_fd)
@@ -176,7 +222,13 @@ def run(tier, workers):
             command = [sys.executable, "-m", "pytest", "-p", "verification_runner"]
             started = time.monotonic()
             subprocess.run(
-                command + ["--collect-only", "-q", "-o", f"cache_dir={tmp / 'collection-cache'}"],
+                command
+                + [
+                    "--collect-only",
+                    "-q",
+                    "-o",
+                    f"cache_dir={tmp / 'collection-cache'}",
+                ],
                 env=collect_env,
                 check=True,
                 stdout=subprocess.DEVNULL,
@@ -184,22 +236,22 @@ def run(tier, workers):
             collection = json.loads(collection_file.read_text(encoding="utf-8"))
             if not collection or len(set(collection)) != len(collection) or not SLOW.issubset(collection):
                 raise RuntimeError("collection is empty, duplicated, or missing a required memory test")
-            shards, isolated = schedule(collection, workers)
-            audit_partition(collection, shards, isolated)
+            shards, isolated = execution_plan(collection, workers, slow)
 
-            def launch(index, selected):
+            def launch(stack, index, selected):
                 data, result, output = (
                     tmp / f"{index}-{name}" for name in ("data.json", "result.json", "output.log")
                 )
                 data.write_text(
-                    json.dumps({"collection": collection, "selected": selected}), encoding="utf-8"
+                    json.dumps({"collection": collection, "selected": selected}),
+                    encoding="utf-8",
                 )
                 worker_env = env | {
                     "BETTONG_VERIFY_MODE": "worker",
                     "BETTONG_VERIFY_DATA": str(data),
                     "BETTONG_VERIFY_RESULT": str(result),
                 }
-                stream = output.open("w", encoding="utf-8")
+                stream = stack.enter_context(output.open("w", encoding="utf-8"))
                 proc = subprocess.Popen(
                     command
                     + [
@@ -215,6 +267,7 @@ def run(tier, workers):
                     stdout=stream,
                     stderr=subprocess.STDOUT,
                 )
+                stack.enter_context(proc)
                 return proc, stream, result, output, selected
 
             def finish(job):
@@ -240,17 +293,24 @@ def run(tier, workers):
                     any(outcome == "skipped" for _, outcome, _ in reports) for reports in records.values()
                 )
 
-            jobs = [launch(i, shard) for i, shard in enumerate(shards)]
-            errors, skipped = [], 0
-            for job in jobs:
-                try:
-                    skipped += finish(job)
-                except RuntimeError as exc:
-                    errors.append(str(exc))
-            if errors:
-                raise RuntimeError("; ".join(errors))
+            def wave(start, groups):
+                # Keep ownership of every launched child even if starting a
+                # later one fails or a result is malformed.
+                errors, skipped = [], 0
+                with ExitStack() as stack:
+                    jobs = [launch(stack, i, group) for i, group in enumerate(groups, start)]
+                    for job in jobs:
+                        try:
+                            skipped += finish(job)
+                        except (RuntimeError, OSError, ValueError) as exc:
+                            errors.append(str(exc))
+                if errors:
+                    raise RuntimeError("; ".join(errors))
+                return skipped
+
+            skipped = wave(0, shards)
             for i, shard in enumerate(isolated, len(shards)):
-                skipped += finish(launch(i, shard))
+                skipped += wave(i, [shard])
             print(
                 f"{tier}: {len(collection)} collected, {len(collection) - skipped} passed, {skipped} skipped; {time.monotonic() - started:.2f}s",
                 flush=True,
