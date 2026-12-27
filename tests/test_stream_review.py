@@ -307,3 +307,33 @@ def test_rechecks_sat_companion_of_contradiction(tmp_path):
     write(artifact, altered)
     with pytest.raises((ValidationError, ValueError)):
         run(directory, artifact, result)
+
+
+def test_history_collects_rows_after_verdict_changes_without_adding_reviews(tmp_path):
+    from bettong.review import row_hash
+    from bettong.stream_review import HistoricalRows, records
+
+    specs = [("a/day", "1.0", "1.0", hourly()), ("b/day", "1.3", "1.3", hourly())]
+    directory, artifact, result, _ = make_case(tmp_path, specs)
+    history = HistoricalRows({"a/day", "b/day"})
+    assert list(records(directory, artifact, result, time.monotonic() + 30, history=history)) == run(
+        directory, artifact, result
+    )
+    assert history.complete() == {
+        unit: row_hash(direct_record(unit, mean, maximum, hours, "daily-mean", []))
+        for unit, mean, maximum, hours in specs
+    }
+    with pytest.raises(ValidationError):
+        list(records(directory, artifact, result, time.monotonic() + 30, history=history))
+
+
+def test_unresolved_predecessor_unit_blocks_adjudication(tmp_path):
+    from bettong.stream_review import HistoricalRows, records
+
+    directory, artifact, result, _ = make_case(tmp_path, [("a/day", "1.0", "1.0", hourly())])
+    history = HistoricalRows({"not-present"})
+    assert not list(records(directory, artifact, result, time.monotonic() + 30, history=history))
+    with pytest.raises(ValidationError):
+        history.complete()
+    with pytest.raises(ValidationError):
+        HistoricalRows({str(i) for i in range(441)})

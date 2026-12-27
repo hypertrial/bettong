@@ -10,8 +10,9 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import tempfile
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -62,7 +63,13 @@ def _daily_file(path: Path, expected: str, deadline: float) -> Iterator[Any]:
 
 
 def pieces(
-    store: Store, contract: Mapping[str, Any], pins: Mapping[str, str], *, deadline: float
+    store: Store,
+    contract: Mapping[str, Any],
+    pins: Mapping[str, str],
+    *,
+    deadline: float,
+    work: Path | None = None,
+    reserve: Callable[[int], None] | None = None,
 ) -> Iterator[bytes]:
     """Yield evidence.csv in claim/unit order without retaining an edition in memory."""
     # Keep Arrow optional until this private streaming path is actually used.
@@ -70,10 +77,41 @@ def pieces(
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
+    from bettong.stream_lifecycle import source_map
     from bettong.stream_pairs import Pairs
 
     stream._require(time.monotonic() < deadline)
-    edition = retained_edition(contract, store, pins)
+    bound = dict(pins)
+    edition = retained_edition(contract, store, bound)
+    sparse = source_map(contract, store, bound)
+    if sparse:
+        stream._require(work is not None and reserve is not None)
+        assert work is not None and reserve is not None
+        stream._private(work)
+        budget = max(source.budget() for source in sparse.values() if source.table == "daily")
+        reserve(budget)
+        stream._require(time.monotonic() < deadline)
+    else:
+        budget = 0
+
+    @contextmanager
+    def daily_location(sha: str, part: Any) -> Iterator[Path]:
+        if not sparse:
+            yield _raw(store, sha)
+            return
+        stream._require(sha in sparse and sparse[sha].table == "daily" and sparse[sha].part == part.part)
+        assert work is not None
+        with tempfile.TemporaryDirectory(prefix=".bettong-csv-", dir=work) as temp:
+            folder = Path(temp)
+            stream._private(folder)
+            path = folder / "daily.parquet"
+
+            def admitted(amount: int) -> None:
+                stream._require(type(amount) is int and 0 < amount <= budget)
+
+            sparse[sha].stage(store, path, deadline, admitted)
+            yield path
+
     compiled = documents.rules_of(contract["tables"], contract["claims"])
     stream._require(set(compiled.claims) == set(stream._CLAIMS))
     fields = compiled.tables["daily"].fields
@@ -92,17 +130,23 @@ def pieces(
         previous = ""
         total = 0
         records = stream_decisions._records(
-            store, pins, edition, pins["results_started"], pins["stream_results"], deadline
+            store,
+            bound,
+            edition,
+            bound["results_started"],
+            bound["stream_results"],
+            deadline,
+            **({"sparse": sparse} if sparse else {}),
         )
         for frozen, (agreement, result) in zip(edition.parts, records, strict=True):
             part = frozen.part
             daily_sha = agreement["readers"][0]["daily"]
-            daily_path = _raw(store, daily_sha)
             artifact_sha = result["artifact"]["sha256"]
             artifact_path = _raw(store, artifact_sha)
             seen = 0
             first = ""
             with (
+                daily_location(daily_sha, part) as daily_path,
                 _daily_file(daily_path, daily_sha, deadline) as daily_file,
                 pq.ParquetFile(daily_file) as daily,
                 pa.input_stream(str(artifact_path), compression="zstd") as source,
@@ -176,15 +220,27 @@ def pieces(
             )
             total += seen
         stream._require(total == edition.units and time.monotonic() < deadline)
+    stream._require(
+        pins == bound
+        and source_map(contract, store, bound) == sparse
+        and retained_edition(contract, store, bound) == edition
+        and time.monotonic() < deadline
+    )
 
 
 def descriptor(
-    store: Store, contract: Mapping[str, Any], pins: Mapping[str, str], *, deadline: float
+    store: Store,
+    contract: Mapping[str, Any],
+    pins: Mapping[str, str],
+    *,
+    deadline: float,
+    work: Path | None = None,
+    reserve: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
     """Return the digest and length of a completely checked CSV stream."""
     digest = hashlib.sha256()
     size = 0
-    for piece in pieces(store, contract, pins, deadline=deadline):
+    for piece in pieces(store, contract, pins, deadline=deadline, work=work, reserve=reserve):
         digest.update(piece)
         size += len(piece)
     stream._require(time.monotonic() < deadline)

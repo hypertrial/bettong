@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bettong import findings, stream_correction, stream_kit, stream_plan, stream_promoted, stream_successor
+from bettong.canonical import digest_of
+from bettong.errors import PolicyDeniedError
 from bettong.ledger import RunState
 from bettong.policy import Usage
 from bettong.stream import _hash, _require
@@ -19,6 +21,22 @@ class Request:
     prior: stream_correction.Request
     terminal: str
     head: str
+
+
+def with_capacity(request: Request) -> Request:
+    """Translate only a reservation callback refusal, never an evidence read failure."""
+
+    def reserve(size: int) -> None:
+        try:
+            request.prior.reserve(size)
+        except OSError:
+            raise PolicyDeniedError(
+                "Insufficient private scratch capacity.",
+                code="store_cap_exceeded",
+                retryable=True,
+            ) from None
+
+    return replace(request, prior=replace(request.prior, reserve=reserve))
 
 
 @stream_kit._guard
@@ -79,6 +97,7 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
         "qualify_investigation": {"review", "stream_qualification"},
         "review_sheets": {"review"},
         "review_contradictions": {"findings"},
+        "build_publication_candidate": {"claim", "stream_candidate"},
     }
     nonoperators = {e["actor"]["session_id"] for e in events if e["actor"]["role"] != "operator"}
     for event in events[seq:]:
@@ -87,7 +106,11 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
         _require(
             event["engine"] == terminal["engine"] and event["investigation"] == contract["investigation"]
         )
-        role = "operator" if name in ("build_audit_report", "qualify_investigation") else "falsifier"
+        role = (
+            "operator"
+            if name in ("build_audit_report", "qualify_investigation", "build_publication_candidate")
+            else "falsifier"
+        )
         _require(event["actor"]["role"] == role)
         if role == "falsifier":
             findings.independent(events, event["actor"]["session_id"])
@@ -128,8 +151,26 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
         expected_inputs = {"contract": run.state.contract_content_sha256, **expected}
         if event["status"] == "ok":
             _require(event["inputs"] == expected_inputs and outputs.keys() == stages[name] | {charge})
-            for pin in outputs.values():
-                run.store.check_asset(pin)
+            for key, pin in outputs.items():
+                if key != "claim":
+                    run.store.check_asset(pin)
+            if name == "build_publication_candidate":
+                manifest = run.store.get_asset(outputs["stream_candidate"])
+                claim = manifest["claim"]
+                _require(
+                    manifest["schema"] == "bettong.hourly-corrected-candidate/1"
+                    and manifest["bindings"] == expected
+                    and manifest["status"] == "candidate"
+                    and manifest["head"] == saved["ledger_head"]
+                    and manifest["claim_digest"] == outputs["claim"] == digest_of(claim)
+                    and claim["schema"] == "bettong.hourly-corrected-claim/1"
+                    and claim["supersedes"] == subject["claim"]
+                    and claim["contract"] == contract["content_sha256"]
+                    and claim["selection"] == expected["review"]
+                    and claim["engine"] == terminal["engine"]
+                    and claim["transition"]["selection"] == pins["stream_selection"]
+                    and claim["transition"]["previous_results"] == opening["predecessor"]["results"]
+                )
             if name == "review_sheets":
                 _require(outputs["review"] == expected["review"])
             if name != "review_sheets":
@@ -160,6 +201,7 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
             _require(
                 outputs.keys() == {charge}
                 and event["inputs"].items() <= expected_inputs.items()
+                and (name != "build_publication_candidate" or event["inputs"] == expected_inputs)
                 and event["inputs"].get("contract") == run.state.contract_content_sha256
             )
     _require(
@@ -169,7 +211,11 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
     )
     if phase is not None:
         _require(phase in stages)
-        role = "operator" if phase in ("build_audit_report", "qualify_investigation") else "falsifier"
+        role = (
+            "operator"
+            if phase in ("build_audit_report", "qualify_investigation", "build_publication_candidate")
+            else "falsifier"
+        )
         _require(run.actor.role == role)
         if role == "falsifier":
             findings.independent(events, run.actor.session_id)
@@ -203,7 +249,14 @@ def resume(run: "Run", request: Request) -> None:
         event["hash"] == request.head
         and event["prev_hash"] == state.ledger_head["hash"]
         and event["actor"] == asdict(run.actor)
-        and name in ("build_audit_report", "qualify_investigation", "review_sheets", "review_contradictions")
+        and name
+        in (
+            "build_audit_report",
+            "qualify_investigation",
+            "review_sheets",
+            "review_contradictions",
+            "build_publication_candidate",
+        )
         and run.store.get_asset(event["outputs"][name + "_charge"]) == asdict(state)
         and run.usage.to_dict() == state.counters
     )
@@ -217,8 +270,9 @@ def resume(run: "Run", request: Request) -> None:
         run.state = recovered
         try:
             require(run, request, None)
-            for pin in event["outputs"].values():
-                run.store.check_asset(pin)
+            for key, pin in event["outputs"].items():
+                if key != "claim":
+                    run.store.check_asset(pin)
             recovered.save(run.state_path)
         except BaseException:
             run.state = state

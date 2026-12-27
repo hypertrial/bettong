@@ -406,3 +406,55 @@ def test_decorated_blocked_qualification_commits_receipts_and_charge(case, tmp_p
         assert store.get_asset(outputs["stream_qualification"]) == report
         assert store.get_asset(outputs["qualify_investigation_charge"])["counters"] == run.state.counters
         assert run.state.phase == "build_audit_report" and run.state.ledger_head == run.ledger.head()
+
+
+def test_only_capacity_callback_oserrors_are_translated(case):
+    def refuse(size):
+        assert size == 123
+        raise OSError("private path")
+
+    req = replace(case.request, prior=replace(case.request.prior, reserve=refuse))
+    with pytest.raises(BettongError) as exc:
+        stream_followup.with_capacity(req).prior.reserve(123)
+    assert exc.value.code == "store_cap_exceeded" and exc.value.retryable
+    assert "private path" not in str(exc.value)
+    with pytest.raises(AssertionError):
+        stream_followup.with_capacity(req).prior.reserve(124)
+
+
+def test_early_candidate_interrupt_binds_the_complete_qualification(case, tmp_path, monkeypatch):
+    from bettong.ledger import Ledger
+    from bettong.store import Store
+    from bettong.stream_audit import retryable_candidate
+
+    run = case.run
+    run.contract.update(mode="frozen")
+    run._opened_contract = run.contract
+    run.policy = SimpleNamespace(max_runtime_seconds=1000)
+    run.workers = SimpleNamespace(close=lambda: None)
+    run.state_path = tmp_path / "state.json"
+    run.ledger = Ledger(tmp_path / "ledger.jsonl")
+    run.state = replace(run.state, phase="qualify_investigation", ledger_head=None)
+    run.usage = Usage.from_dict(run.state.counters)
+    qualified = {"review": "e" * 64, "stream_qualification": "f" * 64}
+    monkeypatch.setattr(stream_followup, "require", lambda *a: None)
+    monkeypatch.setattr(stream_plan, "active", lambda _: True)
+    monkeypatch.setattr(pipeline, "_has_example", lambda _: True)
+    monkeypatch.setattr(pipeline, "_established", lambda *a: qualified)
+    monkeypatch.setattr(pipeline, "_sensitive_phase", lambda *a: True)
+    monkeypatch.setattr(pipeline.native, "active", lambda _: False)
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pipeline, "_pinned_example", interrupt)
+    with Store(tmp_path / "data") as store:
+        run.store = store
+        with pytest.raises(KeyboardInterrupt):
+            pipeline.build_publication_candidate(run, private_hourly=case.request)
+        (event,) = run.ledger.events()
+        assert event["inputs"] == {"contract": run.state.contract_content_sha256, **qualified}
+        assert retryable_candidate(event, corrected=True)
+        assert event["error"]["code"] == "interrupted"
+        assert run.state.phase == "qualify_investigation"
+        assert run.state.ledger_head == run.ledger.head()

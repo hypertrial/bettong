@@ -13,7 +13,7 @@ from bettong.headline import Headline
 from bettong.ledger import Ledger
 from bettong.second import listed_sha256
 from bettong.store import Store
-from bettong.stream import _CLAIMS, _require
+from bettong.stream import _CLAIMS, _hash, _require
 from bettong.stream_lifecycle import retained_edition
 
 if TYPE_CHECKING:
@@ -120,17 +120,28 @@ def qualification_suffix(events: list[dict[str, Any]], seq: int) -> bool:
     return bool(suffix and suffix[-1]["status"] == "ok" and audit_suffix(suffix, 0))
 
 
-def retryable_candidate(event: dict[str, Any]) -> bool:
+def retryable_candidate(event: dict[str, Any], *, corrected: bool = False) -> bool:
     """The caller separately requires an exact match of the qualified input set."""
     return (
         event["phase"] == "build_publication_candidate"
-        and event.get("outputs") == {}
+        and (
+            event.get("outputs", {}).keys() == {"build_publication_candidate_charge"}
+            and _hash(event["outputs"]["build_publication_candidate_charge"])
+            and event.get("actor", {}).get("role") == "operator"
+            if corrected
+            else event.get("outputs") == {}
+        )
         and (
             (
                 event.get("action") == "check hourly formatter"
                 and event.get("status") == "failed"
                 and (event.get("error") or {}).get("code") == "stream_formatter_unsupported"
                 and event.get("actor", {}).get("role") == "operator"
+            )
+            or (
+                corrected
+                and event.get("status") == "failed"
+                and (event.get("error") or {}).get("code") == "store_cap_exceeded"
             )
             or (event.get("status"), (event.get("error") or {}).get("code"))
             in {
@@ -143,11 +154,12 @@ def retryable_candidate(event: dict[str, Any]) -> bool:
     )
 
 
-def review_suffix(events: list[dict[str, Any]], seq: int) -> bool:
+def review_suffix(events: list[dict[str, Any]], seq: int, *, corrected: bool = False) -> bool:
     """Review attempts may follow a successful qualification, including partial submissions."""
     suffix = _attempts(events, seq)
     while suffix and (
-        suffix[-1]["phase"] in ("review_sheets", "review_contradictions") or retryable_candidate(suffix[-1])
+        suffix[-1]["phase"] in ("review_sheets", "review_contradictions")
+        or retryable_candidate(suffix[-1], corrected=corrected)
     ):
         suffix.pop()
     return bool(
@@ -236,7 +248,11 @@ def build(
     _require(
         audit_suffix(prefix, terminal["seq"])
         if select is None
-        else (review_suffix if reviewing else qualification_suffix)(prefix, terminal["seq"])
+        else (
+            review_suffix(prefix, terminal["seq"], corrected=corrected)
+            if reviewing
+            else qualification_suffix(prefix, terminal["seq"])
+        )
     )
     edition = retained_edition(contract, store, pins)
     headline = Headline(contract)
