@@ -8,8 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import pyarrow as pa
-
 from bettong import audit, stream_decisions
 from bettong.headline import Headline
 from bettong.ledger import Ledger
@@ -64,6 +62,8 @@ def _wider(
     and the logical tree. Bind this projection to the same bytes without CSV
     coercion. The closed profile has tab-free unit IDs and no quoted fields.
     """
+    import pyarrow as pa
+
     patterns = {
         key: b"\t" + key.encode("ascii") + b"\tUNSAT\t\tfails\t\tfits\t\tfits_wider" for key in _CLAIMS
     }
@@ -177,6 +177,7 @@ def build(
     select: Callable[[Path, Path, dict[str, Any]], None] | None = None,
     reviewing: bool = False,
     verification: Verification | None = None,
+    replay: tuple[str, str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a private first-exposure projection, with no claim about prior editions."""
     _require(type(window) is str and bool(window.strip()) and len(window) <= 4096)
@@ -184,6 +185,25 @@ def build(
     events = ledger.events()
     contract, pins, marker, manifest = stream_decisions._anchor(store, events, terminal)
     prefix = events
+    if replay is not None:
+        candidate_hash, verifier_hash, receipt = replay
+        _require(
+            verification is None
+            and reviewing
+            and select is not None
+            and events[-1]["phase"] == "attest_publication"
+            and events[-1]["status"] == "ok"
+            and events[-1]["hash"] == verifier_hash
+            and receipt["ledger_ref"] == candidate_hash
+        )
+        candidate = next((e for e in events if e["hash"] == candidate_hash), None)
+        _require(
+            candidate is not None
+            and candidate["phase"] == "build_publication_candidate"
+            and candidate["status"] == "ok"
+        )
+        assert candidate is not None
+        prefix = events[: candidate["seq"] - 1]
     if verification is not None:
         _require(reviewing and select is not None)
         prefix = verification.before(events)
@@ -202,7 +222,7 @@ def build(
     totals = dict.fromkeys(audit.COUNT_FOR, 0)
     reasons: Counter[str] = Counter()
 
-    other = _OtherChecks() if verification is not None else None
+    other = _OtherChecks() if verification is not None or replay is not None else None
 
     def account(result: dict[str, Any], path: Path) -> None:
         wider = _wider(path, result, deadline, other)
@@ -284,6 +304,9 @@ def build(
         assert other is not None and sample is not None
         other.reconcile(sample["lean"])
         verification.sample = sample
+    if replay is not None:
+        assert other is not None
+        other.reconcile(replay[2]["sample"]["lean"])
     return report
 
 

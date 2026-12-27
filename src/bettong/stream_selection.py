@@ -9,7 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from bettong import review, stream_review
+from bettong import review
 from bettong.canonical import digest_of, loads_strict
 from bettong.contracts import reading_bases
 from bettong.stream import _CLAIMS, _require
@@ -59,6 +59,8 @@ class Selection:
         return 2 * _CLAIMS.index(key[0]) + ("fits_wider", "with_gaps").index(key[1])
 
     def part(self, directory: Path, artifact: Path, result: Row) -> None:
+        from bettong import stream_review
+
         for record in stream_review.records(directory, artifact, result, self.deadline):
             self.seen += 1
             _require(self.seen <= self.expected and time.monotonic() < self.deadline)
