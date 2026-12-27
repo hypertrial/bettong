@@ -427,3 +427,9 @@ operations exercise reference and certificate checks and replay. Their receipts 
 no promotion authority. The optional version 2 batch envelope schedules up to eight concurrent native jobs
 within the supplied byte reservation. It returns ordered replies after joining each wave. The external
 supervisor must independently enforce the total memory, storage and elapsed time limits.
+
+For diagnostic recomputation, `stream_decisions.recompute` takes an externally trusted successful
+`check_population` ledger head, a read-only store and a separate private work directory. It checks the
+start, comparison, contract and acquisition, then recomputes every pair in bounded waves. It uses the
+original engine digest and retained inputs. Its count includes inconclusive decisions. This check alone
+cannot establish reader independence, independent truth, attestation, correction history or promotion.

@@ -11,9 +11,11 @@ from typing import Any
 
 from bettong import native, stream, stream_phase, stream_plan
 from bettong.canonical import canonical_json_bytes, digest_of, loads_strict
+from bettong.contracts import contract_content_sha256
+from bettong.ledger import Ledger
 from bettong.store import Store
 from bettong.stream import _require
-from bettong.stream_lifecycle import _directory, _edition, _manifest, _raw, _stage
+from bettong.stream_lifecycle import _directory, _edition, _manifest, _raw, _stage, retained_edition
 from bettong.stream_phase import _LINE, Edition
 
 type Pins = Mapping[str, str]
@@ -157,6 +159,24 @@ def decide(
                     yield line
 
     sha = store.put_pack(results())
+    for _ in _records(store, pins, edition, marker, sha, deadline):
+        pass
+    _require(
+        digests == pins
+        and _edition(contract, folder, store, pins).digest() == trusted
+        and time.monotonic() < deadline
+    )
+    return {"stream_results": sha}, {
+        "units": edition.units,
+        "pairs": 2 * edition.units,
+        "parts": len(edition.parts),
+    }
+
+
+def _records(
+    store: Store, pins: Pins, edition: Edition, marker: str, sha: str, deadline: float
+) -> Iterator[tuple[Row, Row]]:
+    header = {"edition": edition.digest(), "marker": marker, "agreements": pins["stream_agreements"]}
     for frozen, record, row in zip(
         edition.parts,
         _pack(store, sha, edition, deadline),
@@ -191,13 +211,132 @@ def decide(
                 "sha256": stream._digest(path, frozen.part.units * 2048),
             }
         )
+        yield row, result
+
+
+def _anchor(store: Store, events: list[Row], trusted: Mapping[str, Any]) -> tuple[Row, Row, str, str]:
+    """Select the exact successful terminal from an independently identified chain prefix."""
+    seq = trusted.get("seq")
+    _require(trusted.keys() == {"hash", "seq"} and type(seq) is int and 3 <= seq <= len(events))
+    assert type(seq) is int
+    terminal = events[seq - 1]
+    marker = events[seq - 2]
     _require(
-        digests == pins
-        and _edition(contract, folder, store, pins).digest() == trusted
-        and time.monotonic() < deadline
+        terminal["hash"] == trusted["hash"]
+        and terminal["phase"] == "check_population"
+        and terminal["status"] == "ok"
+        and terminal["outputs"].keys() == {"stream_results"}
     )
-    return {"stream_results": sha}, {
-        "units": edition.units,
-        "pairs": 2 * edition.units,
-        "parts": len(edition.parts),
-    }
+    _require(
+        marker["phase"] == "results_started"
+        and marker["status"] == "ok"
+        and marker["actor"] == terminal["actor"]
+        and marker["actor"]["role"] == "operator"
+        and terminal["inputs"].get("results_started") == marker["hash"]
+    )
+    _require(
+        sum(
+            e["phase"] == "check_population" and e["inputs"].get("results_started") == marker["hash"]
+            for e in events
+        )
+        == 1
+    )
+    _require(not any(e["phase"] in ("results_started", "open_correction") for e in events[: seq - 2]))
+    start = marker["outputs"]["started"]
+    started = store.get_asset(start)
+    contract = started["contract"]
+    identity = contract_content_sha256(contract)
+    _require(identity == contract["content_sha256"] and marker["inputs"] == {"contract": identity})
+    _require(all(e["investigation"] == contract["investigation"] for e in events))
+    compare = next(
+        (
+            e
+            for e in reversed(events[: seq - 2])
+            if e["phase"]
+            in (
+                "register_sources",
+                "acquire_sources",
+                "decode_population",
+                "validate_population",
+                "compare_readers",
+            )
+        ),
+        None,
+    )
+    _require(compare is not None)
+    assert compare is not None
+    _require(compare["phase"] == "compare_readers" and compare["status"] == "ok")
+    _require(
+        compare["engine"]
+        == marker["engine"]
+        == terminal["engine"]
+        == contract["extensions"]["x_native"]["binary"]
+    )
+    pins = {**compare["inputs"], **compare["outputs"]}
+    _require(pins.pop("contract") == identity and pins["example_file"] == contract["example"]["sha256"])
+    _require(
+        started["sources"] == pins["sources"]
+        and marker["outputs"] == marker_outputs(contract, pins, start, compare["hash"])
+    )
+    _require(terminal["inputs"] == {"contract": identity, **pins, "results_started": marker["hash"]})
+    store.check_asset(pins["example"])
+    store.check_asset(pins["registry"])
+    return contract, pins, marker["hash"], terminal["outputs"]["stream_results"]
+
+
+def recompute(
+    store: Store, ledger: Ledger, trusted: Mapping[str, Any], work: Path, *, workers: int, deadline: float
+) -> int:
+    """Recompute one committed first exposure, without the lab or results of any earlier pass.
+
+    The caller supplies an independently trusted check_population head. The pair
+    count includes inconclusive readings. This does not verify a publication.
+    """
+    _require(store.readonly and 0 < deadline - time.monotonic() <= 3600)
+    stream._private(work)
+    _require(not any(work.iterdir()) and not work.is_relative_to(store.root.resolve(strict=True)))
+    snapshot = dict(trusted)
+    events = ledger.events()
+    contract, pins, marker, sha = _anchor(store, events, snapshot)
+    edition = retained_edition(contract, store, pins)
+    engine = native.binding(contract)
+    _require(engine.sha256 == edition.engine)
+    width = min(workers, 8, len(edition.parts))
+    parallel = stream.Parallelism(width, width * 1_000_000_000)
+    count = 0
+    records = enumerate(_records(store, pins, edition, marker, sha, deadline))
+    for group in batched(records, width):
+        with tempfile.TemporaryDirectory(dir=work) as temp:
+            root = Path(temp)
+            jobs = []
+            for index, (row, result) in group:
+                part = edition.parts[index].part
+                path = _directory(root, f"input-{index}")
+                files = row["readers"][0]
+                _stage(store, path, files, deadline)
+                primary = stream.ReaderOutput(path, part.fields()["sources"])
+                _require(primary.inventory(part) == files)
+                artifact = result["artifact"]
+                jobs.append(
+                    stream.Job(
+                        part,
+                        primary,
+                        agreement=row["agreement"],
+                        compression=3,
+                        replay=(_raw(store, artifact["sha256"]), result["digest"]),
+                        trusted_artifact=artifact,
+                    )
+                )
+            replies = stream_phase._dispatch(
+                engine, tuple(jobs), _directory(root, "work"), group[0][0], deadline, parallel
+            )
+            for (_, (_, result)), reply in zip(group, replies, strict=True):
+                _require(canonical_json_bytes(reply) == canonical_json_bytes(result))
+                count += reply["pairs"]
+    for _ in _records(store, pins, edition, marker, sha, deadline):
+        pass
+    _require(retained_edition(contract, store, pins).digest() == edition.digest())
+    _require(_anchor(store, events, snapshot) == (contract, pins, marker, sha))
+    _require(ledger.events() == events and trusted == snapshot and count == 2 * edition.units)
+    _require(not any(work.iterdir()) and time.monotonic() < deadline)
+    return count
