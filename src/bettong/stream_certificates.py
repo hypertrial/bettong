@@ -9,7 +9,6 @@ from bettong.linear import (
     Equation,
     Extreme,
     Problem,
-    Row,
     Value,
     _from_bounds,
     _system,
@@ -84,33 +83,28 @@ def questions(
         else:
             cases = []
             for choice in range(n) if claim == "daily-max" else (None,):
-                system = _system(problem, (choice,) if choice is not None else ())
-                combination = _from_bounds(system.rows)
-                if combination is None and choice is not None:
-                    # A different member's lower bound can force the chosen maximum
-                    # above the published upper bound, using the max-choice row.
-                    member = max(range(n), key=lambda i: centres[i])
-
-                    def row_index(
-                        coefficients: tuple[tuple[int, Fraction], ...],
-                        bound: Fraction,
-                        rows: tuple[Row, ...] = system.rows,
-                    ) -> int:
-                        return next(
-                            i
-                            for i, row in enumerate(rows)
-                            if row.coefficients == coefficients and row.bound == bound
-                        )
-
-                    one = Fraction(1)
-                    terms = [
-                        row_index(((member, -one),), -(centres[member] - r)),
-                        row_index(((n, one),), p + r),
-                        row_index(tuple(sorted(((choice, one), (n, -one)))), Fraction()),
-                    ]
-                    if member != choice:
-                        terms.append(row_index(tuple(sorted(((member, one), (choice, -one)))), Fraction()))
-                    combination = [(i, one) for i in sorted(terms)]
+                if choice is None:
+                    combination = _from_bounds(_system(problem, ()).rows)
+                else:
+                    # Case rows follow value bounds, then each unchosen member,
+                    # followed by the two equality directions.
+                    offset = 2 * (n + 1)
+                    equation_row = offset + n - 1
+                    first = next(
+                        (i for i in range(n) if i != choice and centres[i] - centres[choice] > 2 * r), None
+                    )
+                    if first is not None:
+                        indices = [2 * first, 2 * choice + 1, offset + first - (first > choice)]
+                    elif centres[choice] - p > 2 * r:
+                        indices = [2 * choice, 2 * n + 1, equation_row]
+                    elif p - centres[choice] > 2 * r:
+                        indices = [2 * choice + 1, 2 * n, equation_row + 1]
+                    else:
+                        member = max(range(n), key=lambda i: centres[i])
+                        indices = [2 * member, 2 * n + 1, equation_row]
+                        if member != choice:
+                            indices.append(offset + member - (member > choice))
+                    combination = [(i, Fraction(1)) for i in sorted(indices)]
                 if combination is None:
                     raise ValueError("could not construct refutation")
                 cases.append({"combine": [[i, format_rational(m)] for i, m in combination]})

@@ -427,7 +427,7 @@ pub fn execute(bytes: &[u8], output: &Path) -> Result<Vec<u8>> {
     let q: Request = serde_json::from_slice(bytes)?;
     ensure!(
         q.schema == "bettong.stream/1"
-            && ["compare", "decide", "replay"].contains(&q.operation.as_str())
+            && ["inspect", "compare", "decide", "replay"].contains(&q.operation.as_str())
             && ["hourly", "series"].contains(&q.profile.as_str()),
         "invalid request"
     );
@@ -456,9 +456,11 @@ pub fn execute(bytes: &[u8], output: &Path) -> Result<Vec<u8>> {
         "invalid compression"
     );
     let compare = q.operation == "compare";
+    let inspect = q.operation == "inspect";
     ensure!(
         (compare && q.second.is_some() && q.roots.is_none())
-            || (!compare && q.second.is_none() && q.roots.is_some()),
+            || (inspect && q.second.is_none() && q.roots.is_none() && q.compression.is_none())
+            || (!inspect && !compare && q.second.is_none() && q.roots.is_some()),
         "invalid operation bindings"
     );
     if let Some(b) = &q.second {
@@ -488,7 +490,7 @@ pub fn execute(bytes: &[u8], output: &Path) -> Result<Vec<u8>> {
             });
     let make_sink = || -> Result<Sink> {
         Ok(match q.operation.as_str() {
-            "compare" => Sink::None,
+            "inspect" | "compare" => Sink::None,
             "decide" => {
                 let file = OpenOptions::new()
                     .write(true)
@@ -539,6 +541,7 @@ pub fn execute(bytes: &[u8], output: &Path) -> Result<Vec<u8>> {
     res
 }
 fn process(q: &Request, sink: &mut Sink) -> Result<Reply> {
+    let evaluating = matches!(q.operation.as_str(), "decide" | "replay");
     let b = q.second.as_deref();
     let mut f = Paired::open(&q.primary, b, "frame", &["unit", "claim"])?;
     let mut d = Paired::open(&q.primary, b, "daily", &["unit", "mean", "max"])?;
@@ -596,7 +599,7 @@ fn process(q: &Request, sink: &mut Sink) -> Result<Reply> {
             ensure!(vals == [unit.as_str(), claim], "frame mismatch");
             fr.extend(record(&vals));
             f.advance()?;
-            if q.operation != "compare" {
+            if evaluating {
                 let mut fields = hours.decide(pubval, is_mean, q.profile == "series")?;
                 if hours.gaps && matches!(fields[0], "SAT" | "UNSAT") {
                     fields[6] = if fields[6] == "fits_wider" {
@@ -620,7 +623,7 @@ fn process(q: &Request, sink: &mut Sink) -> Result<Reply> {
             }
         }
         ft.push(&fr)?;
-        if q.operation != "compare" {
+        if evaluating {
             ot.push(&dr)?;
         }
         units = units.checked_add(1).context("unit overflow")?;
@@ -641,12 +644,8 @@ fn process(q: &Request, sink: &mut Sink) -> Result<Reply> {
     if let Some(expected) = &q.roots {
         ensure!(&roots == expected, "root mismatch");
     }
-    let decisions = if q.operation == "compare" {
-        None
-    } else {
-        Some(ot.root()?)
-    };
-    let decision_sha256 = if q.operation == "compare" {
+    let decisions = if !evaluating { None } else { Some(ot.root()?) };
+    let decision_sha256 = if !evaluating {
         None
     } else {
         Some(hex(physical.finalize()))

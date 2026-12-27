@@ -404,9 +404,20 @@ serve multiple files. The store rechecks the raw objects before success. The acq
 the source asset and an edition receipt to the contract, inventory, installed engine and plan. Re-registration
 invalidates later phase state while previous assets and events remain available.
 
-Streaming activation currently ends at acquisition. Calls to the remaining phases refuse this profile
-before the small-frame reader, evidence writer or promotion path can run. Separate development operations
-exercise ordered agreement, evaluation, reference and certificate checks, and replay. Their receipts carry
+On macOS, decode stages one part at a time for a pinned reader with write access to four named files.
+The launcher caps each file before loading lab code. The primary source columns must preserve the original
+bytes. The store retains those objects and the extra frame. Rust inspects the three ordered columns through
+EOF without making decisions. The second program gets a separate job. Its independent frame, source
+bindings and every stored value must agree. Each comparison is reconciled with the prior inspection before
+its temporary files are released. The complete ordered agreement pack and the retained primary objects
+are bound to the ledger before any decision can start. Both pinned programs also read the worked
+example in separate jobs with per-source comparison. The sandbox grants read access to the private job,
+the interpreter and declared dependencies, system libraries and the Homebrew runtime tree. A whole-investigation supervisor must account for staging, reader programs,
+metadata and other storage alongside these local limits.
+
+Streaming activation currently ends at reader agreement. Further phases refuse this profile before the
+small-frame evidence writer or promotion path can run. Separate development operations exercise evaluation,
+reference and certificate checks, and replay. Their receipts carry
 no promotion authority. The optional version 2 batch envelope schedules up to eight concurrent native jobs
 within the supplied byte reservation. It returns ordered replies after joining each wave. The external
 supervisor must independently enforce the total memory, storage and elapsed time limits.

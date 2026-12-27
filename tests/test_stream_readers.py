@@ -65,7 +65,7 @@ def rejected(contract, root):
 
 def test_valid_distinct_readers(frozen):
     root, contract, _, _ = frozen
-    assert stream_readers.validate(contract, root) is None
+    assert stream_readers.validate(contract, root) == frozen[2]
 
 
 @pytest.mark.parametrize(
@@ -250,3 +250,172 @@ def test_checker_and_proof_bind_installed_receipt(frozen, monkeypatch):
     contract["extensions"]["x_native"]["proof"] = "0" * 64
     with pytest.raises(ValidationError):
         stream_plan._engine_digest(contract)
+
+
+@pytest.fixture
+def reader_job(tmp_path):
+    from bettong.stream import Part
+
+    job = tmp_path / "job"
+    job.mkdir(mode=0o700)
+    source = job / "input"
+    output = job / "output"
+    source.mkdir(mode=0o700)
+    output.mkdir(mode=0o700)
+    (source / "daily.parquet").write_bytes(b"daily")
+    (source / "hourly.parquet").write_bytes(b"hourly")
+    part = Part(
+        "a" * 64, "p1", "hourly", 1, 24, "S/2023-01-01", "S/2023-01-01", sha(b"daily"), sha(b"hourly")
+    )
+    return source, output, part
+
+
+@pytest.mark.parametrize("role", ["", "PRIMARY", "third", None])
+def test_execute_rejects_invalid_roles(frozen, reader_job, role, monkeypatch):
+    import time
+
+    monkeypatch.setattr(stream_readers.sys, "platform", "darwin")
+    root, contract, _, _ = frozen
+    source, output, part = reader_job
+    with pytest.raises(ValidationError):
+        stream_readers.execute(
+            contract, root, source, output, role=role, part=part, deadline=time.monotonic() + 30
+        )
+    assert list(output.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "damage", ["changed_daily", "changed_hourly", "missing", "extra", "nonempty_output", "pin"]
+)
+def test_execute_refuses_untrusted_inputs_before_handoff(frozen, reader_job, damage, monkeypatch):
+    import time
+
+    monkeypatch.setattr(stream_readers.sys, "platform", "darwin")
+    root, contract, _, _ = frozen
+    source, output, part = reader_job
+    if damage == "changed_daily":
+        (source / "daily.parquet").write_bytes(b"different")
+    elif damage == "changed_hourly":
+        (source / "hourly.parquet").write_bytes(b"different")
+    elif damage == "missing":
+        (source / "daily.parquet").unlink()
+    elif damage == "extra":
+        (source / "extra").write_bytes(b"x")
+    elif damage == "nonempty_output":
+        (output / "extra").write_bytes(b"x")
+    else:
+        (root / "primary.py").write_bytes(b"substitution")
+    with pytest.raises(ValidationError):
+        stream_readers.execute(
+            contract, root, source, output, role="primary", part=part, deadline=time.monotonic() + 30
+        )
+
+
+@pytest.mark.parametrize("role", ["primary", "second"])
+@pytest.mark.parametrize(
+    "fault", ["none", "missing_receipt", "wrong_receipt", "extra", "changed_primary", "failure", "timeout"]
+)
+def test_execute_sandbox_handoff_and_failures(frozen, reader_job, monkeypatch, role, fault):
+    import subprocess
+    import time
+
+    from bettong.canonical import loads_strict
+
+    monkeypatch.setattr(stream_readers.sys, "platform", "darwin")
+    root, contract, spec, _ = frozen
+    source, output, part = reader_job
+    observed = []
+    killed = []
+
+    class Process:
+        pid = 12345
+
+        def wait(self, timeout=None):
+            if fault == "timeout" and timeout is not None:
+                raise subprocess.TimeoutExpired("reader", timeout)
+            return 1 if fault == "failure" else 0
+
+    def launch(command, **kwargs):
+        observed.append(command)
+        assert command[:2] == ["/usr/bin/sandbox-exec", "-f"]
+        assert command[3:6] == [spec[role]["command"][0], "-I", "-B"]
+        assert kwargs["cwd"] == source.parent
+        assert kwargs["start_new_session"] is True
+        assert command[6:10] == ["-S", "-c", stream_readers._BOOTSTRAP, str(8 << 20)]
+        policy = __import__("pathlib").Path(command[2]).read_text()
+        assert "file-write-unlink" not in policy and "(deny file-read-data)" in policy
+        script, job_path = map(__import__("pathlib").Path, command[10:])
+        assert script.is_absolute() and script.read_bytes() == (root / spec[role]["command"][1]).read_bytes()
+        job_data = job_path.read_bytes()
+        job = loads_strict(job_data)
+        assert job_data == canonical_json_bytes(job)
+        assert job == {
+            "schema": "bettong.hourly-job/1",
+            "role": role,
+            "part": part.fields(),
+            "input": "input",
+            "output": "output",
+        }
+        for name in ("daily", "hourly"):
+            data = (source / f"{name}.parquet").read_bytes()
+            if fault == "changed_primary" and role == "primary" and name == "daily":
+                data = b"different"
+            (output / f"{name}.parquet").write_bytes(data)
+        (output / "frame.parquet").write_bytes(b"frame")
+        receipt = {
+            "schema": "bettong.hourly-output/1",
+            "job": digest_of(job),
+            "sources": part.fields()["sources"],
+        }
+        if fault == "wrong_receipt":
+            receipt["job"] = "0" * 64
+        if fault != "missing_receipt":
+            (output / "receipt.json").write_bytes(canonical_json_bytes(receipt))
+        if fault == "extra":
+            (output / "extra").write_bytes(b"x")
+        return Process()
+
+    monkeypatch.setattr(stream_readers.subprocess, "Popen", launch)
+    monkeypatch.setattr(stream_readers.os, "killpg", lambda pid, sig: killed.append(pid))
+    deadline = time.monotonic() + 30
+    should_pass = fault == "none" or (fault == "changed_primary" and role == "second")
+    if should_pass:
+        result = stream_readers.execute(
+            contract, root, source, output, role=role, part=part, deadline=deadline
+        )
+        assert result.directory == output and result.sources == part.fields()["sources"]
+    else:
+        with pytest.raises(ValidationError):
+            stream_readers.execute(contract, root, source, output, role=role, part=part, deadline=deadline)
+    assert len(observed) == 1
+    assert killed == ([12345] if fault == "timeout" else [])
+
+
+@pytest.mark.parametrize(
+    "damage", ["expired", "too_far", "nan", "unsupported_platform", "wrong_parent", "public_input"]
+)
+def test_execute_scheduling_and_directory_refusals(frozen, reader_job, monkeypatch, tmp_path, damage):
+    import time
+
+    root, contract, _, _ = frozen
+    source, output, part = reader_job
+    monkeypatch.setattr(
+        stream_readers.sys, "platform", "linux" if damage == "unsupported_platform" else "darwin"
+    )
+    monkeypatch.setattr(
+        stream_readers.subprocess, "Popen", lambda *a, **k: pytest.fail("invalid job launched")
+    )
+    deadline = time.monotonic() + 30
+    if damage == "expired":
+        deadline = time.monotonic() - 1
+    elif damage == "too_far":
+        deadline = time.monotonic() + 3601
+    elif damage == "nan":
+        deadline = float("nan")
+    elif damage == "wrong_parent":
+        output = tmp_path / "output"
+        output.mkdir(mode=0o700)
+    elif damage == "public_input":
+        source.chmod(0o755)
+    with pytest.raises(ValidationError):
+        stream_readers.execute(contract, root, source, output, role="primary", part=part, deadline=deadline)

@@ -27,7 +27,7 @@ from types import TracebackType
 from typing import Any, Concatenate, Protocol, Self, cast
 
 import bettong
-from bettong import findings, native, privacy, review, stream_plan
+from bettong import findings, native, privacy, review, stream_lifecycle, stream_plan, stream_readers
 from bettong.audit import FRAME_KIND, build_audit, gate_failures
 from bettong.canonical import (
     canonical_json_bytes,
@@ -634,7 +634,10 @@ def _phase[**P](
                 if stream_plan.active(run.contract):
                     # The new profile has no supported evidence, history or
                     # promotion route yet. Never fall through to the small reader.
-                    native.require(phase in ("register_sources", "acquire_sources"), "native_unsupported")
+                    native.require(
+                        phase in ("register_sources", "acquire_sources", *stream_lifecycle.PHASES),
+                        "native_unsupported",
+                    )
                     run._judged_on = run.ledger.head() or {}
                 inputs.update(_established(run, phase))
                 if phase in ("build_audit_report", "qualify_investigation"):
@@ -1278,6 +1281,30 @@ def _read_example_twice(run: Run) -> tuple[dict[str, Any], str | None]:
 
     Raises ValidationError (worked_example_mismatch) and the errors of _ingest_example and second.run_second.
     """
+    if stream_plan.active(run.contract):
+        example = _read_example(run.folder, run.contract)
+        digests = _example_sources(run.store, run.folder, run.contract, example)
+        rules = _rules(run)
+        deadline = time.monotonic() + min(
+            3600, _time_left(run), run.contract["second_reader"]["timeout_seconds"]
+        )
+        primary, secondary = (
+            stream_readers.example_rows(run.contract, run.folder, run.store, digests, role, deadline)
+            for role in ("primary", "second")
+        )
+        found = _example_differences(rules, example, primary, "reader")
+        found += _example_differences(rules, example, secondary, "second_reader")
+        if any(
+            Counter(map(canonical_json_bytes, primary[sha]))
+            != Counter(map(canonical_json_bytes, secondary[sha]))
+            for sha in digests
+        ):
+            found.append("worked example: source attribution")
+        if found:
+            raise _mismatch(found)
+        return _example_facts(run.contract, example), stream_readers.validate(run.contract, run.folder)[
+            "second"
+        ]["executable"]
     example, read = _ingest_example(run)
     rules = _rules(run)
     mine = {
@@ -1577,6 +1604,16 @@ def _ingest_local(run: Run, path: Path) -> str:
     return run.store.ingest_file(path, max_bytes=size)  # the file may still be growing
 
 
+def _stream_phase(run: Run, phase: str) -> PhaseResult:
+    seconds = min(3600.0, _time_left(run))
+    if phase == "compare_readers":
+        seconds = min(seconds, run.contract["second_reader"]["timeout_seconds"])
+    outputs, counts = stream_lifecycle.run_phase(
+        phase, run.contract, run.folder, run.store, run.state.digests, deadline=time.monotonic() + seconds
+    )
+    return PhaseResult(phase, outputs, counts)
+
+
 @_phase
 def decode_population(run: Run) -> PhaseResult:
     """Read every source file with the lab's reader, and store its rows in packs, listed by the asset
@@ -1595,6 +1632,8 @@ def decode_population(run: Run) -> PhaseResult:
     MAX_UNIT_BYTES bytes of a record or hold over rules.MAX_CLAIM_CELLS number cells). Raises the errors of the
     reader, Store and every phase.
     """
+    if stream_plan.active(run.contract):
+        return _stream_phase(run, "decode_population")
     rules = _rules(run)
     merged = run.store.sorted_lines(_population_lines(run, rules))
     with closing(cast(Generator[tuple[bytes, bytes]], merged)):  # removes its scratch files, on failure too
@@ -1795,6 +1834,8 @@ def validate_population(run: Run) -> PhaseResult:
     contract), duplicate_unit (an expected pair listed twice) and out_of_frame (a row whose table no expected
     claim of its unit uses). Raises the errors of the reader, Store and every phase.
     """
+    if stream_plan.active(run.contract):
+        return _stream_phase(run, "validate_population")
     rules = _rules(run)
     expected = _expected_units(run)
     shared: dict[frozenset[str], frozenset[str]] = {}  # one set of tables for all the units that have it
@@ -1993,6 +2034,12 @@ def compare_readers(run: Run) -> PhaseResult:
     if _has_example(run.contract):  # before the population: the readers meet the author's rows first
         facts, pinned = _read_example_twice(run)
         outputs["example"] = run.store.put_asset(facts)
+    if stream_plan.active(run.contract):
+        spec = stream_readers.validate(run.contract, run.folder)
+        program = spec["second"]["executable"]
+        native.require(pinned is None or pinned == program, "native_binding_invalid")
+        result = _stream_phase(run, "compare_readers")
+        return replace(result, outputs={**outputs, **result.outputs, "second_reader_program": program})
     settings = run.contract["second_reader"]
     if "none_because" in settings:
         outputs["second"] = run.store.put_asset(settings)
