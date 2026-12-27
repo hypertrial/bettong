@@ -3,7 +3,7 @@
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from bettong import findings, stream_correction, stream_kit, stream_plan, stream_promoted, stream_successor
 from bettong.canonical import digest_of
@@ -37,6 +37,53 @@ def with_capacity(request: Request) -> Request:
             ) from None
 
     return replace(request, prior=replace(request.prior, reserve=reserve))
+
+
+def _role(phase: str) -> str:
+    if phase == "attest_publication":
+        return "verifier"
+    if phase in ("review_sheets", "review_contradictions"):
+        return "falsifier"
+    return "operator"
+
+
+def _attested(
+    run: "Run", events: list[dict[str, Any]], pins: dict[str, str], candidate: dict[str, Any]
+) -> None:
+    """Reconcile a charged verifier event before accepting recovery of its state."""
+    from bettong import stream_candidate, stream_corrected, stream_corrected_subject
+
+    event = events[-1]
+    receipt = run.store.get_asset(event["outputs"]["stream_verification"])
+    manifest = run.store.get_asset(pins["stream_candidate"])
+    session = event["actor"]["session_id"]
+    expected = stream_corrected_subject.validate(
+        events[:-1],
+        pins,
+        run.contract,
+        manifest,
+        pins["claim"],
+        {"seq": candidate["seq"], "hash": candidate["hash"]},
+        session,
+    )
+    _require(expected == candidate)
+    audit = manifest["claim"]["audit"]
+    inventory = run.store.get_asset(pins["stream_inventory"])
+    counts = {
+        "units": audit["second_reader"]["rows"]["daily"],
+        "hourly_rows": audit["second_reader"]["rows"]["hourly"],
+        "parts": len(inventory["parts"]),
+    }
+    rebuilt = stream_corrected.verification_receipt(
+        manifest,
+        candidate,
+        receipt["sample"],
+        counts,
+        session,
+        {"seq": event["seq"] - 1, "hash": event["prev_hash"]},
+        run.contract["extensions"]["x_native"]["checker"],
+    )
+    stream_candidate.check_attested(rebuilt, receipt, manifest, events, candidate)
 
 
 @stream_kit._guard
@@ -92,12 +139,14 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
     known = {**pins, "results_started": marker, **terminal["outputs"]}
     current_phase = "check_population"
     qualified = None
+    candidate = None
     stages = {
         "build_audit_report": {"stream_audit"},
         "qualify_investigation": {"review", "stream_qualification"},
         "review_sheets": {"review"},
         "review_contradictions": {"findings"},
         "build_publication_candidate": {"claim", "stream_candidate"},
+        "attest_publication": {"stream_verification"},
     }
     nonoperators = {e["actor"]["session_id"] for e in events if e["actor"]["role"] != "operator"}
     for event in events[seq:]:
@@ -106,18 +155,24 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
         _require(
             event["engine"] == terminal["engine"] and event["investigation"] == contract["investigation"]
         )
-        role = (
-            "operator"
-            if name in ("build_audit_report", "qualify_investigation", "build_publication_candidate")
-            else "falsifier"
-        )
+        role = _role(name)
         _require(event["actor"]["role"] == role)
         if role == "falsifier":
             findings.independent(events, event["actor"]["session_id"])
+        elif role == "verifier":
+            _require(
+                all(
+                    e["actor"]["session_id"] != event["actor"]["session_id"]
+                    for e in events[: event["seq"] - 1]
+                )
+            )
         else:
             _require(event["actor"]["session_id"] not in nonoperators)
         if name == "build_audit_report":
             _require(current_phase == "check_population")
+            expected = known
+        elif name == "attest_publication":
+            _require(current_phase == "build_publication_candidate" and candidate is not None)
             expected = known
         elif name == "qualify_investigation":
             _require(current_phase == "build_audit_report")
@@ -154,7 +209,11 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
             for key, pin in outputs.items():
                 if key != "claim":
                     run.store.check_asset(pin)
+            if name == "attest_publication":
+                assert candidate is not None
+                _attested(run, events[: event["seq"]], known, candidate)
             if name == "build_publication_candidate":
+                candidate = event
                 manifest = run.store.get_asset(outputs["stream_candidate"])
                 claim = manifest["claim"]
                 _require(
@@ -201,7 +260,10 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
             _require(
                 outputs.keys() == {charge}
                 and event["inputs"].items() <= expected_inputs.items()
-                and (name != "build_publication_candidate" or event["inputs"] == expected_inputs)
+                and (
+                    name not in ("build_publication_candidate", "attest_publication")
+                    or event["inputs"] == expected_inputs
+                )
                 and event["inputs"].get("contract") == run.state.contract_content_sha256
             )
     _require(
@@ -211,18 +273,18 @@ def require(run: "Run", request: Request, phase: str | None) -> None:
     )
     if phase is not None:
         _require(phase in stages)
-        role = (
-            "operator"
-            if phase in ("build_audit_report", "qualify_investigation", "build_publication_candidate")
-            else "falsifier"
-        )
+        role = _role(phase)
         _require(run.actor.role == role)
         if role == "falsifier":
             findings.independent(events, run.actor.session_id)
+        elif role == "verifier":
+            _require(all(e["actor"]["session_id"] != run.actor.session_id for e in events))
         else:
             _require(run.actor.session_id not in nonoperators)
         if phase == "build_audit_report":
             _require(current_phase == "check_population")
+        elif phase == "attest_publication":
+            _require(current_phase == "build_publication_candidate" and candidate is not None)
         elif phase == "qualify_investigation":
             _require(current_phase == "build_audit_report")
         else:
@@ -256,6 +318,7 @@ def resume(run: "Run", request: Request) -> None:
             "review_sheets",
             "review_contradictions",
             "build_publication_candidate",
+            "attest_publication",
         )
         and run.store.get_asset(event["outputs"][name + "_charge"]) == asdict(state)
         and run.usage.to_dict() == state.counters

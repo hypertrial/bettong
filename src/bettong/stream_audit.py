@@ -216,7 +216,16 @@ def build(
         from bettong import stream_successor
 
         assert prior is not None
-        _require(verification is None and replay is None)
+        _require(replay is None)
+        if verification is not None:
+            committed = verification.commitment
+            _require(
+                committed["inputs"]["stream_history"] == pins["stream_history"]
+                and committed["inputs"]["supersedes"] == prior.trust.edition
+                and committed["inputs"]["stream_transition"] == terminal_event["outputs"]["stream_transition"]
+                and committed["inputs"]["stream_selection"] == pins["stream_selection"]
+                and "build_publication_candidate_charge" in committed["outputs"]
+            )
         _require(stream_successor.anchor(store, events, terminal) == (contract, pins, marker, manifest))
         deadline = min(deadline, prior.deadline)
         earlier = stream_successor.predecessor(

@@ -1804,7 +1804,18 @@ session for review. Each rebuild checks both editions against the transition.
 A blocked qualification retains its completed failure report, review selection and
 resource charge. It leaves the audit in place. Resume an interrupted state write
 with `stream_followup.resume(run, request)` under the committing actor, with the
-independently held hash of the new event as `head`. Corrected publication remains disabled.
+independently held hash of the new event as `head`.
+
+The operator can then call `build_publication_candidate(run, private_hourly=request)`.
+This rechecks historical relevance, current findings, both editions and the exact CSV.
+Keep the returned claim digest and the new candidate event head independently.
+Use a fresh verifier session and call `attest_publication` with `golden_path`,
+`trusted_claim`, `trusted_head` (the candidate sequence and hash), and
+`private_hourly` (the updated follow-up request with the current ledger hash).
+The verifier repeats the reader comparison, rebuilds both editions and the corrected
+claim, and checks a fresh global sample and bounded Lean certificates. A synced
+attestation can be recovered with `stream_followup.resume` by the same verifier.
+The predecessor pointer remains unchanged. Corrected promotion remains disabled.
 
 For other profiles the operation works as follows.
 

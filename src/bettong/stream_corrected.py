@@ -114,3 +114,35 @@ def build(
         "claim_digest": digest_of(body),
         "claim": body,
     }
+
+
+def verification_receipt(
+    manifest: dict[str, Any],
+    event: dict[str, Any],
+    sample: dict[str, Any] | None,
+    reread: dict[str, Any],
+    session: str,
+    head: dict[str, Any],
+    checker: str,
+) -> dict[str, Any]:
+    """Bind full current coverage to the predecessor and the checked transition."""
+    body, pins = manifest["claim"], manifest["bindings"]
+    _require(
+        manifest["schema"] == "bettong.hourly-corrected-candidate/1"
+        and body["schema"] == "bettong.hourly-corrected-claim/1"
+        and _hash(body["supersedes"])
+        and body["transition"]["selection"] == pins["stream_selection"]
+        and event["inputs"] == {"contract": body["contract"], **pins}
+        and _hash(event["outputs"]["build_publication_candidate_charge"])
+        and type(reread["parts"]) is int
+        and reread["parts"] > 0
+    )
+    receipt = stream_candidate.verification_receipt(manifest, event, sample, reread, session, head, checker)
+    return {
+        **receipt,
+        "schema": "bettong.hourly-corrected-verification/1",
+        "predecessor": {"edition": pins["supersedes"], "claim": body["supersedes"]},
+        "transition": pins["stream_transition"],
+        "agreements": pins["stream_agreements"],
+        "evidence_csv": body["evidence_csv"],
+    }

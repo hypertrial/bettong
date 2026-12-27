@@ -2,6 +2,8 @@
 
 ## 3.0.0.dev0
 
+- Bind private corrected hourly candidates and their independent attestation to both editions.
+
 - Rebuild corrected hourly audits and contradiction reviews against both editions.
 
 - Recompute both private hourly editions and check every corrected decision against frozen truth.
