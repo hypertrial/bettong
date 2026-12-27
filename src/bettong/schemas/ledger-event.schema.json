@@ -8,7 +8,11 @@
     "error", "prev_hash", "hash"
   ],
   "properties": {
-    "schema": {"const": "bettong.ledger-event/1"},
+    "engine": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?!\\n)$"
+    },
+    "schema": {"const": "bettong.ledger-event/2"},
     "seq": {"type": "integer", "minimum": 1},
     "id": {"$ref": "#/$defs/sha256"},
     "at": {"$ref": "#/$defs/timestamp"},

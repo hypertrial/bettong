@@ -5,11 +5,12 @@ import stat
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any
 
+from bettong import native
 from bettong.audit import Checked, ReaderCounts, gate_failures, recount
 from bettong.canonical import (
     canonical_json_bytes,
@@ -19,7 +20,7 @@ from bettong.canonical import (
     sha256_hex,
     write_atomic,
 )
-from bettong.contracts import contract_content_sha256, validate_contract
+from bettong.contracts import contract_content_sha256, reading_fields, validate_contract
 from bettong.errors import BettongError, PolicyDeniedError, PreconditionError, ValidationError
 from bettong.evidence import (
     MAX_RECORD_BYTES,
@@ -46,7 +47,8 @@ _QUALIFIED = ("attested", "promoted", "retired")  # the manifest statuses that o
 _PRIVATE = "PRIVATE"
 _PRIVATE_BYTES = b"Bettong private replay kit\n"
 _VERDICTS = ("SAT", "UNSAT", "UNKNOWN", "TIMEOUT", "ERROR", "UNAVAILABLE")
-_NAME = r"(?:contract|audit|manifest|attestation)\.json|PRIVATE|evidence/[0-9a-f]{64}\.jsonl"
+_NATIVE_FILES = {"frame.parquet", "rows.parquet"}
+_NAME = r"(?:frame|rows)\.parquet|(?:contract|audit|manifest|attestation)\.json|PRIVATE|evidence/[0-9a-f]{64}\.jsonl"
 _SUMS_LINE = re.compile(rf"([0-9a-f]{{64}})  ({_NAME})\n")
 # A kit comes from anyone: what is over these is refused before it is parsed.
 MAX_LINE_BYTES = MAX_RECORD_BYTES  # one record, or one of the kit's other files
@@ -91,6 +93,7 @@ class KitResult:
     headline: dict[str, Any]
     history_checked: bool
     private: bool = False
+    replay_engine: str | None = None
 
     @property
     def fully_replayed(self) -> bool:
@@ -153,6 +156,7 @@ def _build_replay_kit(
     workers: int | None = None,
     allow_private: bool = False,
     guard: Callable[[], AbstractContextManager[Any]],
+    native_files: Mapping[str, bytes] | None = None,
 ) -> dict[str, str]:
     guard_git_destination(out_dir)
     private = audit.get("restricted") is True
@@ -162,6 +166,9 @@ def _build_replay_kit(
     payloads |= {} if manifest is None else {"manifest.json": manifest}
     payloads |= {} if attestation is None else {"attestation.json": attestation}
     documents = {name: canonical_json_bytes(payload) for name, payload in payloads.items()}
+    if native_files is not None:
+        native.require(native_files.keys() == _NATIVE_FILES)
+        documents.update(native_files)
     if private:
         documents[_PRIVATE] = _PRIVATE_BYTES
     digests = {name: sha256_hex(data) for name, data in documents.items()}
@@ -179,6 +186,8 @@ def _build_replay_kit(
                 (staged / name).write_bytes(data)
                 digests[name] = digest
             _check_content(staged, documents, digests, processes)
+            if native.active(contract):
+                _recompute_native(staged, documents, contract, audit, processes)
             processes.close()
             with guard():
                 if private:
@@ -226,8 +235,12 @@ def verify_replay_kit(
     solver: Solver | None = None,
     adapter: ReplayAdapter | None = None,
     workers: int | None = None,
+    trusted_digest: str | None = None,
 ) -> KitResult:
-    """Check a kit using nothing but its folder, then replay every evidence record.
+    """Check a kit using its folder and replay every evidence record.
+
+    trusted_digest is an independently obtained claim digest. Required for native column kits.
+    Raises ValidationError (trusted_digest_mismatch) for an absent required or incorrect digest.
 
     Memory: this process holds the records of one pack at a time and, with workers, what is kept of the records of
     the packs that wait their turn (at most 2 * workers). Each worker holds one pack too. workers=1 limits it to
@@ -269,16 +282,46 @@ def verify_replay_kit(
     """
     processes = Workers(worker_count(workers))
     try:
-        return _verify(kit_dir, solver, adapter, processes)
+        return _verify(kit_dir, solver, adapter, processes, trusted_digest)
     finally:
         processes.close()
 
 
+@dataclass(frozen=True)
+class _Edition:
+    contract: dict[str, Any]
+    manifest: dict[str, Any]
+    columns: dict[str, Any]
+    results: list[dict[str, Any]]
+
+
 def _verify(
-    kit_dir: Path, solver: Solver | None, adapter: ReplayAdapter | None, workers: Workers
+    kit_dir: Path,
+    solver: Solver | None,
+    adapter: ReplayAdapter | None,
+    workers: Workers,
+    trusted_digest: str | None,
+    *,
+    editions: list[_Edition] | None = None,
+    trusted_edition: str | None = None,
 ) -> KitResult:
     documents, digests = _read_kit(kit_dir)
     contract, audit, manifest, claims = _check_content(kit_dir, documents, digests, workers)
+    replay_engine = None
+    if trusted_digest is not None or native.active(contract):
+        if not trusted_digest or not manifest or trusted_digest != manifest["claim_digest"]:
+            raise _refused("trusted_digest_mismatch", "Supply the independently recorded claim digest.")
+    if native.active(contract):
+        replay_engine = native.binding(contract, offline=True)
+        if editions is not None:
+            native.require(
+                manifest is not None and digest_of(manifest) == trusted_edition, "trusted_digest_mismatch"
+            )
+        columns, results = _recompute_native(kit_dir, documents, contract, audit, workers)
+        if editions is not None:
+            assert manifest is not None
+            editions.append(_Edition(contract, manifest, columns, results))
+        native.require(native.binding(contract, offline=True) == replay_engine)
     timeout = contract["solver"]["timeout_seconds"]
     check_timeout(timeout)
     verified = inconclusive = 0
@@ -347,6 +390,7 @@ def _verify(
         headline=audit["headline"],
         history_checked=False,
         private=audit["restricted"],
+        replay_engine=replay_engine.sha256 if replay_engine else None,
     )
 
 
@@ -454,13 +498,29 @@ def _check_content(
     for name, data in files.items():
         if len(data) > MAX_LINE_BYTES:
             raise _refused("kit_too_large", f"{name} is larger than {MAX_LINE_BYTES} bytes")
-    documents = {name: loads_strict(data) for name, data in files.items() if name != _PRIVATE}
+    documents = {
+        name: loads_strict(data)
+        for name, data in files.items()
+        if name != _PRIVATE and name not in _NATIVE_FILES
+    }
     if None in documents.values():  # it would pass for an absent file below
         raise _refused("schema_invalid", "a file in the kit holds only null")
     contract, audit = documents["contract.json"], documents["audit.json"]
     manifest, attestation = documents.get("manifest.json"), documents.get("attestation.json")
     validate_contract(contract)
     validate_instance("audit-report", audit)
+    if native.active(contract):
+        native.require(_NATIVE_FILES <= files.keys() and "native" in audit, "native_binding_invalid")
+        native.require(
+            manifest is not None and attestation is not None and manifest["status"] in _QUALIFIED,
+            "native_binding_invalid",
+        )
+    elif (
+        _NATIVE_FILES & files.keys()
+        or "native" in audit
+        or (type(attestation) is dict and "native" in attestation)
+    ):
+        raise _refused("kit_unlisted_file", "Unexpected native assets.")
     private = audit["restricted"]
     if (files.get(_PRIVATE) == _PRIVATE_BYTES) != private or (_PRIVATE in files and not private):
         raise _refused("kit_audit_mismatch", "the private marker does not match the audit")
@@ -582,3 +642,109 @@ def _private_denied(code: str) -> PolicyDeniedError:
         code=code,
         next_action="Use an authorized private export when required.",
     )
+
+
+def _recompute_native(
+    folder: Path,
+    documents: Mapping[str, bytes],
+    contract: Mapping[str, Any],
+    audit: Mapping[str, Any],
+    workers: Workers,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    from bettong.columns import read_columns
+
+    with tempfile.TemporaryDirectory() as temp:
+        for name in _NATIVE_FILES:
+            (Path(temp) / name).write_bytes(documents[name])
+        try:
+            columns = read_columns(Path(temp), keys={t["id"]: t["key"] for t in contract["tables"]})
+        except (OSError, ValueError, KeyError, TypeError):
+            raise _refused("kit_audit_mismatch", "Invalid native columns.") from None
+    results = native.compute(contract, columns, offline=True)
+    native.require(native.roots(contract, columns, results) == audit["native"])
+    attestation = loads_strict(documents["attestation.json"])
+    native.validate_attestation(contract, columns, results, attestation)
+    evidence = checked_packs(
+        kit_packs(folder, audit, workers, replayer(contract)), contract=contract, listed=audit["packs"]
+    )
+    native.verify_records(contract, columns, results, (record for _, pack in evidence for record in pack))
+
+    return columns, results
+
+
+def _correction_history(first: _Edition, second: _Edition) -> dict[str, Any]:
+    """Recount the history of one correction under the same contract and fixed frame."""
+    native.require(
+        first.contract == second.contract
+        and first.columns["frame"] == second.columns["frame"]
+        and first.columns["rows"] != second.columns["rows"]
+        and second.manifest["supersedes"] == first.manifest["claim_digest"],
+        "history_mismatch",
+    )
+    groups = [native.grouped(e.columns) for e in (first, second)]
+    fields = {c["id"]: reading_fields(first.contract, c["id"]) for c in first.contract["claims"]}
+    counts = {
+        name: dict.fromkeys(
+            ("added_after_results", "data_changed", "verdict_changed", "verdict_not_recorded"), 0
+        )
+        for name in fields
+    }
+
+    def projected(index: int, name: str, unit: str) -> list[tuple[str, tuple[str, ...]]]:
+        return sorted(
+            (table, tuple(row["values"][key] for key in sorted(keys)))
+            for table, keys in fields[name].items()
+            if keys
+            for row in groups[index].get(unit, {}).get(table, [])
+        )
+
+    for old, new in zip(first.results, second.results, strict=True):
+        name, unit = old["claim"], old["unit"]
+        native.require((name, unit) == (new["claim"], new["unit"]), "history_mismatch")
+        changed = projected(0, name, unit) != projected(1, name, unit)
+        verdict = old["verdict"] != new["verdict"]
+        native.require(changed or not verdict, "history_mismatch")
+        counts[name]["data_changed"] += int(changed)
+        counts[name]["verdict_changed"] += int(verdict)
+    return {"claims": counts, "no_longer_expected": {}, "changes": [], "change_counts": {}}
+
+
+def verify_native_history(
+    editions: Sequence[tuple[Path, str, str]], *, workers: int | None = None
+) -> tuple[KitResult, ...]:
+    """Fully replay a native original and optionally one fixed-frame data correction.
+
+    Supply each folder with its independently retained claim digest and promoted
+    manifest digest from the ledger. The latter also binds the attestation and
+    status. Checks the reported history across these editions, without claiming
+    to validate the originating ledger or undisclosed attempts.
+    """
+    native.require(1 <= len(editions) <= 2, "history_mismatch")
+    processes = Workers(worker_count(workers))
+    captured: list[_Edition] = []
+    checked = []
+    try:
+        for index, (folder, claim, manifest) in enumerate(editions):
+            result = _verify(
+                folder, None, None, processes, claim, editions=captured, trusted_edition=manifest
+            )
+            native.require(
+                len(captured) == index + 1
+                and result.status == "promoted"
+                and result.fully_replayed
+                and not any(result.unproven.values()),
+                "history_mismatch",
+            )
+            if index == 0:
+                native.require(captured[0].manifest["supersedes"] is None, "history_mismatch")
+                history: dict[str, Any] = {}
+            else:
+                history = _correction_history(captured[0], captured[1])
+            native.require(
+                canonical_json_bytes(result.headline["history"]) == canonical_json_bytes(history),
+                "history_mismatch",
+            )
+            checked.append(replace(result, history_checked=True))
+    finally:
+        processes.close()
+    return tuple(checked)

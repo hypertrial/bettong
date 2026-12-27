@@ -30,7 +30,7 @@ match `inspect.signature`, with module prefixes removed from the annotations.
 
 ### `__version__`
 
-The package version, `"2.0.0"`. It matches the version in `pyproject.toml`.
+The package version, `"3.0.0.dev0"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -804,10 +804,15 @@ verify_replay_kit(
     solver: Callable[[str, float], SolverResult] | None = None,
     adapter: Callable[[Mapping[str, Any]], Verdict] | None = None,
     workers: int | None = None,
+    trusted_digest: str | None = None,
 ) -> KitResult
 ```
 
-Checks the kit from its folder alone, then replays every evidence record. The calling process holds the records of
+For native kits supply the independently recorded `trusted_digest` or use
+`bettong replay KIT --claim-digest SHA256`. A mismatch or missing required digest raises
+`trusted_digest_mismatch`. The replay checks the stored Parquet frame and rows, recomputes the
+complete native result tree and reports the installed executable digest as `replay_engine`.
+It then replays every evidence record. The calling process holds the records of
 one pack at a time and, with workers, what is kept of the records of the packs that wait their turn (at most twice
 the workers); each worker holds one pack too, so `workers=1` is the way to limit memory to one pack. A record
 whose solver or adapter is absent is inconclusive. A line over 16 MiB (a record, or one of the other files), a pack
@@ -1130,7 +1135,7 @@ data. A claim may cover only some units. `decode` yields the rows of one file, w
 claim: a unit's rows serve every claim that expects it. A row has exactly `unit_ref`, `table`, `ref` and `values`.
 `ref` tells where in the file the row is. `values` holds every declared field of the table, and no other, as the text
 in the source. A cell that the source leaves out is `""`, which the contract must list as `missing` if it means that.
-Layout padding may be trimmed; nothing else may be changed. A reader never turns text into a number: Bettong does.
+Preserve stored UTF-8 bytes including outer spaces. Bettong interprets the text after agreement.
 
 A field whose text is one of its `missing` codes has no value. A number is otherwise an optional sign, digits with an
 optional point and exponent, or `a/b`, in ASCII; anything else, such as `<5`, `1,234` or `NaN`, is invalid. Neither
@@ -1365,8 +1370,8 @@ A claim may have several lines. Write at most 1,000 units or verdicts on a line.
 8 GiB for the output file and 64 MiB per line excluding its final newline. A larger output is
 `second_reader_invalid`.
 
-The rows of each unit must be the same multisets as ours, as text without the spaces at both ends (`1.5` and `1.50`
-differ: rounding is read from the text), and the pairs those of the frame. This first pass sets `verdicts` to
+The rows of each unit must be the same multisets as ours, including exact stored UTF-8 bytes,
+source attribution and multiplicity. Both ` 1.5` and `1.50` differ from `1.5`. Pairs must match the frame. This first pass sets `verdicts` to
 false; a verdict line is `second_reader_invalid`. For `lab` claims, `build_audit_report` runs the program again
 with `verdicts` true, compares rows and pairs again, and compares its verdicts with the records. The raw files of the store are hashed again after the program ran
 (`object_corrupt`).
@@ -1720,6 +1725,15 @@ InitResult(created: tuple[Path, ...], reused: tuple[Path, ...], data_env: str, n
 left untouched. `next_action` tells the agent what to do next.
 
 ## bettong.cli
+
+`bettong compile CONTRACT --json` validates the declaration and prints its plan version, SHA-256,
+claim IDs, routes, reasons and pair limits. It opens no source data and starts no reader or solver.
+The development compiler accepts declared linear claims. It refuses lab callbacks with
+`lab_claim_unsupported` and invalid or out-of-range slow limits with `slow_limit_invalid`.
+A claim with joint equations, uncertain whole numbers, unbounded unknowns or potentially shared
+extrema takes the slow route. The default is 100,000 pairs per slow claim. Set the claim's
+integer limit in `extensions.x_slow_pair_limits` up to 1,000,000. Compilation alone authorizes no decisions.
+See [logical tree encoding](TREES.md) for the development commitments.
 
 The `bettong` command. Every command also takes `--json` and `--debug`. An empty path argument is a usage error
 (`usage_invalid`, exit 2), in a lab's own command line too. When stdout does not take the envelope, for example

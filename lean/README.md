@@ -16,8 +16,17 @@ it uses nothing from the checker. `Bettong/Sound.lean` proves two theorems about
 The proofs use no axioms beyond Lean's usual three: `propext`, `Classical.choice` and `Quot.sound`.
 `Bettong/Axioms.lean` makes the build fail if that ever changes, or if a proof is left unfinished.
 
+`Bettong/Fast.lean` proves `normalized_range_iff_fits`: the closed-range decision is equivalent to `Fits` over any
+linearly ordered field under its explicit `Conditions`. The conditions require exactly one equation, bounded consistent
+intervals, whole values that are exact integers, valid indices, nonempty disjoint extrema, and no direct use of an
+extreme member. Repeated terms are first combined by identity; their normalization preserves the problem's meaning and
+produces unique indices. `concrete_range_attained` proves that every point in the calculated range can be attained. The
+formal conditions are conservative: overlapping extreme groups are excluded even when a shared value is exact.
+
 ## What is not proven
 
+- That the compiler enforces the formal conditions, or that any executable engine implements the formula. The proof
+  does not cover parsing, fixed-width arithmetic, filters, reasons, or serialization.
 - That the program reads a line correctly. `Bettong/Read.lean` and `Main.lean` turn text into a problem and are not
   covered; nor are Lean's JSON reader, its compiler and its arithmetic on large numbers.
 - That a right answer is always accepted. `false` means "not shown", never "the opposite is true".

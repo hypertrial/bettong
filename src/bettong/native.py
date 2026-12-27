@@ -1,0 +1,449 @@
+"""Bounded native execution for complete, undated fast frames.
+
+The small-frame path keeps the agreed input and all certificates. It is
+deliberately unavailable for frames beyond the declared integration bounds.
+"""
+
+import re
+import secrets
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from bettong.canonical import canonical_json_bytes as encode
+from bettong.canonical import digest_of, file_sha256, loads_strict
+from bettong.documents import compile_contract
+from bettong.engine import PROTOCOL, Engine, _wire, evaluate, installed_engine, installed_proof
+from bettong.errors import ValidationError
+from bettong.evidence import check_evidence, declared_verdict, read_rows, replay_declared, replayer
+from bettong.leanbridge import check_lines
+from bettong.linear import Problem
+from bettong.plan import check_frame, compile_plan
+from bettong.rules import (
+    _headline,
+    _problem,
+    _review,
+    _sorted_rows,
+    check_decision,
+    checker_questions,
+    decide,
+)
+from bettong.trees import root
+
+Doc = Mapping[str, Any]
+MAX_PAIRS = 1024
+MAX_BYTES = 8 << 20
+
+
+def require(test: object, code: str = "native_mismatch") -> None:
+    if not test:
+        raise ValidationError(
+            "Native execution failed a binding or agreement check.",
+            code=code,
+            next_action="Inspect the frozen inputs and the installed engine.",
+        )
+
+
+def active(contract: Doc) -> bool:
+    return "x_native" in contract.get("extensions", {})
+
+
+def binding(contract: Doc, *, offline: bool = False) -> Engine:
+    pin = contract["extensions"]["x_native"]
+    require(
+        type(pin) is dict
+        and pin.keys() == {"protocol", "binary", "version", "configuration", "proof", "checker"}
+        and pin["protocol"] == PROTOCOL
+        and type(pin["version"]) is str
+        and all(
+            type(pin[k]) is str and re.fullmatch("[0-9a-f]{64}", pin[k])
+            for k in ("binary", "configuration", "proof", "checker")
+        ),
+        "native_binding_invalid",
+    )
+    engine = installed_engine()
+    require(
+        engine.version == pin["version"] and (offline or engine.sha256 == pin["binary"]), "engine_mismatch"
+    )
+    installed_proof(engine)
+    return engine
+
+
+def plan_for(contract: Doc) -> dict[str, Any]:
+    plan = compile_plan(contract)
+    require(
+        contract["mode"] == "frozen"
+        and all(c["route"] == "fast" for c in plan["claims"])
+        and not plan["dates"]
+        and "none_because" not in contract["second_reader"]
+        and "file" in contract["example"],
+        "native_unsupported",
+    )
+    return plan
+
+
+def validate_columns(contract: Doc, columns: Doc) -> None:
+    frame = columns["frame"]
+    rows = columns["rows"]
+    require(
+        0 < len(frame) <= MAX_PAIRS and len(rows) <= 65536 and len(encode(columns)) <= MAX_BYTES,
+        "native_limit",
+    )
+    require(frame == sorted(frame) and len({tuple(pair) for pair in frame}) == len(frame), "frame_mismatch")
+    check_frame(plan_for(contract), Counter(c for c, _ in frame))
+    units = {unit for _, unit in frame}
+    fields = {t["id"]: {f["id"] for f in t["fields"]} for t in contract["tables"]}
+    require(
+        all(
+            unit in units and table in fields and values.keys() == fields[table]
+            for unit, table, _, _, values in rows
+        ),
+        "frame_mismatch",
+    )
+    require(
+        columns["frame_root"] == root("synthetic-frame/1", map(encode, frame), units=True)
+        and columns["row_root"] == root("synthetic-rows/1", map(encode, rows))
+    )
+
+
+def _batch(engine: Engine, plan: str, pending: Iterable[tuple[Problem | str, bool, dict[str, Any]]]) -> None:
+    """Fill result slots in request order. The engine checks every reply ordinal and request hash."""
+    problems: list[Problem] = []
+    slots: list[tuple[bool, dict[str, Any]]] = []
+    size = 0
+
+    def flush() -> None:
+        if not problems:
+            return
+        results = evaluate(engine, plan, problems, timeout=10)
+        require(len(slots) == len(results), "native_mismatch")
+        for (tested, slot), answer in zip(slots, results, strict=True):
+            if answer["fits"] and not tested:
+                slot.update(result="undecided", reason="value_not_tested")
+            else:
+                slot.update(result="fits" if answer["fits"] else "fails", reason="")
+        problems.clear()
+        slots.clear()
+
+    for problem, tested, slot in pending:
+        if isinstance(problem, str):
+            require(problem != "problem_too_large", "native_limit")
+            slot.update(result="undecided", reason=problem)
+            continue
+        cost = len(encode(_wire(problem))) + 1
+        # Reserve the envelope including plan and protocol, and enforce the exact bound in evaluate.
+        if len(problems) >= MAX_PAIRS or size + cost > MAX_BYTES - 512:
+            flush()
+            size = 0
+        problems.append(problem)
+        slots.append((tested, slot))
+        size += cost
+    flush()
+
+
+def _without_proof(decision: Doc) -> dict[str, Any]:
+    clean: dict[str, Any] = loads_strict(encode(decision))
+    for entry in clean["readings"]:
+        del entry["certificate"]
+        if entry["wider"] is not None:
+            del entry["wider"]["certificate"]
+    return clean
+
+
+def grouped(columns: Doc) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    groups: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(dict)
+    for unit, table, source, ref, values in columns["rows"]:
+        groups[unit].setdefault(table, []).append({"ref": ref, "source_sha256": source, "values": values})
+    return groups
+
+
+def compute(contract: Doc, columns: Doc, *, offline: bool = False) -> list[dict[str, Any]]:
+    """Decide every frame pair from the independently agreed columns, without stored outcomes."""
+    validate_columns(contract, columns)
+    engine = binding(contract, offline=offline)
+    plan = plan_for(contract)
+    rules = compile_contract(contract)
+    groups = grouped(columns)
+    decisions: list[dict[str, Any]] = []
+    inputs = []
+    for name, unit in columns["frame"]:
+        rows = {t: groups[unit].get(t, []) for t in rules.claim_tables(name)}
+        data = read_rows(rules, name, rows, entries=False)
+        values = {k: [r["values"] for r in v] for k, v in rows.items()}
+        seen: dict[str, str] = {}
+        inputs.append((data, _sorted_rows(rules, values), seen))
+        decisions.append(
+            {
+                "unit": unit,
+                "claim": name,
+                "late": [],
+                "dropped": [],
+                "assurance": "direct",
+                "decision": {
+                    "readings": [{"id": r.id, "wider": None} for r in rules.claims[name].readings],
+                    "review": [],
+                },
+            }
+        )
+
+    def pending(radius: int) -> Iterable[tuple[Problem | str, bool, dict[str, Any]]]:
+        for result, (_, ordered, cache) in zip(decisions, inputs, strict=True):
+            claim = rules.claims[result["claim"]]
+            decision = result["decision"]
+            if radius == 2 and decision["verdict"] != "UNSAT":
+                continue
+            for reading, slot in zip(claim.readings, decision["readings"], strict=True):
+                if radius == 2:
+                    slot["wider"] = {}
+                    slot = slot["wider"]
+                yield (*_problem(rules, claim, reading, ordered, radius, cache), slot)
+
+    _batch(engine, plan["digest"], pending(1))
+    for result, (data, _, _) in zip(decisions, inputs, strict=True):
+        decision = result["decision"]
+        decision["verdict"], decision["reason"] = _headline(decision["readings"], ())
+        result["verdict"] = declared_verdict(data, decision).value
+    _batch(engine, plan["digest"], pending(2))
+    for result in decisions:
+        decision = result["decision"]
+        if decision["verdict"] == "UNSAT":
+            decision["review"] = _review(
+                rules.claims[result["claim"]], [r["wider"]["result"] for r in decision["readings"]]
+            )
+    require(binding(contract, offline=offline) == engine)
+    return decisions
+
+
+def roots(contract: Doc, columns: Doc, decisions: Sequence[Doc]) -> dict[str, str]:
+    return {
+        "schema": "bettong.native/1",
+        "plan": plan_for(contract)["digest"],
+        "frame": columns["frame_root"],
+        "rows": columns["row_root"],
+        "sources": digest_of(sorted({r[2] for r in columns["rows"]})),
+        "results": root("bettong.native/1.results", map(encode, decisions), units=True),
+    }
+
+
+def verify_records(
+    contract: Doc,
+    columns: Doc,
+    decisions: Sequence[Doc],
+    records: Iterable[Doc],
+    *,
+    checker: Path | None = None,
+) -> int:
+    """Check complete evidence, including every source and nondecisive reading."""
+    under = replayer(contract)
+    rules = under.rules
+    groups = grouped(columns)
+    require(len(decisions) == len(columns["frame"]))
+    questions = []
+    for pair, result, record in zip(columns["frame"], decisions, records, strict=True):
+        name, unit = pair
+        check_evidence(record)
+        require(not replay_declared(record, under, timeout_seconds=None).unproven)
+        subject = record["subject"]
+        require([subject["grain"]["claim_id"], subject["ref"]] == [result["claim"], result["unit"]] == pair)
+        require(record["verdict"] == record["with_late"] == result["verdict"])
+        require(
+            record["late"] == result["late"]
+            and record["dropped"] == result["dropped"]
+            and not record.get("left_out")
+        )
+        for table in rules.claim_tables(name):
+            require(
+                Counter(map(encode, groups[unit].get(table, [])))
+                == Counter(map(encode, record["rows"][table]))
+            )
+        stored = loads_strict(record["derivation"]["payload"])
+        require(result["decision"] == _without_proof(stored))
+        if checker:
+            values = {k: [r["values"] for r in v] for k, v in record["rows"].items()}
+            fresh = decide(rules, name, values, timeout_seconds=contract["solver"]["timeout_seconds"])
+            require(
+                check_decision(rules, name, values, fresh) and _without_proof(fresh) == result["decision"]
+            )
+            lines = list(checker_questions(rules, name, values, fresh))
+            require(bool(lines) or result["verdict"] not in ("SAT", "UNSAT"))
+            questions.extend(lines)
+    if checker:
+        expected = contract["extensions"]["x_native"]["checker"]
+        require(file_sha256(checker) == expected)
+        for start in range(0, len(questions), 128):
+            require(all(check_lines([str(checker.resolve())], 60, questions[start : start + 128])))
+        require(file_sha256(checker) == expected)
+    return len(questions)
+
+
+def verifier_salt() -> str:
+    return secrets.token_hex(32)
+
+
+def sample(columns: Doc, checks: int, truth: str, *, salt: str) -> dict[str, Any]:
+    """All units are selected for the bounded route, including every claim on them."""
+    require(re.fullmatch("[0-9a-f]{64}", salt), "native_sample_invalid")
+    counts = Counter(name for name, _ in columns["frame"])
+    units = sorted({u for _, u in columns["frame"]}, key=lambda u: digest_of([salt, u]))
+    return {
+        "algorithm": "all-units-sha256/1",
+        "salt": salt,
+        "population": columns["frame_root"],
+        "selected": digest_of(units),
+        "units": len(units),
+        "pairs": len(columns["frame"]),
+        "lean": checks,
+        "truth": truth,
+        "by_claim": {
+            name: {"attempted": count, "completed": count, "excluded": 0}
+            for name, count in sorted(counts.items())
+        },
+        "exclusions": [],
+    }
+
+
+def _pinned(folder: Path, name: str, expected: str) -> bytes:
+    from bettong.second import open_listed, path_problem
+
+    require(type(name) is str and not path_problem(name, set()), "native_binding_invalid")
+    try:
+        with open_listed(folder, name) as f:
+            data = f.read(MAX_BYTES + 1)
+    except OSError:
+        require(False, "native_binding_invalid")
+        raise
+    from bettong.canonical import sha256_hex
+
+    require(len(data) <= MAX_BYTES and sha256_hex(data) == expected, "native_binding_invalid")
+    return data
+
+
+def configuration(contract: Doc, folder: Path) -> dict[str, Any]:
+    """Check the private file inventory pinned before acquisition."""
+    pin = contract["extensions"]["x_native"]
+    spec = loads_strict(_pinned(folder, "native.json", pin["configuration"]))
+    proof = loads_strict(_pinned(folder, "proof.json", pin["proof"]))
+    receipt = installed_proof(installed_engine())
+    require(
+        type(proof) is dict
+        and all(
+            proof.get(k) == receipt[k] for k in ("theorem", "checker", "engine", "lean", "axioms", "checked")
+        ),
+        "native_binding_invalid",
+    )
+    require(
+        type(spec) is dict
+        and spec.keys() == {"schema", "programs", "editions", "checker", "frame"}
+        and spec["schema"] == "bettong.readers/1"
+        and len(spec["programs"]) == 2
+        and proof["theorem"] == "Bettong.Fast.normalized_range_iff_fits"
+        and proof["checker"] == pin["checker"]
+        and proof["engine"] == pin["binary"]
+        and proof["checked"] is True
+        and proof["axioms"] == ["propext", "Classical.choice", "Quot.sound"]
+        and Path(spec["checker"]).is_absolute()
+        and file_sha256(Path(spec["checker"])) == pin["checker"],
+        "native_binding_invalid",
+    )
+    return dict(spec)
+
+
+def input_set(contract: Doc, folder: Path, sources: Sequence[Doc]) -> tuple[dict[str, Any], dict[str, Any]]:
+    spec = configuration(contract, folder)
+    actual = sorted((s["id"], s["sha256"]) for s in sources)
+    matches = [e for e in spec["editions"] if sorted((v["id"], v["sha256"]) for v in e["sources"]) == actual]
+    require(len(matches) == 1, "native_binding_invalid")
+    return spec, matches[0]
+
+
+def reference_rows(decisions: Sequence[Doc]) -> list[list[Any]]:
+    actual = []
+    for result in decisions:
+        d = result["decision"]
+        require(len(d["readings"]) == 1, "native_unsupported")
+        r = d["readings"][0]
+        wider = r["wider"] or {}
+        actual.append(
+            [
+                result["unit"],
+                result["claim"],
+                result["verdict"],
+                d["reason"],
+                r["result"],
+                r["reason"],
+                wider.get("result", ""),
+                wider.get("reason", ""),
+                ",".join(sorted(d["review"])),
+                "",
+            ]
+        )
+    return actual
+
+
+def check_truth(decisions: Sequence[Doc], folder: Path, edition: Doc, *, salt: str) -> str:
+    """Visit every claim on each unit in the verifier's fresh sample order."""
+    expected = edition["truth"]
+    truth = loads_strict(_pinned(folder, expected["file"], expected["sha256"]))
+    actual = reference_rows(decisions)
+    require(len(truth) == len(actual), "reference_mismatch")
+    for i in sorted(range(len(actual)), key=lambda i: (digest_of([salt, actual[i][0]]), actual[i][1])):
+        require(truth[i] == actual[i], "reference_mismatch")
+    return digest_of(truth)
+
+
+def sample_valid(columns: Doc, receipt: Doc, results: Sequence[Doc]) -> None:
+    require(
+        type(receipt.get("salt")) is str and re.fullmatch("[0-9a-f]{64}", receipt["salt"]),
+        "native_sample_invalid",
+    )
+    units = sorted({u for _, u in columns["frame"]}, key=lambda u: digest_of([receipt["salt"], u]))
+    checks = sum(
+        item["result"] in ("fits", "fails") or item["reason"] == "value_not_tested"
+        for result in results
+        for entry in result["decision"]["readings"]
+        for item in (entry, entry["wider"])
+        if item is not None
+    )
+    require(
+        encode(receipt) == encode(sample(columns, checks, receipt["truth"], salt=receipt["salt"]))
+        and receipt["algorithm"] == "all-units-sha256/1"
+        and receipt["population"] == columns["frame_root"]
+        and receipt["selected"] == digest_of(units)
+        and receipt["units"] == len(units)
+        and receipt["pairs"] == len(results) == len(columns["frame"])
+        and receipt["lean"] == checks
+        and receipt["exclusions"] == [],
+        "native_sample_invalid",
+    )
+
+
+def validate_attestation(contract: Doc, columns: Doc, decisions: Sequence[Doc], attestation: Doc) -> None:
+    pin = contract["extensions"]["x_native"]
+    receipt = attestation.get("native")
+    require(isinstance(receipt, dict), "native_sample_invalid")
+    assert isinstance(receipt, dict)
+    require(
+        receipt["engine"] == pin["binary"]
+        and receipt["proof"] == pin["proof"]
+        and receipt["checker"] == pin["checker"]
+        and receipt["roots"] == digest_of(roots(contract, columns, decisions))
+    )
+    sample_valid(columns, receipt["sample"], decisions)
+    require(digest_of(reference_rows(decisions)) == receipt["sample"]["truth"], "native_sample_invalid")
+
+
+def check_regression(contract: Doc, rows: list[list[Any]], expected: Mapping[tuple[str, str], str]) -> str:
+    """Run a frozen set of golden cases or controls through the installed evaluator."""
+    frame = [list(key) for key in sorted(expected)]
+    columns = {
+        "frame": frame,
+        "rows": rows,
+        "frame_root": root("synthetic-frame/1", map(encode, frame), units=True),
+        "row_root": root("synthetic-rows/1", map(encode, rows)),
+    }
+    results = compute(contract, columns)
+    require(
+        {(r["claim"], r["unit"]): r["verdict"] for r in results} == expected, "native_regression_mismatch"
+    )
+    return digest_of(results)

@@ -322,6 +322,8 @@ def test_schema_is_draft_2020_12_and_pins_its_kind(kind: str) -> None:
         "contract": 4,
         "rules": 2,
         "attestation": 3,
+        "ledger-event": 2,
+        "run-state": 2,
     }.get(kind, 1)
     assert schema["properties"]["schema"]["const"] == f"bettong.{kind}/{version}"
 

@@ -8,6 +8,43 @@
     "second_reader", "documents", "example", "headline"
   ],
   "properties": {
+    "native": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "plan",
+        "frame",
+        "rows",
+        "sources",
+        "results"
+      ],
+      "properties": {
+        "schema": {
+          "const": "bettong.native/1"
+        },
+        "plan": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?!\\n)$"
+        },
+        "frame": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?!\\n)$"
+        },
+        "rows": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?!\\n)$"
+        },
+        "sources": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?!\\n)$"
+        },
+        "results": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?!\\n)$"
+        }
+      }
+    },
     "ledger_bound": {"type": "boolean"},
     "restricted": {
       "type": "boolean"

@@ -732,6 +732,7 @@ def test_the_manifest_lists_the_parser_commands_in_order(capsys: pytest.CaptureF
         "capabilities",
         "doctor",
         "init",
+        "compile",
         "validate",
         "check",
         "example",

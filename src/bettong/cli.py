@@ -64,6 +64,7 @@ from bettong.pipeline import (
     review_sheets,
     validate_population,
 )
+from bettong.plan import compile_plan
 from bettong.policy import Policy
 from bettong.privacy import restrictions as privacy_restrictions
 from bettong.publication import FormatterAdapter, validate_manifest
@@ -506,7 +507,9 @@ def _dispatch(
 
 def _contains_restricted(value: Any) -> bool:
     if isinstance(value, dict):
-        return value.get("restricted") is True or any(_contains_restricted(item) for item in value.values())
+        return value.get("restricted", False) is not False or any(
+            _contains_restricted(item) for item in value.values()
+        )
     if isinstance(value, list):
         return any(_contains_restricted(item) for item in value)
     return False
@@ -551,7 +554,7 @@ def _generic_sensitive(args: argparse.Namespace) -> bool:
         except Exception:
             return True
         return False
-    if args.command in {"example", "doctor"}:
+    if args.command in {"example", "doctor", "compile"}:
         if args.contract is None:
             return False
         try:
@@ -759,6 +762,13 @@ def _lock_problem(lock: Path) -> BettongError | None:
     return None
 
 
+def _compile(args: argparse.Namespace) -> CommandResult:
+    """Print routing and commitments, without exposing literal source declarations."""
+    plan = compile_plan(load_json(Path(args.contract)))
+    claims = [{key: claim[key] for key in ("id", "route", "reason", "max_pairs")} for claim in plan["claims"]]
+    return CommandResult({"schema": plan["schema"], "digest": plan["digest"], "claims": claims})
+
+
 def _validate(args: argparse.Namespace) -> CommandResult:
     """Check a contract, registry, manifest or evidence record, and return kind and valid.
 
@@ -882,6 +892,7 @@ def _kit_result(kit: KitResult) -> CommandResult:
         "kind": "kit",
         "private": False,
         "claim_digest": kit.claim_digest,
+        **({"replay_engine": kit.replay_engine} if kit.replay_engine else {}),
         "status": kit.status,
         "verified": kit.verified,
         "inconclusive": kit.inconclusive,
@@ -926,8 +937,10 @@ def _replay(args: argparse.Namespace) -> CommandResult:
     path = Path(args.path)
     solver = run_solver if args.solver == "z3" else None
     if path.is_dir():
-        kit = verify_replay_kit(path, solver=solver, workers=args.workers)
+        kit = verify_replay_kit(path, solver=solver, workers=args.workers, trusted_digest=args.claim_digest)
         return _kit_result(kit)
+    if args.claim_digest is not None:
+        raise ValidationError("A claim digest requires a replay kit.", code="trusted_digest_mismatch")
     record = load_json(path)
     contract = None if args.contract is None else load_contract(Path(args.contract))
     outcome = replay_evidence(record, solver=solver, contract=contract)
@@ -1858,12 +1871,19 @@ def _lab_sensitive(lab: _Lab, args: argparse.Namespace) -> bool:
     try:
         if args.command in {"review", "kit"}:
             return True
-        contract = load_contract(_lab_contract(lab, args))
+        path = _lab_contract(lab, args)
+        raw = load_json(path)
+        if not isinstance(raw, dict) or _contains_restricted(raw):
+            return True
         registry = load_registry(lab.repo / "contracts" / "data-sources.json")
-        if any(item.get("restricted") for item in (*contract.get("documents", []), *registry["sources"])):
+        if any(item.get("restricted") for item in registry["sources"]):
             return True
         events = Ledger(lab.repo / "investigations" / lab.slug / "ledger.jsonl").events()
-        return _relevant_history(events) and _history_private(events, contract, _lab_data_dir(lab, args))
+        # A public draft may be incomplete. Validation belongs to the verb. If
+        # sources or earlier results exist, require a valid contract to classify them.
+        return _relevant_history(events) and _history_private(
+            events, load_contract(path), _lab_data_dir(lab, args)
+        )
     except (Exception, SystemExit):
         return True
 
@@ -2414,6 +2434,13 @@ COMMANDS: dict[str, _Command] = {
         exit_codes=(0, 1, 2, 5),
         side_effects=("writes the scaffold files into the consumer repository",),
     ),
+    "compile": _Command(
+        purpose="Explain the execution route and solver limit of each declared claim.",
+        run=_compile,
+        arguments=((("contract",), {"type": _path, "help": "the contract file"}),),
+        outputs=("schema", "digest", "claims"),
+        exit_codes=(0, 1, 2, 5),
+    ),
     "validate": _Command(
         purpose="Validate a contract, registry, manifest or evidence record. Manifests may take a formatter.",
         run=_validate,
@@ -2514,10 +2541,12 @@ COMMANDS: dict[str, _Command] = {
                 {"choices": ("z3", "none"), "default": "z3", "help": "solver for smtlib records"},
             ),
             (("--contract",), {"type": _path, "help": "the contract file of a declared record"}),
+            (("--claim-digest",), {"help": "trusted claim SHA-256, required for native kits"}),
             _WORKERS,
         ),
         outputs=(
             "kind",
+            "replay_engine",
             "claim_digest",
             "status",
             "verdict",

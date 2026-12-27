@@ -61,14 +61,17 @@ A module may import only from modules in an earlier layer. Layers, from the code
 
 ## 4. Make targets
 
-Run `make help` for the list. Every target except `help` and `clean` starts with `setup`, which runs `uv sync --locked
+Run `make help` for the list. Python development targets start with `setup`, which runs `uv sync --locked
 --all-extras` and writes `.venv/`.
 
 | Target | What it does | Side effects |
 | --- | --- | --- |
 | `setup` | Syncs the locked environment with all extras | creates or updates `.venv/` |
 | `build` | Builds a wheel with `python -m build --wheel --no-isolation` | writes `dist/` |
-| `test` | Runs `pytest` | writes `.pytest_cache/` |
+| `test-dev` | Runs focused pytest with `TEST_ARGS` set to paths or node IDs | writes `.pytest_cache/` |
+| `test` | Runs the audited routine suite using `VERIFY_WORKERS` from 1 through 8 | writes `.pytest_cache/` |
+| `test-engine` | Checks Rust formatting, Clippy and the locked engine suite | writes `engine/target/` |
+| `test-rust` | Runs `test-engine` and all isolated feasibility Rust suites | writes Cargo build products |
 | `lint` | Runs `ruff check` on `src`, `tests` and `examples` | none; no fixes |
 | `format` | Runs `ruff format` on the same paths | rewrites source files |
 | `format-check` | Runs `ruff format --check` | none; fails on any difference |
@@ -76,10 +79,17 @@ Run `make help` for the list. Every target except `help` and `clean` starts with
 | `check` | `format-check`, `lint`, `typecheck`, `test` | as those |
 | `smoke` | Scaffolds `sample-audit` into a new temporary folder, then runs `bettong check` | leaves the folder |
 | `demo` | Runs the synthetic example into a new temporary folder | leaves the folder behind |
-| `verify` | `check`, `build`, `smoke`, `demo` | as those |
+| `verify` | Formatting, lint, types, `test-engine`, wheel, smoke, demo and a single full suite including both memory tests | as those |
 | `lean` | Builds `lean/`, which checks every proof, then compares that checker with `linear.py`. Needs Lean; not part of `verify` | writes `lean/.lake/` |
 | `ci` | The same as `verify` | as `verify` |
 | `clean` | Removes `build/`, `dist/`, `*.egg-info` and the cache folders; keeps `.venv/` and source | deletes files |
+
+Run `make test-dev TEST_ARGS=tests/test_plan.py` for focused checks. Use Python 3.12 and a Rust
+toolchain supporting edition 2024, rustfmt and Clippy. The first engine build needs the locked crates.
+Routine tests skip the two resource tests unless `BETTONG_SLOW=1`. Full verification always requires them.
+The additional local command `python scripts/verified.py check` or `verify` may reuse a matching clean
+checkout pass where toolchain identity is available. Use `--status` to check and `--fresh` to force execution.
+Cached results cannot satisfy merge or release checks. Run the scale qualification separately.
 
 Run `make check` before handing a change over. All checks run on your machine: GitHub runs none on a pull
 request. So run `make verify` once, at the end, on the exact commit to merge, and `make lean` as well when `lean/`,

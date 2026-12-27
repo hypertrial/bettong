@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.0.0.dev0
+
+- Add `bettong compile` for data-independent routing and bounded slow-claim declarations.
+- Require both readers to agree on stored text including surrounding spaces.
+- Improve public draft diagnostics and bound traversal memory for deeply nested inputs.
+- Add the wheel-bound development evaluator, exact reference checks and streaming tree primitives.
+- Separate focused, routine, native and full verification. Both memory tests run in full verification.
+
+This development build is unqualified. Keep released investigations in their original environments.
+
 ## 2.0.0
 
 ### Moving from 1.x

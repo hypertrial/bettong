@@ -334,7 +334,7 @@ def claiming_manifest(status: str) -> dict[str, Any]:
 def ledger_event() -> dict[str, Any]:
     """First ledger event: status ok, error null, prev_hash all zeros."""
     return {
-        "schema": "bettong.ledger-event/1",
+        "schema": "bettong.ledger-event/2",
         "seq": 1,
         "id": DIGEST_A,
         "at": TIMESTAMP,
@@ -391,7 +391,7 @@ def capability_manifest() -> dict[str, Any]:
 def run_state() -> dict[str, Any]:
     """Checkpoint pointing at ledger event 1."""
     return {
-        "schema": "bettong.run-state/1",
+        "schema": "bettong.run-state/2",
         "investigation": INVESTIGATION,
         "contract_content_sha256": DIGEST_A,
         "phase": "freeze",

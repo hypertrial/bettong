@@ -1,10 +1,12 @@
 # Hypertrial Make v0.1.0: https://github.com/hypertrial/standards/blob/v0.1.0/standards/make.md
 
 .DEFAULT_GOAL := help
-.PHONY: help setup build test lint format format-check typecheck check smoke demo verify lean ci clean
+.PHONY: help setup build test test-dev test-engine test-rust lint format format-check typecheck check smoke demo verify lean ci clean
 
-PY_SOURCES := src tests $(wildcard examples)
+PY_SOURCES := src tests scripts hatch_build.py $(wildcard examples)
 RUN := uv run --no-sync
+VERIFY_WORKERS ?= 4
+TEST_ARGS ?= tests
 
 help: ## Lists targets with prerequisites and side effects; needs no setup
 	@awk -F' ## ' '/^[a-zA-Z_-]+:.*## / { split($$1, h, ":"); p = h[2]; sub(/^ +/, "", p); if (p == "") p = "-"; printf "%-14s %-34s %s\n", h[1], p, $$2 }' $(MAKEFILE_LIST)
@@ -15,8 +17,21 @@ setup: ## uv sync --locked --all-extras; creates or updates .venv/
 build: setup ## Wheel into dist/ via python -m build --no-isolation
 	$(RUN) python -m build --wheel --no-isolation
 
-test: setup ## pytest; writes .pytest_cache/
-	$(RUN) pytest
+test: setup ## Fresh routine suite with bounded workers
+	$(RUN) python scripts/verification_runner.py --tier routine --workers $(VERIFY_WORKERS)
+
+test-dev: setup ## Focused pytest; set TEST_ARGS to paths or node IDs
+	$(RUN) pytest $(TEST_ARGS)
+
+test-engine: ## Checks formatting, Clippy and the locked native engine tests
+	cargo fmt --manifest-path engine/Cargo.toml --check
+	cargo clippy --locked --manifest-path engine/Cargo.toml --all-targets -- -D warnings
+	cargo test --locked --manifest-path engine/Cargo.toml
+
+test-rust: test-engine ## Also runs all isolated feasibility prototype suites
+	cargo test --manifest-path step0/Cargo.toml
+	cargo test --manifest-path step0b/Cargo.toml
+	cargo test --manifest-path step0c/Cargo.toml
 
 lint: setup ## ruff check; no fixes
 	$(RUN) ruff check $(PY_SOURCES)
@@ -40,7 +55,8 @@ smoke: setup ## Scaffolds a repo in a new temp dir and checks it; leaves the dir
 demo: setup ## Runs the synthetic example in a new temp dir; leaves the dir there
 	@$(RUN) python examples/synthetic-widgets/run_demo.py --out "$$(mktemp -d)" --json
 
-verify: check build smoke demo ## Runs check, build, smoke and demo
+verify: format-check lint typecheck test-engine build smoke demo ## Fresh full suite, build, smoke and demo
+	$(RUN) python scripts/verification_runner.py --tier full --workers $(VERIFY_WORKERS)
 
 lean: setup ## Builds and proves the Lean checker, then compares it with linear.py; needs Lean
 	cd lean && lake build

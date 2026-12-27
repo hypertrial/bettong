@@ -112,7 +112,7 @@ class Ledger:
                     retryable=True,
                 )
             body = {
-                "schema": "bettong.ledger-event/1",
+                "schema": "bettong.ledger-event/2",
                 "inputs": {},
                 "outputs": {},
                 "error": None,
@@ -302,7 +302,7 @@ class RunState:
         Raises ValidationError (schema_invalid), before anything is written, and PreconditionError
         (write_failed). Side effects: replaces the file at path.
         """
-        payload = {"schema": "bettong.run-state/1", **asdict(self)}
+        payload = {"schema": "bettong.run-state/2", **asdict(self)}
         validate_instance("run-state", payload)
         write_atomic(path, canonical_json_bytes(payload))
 

@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator
 
 from bettong.canonical import loads_strict
 from bettong.errors import ValidationError
+from bettong.schemas._evidence import Check, compile_evidence
 
 KINDS: tuple[str, ...] = (
     "contract",
@@ -49,6 +50,11 @@ def load_schema(kind: str) -> dict[str, Any]:
 @cache
 def _validator(kind: str) -> Draft202012Validator:
     return Draft202012Validator(load_schema(kind))
+
+
+@cache
+def _evidence_check() -> Check | None:
+    return compile_evidence(load_schema("evidence"))
 
 
 def _plain_rows(rows: object) -> bool:
@@ -96,8 +102,12 @@ def validate_instance(kind: str, instance: Any) -> None:
     """
     problems: set[str] = set()
     schema = load_schema(kind)
-    if kind == "evidence" and type(instance) is dict and _plain_rows(instance.get("rows")):
-        instance = {**instance, "rows": {}}  # checked above, so only the rest is left
+    if kind == "evidence" and type(instance) is dict:
+        check = _evidence_check()
+        if check is not None and check(instance):
+            return
+        if _plain_rows(instance.get("rows")):
+            instance = {**instance, "rows": {}}  # checked above, so only the rest is left
     try:
         problems.update(_describe(error) for error in _validator(kind).iter_errors(instance))
     except RecursionError:
@@ -156,16 +166,30 @@ def _name(key: str) -> str:
 
 
 def _float_paths(node: Any) -> Iterator[tuple[str | int, ...]]:
-    # Iterative, so JSON nested thousands of levels deep cannot exhaust the Python stack.
-    pending: list[tuple[tuple[str | int, ...], Any]] = [((), node)]
-    while pending:
-        path, value = pending.pop()
-        if isinstance(value, float):
-            yield path
-        elif isinstance(value, dict):
-            pending.extend(((*path, key), item) for key, item in value.items())
-        elif isinstance(value, list):
-            pending.extend(((*path, index), item) for index, item in enumerate(value))
+    # Keep one iterator per open container, not a copy of every sibling's path.
+    # Only materialize paths that must actually be reported.
+    if isinstance(node, float):
+        yield ()
+        return
+    path: list[str | int] = []
+    stack: list[Iterator[tuple[str | int, Any]]] = []
+    while True:
+        if isinstance(node, dict):
+            stack.append(iter(node.items()))
+        elif isinstance(node, list):
+            stack.append(enumerate(node))
+        elif isinstance(node, float):
+            yield tuple(path)
+        while stack:
+            del path[len(stack) - 1 :]
+            pair = next(stack[-1], None)
+            if pair is not None:
+                key, node = pair
+                path.append(key)
+                break
+            stack.pop()
+        else:
+            return
 
 
 def _location(path: tuple[str | int, ...]) -> str:

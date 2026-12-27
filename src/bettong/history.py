@@ -15,6 +15,7 @@ from itertools import batched, groupby
 from operator import itemgetter
 from typing import Any
 
+from bettong import native
 from bettong.canonical import digest_of
 from bettong.contracts import contract_content_sha256, reading_bases, reading_fields
 from bettong.corrections import validate_replacements
@@ -43,7 +44,7 @@ def _missing() -> BlockedError:
 
 def marker_outputs(contract: Document, inputs: Mapping[str, str], started: str) -> dict[str, str]:
     """The immutable inputs to a decision, shared across identical attempts."""
-    return {
+    result = {
         "started": started,
         **{key: inputs[key] for key in ("frame", "observations", "units")},
         **{
@@ -52,6 +53,60 @@ def marker_outputs(contract: Document, inputs: Mapping[str, str], started: str) 
             for name, sha in readings.items()
         },
     }
+    if native.active(contract):
+        result.update({key: inputs[key] for key in ("sources", "native_columns")})
+        result["plan"] = native.plan_for(contract)["digest"]
+    return result
+
+
+def _check_native_marker(
+    store: Store, events: Sequence[Document], marker: Document, contract: Document
+) -> None:
+    """Bind each native attempt to its frozen inputs and the latest comparison generation."""
+    pins = marker["outputs"]
+    started = store.get_asset(pins["started"])
+    if (
+        started["contract"] != contract
+        or started["sources"] != pins["sources"]
+        or marker["inputs"].get("contract") != contract_content_sha256(contract)
+        or pins != marker_outputs(contract, pins, pins["started"])
+        or marker.get("engine") != contract["extensions"]["x_native"]["binary"]
+    ):
+        raise _missing()
+    sources = store.get_asset(pins["sources"])
+    for source in sources:
+        store.raw_path(source["sha256"])
+    columns = store.get_asset(pins["native_columns"])
+    files = columns["files"]
+    if set(files) != {"frame.parquet", "rows.parquet"}:
+        raise _missing()
+    for digest in files.values():
+        store.get_asset_bytes(digest)
+    generation = {
+        "register_sources",
+        "acquire_sources",
+        "decode_population",
+        "validate_population",
+        "compare_readers",
+    }
+    comparisons = [
+        e
+        for e in events
+        if e.get("status") == "ok"
+        and e.get("phase") in generation
+        and e.get("inputs", {}).get("contract") == marker["inputs"]["contract"]
+    ]
+    if not comparisons:
+        raise _missing()
+    last = comparisons[-1]
+    if (
+        last["phase"] != "compare_readers"
+        or last.get("engine") != marker.get("engine")
+        or last["outputs"].get("native_columns") != pins["native_columns"]
+        or any(last["inputs"].get(key) != pins[key] for key in ("frame", "units", "observations", "sources"))
+    ):
+        raise _missing()
+    store.check_asset(last["outputs"]["second"])
 
 
 def _earlier(events: Sequence[Document], store: Store) -> Iterator[tuple[Document, str | None]]:
@@ -76,6 +131,15 @@ def _earlier(events: Sequence[Document], store: Store) -> Iterator[tuple[Documen
                     for key in ("frame", "units", "observations")
                 )
             )
+            if "native_columns" in marker["outputs"]:
+                linked = (
+                    linked
+                    and end.get("engine") == marker.get("engine")
+                    and all(
+                        end["inputs"].get(key) == marker["outputs"].get(key)
+                        for key in ("sources", "native_columns")
+                    )
+                )
             if linked and end["status"] == "ok":
                 evidence = end["outputs"].get("evidence")
             elif linked and end["outputs"].get("decided") == digest_of({"decided": 0}):
@@ -188,6 +252,11 @@ class History:
         self.now = _Snapshot(current, inputs, frame(inputs), None)
         checked: set[str] = set()
         try:
+            for position, marker in enumerate(events):
+                if marker["phase"] == "results_started" and marker["status"] == "ok":
+                    started = store.get_asset(marker["outputs"]["started"])
+                    if native.active(started["contract"]):
+                        _check_native_marker(store, events[:position], marker, started["contract"])
             for marker, evidence in _earlier(events, store):
                 pins = marker["outputs"]
                 for key in ("frame", "observations"):
@@ -229,20 +298,27 @@ class History:
     ) -> "History":
         for position, event in enumerate(events):
             if event["hash"] == inputs.get("results_started"):
+                try:
+                    expected = marker_outputs(current, inputs, event["outputs"].get("started", ""))
+                except (KeyError, TypeError, ValueError):
+                    raise mismatch() from None
                 if (
                     event["phase"] != "results_started"
                     or event["status"] != "ok"
                     or event["inputs"].get("contract") != contract_content_sha256(current)
-                    or event["outputs"]
-                    != marker_outputs(current, inputs, event["outputs"].get("started", ""))
+                    or event["outputs"] != expected
                 ):
                     raise mismatch()
                 try:
                     if store.get_asset(event["outputs"]["started"])["contract"] != current:
                         raise mismatch()
+                    if native.active(current):
+                        _check_native_marker(store, events[:position], event, current)
                 except BettongError as exc:
                     if exc.code == "lateness_mismatch":
                         raise
+                    raise _missing() from None
+                except (KeyError, TypeError, ValueError):
                     raise _missing() from None
                 return cls(store, events[:position], current, inputs)
         raise mismatch()

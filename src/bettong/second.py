@@ -57,7 +57,7 @@ class Second:
     program_sha256: str
     rows: dict[str, int]  # per table
     pairs: dict[str, int]  # per claim
-    row_packs: tuple[str, ...]  # [unit_ref, table, source_sha256, values in declared order, trimmed]
+    row_packs: tuple[str, ...]  # [unit_ref, table, source_sha256, values in declared order, byte-exact]
     pair_packs: tuple[str, ...]  # [claim_id, unit_ref]
     verdict_packs: tuple[str, ...]  # [claim_id, unit_ref, verdict] of the pairs of "lab" claims
     fields: dict[str, tuple[str, ...]]  # the declared fields of each table, in order
@@ -246,7 +246,7 @@ def run_second(
 
 
 def compare_rows(second: Second, ours: Iterable[tuple[str, str, str, Mapping[str, str]]]) -> Differences:
-    """Compare, unit by unit, the two multisets of rows, as text without the spaces at both ends.
+    """Compare, unit by unit, the two multisets of rows, as exact UTF-8 text including outer spaces.
 
     Params: ours gives (unit_ref, table, source_sha256, values), the rows of a unit together and the units in
     the order of store.sort_key(unit_ref).
@@ -271,7 +271,7 @@ def compare_rows(second: Second, ours: Iterable[tuple[str, str, str, Mapping[str
                         code="rows_invalid",
                         next_action="Give every declared field of the row's table as a string.",
                     )
-                texts = [values[name].strip(" ") for name in declared]
+                texts = [values[name] for name in declared]
                 found.append(canonical_json_bytes([unit, table, source, texts]))
             for line in sorted(found):
                 yield key, line
@@ -623,7 +623,6 @@ class _Reader:
                     texts = [values[name] for name in names]
                     if not all(type(text) is str for text in texts):
                         raise ValueError("has a value that is not text")
-                    texts = [text.strip(" ") for text in texts]
                     found.append((key, canonical_json_bytes([unit, table, source, texts])))
                 self.rows[table] += len(rows)
                 return found

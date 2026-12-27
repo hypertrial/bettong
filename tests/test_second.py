@@ -731,8 +731,8 @@ def test_rows_in_several_lines_and_any_order(bench: Bench) -> None:
         rows("b", "days", day(" 1 ")),
     ]
     lines += [rows("a", "days", day("5")), rows("b", "days", day("2", "x"))]
-    ours = [ours_day("a", "5  "), ("a", "tops", SHA, {"peak": "9"})]
-    ours += [ours_day("b", "1"), ("b", "days", SHA, {"note": "x", "mean": "2"}), ours_day("b", "2", "x")]
+    ours = [ours_day("a", "5"), ("a", "tops", SHA, {"peak": "9"})]
+    ours += [ours_day("b", " 1 "), ("b", "days", SHA, {"note": " x ", "mean": "2"}), ours_day("b", "2", "x")]
     one = read_days(bench, *lines)
     found = second.compare_rows(one, iter(ours))
     assert not found
@@ -753,6 +753,8 @@ OURS = [ours_day("a", "1.5"), ours_day("a", "1.5"), ours_day("b", "2")]
         (OURS[1:], 0, 1),  # they have one too many
         ([*OURS[:2], ours_day("b", "3")], 1, 1),
         ([*OURS[:2], ours_day("b", "2.0")], 1, 1),
+        ([*OURS[:2], ours_day("b", " 2")], 1, 1),
+        ([*OURS[:2], ours_day("b", "2 ")], 1, 1),
         ([*OURS[:2], ours_day("b", "", "2")], 1, 1),  # the text in another field
         ([*OURS[:2], ("b", "days", "1" * 64, day("2"))], 1, 1),  # from another source
         (OURS[:2], 0, 1),  # a unit only they have, last
@@ -835,9 +837,7 @@ def test_rows_against_a_plain_counter(bench: Bench, seed: int) -> None:
     found = second.compare_rows(read_days(bench, *lines), ((r[0], r[1], SHA, mapping(r)) for r in ours))
 
     def counted(some: list) -> Counter:
-        return Counter(
-            (unit, table, tuple(text.strip(" ") for text in values)) for unit, table, values in some
-        )
+        return Counter((unit, table, tuple(values)) for unit, table, values in some)
 
     expected: dict[str, dict[str, int]] = {}
     missing = {"only_ours": counted(ours) - counted(theirs), "only_theirs": counted(theirs) - counted(ours)}

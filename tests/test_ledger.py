@@ -116,7 +116,7 @@ def test_append_builds_the_specified_chain(tmp_path: Path, monkeypatch: pytest.M
     previous = ZERO_DIGEST
     for seq, (item, record) in enumerate(zip(given, stored, strict=True), start=1):
         body = {
-            "schema": "bettong.ledger-event/1",
+            "schema": "bettong.ledger-event/2",
             "inputs": {},
             "outputs": {},
             "error": None,
@@ -336,7 +336,7 @@ def test_concurrent_processes_build_one_chain(tmp_path: Path) -> None:
         ({"status": "ok", "error": ERROR}, "schema_invalid"),
         ({"status": "done"}, "schema_invalid"),
         ({"inputs": {"contract": "not-a-digest"}}, "schema_invalid"),
-        ({"schema": "bettong.ledger-event/2"}, "schema_invalid"),
+        ({"schema": "bettong.ledger-event/1"}, "schema_invalid"),
         ({"note": "x"}, "schema_invalid"),
     ],
     ids=str,

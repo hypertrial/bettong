@@ -5,7 +5,7 @@
   "additionalProperties": false,
   "required": ["schema", "investigation", "contract_content_sha256", "phase", "digests", "counters", "ledger_head"],
   "properties": {
-    "schema": {"const": "bettong.run-state/1"},
+    "schema": {"const": "bettong.run-state/2"},
     "investigation": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}(?!\\n)$"},
     "contract_content_sha256": {"$ref": "#/$defs/sha256"},
     "phase": {"type": "string"},

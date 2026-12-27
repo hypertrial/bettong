@@ -1,5 +1,10 @@
 # Bettong
 
+> This branch develops 3.0.0.dev0. Production activation and release qualification are pending.
+> The install instructions below refer to the published 2.0.0 release. Use isolated storage for each version.
+> See [development checks](AGENTS.md#4-make-targets) and [logical trees](docs/TREES.md).
+
+
 Bettong helps agents run data investigations with frozen rules, exact arithmetic and evidence that can be replayed
 offline. It is a Python library, a command and a scaffold. A lab supplies its own data and adapters. This repository
 contains only invented examples.

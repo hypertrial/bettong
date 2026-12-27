@@ -4,13 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bettong"
-version = "2.0.0"
+version = "3.0.0.dev0"
 description = "Agent-operated harness for frozen, exact, replayable data investigations."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
-dependencies = ["jsonschema>=4.23,<5"]
+dependencies = [
+    "jsonschema>=4.23,<5",
+    "pyarrow>=27,<28",
+]
 
 [project.urls]
 Source = "https://github.com/hypertrial/bettong"
@@ -35,8 +38,11 @@ bettong = "bettong.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/bettong"]
 
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
 [tool.hatch.build.targets.sdist]
-only-include = ["src", "tests", "README.md", "LICENSE", "CHANGELOG.md"]
+only-include = ["hatch_build.py", "engine/src", "engine/Cargo.toml", "engine/Cargo.lock", "src", "tests", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [tool.ruff]
 line-length = 110
@@ -53,7 +59,7 @@ warn_unused_ignores = true
 warn_redundant_casts = true
 
 [[tool.mypy.overrides]]
-module = ["z3", "z3.*"]
+module = ["z3", "z3.*", "pyarrow", "pyarrow.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

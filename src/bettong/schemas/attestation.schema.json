@@ -5,6 +5,101 @@
   "additionalProperties": false,
   "required": ["finding_counts", "schema", "subject_digest", "actor", "statements", "ledger_ref", "at"],
   "properties": {
+    "native": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "engine",
+        "proof",
+        "checker",
+        "roots",
+        "sample"
+      ],
+      "properties": {
+        "engine": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?!\\n)$"
+        },
+        "proof": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?!\\n)$"
+        },
+        "checker": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?!\\n)$"
+        },
+        "roots": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?!\\n)$"
+        },
+        "sample": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "by_claim",
+            "algorithm",
+            "salt",
+            "population",
+            "selected",
+            "truth",
+            "units",
+            "pairs",
+            "lean",
+            "exclusions"
+          ],
+          "properties": {
+            "by_claim": {
+              "type": "object",
+              "additionalProperties": {
+                "type":"object",
+                "required":["attempted","completed","excluded"],
+                "additionalProperties":false,
+                "properties":{
+                  "attempted":{"type":"integer","minimum":1},
+                  "completed":{"type":"integer","minimum":1},
+                  "excluded":{"const":0}
+                }
+              }
+            },
+            "algorithm": {
+              "const": "all-units-sha256/1"
+            },
+            "salt": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?!\\n)$"
+            },
+            "population": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?!\\n)$"
+            },
+            "selected": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?!\\n)$"
+            },
+            "truth": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?!\\n)$"
+            },
+            "units": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pairs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "lean": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "exclusions": {
+              "type": "array",
+              "maxItems": 0
+            }
+          }
+        }
+      }
+    },
     "finding_counts": {
       "type": "object",
       "additionalProperties": false,

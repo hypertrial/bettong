@@ -10,6 +10,7 @@ import math
 import os
 import pickle
 import re
+import tempfile
 import time
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
@@ -26,7 +27,7 @@ from types import TracebackType
 from typing import Any, Concatenate, Protocol, Self, cast
 
 import bettong
-from bettong import findings, privacy, review
+from bettong import findings, native, privacy, review
 from bettong.audit import FRAME_KIND, build_audit, gate_failures
 from bettong.canonical import (
     canonical_json_bytes,
@@ -194,8 +195,8 @@ class ReaderAdapter(Protocol):
         A row has exactly unit_ref, table, ref and values. table is a table of the contract, and ref locates the
         row in the file: no two rows of one table and unit have the same one. values maps every declared field of
         the table, no more and no fewer, to the text in the source. A cell the source leaves out is "", which the
-        contract must declare as missing if it means that. Layout padding may be trimmed; nothing else may be
-        changed: Bettong reads the text. The rows of a unit serve every claim expected for it.
+        contract must declare as missing if it means that. Keep every stored byte, including outer spaces.
+        Bettong reads the text. The rows of a unit serve every claim expected for it.
         """
         ...
 
@@ -347,8 +348,26 @@ class Run:
         processes = Workers(worker_count(workers))
         contract = load_contract(contract_path)
         policy = Policy.from_contract(contract)
+        if native.active(contract):
+            native.binding(contract)
+            native.plan_for(contract)
+            native.configuration(contract, contract_path.absolute().parent)
         investigation, sha256 = contract["investigation"], contract_content_sha256(contract)
         ledger = Ledger(ledger_path)
+        # Reject an older generation before Store can create, lock or sweep anything.
+        prior_events = _events_of(ledger, investigation)
+        if native.active(contract):
+            native.require(
+                all(e.get("engine") == contract["extensions"]["x_native"]["binary"] for e in prior_events),
+                "engine_mismatch",
+            )
+        elif any("engine" in e for e in prior_events):
+            native.require(False, "engine_mismatch")
+        previous = data_root / "state"
+        if previous.is_dir() and not previous.is_symlink():
+            for checkpoint in previous.glob("*.json"):
+                if checkpoint.is_file() and not checkpoint.is_symlink():
+                    RunState.load(checkpoint)
         store = Store(data_root)
         try:
             state_path = _state_folder(store.root) / f"{sha256}.json"
@@ -509,8 +528,13 @@ def _append(
 ) -> dict[str, Any]:
     """Append the event that ends a phase, and return the ledger head after it."""
     status = "ok" if error is None else "blocked" if isinstance(error, BlockedError) else "failed"
+    identity = {}
+    if native.active(contract):
+        engine = native.binding(contract)
+        identity["engine"] = engine.sha256
     event = ledger.append(
         {
+            **identity,
             "investigation": contract["investigation"],
             "phase": phase,
             "actor": actor.to_dict(),
@@ -772,6 +796,10 @@ def freeze_contract(contract_path: Path, *, ledger: Ledger, actor: Actor) -> Pha
     sealed = _sealed(draft)
     sha256 = sealed["content_sha256"]
     validate_contract(sealed)
+    if native.active(sealed):
+        native.binding(sealed)
+        native.plan_for(sealed)
+        native.configuration(sealed, contract_path.absolute().parent)
 
     def freeze() -> PhaseResult:
         _require_role("freeze_contract", actor)
@@ -1198,7 +1226,7 @@ def _example_differences(
     read: Mapping[str, Iterable[tuple[str, str, Sequence[str]]]],
     side: str,
 ) -> list[str]:
-    """Return where the rows of the raw files are not the cases' rows, as text without the spaces at both ends.
+    """Return where the rows of the raw files are not the cases' rows, as exact stored text.
 
     read gives (unit_ref, table, the texts of the table's fields in order) of each row of each file. A row of a
     unit that no case of its file names differs too.
@@ -1212,13 +1240,13 @@ def _example_differences(
     for at, case in enumerate(example["cases"]):
         tables = set(rules.claim_tables(case["claim"]))
         wanted = Counter(
-            (table, tuple((row.get(name) or "").strip(" ") for name in rules.tables[table].fields))
+            (table, tuple(row.get(name) or "" for name in rules.tables[table].fields))
             for table in tables & case["rows"].keys()
             for row in case["rows"][table]
         )
         files = {file["sha256"] for file in case["files"]}
         got = Counter(
-            (table, tuple(text.strip(" ") for text in texts))
+            (table, tuple(texts))
             for sha256 in files
             for unit, table, texts in read[sha256]
             if unit == case["unit_ref"] and table in tables
@@ -1274,6 +1302,12 @@ def _read_example_twice(run: Run) -> tuple[dict[str, Any], str | None]:
             unit, table, sha256, texts = json.loads(line)
             theirs[sha256].append((unit, table, texts))
         found += _example_differences(rules, example, theirs, "second_reader")
+        for source, original in mine.items():
+            if Counter(map(canonical_json_bytes, original)) != Counter(
+                map(canonical_json_bytes, theirs[source])
+            ):
+                found.append("worked example: source attribution")
+                break
     if found:
         raise _mismatch(found)
     return _example_facts(run.contract, example), started
@@ -1876,9 +1910,8 @@ def compare_readers(run: Run) -> PhaseResult:
     a disagreement after attestation blocks promotion.
 
     The program (second.run_second) gets copies of its files and of the raw files, each with its registry entry,
-    and the contract's tables and claims. The rows of each unit must be the same multisets, as text without the
-    spaces at both ends (1.5 and 1.50 differ: rounding is read from the text), and the pairs it expects those of
-    the frame. No verdict is requested or accepted until build_audit_report.
+    and the contract's tables and claims. The rows of each unit must be the same multisets, including exact stored
+    text and outer spaces. The pairs must match the frame. No verdict is requested or accepted until build_audit_report.
 
     The asset holds program_sha256, rows by table and pairs by claim (both of the second reader), rows_sha256 (of
     the rows it wrote), verdict_packs, and differences: for rows and for pairs the counts and the first 100 with
@@ -1910,6 +1943,8 @@ def compare_readers(run: Run) -> PhaseResult:
     second, outputs["second"] = _read_again(run, "second", pinned, verdicts=False)
     if second.started_sha256 is not None:  # later comparisons of these readings start that program or none
         outputs["second_reader_program"] = second.started_sha256
+    if native.active(run.contract):
+        outputs["native_columns"] = run.store.put_asset(_read_native(run))
     return PhaseResult("compare_readers", outputs, {"rows": second.rows, "pairs": second.pairs})
 
 
@@ -2110,7 +2145,18 @@ def check_population(run: Run) -> PhaseResult:
         raise checker_missing()
     sources = {source["sha256"]: source for source in _load(run, "sources")}
     missing, holding = _check_frame(run, _load(run, "units")["packs"])
+    columns = _load(run, "native_columns") if native.active(run.contract) else None
+    if columns is not None:
+        native.validate_columns(run.contract, columns)
+        native.require(not missing and not lab and not _restrictions(run), "native_unsupported")
     attempt = _begin_results(run)
+    native_results = []
+    if columns is not None:
+        # A killed or rejected batch cannot certify that it made zero decisions.
+        attempt.outstanding += 1
+        native_results = native.compute(run.contract, columns)
+        attempt.decided += len(native_results)
+        attempt.outstanding -= 1
     entries: list[dict[str, Any]] = []
     verdicts: Counter[str] = Counter()
     if lab:
@@ -2138,6 +2184,9 @@ def check_population(run: Run) -> PhaseResult:
     }
     index = {"made_by": made_by, "observations": run.state.digests["observations"], "packs": entries}
     outputs = {"evidence": run.store.put_asset(index)}
+    if columns is not None:
+        native.verify_records(run.contract, columns, native_results, _native_records(run, entries))
+        outputs["native_results"] = run.store.put_asset(native_results)
     data = {"missing": missing, "verdicts": {verdict.value: verdicts[verdict] for verdict in Verdict}}
     if verdicts["lean_errors"] or verdicts["lean_disagreements"]:
         data["lean"] = {"ERROR": verdicts["lean_errors"], "opposite_verdict": verdicts["lean_disagreements"]}
@@ -3026,6 +3075,10 @@ def _audit(run: Run, window: str, verdicts: str | None = None, *, verify: bool =
         ),  # compared once the evidence is counted
         example=_worked_facts(run),
     )
+    if native.active(run.contract):
+        audit["native"] = native.roots(
+            run.contract, _load(run, "native_columns"), _load(run, "native_results")
+        )
     if audit["packs"] != index["packs"]:
         raise ValidationError(
             "the evidence index does not describe its packs",
@@ -3172,6 +3225,21 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
         "golden": [asdict(case) for case in golden],
         "controls": controls,
     }
+    if native.active(run.contract):
+        cases = list(run.adapters.controls)
+        goals = {(item.claim_id, item.name): item.expected.value for item in cases}
+        native.require(
+            len(goals) == len(cases) and len({item.name for item in cases}) == len(cases),
+            "native_regression_mismatch",
+        )
+        control_rows = [
+            [item.name, table, digest_of(item.rows), row["ref"], row["values"]]
+            for item in cases
+            for table, entries in item.rows.items()
+            for row in entries
+        ]
+        if cases:
+            results["native_controls"] = native.check_regression(run.contract, control_rows, goals)
     packs = _evidence(run, audit)
     failures: list[dict[str, str]] | None = None
     replayed = 0
@@ -3257,6 +3325,12 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
                 record = _check_unit(run, rules, claim_id, unit, items, {sha256: source})
             verdicts.setdefault(claim_id, {})[unit] = record["verdict"]
     _check_certificates(run, under, declared)
+    if native.active(run.contract):
+        native.check_regression(
+            run.contract,
+            [[row["unit_ref"], row["table"], sha256, row["ref"], row["values"]] for row in rows],
+            {(name, unit): expected[name][unit] for name, unit in pairs},
+        )
     return verdicts
 
 
@@ -3525,6 +3599,9 @@ def attest_publication(run: Run, *, golden_path: Path) -> PhaseResult:
         finding_counts=manifest["reviews"]["counts"],
         ledger_ref=next(_proofs(run, "build_publication_candidate"))["hash"],
     )
+    if native.active(run.contract):
+        attestation["native"] = _native_attest(run)
+        validate_instance("attestation", attestation)
     attested = {**manifest, "status": "attested", "attestation": digest_of(attestation)}
     validate_manifest(attested, contract=run.contract)
     outputs = {
@@ -3682,6 +3759,10 @@ def _judged_edition(run: Run) -> dict[str, Any]:
     _require_succession(run)
     event = next(_proofs(run, "attest_publication"))
     candidates = [candidate["hash"] for candidate in _proofs(run, "build_publication_candidate")]
+    if native.active(run.contract):
+        native.validate_attestation(
+            run.contract, _load(run, "native_columns"), _load(run, "native_results"), attestation
+        )
     attested = {**manifest, "status": "attested", "attestation": digest_of(attestation)}
     if (
         event["actor"] != attestation["actor"]
@@ -4358,4 +4439,125 @@ def export_kit(
         workers=run.workers.count if workers is None else workers,
         allow_private=allow_private,
         guard=partial(run.ledger.unchanged, head),
+        native_files=(
+            {n: run.store.get_asset_bytes(d) for n, d in _load(run, "native_columns")["files"].items()}
+            if native.active(run.contract)
+            else None
+        ),
     )
+
+
+def _native_records(run: Run, entries: Sequence[Mapping[str, Any]]) -> Iterator[dict[str, Any]]:
+    for entry in entries:
+        yield from run.store.get_pack(entry["sha256"])
+
+
+def _read_native(run: Run) -> dict[str, Any]:
+    """Fresh ordered column reads, checked against the acquired files and population."""
+    from bettong.columns import agree, read_columns
+
+    sources = _load(run, "sources")
+    spec, edition = native.input_set(run.contract, run.folder, sources)
+    with tempfile.TemporaryDirectory(dir=run.store.root / "scratch") as temp:
+        source = Path(temp) / "inputs"
+        source.mkdir(mode=0o700)
+        for entry in edition["sources"]:
+            name = entry["file"]
+            native.require(
+                re.fullmatch(r"[A-Za-z0-9_-]+[.]csv", name) and name != spec["frame"]["file"],
+                "native_binding_invalid",
+            )
+            raw = run.store.raw_path(entry["sha256"])
+            with raw.open("rb") as f:
+                data = f.read(native.MAX_BYTES + 1)
+            native.require(
+                len(data) <= native.MAX_BYTES and sha256_hex(data) == entry["sha256"], "native_limit"
+            )
+            with (source / name).open("xb") as f:
+                f.write(data)
+        frame_name = spec["frame"]["file"]
+        native.require(re.fullmatch(r"[A-Za-z0-9_-]+[.]csv", frame_name), "native_binding_invalid")
+        frame = native._pinned(run.folder, frame_name, spec["frame"]["sha256"])
+        (source / frame_name).write_bytes(frame)
+        staging = Path(temp) / "stage"
+        try:
+            columns = agree(
+                source,
+                staging,
+                spec["programs"],
+                timeout=min(120, max(1, int(_time_left(run)))),
+                keys={t["id"]: t["key"] for t in run.contract["tables"]},
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            raise ValidationError(
+                "Pinned column readers failed or disagreed.",
+                code="readers_disagree",
+                next_action="Inspect the private reader inputs and outputs.",
+            ) from None
+        native.validate_columns(run.contract, columns)
+        native.require([list(p) for p in _frame_pairs(run)] == columns["frame"], "frame_mismatch")
+        rules = _rules(run)
+        rows = Counter(map(canonical_json_bytes, columns["rows"]))
+        for part in _load(run, "observations")["packs"]:
+            for row in _unpacked(rules, run.store.get_pack(part["sha256"])):
+                key = canonical_json_bytes(
+                    [row["unit_ref"], row["table"], row["source_sha256"], row["ref"], row["values"]]
+                )
+                native.require(rows[key] > 0, "readers_disagree")
+                rows[key] -= 1
+        native.require(not any(rows.values()), "readers_disagree")
+        _hash_sources(run)
+        # Physical Parquet layouts may differ. Check the canonical bytes of the actual
+        # stored files, including the exact text, references and source hashes.
+        committed = Path(temp) / "committed"
+        committed.mkdir(mode=0o700)
+        assets = {}
+        for name in ("frame.parquet", "rows.parquet"):
+            assets[name] = run.store.put_asset_bytes((staging / "reader-0" / name).read_bytes())
+            (committed / name).write_bytes(run.store.get_asset_bytes(assets[name]))
+        stored = read_columns(committed, keys={t["id"]: t["key"] for t in run.contract["tables"]})
+        native.require(canonical_json_bytes(stored) == canonical_json_bytes(columns), "readers_disagree")
+        columns["files"] = assets
+        return columns
+
+
+def _native_attest(run: Run) -> dict[str, Any]:
+    """Reread the entire frame, regenerate witnesses and recompute every native result."""
+    salt = native.verifier_salt()
+    fresh = _read_native(run)
+    original = _load(run, "native_columns")
+    native.require(
+        canonical_json_bytes({k: v for k, v in fresh.items() if k != "files"})
+        == canonical_json_bytes({k: v for k, v in original.items() if k != "files"}),
+        "readers_disagree",
+    )
+    for digest in original["files"].values():
+        run.store.get_asset_bytes(digest)
+    results = native.compute(run.contract, fresh)
+    native.require(results == _load(run, "native_results"))
+    spec, edition = native.input_set(run.contract, run.folder, _load(run, "sources"))
+    truth = native.check_truth(results, run.folder, edition, salt=salt)
+    _charge_solver(
+        run,
+        sum(2 * len(claim["readings"]) for claim in run.contract["claims"])
+        * len({u for _, u in fresh["frame"]}),
+    )
+    checked = native.verify_records(
+        run.contract,
+        fresh,
+        results,
+        _native_records(run, _load(run, "evidence")["packs"]),
+        checker=Path(spec["checker"]),
+    )
+    summary = native.roots(run.contract, fresh, results)
+    native.require(summary == _load(run, "audit")["native"])
+    pin = run.contract["extensions"]["x_native"]
+    sample = native.sample(fresh, checked, truth, salt=salt)
+    native.sample_valid(fresh, sample, results)
+    return {
+        "engine": native.binding(run.contract).sha256,
+        "proof": pin["proof"],
+        "checker": pin["checker"],
+        "roots": digest_of(summary),
+        "sample": sample,
+    }
