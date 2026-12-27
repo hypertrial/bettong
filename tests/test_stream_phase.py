@@ -411,3 +411,23 @@ def test_replay_rejects_fresh_agreement_with_changed_logical_root(context, tmp_p
     path.write_bytes(data)
     with pytest.raises(ValidationError):
         run(evidence, (path, hashlib.sha256(data).hexdigest()))
+
+
+@pytest.mark.parametrize("damage", ["delete", "replace", "reader"])
+def test_replay_rechecks_earlier_files_at_completion(context, tmp_path, monkeypatch, damage):
+    _, results, _, run = replay_setup(context, tmp_path)
+    execute = phase.execute_part
+
+    def damage_previous(engine, part, primary, work, **kwargs):
+        if part.part == "p2":
+            previous = results.parent / "part-000000" / "decisions.tsv.zst"
+            if damage == "reader":
+                previous = context.readers[0][0].directory / "frame.parquet"
+            previous.unlink()
+            if damage != "delete":
+                previous.write_bytes(b"replacement")
+        return execute(engine, part, primary, work, **kwargs)
+
+    monkeypatch.setattr(phase, "execute_part", damage_previous)
+    with pytest.raises((ValidationError, OSError)):
+        run()

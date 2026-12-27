@@ -139,6 +139,7 @@ def compare(
     _start(engine, edition, trusted, work, deadline)
     path = work / "agreement.jsonl"
     pairs = iter(readers)
+    checked = []
     with _manifest(path, deadline) as (output, expected):
         for index, frozen in enumerate(edition.parts):
             pair = _take(pairs)
@@ -151,8 +152,13 @@ def compare(
             _bound_agreement(part, result)
             _require(result["roots"]["frame"] == frozen.frame)
             _require(inventories == [reader.inventory(part) for reader in pair])
+            checked.append((part, pair, inventories))
             output({"edition": trusted, "agreement": result, "readers": inventories})
         _require(next(pairs, _END) is _END and edition.digest() == trusted)
+        for part, pair, inventories in checked:
+            _require(
+                time.monotonic() < deadline and inventories == [reader.inventory(part) for reader in pair]
+            )
     _require(_complete(path, edition, deadline) == expected())
     return expected()
 
@@ -196,6 +202,18 @@ def _validated(
     return entries
 
 
+def _reconcile(
+    edition: Edition,
+    entries: list[tuple[ReaderOutput, dict[str, Any]]],
+    files: list[tuple[Path, str]],
+    deadline: float,
+) -> None:
+    for frozen, (reader, row), (file, sha) in zip(edition.parts, entries, files, strict=True):
+        _private(file.parent)
+        _require(time.monotonic() < deadline and _digest(file, frozen.part.units * 2048) == sha)
+        _require(reader.inventory(frozen.part) == row["readers"][0])
+
+
 def decide(
     engine: Engine,
     edition: Edition,
@@ -217,7 +235,7 @@ def decide(
     entries = _validated(edition, trusted, readers, agreements, agreement_sha, deadline)
     path = work / "results.jsonl"
     _require(time.monotonic() < deadline)
-    files: list[tuple[Path, int, str]] = []
+    files: list[tuple[Path, str]] = []
     marker = begin()
     _require(_hash(marker) and time.monotonic() < deadline)
     with _manifest(path, deadline) as (output, expected):
@@ -228,11 +246,9 @@ def decide(
             result = execute_part(
                 engine, part, primary, stage, deadline=deadline, agreement=row["agreement"], compression=3
             )
-            files.append((stage / "decisions.tsv.zst", part.units * 2048, result["artifact"]["sha256"]))
+            files.append((stage / "decisions.tsv.zst", result["artifact"]["sha256"]))
             output({"edition": trusted, "marker": marker, "agreements": agreement_sha, "result": result})
-        for file, limit, sha in files:
-            _private(file.parent)
-            _require(time.monotonic() < deadline and _digest(file, limit) == sha)
+        _reconcile(edition, entries, files, deadline)
         _require(_complete(agreements, edition, deadline) == agreement_sha and edition.digest() == trusted)
     _require(_complete(path, edition, deadline) == expected())
     return expected()
@@ -275,6 +291,7 @@ def replay(
     _require(_complete(agreements, edition, deadline) == evidence.agreements)
     active, active_sha = reread if reread is not None else (agreements, evidence.agreements)
     entries = _validated(edition, trusted, readers, active, active_sha, deadline)
+    files = []
     verified = 0
     result_hash = hashlib.sha256()
     agreement_hash = hashlib.sha256()
@@ -317,8 +334,10 @@ def replay(
                 "result": recomputed,
             }
             _require(canonical_json_bytes(body) + b"\n" == line)
+            files.append((file, recomputed["artifact"]["sha256"]))
             verified += recomputed["pairs"]
         _require(not records.read(1) and not original.read(1))
+    _reconcile(edition, entries, files, deadline)
     _require(verified == 2 * edition.units and edition.digest() == trusted)
     _require(_complete(results, edition, deadline) == result_hash.hexdigest() == evidence.results)
     _require(_complete(agreements, edition, deadline) == agreement_hash.hexdigest() == evidence.agreements)
