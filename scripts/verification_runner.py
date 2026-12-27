@@ -174,6 +174,13 @@ def allowed_skip(nodeid, reason, slow, lean_required):
         and (
             nodeid.startswith("tests/test_lean_checker.py::")
             or nodeid == "tests/test_declared.py::test_the_proven_checker_accepts_a_whole_investigation"
+            or nodeid.partition("[")[0]
+            in {
+                "tests/test_stream_certificates.py::test_certificates_checked_by_lean",
+                "tests/test_stream_certificates.py::test_max_plateau_and_mixed_selected_values",
+                "tests/test_stream_certificates.py::test_certificate_checks_flush_and_receipt_actual_checker",
+                "tests/test_stream_certificates.py::test_allocation_limits_and_expired_deadline",
+            }
         )
         and "the Lean checker is not built" in reason
     ):

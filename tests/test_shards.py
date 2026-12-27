@@ -53,6 +53,16 @@ def test_skip_policy_remains_fail_closed() -> None:
     assert _runner.allowed_skip(slow, reason, False, False)
     assert not _runner.allowed_skip(slow, reason, True, False)
     assert not _runner.allowed_skip("tests/test_cli.py::test_a", reason, False, False)
+    stream = "tests/test_stream_certificates.py::test_certificates_checked_by_lean[1.0-daily-max]"
+    assert _runner.allowed_skip(stream, "the Lean checker is not built", False, False)
+    assert not _runner.allowed_skip(stream, "the Lean checker is not built", True, True)
+    assert not _runner.allowed_skip(stream, "other", False, False)
+    assert not _runner.allowed_skip(
+        "tests/test_stream_certificates.py::test_unknown_is_not_certified",
+        "the Lean checker is not built",
+        False,
+        False,
+    )
     lean = "tests/test_lean_checker.py::test_a"
     assert not _runner.allowed_skip(lean, "the Lean checker is not built", False, True)
 
