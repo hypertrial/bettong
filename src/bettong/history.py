@@ -13,7 +13,7 @@ from functools import cached_property, lru_cache
 from heapq import merge
 from itertools import batched, groupby
 from operator import itemgetter
-from typing import Any
+from typing import Any, Protocol
 
 from bettong import native
 from bettong.canonical import digest_of
@@ -231,6 +231,59 @@ class Match:
     added: bool = False
 
 
+class ReadingBasis(Protocol):
+    """The reading bases and timeout needed to compare attempts."""
+
+    @property
+    def bases(self) -> dict[str, dict[str, str]]: ...
+
+    @property
+    def timeout(self) -> int: ...
+
+
+def match_readings(
+    claim: str,
+    candidates: tuple[tuple[str, ...], ...],
+    current: tuple[str, ...],
+    *,
+    before: Sequence[ReadingBasis],
+    now: ReadingBasis,
+    corrections: Mapping[str, Mapping[str, str]],
+) -> Match:
+    """Match a claim's reading bases against the first exposure of its unit."""
+    prior = next((i for i, names in enumerate(candidates) if names), -1)
+    if prior < 0:
+        return Match([], [])
+    first = before[prior]
+    # A unit added with the correction was first exposed to the corrected rule itself.
+    # Substitute an original basis only for units that had not yet seen the replacement.
+    seen = {base for key in candidates[prior] for base in first.bases[key].values()}
+    adapted = {
+        key: {
+            name: base if base in seen else corrections.get(key, {}).get(name, base)
+            for name, base in values.items()
+        }
+        for key, values in now.bases.items()
+    }
+    current_basis = adapted[claim]
+    previous = _best(claim, current_basis, candidates[prior], first.bases)
+    earlier = first.bases[previous]
+    shared = set(earlier.values()) & set(current_basis.values())
+    # A renamed claim keeps its place. A second copy must not count as another prediction.
+    owner = _best(previous, earlier, current, adapted)
+    added = owner != claim or (not shared and claim not in candidates[prior])
+    highest = max(s.timeout for s, names in zip(before, candidates, strict=True) if names)
+    remaining = Counter(earlier.values())
+    late = []
+    for name, base in sorted(current_basis.items()):
+        if remaining[base]:
+            remaining[base] -= 1
+            if not added and now.timeout >= highest:
+                continue
+        late.append(name)
+    return Match(late, sorted(+remaining), prior, previous, added)
+
+
 class History:
     """The ledger prefix for one check, with one index per distinct frame. There is no cross-phase cache."""
 
@@ -357,37 +410,9 @@ class History:
         return self.match(claim, tuple(candidates[i] for i in self._slots[:-1]), candidates[self._slots[-1]])
 
     def _match(self, claim: str, candidates: tuple[tuple[str, ...], ...], current: tuple[str, ...]) -> Match:
-        prior = next((i for i, names in enumerate(candidates) if names), -1)
-        if prior < 0:
-            return Match([], [])
-        first = self.before[prior]
-        # A unit added with the correction was first exposed to the corrected rule itself.
-        # Substitute an original basis only for units that had not yet seen the replacement.
-        seen = {base for key in candidates[prior] for base in first.bases[key].values()}
-        adapted = {
-            key: {
-                name: base if base in seen else self.corrections.get(key, {}).get(name, base)
-                for name, base in values.items()
-            }
-            for key, values in self.now.bases.items()
-        }
-        now = adapted[claim]
-        previous = _best(claim, now, candidates[prior], first.bases)
-        earlier = first.bases[previous]
-        shared = set(earlier.values()) & set(now.values())
-        # A renamed claim keeps its place. A second copy must not count as another prediction.
-        owner = _best(previous, earlier, current, adapted)
-        added = owner != claim or (not shared and claim not in candidates[prior])
-        highest = max(s.timeout for s, names in zip(self.before, candidates, strict=True) if names)
-        remaining = Counter(earlier.values())
-        late = []
-        for name, base in sorted(now.items()):
-            if remaining[base]:
-                remaining[base] -= 1
-                if not added and self.now.timeout >= highest:
-                    continue
-            late.append(name)
-        return Match(late, sorted(+remaining), prior, previous, added)
+        return match_readings(
+            claim, candidates, current, before=self.before, now=self.now, corrections=self.corrections
+        )
 
     def marks(self, claim: str, unit: str) -> Marks:
         match = self.for_unit(claim, unit)
