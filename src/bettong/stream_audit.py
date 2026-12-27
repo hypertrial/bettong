@@ -54,7 +54,7 @@ def _attempts(events: list[dict[str, Any]], seq: int) -> list[dict[str, Any]]:
         event
         for event in events[seq:]
         if not (
-            event["phase"] in ("review_sheets", "review_contradictions")
+            event["phase"] in ("review_sheets", "review_contradictions", "build_publication_candidate")
             and event.get("status") == "failed"
             and (event.get("error") or {}).get("code") == "phase_out_of_order"
             and event.get("outputs") == {}
@@ -76,10 +76,27 @@ def qualification_suffix(events: list[dict[str, Any]], seq: int) -> bool:
     return bool(suffix and suffix[-1]["status"] == "ok" and audit_suffix(suffix, 0))
 
 
+def retryable_candidate(event: dict[str, Any]) -> bool:
+    """The caller separately requires an exact match of the qualified input set."""
+    return (
+        event["phase"] == "build_publication_candidate"
+        and event.get("outputs") == {}
+        and (event.get("status"), (event.get("error") or {}).get("code"))
+        in {
+            ("blocked", "contradictions_unreviewed"),
+            ("blocked", "contradiction_in_doubt"),
+            ("failed", "interrupted"),
+            ("failed", "write_failed"),
+        }
+    )
+
+
 def review_suffix(events: list[dict[str, Any]], seq: int) -> bool:
     """Review attempts may follow a successful qualification, including partial submissions."""
     suffix = _attempts(events, seq)
-    while suffix and suffix[-1]["phase"] in ("review_sheets", "review_contradictions"):
+    while suffix and (
+        suffix[-1]["phase"] in ("review_sheets", "review_contradictions") or retryable_candidate(suffix[-1])
+    ):
         suffix.pop()
     return bool(
         suffix

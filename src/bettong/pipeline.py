@@ -317,6 +317,7 @@ class Run:
     _attempt: _Attempt | None = field(default=None, init=False, repr=False)
     _stream_lean: dict[str, dict[str, int]] = field(default_factory=dict, init=False, repr=False)
     _stream_marker: str | None = field(default=None, init=False, repr=False)
+    _commit_pending: bool = field(default=False, init=False, repr=False)
     _opened_contract: dict[str, Any] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -417,6 +418,10 @@ class Run:
                     next_action="Restore the state file saved for this contract, or remove it to start clean.",
                 )
             usage = Usage.from_dict(state.counters)
+            if stream_plan.active(contract):
+                from bettong import stream_candidate
+
+                state = stream_candidate.resume(store, ledger, state, state_path, events)
         except BaseException:
             store.close()
             raise
@@ -597,6 +602,12 @@ def _phase[**P](
     @wraps(work)
     def run_phase(run: Run, *args: P.args, **kwargs: P.kwargs) -> PhaseResult:
         run.store.require_writer()  # a closed run has no lock, so it must not touch the state file
+        if run._commit_pending:
+            raise PreconditionError(
+                "the candidate commitment has not been reconciled with saved state",
+                code="write_failed",
+                next_action="Close the run and reopen it to recover the committed candidate.",
+            )
         run.ledger.verify(run.state.ledger_head)
         run._action = f"run {run._opened_contract['mode']}"  # exploratory findings are tagged in the ledger
         run._kept, run._judged_on, run._then, run._aside, run._program = {}, None, None, False, None
@@ -615,6 +626,7 @@ def _phase[**P](
         run._attempt = None
         run._stream_marker = None
         committed: RunState | None = None
+        prepared: dict[str, str] | None = None
         run._started = time.monotonic()
 
         def append(outputs: Mapping[str, str], error: BettongError | None = None) -> dict[str, Any]:
@@ -641,7 +653,7 @@ def _phase[**P](
             )
 
         def attempt() -> PhaseResult:
-            nonlocal committed
+            nonlocal committed, prepared
             try:
                 _require_contract_identity(run)
                 if _has_example(run.contract):
@@ -666,6 +678,7 @@ def _phase[**P](
                             "qualify_investigation",
                             "review_sheets",
                             "review_contradictions",
+                            "build_publication_candidate",
                         ),
                         "native_unsupported",
                     )
@@ -677,6 +690,7 @@ def _phase[**P](
                 reviewing = stream_plan.active(run.contract) and phase in (
                     "review_sheets",
                     "review_contradictions",
+                    "build_publication_candidate",
                 )
                 if phase in ("build_audit_report", "qualify_investigation") or reviewing:
                     _check_second_identity(run)
@@ -697,6 +711,13 @@ def _phase[**P](
             finally:
                 _charge_runtime(run)
             _require_contract_identity(run)
+            if phase == "build_publication_candidate" and "stream_candidate" in result.outputs:
+                # Persist the charged predecessor before the single durable commitment.
+                run.state = replace(run.state, counters=run.usage.to_dict(), ledger_head=run._judged_on)
+                run.state.save(run.state_path)
+                result.outputs["stream_checkpoint"] = digest_of(asdict(run.state))
+                prepared = dict(result.outputs)
+                run._commit_pending = True
             head = append(result.outputs)
             if run._then is not None:
                 if phase in ("promote_publication", "export_summary", "review_sheets"):
@@ -709,10 +730,13 @@ def _phase[**P](
                 digests = {**inputs, **result.outputs}
                 del digests["contract"]
                 state = replace(state, phase=phase, digests=digests)
-            if run._stream_marker is not None:
+            if run._stream_marker is not None or (
+                phase == "build_publication_candidate" and "stream_candidate" in result.outputs
+            ):
                 committed = state
             state.save(run.state_path)
             run.state = state
+            run._commit_pending = False
             return result
 
         def record(error: BettongError) -> None:
@@ -722,7 +746,16 @@ def _phase[**P](
                 with run.ledger.unchanged(committed.ledger_head or {}):
                     committed.save(run.state_path)
                     run.state = committed
+                    run._commit_pending = False
                 return
+            if prepared is not None and run._judged_on is not None:
+                # An interrupt may land after fsync but before append returns.
+                # Leave the charged checkpoint in place for verified recovery.
+                later = run.ledger.events()[run._judged_on["seq"] :]
+                if any(
+                    e["phase"] == phase and e["status"] == "ok" and e["outputs"] == prepared for e in later
+                ):
+                    return
             if run._stream_marker is not None:
                 # A terminal append may have failed after writing the event.
                 # Never add a contradictory second terminal to the same start.
@@ -737,6 +770,7 @@ def _phase[**P](
             finally:  # what was spent stays spent, even when the ledger refuses the event
                 run.state = replace(run.state, counters=run.usage.to_dict())
                 run.state.save(run.state_path)
+            run._commit_pending = False
 
         try:
             return _guarded(phase, attempt, record, sensitive=lambda: _sensitive_phase(run, phase))
@@ -3443,10 +3477,13 @@ def _stream_evaluate(
     return results, entries, records
 
 
-def _stream_selected(run: Run) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _stream_selected(
+    run: Run, *, for_candidate: bool = False
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Rebuild a successful qualification under the current independent review session."""
     events = run.ledger.events()
-    findings.independent(events, run.actor.session_id)
+    if not for_candidate:
+        findings.independent(events, run.actor.session_id)
     proof = next(_proofs(run, "qualify_investigation"), None)
     native.require(proof is not None and run._judged_on == run.ledger.head(), "findings_missing")
     assert proof is not None
@@ -3461,6 +3498,11 @@ def _stream_selected(run: Run) -> tuple[list[dict[str, Any]], list[dict[str, Any
     bound = {"seq": prior["seq"], "hash": prior["hash"]}
     expected = {**proof["inputs"], **proof["outputs"]}
     for event in events[proof["seq"] :]:
+        if event["phase"] == "build_publication_candidate":
+            from bettong.stream_audit import retryable_candidate
+
+            native.require(retryable_candidate(event) and event["inputs"] == expected, "findings_missing")
+            continue
         native.require(event["phase"] in ("review_sheets", "review_contradictions"), "findings_missing")
         if event["status"] == "ok":
             native.require(
@@ -3892,6 +3934,8 @@ def build_publication_candidate(run: Run) -> PhaseResult:
     edition is promoted and this one does not supersede it), and the errors of derive_publication,
     build_manifest, Store and every phase.
     """
+    if stream_plan.active(run.contract):
+        return _stream_candidate(run)
     preliminary = run.contract["mode"] == "exploratory"
     if preliminary and not run.contract["publication"]["allow_preliminary"]:
         raise PolicyDeniedError(
@@ -3921,6 +3965,32 @@ def build_publication_candidate(run: Run) -> PhaseResult:
     }
     check = partial(validate_manifest, contract=run.contract)
     run._then = partial(run.store.set_pointer, "candidate", outputs["manifest"], check)
+    return PhaseResult("build_publication_candidate", outputs, {"manifest": manifest})
+
+
+def _stream_candidate(run: Run) -> PhaseResult:
+    """Commit a private, reviewed subject for independent verification, without promotion."""
+    from bettong import stream_candidate
+
+    native.require(
+        run._judged_on is not None and _current(run) is None and run.store.get_pointer("latest") is None,
+        "native_unsupported",
+    )
+    assert run._judged_on is not None
+    entries, records = _stream_selected(run, for_candidate=True)
+    reviews = findings.judge_first_hourly(
+        run.store, run.ledger.events(), run.contract, records, entries, actor=run.actor.session_id
+    )
+    native.require(not _restrictions(run), "native_unsupported")
+    manifest = stream_candidate.build(
+        run.store,
+        run.contract,
+        run.state.digests,
+        reviews,
+        run._judged_on,
+        time.monotonic() + _time_left(run),
+    )
+    outputs = {"stream_candidate": run.store.put_asset(manifest), "claim": manifest["claim_digest"]}
     return PhaseResult("build_publication_candidate", outputs, {"manifest": manifest})
 
 

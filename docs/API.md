@@ -1594,6 +1594,16 @@ after a failure was found. The asset is kept, and its digest is in the blocked e
 build_publication_candidate(run: Run) -> PhaseResult
 ```
 
+The hourly development profile returns a private `bettong.hourly-candidate/1` asset in
+`stream_candidate` and its logical `claim` digest. The operator must rebuild the qualified
+selection and satisfy the independent review gate. A blocked review can receive further
+findings before another attempt. The claim binds the frozen plan, inventory and frame,
+ordered logical results, audit counts and headline, regression and review history.
+The candidate separately binds the ledger head and physical evidence. No publication
+pointer is changed. Attestation and promotion of this format remain unavailable.
+
+For evidence packs, the phase works as follows.
+
 Builds the manifest and its files from the evidence after checking review coverage and findings, and stores the asset `manifest`, with the outputs `claim` (the
 claim digest) and `audit`. A frozen or prospective contract needs qualification, and gives a candidate. An
 exploratory one needs only the audit, and gives a preliminary manifest that can never be attested. Nothing is

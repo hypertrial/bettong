@@ -235,11 +235,82 @@ def judge(
     else:
         for _ in capture():
             pass
+    return _adjudicate(found, bases, unit_rows, entries, restricted=restricted)
+
+
+def judge_first_hourly(
+    store: Store,
+    events: Sequence[Mapping[str, Any]],
+    contract: Mapping[str, Any],
+    records: Iterable[Mapping[str, Any]],
+    entries: list[dict[str, Any]],
+    *,
+    actor: str,
+) -> dict[str, Any]:
+    """Judge a freshly rebuilt hourly selection before any correction or publication.
+
+    The caller must rebuild the complete selection, including group membership, and
+    obtain the bounded records through Selection.selected_records on that same pass.
+    This path cannot establish relevance for findings from another selection or edition.
+    """
+    if contract.get("replaces"):
+        raise _error("findings_missing")
+    selection_digest = digest_of(entries)
+    for event in events:
+        if event["status"] != "ok":
+            continue
+        if event["phase"] in {
+            "record_finding",
+            "open_correction",
+            "promote_publication",
+        }:
+            raise _error("findings_missing")
+        if event["phase"] == "review_contradictions" and (
+            event.get("inputs", {}).get("review") != selection_digest
+        ):
+            raise _error("findings_missing")
+    found = rulings(store, events)
+    if any(ruling.session == actor for ruling in found.values()):
+        raise PolicyDeniedError("reviewer cannot attest their own work", code="same_session")
+    try:
+        by_id = {entry["entry"]: entry for entry in entries}
+        if len(by_id) != len(entries):
+            raise ValueError
+        if any(by_id.get(r.item["target"]["entry"]) != r.item["target"] for r in found.values()):
+            raise ValueError
+        expected = {
+            (entry["claim"], entry["unit"], entry["rows"]) for entry in entries if entry["unit"] is not None
+        }
+        actual: set[tuple[str, str, str]] = set()
+        for record in records:
+            key = (record["subject"]["grain"]["claim_id"], record["subject"]["ref"], row_hash(record))
+            if key not in expected or key in actual:
+                raise ValueError
+            actual.add(key)
+        if actual != expected:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise _error("findings_missing") from None
+    bases = {basis for claims in reading_bases(contract).values() for basis in claims.values()}
+    unit_rows = {(unit, rows) for _, unit, rows in actual}
+    return _adjudicate(found, bases, unit_rows, entries, restricted=False)
+
+
+def _adjudicate(
+    found: Mapping[str, Ruling],
+    bases: set[str],
+    unit_rows: set[tuple[str, str]],
+    entries: list[dict[str, Any]] | None,
+    *,
+    restricted: bool,
+) -> dict[str, Any]:
+    """Apply the same relevance, voting, coverage and history rules to both paths."""
     votes: dict[str, set[str]] = {}
     for ruling in found.values():
         answer = ruling.item.get("answers")
         if (
-            answer in found
+            isinstance(answer, str)
+            and answer in found
             and ruling.item["finding"] == "rule-holds"
             and ruling.session != found[answer].session
             and ruling.item["target"]["entry"] == found[answer].item["target"]["entry"]
