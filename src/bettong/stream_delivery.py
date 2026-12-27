@@ -15,8 +15,11 @@ from bettong import stream, stream_transfer
 from bettong.canonical import canonical_json_bytes, sync_directory
 
 
-def _spec(manifest: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
-    item = manifest["claim"]["evidence_csv"]
+def _spec(manifest: dict[str, Any]) -> tuple[dict[str, Any], bytes, bool]:
+    claim = manifest["claim"]
+    stream._require("csv_delivery" not in claim or claim["csv_delivery"] == "on-demand-v1")
+    on_demand = "csv_delivery" in claim
+    item = claim["evidence_csv"]
     stream._require(
         type(item) is dict
         and item.keys() == {"sha256", "bytes"}
@@ -26,7 +29,7 @@ def _spec(manifest: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
     )
     body = canonical_json_bytes(manifest)
     stream._require(len(body) < stream_transfer.MAX_BYTES)
-    return item, body
+    return dict(item), body, on_demand
 
 
 def _parent(destination: Path) -> tuple[Path, tuple[int, int]]:
@@ -43,23 +46,22 @@ def _same(parent: Path, identity: tuple[int, int], deadline: float) -> None:
 
 
 def check(destination: Path, manifest: dict[str, Any], *, deadline: float) -> None:
-    """Authenticate both files and the complete private directory layout."""
+    """Authenticate the complete private directory layout and its recorded files."""
     destination = Path(destination)
     parent, parent_id = _parent(destination)
-    expected, body = _spec(manifest)
+    expected, body, on_demand = _spec(manifest)
     stream._private(destination)
     identity = stream_transfer._identity(destination)
-    stream._require({entry.name for entry in os.scandir(destination)} == {"evidence.csv", "edition.json"})
-    csv, csv_id = stream_transfer._read(destination / "evidence.csv", "ledger.jsonl", deadline)
+    names = {"edition.json"} if on_demand else {"evidence.csv", "edition.json"}
+    stream._require({entry.name for entry in os.scandir(destination)} == names)
     edition, edition_id = stream_transfer._read(destination / "edition.json", "ledger.jsonl", deadline)
-    stream._require(
-        csv == expected
-        and csv_id != edition_id
-        and edition == {"sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)}
-    )
+    stream._require(edition == {"sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)})
+    if not on_demand:
+        csv, csv_id = stream_transfer._read(destination / "evidence.csv", "ledger.jsonl", deadline)
+        stream._require(csv == expected and csv_id != edition_id)
     stream._private(destination)
     stream._require(stream_transfer._identity(destination) == identity)
-    stream._require({entry.name for entry in os.scandir(destination)} == {"evidence.csv", "edition.json"})
+    stream._require({entry.name for entry in os.scandir(destination)} == names)
     _same(parent, parent_id, deadline)
 
 
@@ -77,14 +79,16 @@ def deliver(
     """
     destination = Path(destination)
     parent, parent_id = _parent(destination)
-    expected, body = _spec(manifest)
+    expected, body, on_demand = _spec(manifest)
     _same(parent, parent_id, deadline)
     exists = os.path.lexists(destination)
     if exists:
         check(destination, manifest, deadline=deadline)
     budget = (
-        sum((n + 4095) // 4096 * 4096 for n in (expected["bytes"], len(body)))
-        + 2 * 65536
+        sum(
+            (n + 4095) // 4096 * 4096 for n in ((len(body),) if on_demand else (expected["bytes"], len(body)))
+        )
+        + (1 if on_demand else 2) * 65536
         + 1048576
         + 32 * 1024 * 1024
     )
@@ -99,7 +103,7 @@ def deliver(
         digest = hashlib.sha256()
         count = 0
         out = None
-        if stage is not None:
+        if stage is not None and not on_demand:
             fd = os.open(stage / "evidence.csv", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             out = os.fdopen(fd, "wb", buffering=0)
         try:
@@ -133,6 +137,7 @@ def deliver(
                             + stream_transfer._blocks(stage.lstat())
                             < budget
                         )
+            stream._require(canonical_json_bytes(manifest) == body)
             stream._require(count == expected["bytes"] and digest.hexdigest() == expected["sha256"])
             if out is not None:
                 stream._require(os.fstat(out.fileno()).st_size == expected["bytes"])
@@ -152,7 +157,11 @@ def deliver(
         stream._require(
             sum(
                 stream_transfer._blocks(path.lstat())
-                for path in (stage, stage / "evidence.csv", stage / "edition.json")
+                for path in (
+                    (stage, stage / "edition.json")
+                    if on_demand
+                    else (stage, stage / "evidence.csv", stage / "edition.json")
+                )
             )
             < budget
         )

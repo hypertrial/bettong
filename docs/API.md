@@ -1198,6 +1198,7 @@ Run.open(
     adapters: Adapters,
     git_revision: str,
     workers: int | None = None,
+    private_capacity: Callable[[], int] | None = None,
 ) -> Self
 ```
 
@@ -1666,13 +1667,28 @@ the shared budget and keep it charged throughout the operation. It must raise on
 
 Choose an unused absolute child of an existing private directory outside the store.
 An occupied destination fails preflight with `stream_delivery_preflight`. A fresh
-path may then be supplied. Successful delivery installs `edition.json` and
+path may then be supplied. By default, successful delivery installs `edition.json` and
 `evidence.csv` and sets only `stream_latest`. Subsequent phase calls refuse with
 `edition_committed`. For an interrupted delivery after the ledger commit, reopen
 the run and call `bettong.stream_edition.resume_delivery(run, destination, request,
 trusted_event=promotion_hash)` against the independently retained promotion event.
 A changed destination, failed binding or damaged file blocks recovery. The profile
-does not support corrections or public distribution.
+supports opening a correction. Replacement promotion and public distribution remain disabled.
+
+A new frozen synthetic contract with pinned `x_stream_inventory` and `x_stream_truth` can set
+`extensions.x_stream_csv` to `on-demand-v1` before freezing. This commits the mode, SHA-256
+and byte length to the claim and installs only `edition.json`. Candidate creation, attestation,
+promotion, recovery, inventory creation, export and replay regenerate and hash the complete CSV.
+The raw evidence, results and original claim order remain required. Existing two-file deliveries
+still require their original CSV.
+
+To receive the CSV, use `bettong.stream_promoted.consume_csv(store, ledger, trust, work,
+inventory=..., delivery=..., workers=..., deadline=..., reserve=..., write=...)` with a read-only
+store, independently retained promotion trust and inventory, and an empty private work directory.
+Pass the original delivery directory locally and `None` for a disconnected kit. The call replays
+the edition first. The trusted private sink must reserve its own capacity and return the exact
+number of bytes accepted for each chunk. Keep output private and provisional until the call
+returns the final digest and length receipt. Discard provisional output on any failure.
 
 For evidence packs, omit `private_hourly`. The call records the attested candidate as the current edition in the ledger, then writes it to `publication_dir`, which
 must exist. The ledger event comes first, and it is added only if no other event was added since the gates were
@@ -1729,8 +1745,45 @@ and every phase.
 ### `open_correction`
 
 ```python
-open_correction(run: Run, *, reason: str) -> PhaseResult
+open_correction(run: Run, *, reason: str, private_hourly: stream_correction.Request | None = None) -> PhaseResult
 ```
+
+For the private synthetic hourly profile, first freeze a higher contract version in the same ledger.
+Supply a `bettong.stream_correction.Request` with the independently held original promotion trust,
+inventory digest, original delivery directory, exact current ledger head hash, monotonic deadline and
+joint reservation callback. Opening archives the original ledger prefix, freshly replays the predecessor
+and commits its exposure, the superseded edition and a charged checkpoint. It keeps the original pointer.
+After an interruption following the append, reopen as the same operator and call
+`stream_correction.resume_opening(run, request, trusted_event=opening_event_hash)` with a fresh
+deadline, the original setup head and an independently held hash of the committed opening.
+With no new storage settings the development path stops at opening. For a new synthetic
+correction, select on-demand CSV and bind `x_stream_selection` and `x_stream_delta` to
+the canonical digests of `selection.json` and `delta.json` before freezing. Supply the
+original inventory as `original.json` and the corrected inventory as `stream.json`.
+Only the fixed synthetic generator profile is supported. Each part must contain at most
+100,000 units in complete 24-hour groups. The independent selection must identify
+exactly 1% of units in each part. Only those hour-00 values may increase by one tenth.
+
+Pass `private_capacity` to `Run.open` for this mode. The callback returns the positive
+store ceiling already reserved against the investigation budget. Hold the reservation
+for the session. Account for physical allocation, all other investigations, ledger and
+state files, staging and portable copies separately in the joint monitor.
+
+After opening, register sources and pass the complete set of local patch files to
+`acquire_sources`, each named with its SHA-256 followed by `.json`. The source ID
+identifies the reconstructed target. Every attempt reserves and charges the full
+logical request before installing patches. Failed and interrupted attempts retain the
+charge. A new attempt requires a new reservation. Reader phases reconstruct private
+copies from authenticated original files and patches. No corrected raw copy is retained.
+
+After interruption between a sparse intake ledger append and checkpoint save, reopen
+as the same operator and call `stream_correction.resume_phase(run, trusted_event=event_hash)`
+with the independently recorded event hash. A committed reservation or failure leaves
+the previous successful phase in place. Retry acquisition with a fresh budget check.
+This development path ends after both readers agree. Corrected decisions and replacement
+promotion are disabled.
+
+For other profiles the operation works as follows.
 
 Starts a new edition that supersedes the promoted one, under this contract or a newer version of it. The new
 state keeps only `supersedes`, the asset of the edition to replace, and what was spent. Every phase must then run
