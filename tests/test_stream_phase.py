@@ -1,6 +1,7 @@
 """Adversarial checks for the edition-wide agreement barrier."""
 
 import hashlib
+import json
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 import bettong.stream as stream
 import bettong.stream_phase as phase
-from bettong.canonical import digest_of
+from bettong.canonical import canonical_json_bytes, digest_of
 from bettong.engine import Engine
 from bettong.errors import ValidationError
 
@@ -44,7 +45,7 @@ def context(tmp_path, monkeypatch):
     def fake_execute(
         _engine, part, primary, work, *, deadline, second=None, agreement=None, compression=None, **kwargs
     ):
-        operation = "compare" if second else "decide"
+        operation = "compare" if second else "replay" if kwargs.get("replay") else "decide"
         state.events.append((operation, part.part))
         primary.inventory(part)
         if second is not None:
@@ -60,7 +61,12 @@ def context(tmp_path, monkeypatch):
         result = stream._agreement(part, result_roots, 24)
         if second is None:
             data = b"compressed decision evidence\n"
-            (work / "decisions.tsv.zst").write_bytes(data)
+            if operation == "decide":
+                (work / "decisions.tsv.zst").write_bytes(data)
+            else:
+                saved, trusted = kwargs["replay"]
+                stream._require(saved.read_bytes() == data)
+                stream._require(agreement["roots"] == result_roots)
             result.update(
                 schema="bettong.stream-result/1",
                 decisions="7" * 64,
@@ -75,6 +81,8 @@ def context(tmp_path, monkeypatch):
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "bytes": len(data),
             }
+        if operation == "replay":
+            stream._require(result["digest"] == trusted and result["artifact"] == kwargs["trusted_artifact"])
         return result
 
     monkeypatch.setattr(phase, "execute_part", fake_execute)
@@ -288,3 +296,118 @@ def test_edition_rejects_wrong_engine_identity(context, tmp_path):
             deadline=time.monotonic() + 30,
         )
     assert context.state.events == []
+
+
+def test_published_agreement_substitution_never_becomes_trusted_digest(context, monkeypatch):
+    digest = phase._digest
+    emitted = []
+    substituted = b"substituted agreement\n"
+
+    def substitute_after_check(path, maximum):
+        value = digest(path, maximum)
+        if path.name == "agreement.jsonl" and not emitted:
+            emitted.append(value)
+            path.unlink()
+            path.write_bytes(substituted)
+        return value
+
+    monkeypatch.setattr(phase, "_digest", substitute_after_check)
+    try:
+        _, returned = context.compare()
+    except ValidationError:
+        pass
+    else:
+        assert returned == emitted[0]
+        assert returned != hashlib.sha256(substituted).hexdigest()
+    assert len(emitted) == 1
+
+
+@pytest.mark.parametrize("damage", ["delete", "replace"])
+def test_earlier_decision_artifact_damage_refused_after_marker(context, monkeypatch, damage):
+    agreement, sha = context.compare()
+    execute = phase.execute_part
+
+    def damage_previous(engine, part, primary, work, **kwargs):
+        if part.part == "p2":
+            previous = work.parent / "part-000000" / "decisions.tsv.zst"
+            previous.unlink()
+            if damage == "replace":
+                previous.write_bytes(b"substituted decision evidence")
+        return execute(engine, part, primary, work, **kwargs)
+
+    monkeypatch.setattr(phase, "execute_part", damage_previous)
+    with pytest.raises((ValidationError, OSError)):
+        context.decide(agreement, sha)
+    assert context.state.events.count(("begin", None)) == 1
+    assert context.state.events.index(("begin", None)) < context.state.events.index(("decide", "p1"))
+    assert not (agreement.parent.parent / "decide" / "results.jsonl").exists()
+
+
+def replay_setup(context, tmp_path):
+    agreement, agreement_sha = context.compare()
+    results, result_sha = context.decide(agreement, agreement_sha)
+    evidence = phase.Evidence(agreement_sha, "6" * 64, result_sha)
+
+    def run(evidence=evidence, reread=None):
+        work = tmp_path / "replay"
+        work.mkdir(mode=0o700)
+        return phase.replay(
+            context.engine,
+            context.edition,
+            context.edition.digest(),
+            [p[0] for p in context.readers],
+            work,
+            deadline=time.monotonic() + 30,
+            agreements=agreement,
+            results=results,
+            evidence=evidence,
+            reread=reread,
+        )
+
+    return agreement, results, evidence, run
+
+
+def test_replay_recomputes_every_part(context, tmp_path):
+    _, _, _, run = replay_setup(context, tmp_path)
+    assert run() == 4
+    assert [x for x in context.state.events if x[0] == "replay"] == [("replay", "p1"), ("replay", "p2")]
+
+
+@pytest.mark.parametrize("damage", ["marker", "record", "extra", "truncated"])
+def test_replay_refuses_forged_or_incomplete_results_even_when_rehashed(context, tmp_path, damage):
+    _, results, evidence, run = replay_setup(context, tmp_path)
+    lines = results.read_bytes().splitlines()
+    if damage in ("marker", "record"):
+        record = json.loads(lines[0])
+        if damage == "marker":
+            record["marker"] = "0" * 64
+        else:
+            record["result"]["counts"]["daily-max/SAT/"] = 2
+        lines[0] = canonical_json_bytes(record)
+    elif damage == "extra":
+        lines.append(lines[0])
+    else:
+        lines.pop()
+    data = b"\n".join(lines) + b"\n"
+    results.unlink()
+    results.write_bytes(data)
+    evidence = replace(evidence, results=hashlib.sha256(data).hexdigest())
+    with pytest.raises((ValidationError, OSError)):
+        run(evidence)
+
+
+def test_replay_rejects_fresh_agreement_with_changed_logical_root(context, tmp_path):
+    agreement, _, evidence, run = replay_setup(context, tmp_path)
+    rows = [json.loads(line) for line in agreement.read_bytes().splitlines()]
+    changed = rows[0]["agreement"]
+    changed["roots"]["daily"] = "0" * 64
+    changed["digest"] = digest_of({k: v for k, v in changed.items() if k != "digest"})
+    # Freshly pinned physical inventories cannot authorize a different logical root.
+    rows[0]["readers"][1]["daily"] = "1" * 64
+    data = b"".join(canonical_json_bytes(row) + b"\n" for row in rows)
+    fresh = tmp_path / "fresh"
+    fresh.mkdir(mode=0o700)
+    path = fresh / "agreement.jsonl"
+    path.write_bytes(data)
+    with pytest.raises(ValidationError):
+        run(evidence, (path, hashlib.sha256(data).hexdigest()))

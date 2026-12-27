@@ -97,7 +97,9 @@ def _take[T](items: Iterator[T]) -> T:
 
 
 @contextmanager
-def _manifest(path: Path, deadline: float) -> Iterator[Callable[[dict[str, Any]], None]]:
+def _manifest(
+    path: Path, deadline: float
+) -> Iterator[tuple[Callable[[dict[str, Any]], None], Callable[[], str]]]:
     stage = path.with_suffix(".pending")
     digest = hashlib.sha256()
     with stage.open("xb", buffering=0) as output:
@@ -107,7 +109,7 @@ def _manifest(path: Path, deadline: float) -> Iterator[Callable[[dict[str, Any]]
             _require(len(line) <= _LINE and output.write(line) == len(line))
             digest.update(line)
 
-        yield emit
+        yield emit, digest.hexdigest
         os.fchmod(output.fileno(), 0o400)
         os.fsync(output.fileno())
     _require(_digest(stage, _MAX_PARTS * _LINE) == digest.hexdigest())
@@ -137,7 +139,7 @@ def compare(
     _start(engine, edition, trusted, work, deadline)
     path = work / "agreement.jsonl"
     pairs = iter(readers)
-    with _manifest(path, deadline) as output:
+    with _manifest(path, deadline) as (output, expected):
         for index, frozen in enumerate(edition.parts):
             pair = _take(pairs)
             primary, second = pair
@@ -151,7 +153,8 @@ def compare(
             _require(inventories == [reader.inventory(part) for reader in pair])
             output({"edition": trusted, "agreement": result, "readers": inventories})
         _require(next(pairs, _END) is _END and edition.digest() == trusted)
-    return _complete(path, edition, deadline)
+    _require(_complete(path, edition, deadline) == expected())
+    return expected()
 
 
 def _validated(
@@ -214,9 +217,10 @@ def decide(
     entries = _validated(edition, trusted, readers, agreements, agreement_sha, deadline)
     path = work / "results.jsonl"
     _require(time.monotonic() < deadline)
+    files: list[tuple[Path, int, str]] = []
     marker = begin()
     _require(_hash(marker) and time.monotonic() < deadline)
-    with _manifest(path, deadline) as output:
+    with _manifest(path, deadline) as (output, expected):
         for index, (primary, row) in enumerate(entries):
             part = edition.parts[index].part
             _require(primary.inventory(part) == row["readers"][0])
@@ -224,7 +228,99 @@ def decide(
             result = execute_part(
                 engine, part, primary, stage, deadline=deadline, agreement=row["agreement"], compression=3
             )
-            _require(result["artifact"]["sha256"] == _digest(stage / "decisions.tsv.zst", part.units * 2048))
+            files.append((stage / "decisions.tsv.zst", part.units * 2048, result["artifact"]["sha256"]))
             output({"edition": trusted, "marker": marker, "agreements": agreement_sha, "result": result})
+        for file, limit, sha in files:
+            _private(file.parent)
+            _require(time.monotonic() < deadline and _digest(file, limit) == sha)
         _require(_complete(agreements, edition, deadline) == agreement_sha and edition.digest() == trusted)
-    return _complete(path, edition, deadline)
+    _require(_complete(path, edition, deadline) == expected())
+    return expected()
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """All three hashes must come from the independently authenticated ledger prefix."""
+
+    agreements: str
+    marker: str
+    results: str
+
+
+def replay(
+    engine: Engine,
+    edition: Edition,
+    trusted: str,
+    readers: Iterable[ReaderOutput],
+    work: Path,
+    *,
+    deadline: float,
+    agreements: Path,
+    results: Path,
+    evidence: Evidence,
+    reread: tuple[Path, str] | None = None,
+) -> int:
+    """Recompute and compare every result, requiring exact EOF across all streams.
+
+    During attestation, supply a fresh complete agreement from another invocation
+    of compare and its fresh primary outputs. Their physical layouts can differ.
+    During offline replay, supply the original authenticated primary files.
+    This returns the number of recomputed pairs, including inconclusive results.
+    """
+    _start(engine, edition, trusted, work, deadline)
+    _require(all(_hash(h) for h in (evidence.agreements, evidence.marker, evidence.results)))
+    _private(agreements.parent)
+    _private(results.parent)
+    _require(_complete(results, edition, deadline) == evidence.results)
+    _require(_complete(agreements, edition, deadline) == evidence.agreements)
+    active, active_sha = reread if reread is not None else (agreements, evidence.agreements)
+    entries = _validated(edition, trusted, readers, active, active_sha, deadline)
+    verified = 0
+    result_hash = hashlib.sha256()
+    agreement_hash = hashlib.sha256()
+    with (
+        os.fdopen(os.open(results, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as records,
+        os.fdopen(os.open(agreements, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as original,
+    ):
+        for index, (primary, row) in enumerate(entries):
+            part = edition.parts[index].part
+            old = original.readline(_LINE + 1)
+            _require(0 < len(old) <= _LINE)
+            agreement_hash.update(old)
+            saved = loads_strict(old)
+            _require(type(saved) is dict and saved.get("edition") == trusted)
+            _require(canonical_json_bytes(saved.get("agreement")) == canonical_json_bytes(row["agreement"]))
+            line = records.readline(_LINE + 1)
+            _require(0 < len(line) <= _LINE)
+            result_hash.update(line)
+            record = loads_strict(line)
+            _require(type(record) is dict and type(record.get("result")) is dict)
+            expected = record["result"]
+            _require(_hash(expected.get("digest")) and type(expected.get("artifact")) is dict)
+            _require(primary.inventory(part) == row["readers"][0])
+            file = results.parent / f"part-{index:06d}" / "decisions.tsv.zst"
+            recomputed = execute_part(
+                engine,
+                part,
+                primary,
+                _stage(work, index),
+                deadline=deadline,
+                agreement=row["agreement"],
+                replay=(file, expected["digest"]),
+                compression=3,
+                trusted_artifact=expected["artifact"],
+            )
+            body = {
+                "edition": trusted,
+                "marker": evidence.marker,
+                "agreements": evidence.agreements,
+                "result": recomputed,
+            }
+            _require(canonical_json_bytes(body) + b"\n" == line)
+            verified += recomputed["pairs"]
+        _require(not records.read(1) and not original.read(1))
+    _require(verified == 2 * edition.units and edition.digest() == trusted)
+    _require(_complete(results, edition, deadline) == result_hash.hexdigest() == evidence.results)
+    _require(_complete(agreements, edition, deadline) == agreement_hash.hexdigest() == evidence.agreements)
+    _require(_complete(active, edition, deadline) == active_sha)
+    return verified
