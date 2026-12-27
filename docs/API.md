@@ -1403,7 +1403,7 @@ cheat. At a million units of 24 rows each comparison takes minutes, the program'
 ### `check_population`
 
 ```python
-check_population(run: Run) -> PhaseResult
+check_population(run: Run, *, private_hourly: stream_correction.Request | None = None) -> PhaseResult
 ```
 
 After preconditions and before deciding any unit, every attempt writes and fsyncs a fresh `results_started` ledger
@@ -1780,8 +1780,21 @@ After interruption between a sparse intake ledger append and checkpoint save, re
 as the same operator and call `stream_correction.resume_phase(run, trusted_event=event_hash)`
 with the independently recorded event hash. A committed reservation or failure leaves
 the previous successful phase in place. Retry acquisition with a fresh budget check.
-This development path ends after both readers agree. Corrected decisions and replacement
-promotion are disabled.
+After both readers agree, pass a fresh request to `check_population` as `private_hourly`.
+Use the independently held head after comparison, the original promotion pins, the original
+delivery and the remaining deadline. The operator replays the predecessor, checks shared
+rules and frames, then commits a fresh start before computing corrected results.
+The transition records data and verdict changes per claim. Both decision lines must
+match byte for byte outside the independently frozen selection.
+
+Use `stream_successor.recompute(store, ledger, trusted, request, work, workers=n)` with
+a read-only store, the independently held terminal head, the original request bindings,
+a remaining deadline, reserved capacity and empty private scratch outside the store.
+This reruns the predecessor and corrected calculations and checks the transition.
+Recover a synced success with `stream_successor.resume_terminal(run, request, trusted_event=event_hash)`
+as the original operator. A pre-start failure can use `resume_phase`. An unresolved
+start blocks another attempt, including after a crash that left partial results.
+Corrected publication remains disabled.
 
 For other profiles the operation works as follows.
 

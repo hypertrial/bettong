@@ -2,6 +2,8 @@
 
 ## 3.0.0.dev0
 
+- Recompute both private hourly editions and check every corrected decision against frozen truth.
+
 - Stage exact synthetic correction files from pinned sparse edits for independent reader comparison.
 
 - Stream exact evidence CSVs on demand for newly opted-in frozen synthetic hourly contracts.

@@ -41,6 +41,7 @@ from bettong import (
     stream_plan,
     stream_readers,
     stream_selection,
+    stream_successor,
 )
 from bettong.audit import FRAME_KIND, build_audit, gate_failures
 from bettong.canonical import (
@@ -627,7 +628,16 @@ def _phase[**P](
         run.ledger.verify(run.state.ledger_head)
         opening = stream_plan.active(run._opened_contract) and phase == "open_correction"
         continuing = not opening and stream_plan.delta_mode(run._opened_contract)
-        if continuing:
+        successor = continuing and phase == "check_population"
+        if not successor and not opening:
+            native.require(kwargs.get("private_hourly") is None, "native_unsupported")
+        if successor:
+            request = kwargs.get("private_hourly")
+            native.require(isinstance(request, stream_correction.Request), "native_unsupported")
+            assert isinstance(request, stream_correction.Request)
+            stream_successor.preflight(run, request)
+            native.require(run.state.counters == run.usage.to_dict())
+        elif continuing:
             stream_correction.require_opening(run, phase)
             native.require(run.state.counters == run.usage.to_dict())
         elif opening:
@@ -758,8 +768,14 @@ def _phase[**P](
             finally:
                 _charge_runtime(run)
             _require_contract_identity(run)
-            if continuing:
+            if continuing and not successor:
                 stream_correction.require_opening(run, phase)
+            if successor:
+                native.require(
+                    run._stream_marker is not None
+                    and run.ledger.head() == run._judged_on
+                    and run.store.get_pointer("stream_latest") == run.state.digests["supersedes"]
+                )
             checkpoint = phase + "_charge" if continuing else None
             if phase == "build_publication_candidate" and "stream_candidate" in result.outputs:
                 checkpoint = "stream_checkpoint"
@@ -849,6 +865,9 @@ def _phase[**P](
                 return
             if continuing:
                 # A failed attempt must also survive a crash after its ledger append.
+                if successor and run._stream_marker is not None:
+                    native.require(run.ledger.head() == run._judged_on)
+                    run.state = replace(run.state, ledger_head=run._judged_on)
                 run._judged_on = run.state.ledger_head
                 run.state = replace(run.state, counters=run.usage.to_dict())
                 run.state.save(run.state_path)
@@ -2454,19 +2473,37 @@ def _begin_results(run: Run) -> _Attempt:
     return run._attempt
 
 
-def _stream_check(run: Run) -> PhaseResult:
-    """Start only the first complete exposure. History-dependent attempts require streaming history."""
+def _stream_check(run: Run, request: stream_correction.Request | None) -> PhaseResult:
+    """Start a first exposure or a fully bound synthetic data correction."""
     pins = dict(run.state.digests)
-    native.require("example" in pins and "supersedes" not in pins, "native_unsupported")
+    native.require(
+        "example" in pins and ("supersedes" in pins) == (request is not None), "native_unsupported"
+    )
     _check_sources_on_disk(run.folder, run.contract)
     _check_second_identity(run)
     native.require(not _restrictions(run), "native_unsupported")
     run.store.check_asset(pins["example"])
     run.store.check_asset(pins["registry"])
     events = _events_of(run.ledger, run.contract["investigation"])
-    native.require(
-        not any(e["phase"] in ("results_started", "open_correction") for e in events), "native_unsupported"
-    )
+    deadline = time.monotonic() + min(3600.0, _time_left(run))
+    earlier = None
+    if request is not None:
+        deadline = min(deadline, request.deadline)
+        with Store(run.store.root, readonly=True) as reader:
+            earlier = stream_successor.predecessor(
+                reader,
+                events,
+                run.contract,
+                pins,
+                request,
+                run.workers.count,
+                deadline,
+            )
+    else:
+        native.require(
+            not any(e["phase"] in ("results_started", "open_correction") for e in events),
+            "native_unsupported",
+        )
     comparison = next(
         (
             e
@@ -2491,6 +2528,8 @@ def _stream_check(run: Run) -> PhaseResult:
         started = run.store.put_asset(
             {"version": bettong.__version__, "contract": run.contract, "sources": pins["sources"]}
         )
+        if request is not None:
+            stream_successor.preflight(run, request)
         outputs = stream_decisions.marker_outputs(run.contract, pins, started, comparison["hash"])
         head = _append(
             run.ledger,
@@ -2513,14 +2552,24 @@ def _stream_check(run: Run) -> PhaseResult:
         run.state.digests,
         begin,
         workers=run.workers.count,
-        deadline=time.monotonic() + min(3600.0, _time_left(run)),
+        deadline=deadline,
     )
     native.require(run._stream_marker is not None and run.state.digests == pins)
+    if earlier is not None:
+        value = stream_successor.transition(
+            run.store,
+            earlier,
+            {**pins, **outputs, "results_started": run._stream_marker},
+            run.contract,
+            deadline,
+        )
+        outputs["stream_transition"] = run.store.put_asset(value)
+        native.require(time.monotonic() < deadline)
     return PhaseResult("check_population", outputs, counts)
 
 
 @_phase
-def check_population(run: Run) -> PhaseResult:
+def check_population(run: Run, *, private_hourly: stream_correction.Request | None = None) -> PhaseResult:
     """Check every claim of every unit that is not missing, a pack of units at a time, and store the asset
     "evidence".
 
@@ -2576,7 +2625,7 @@ def check_population(run: Run) -> PhaseResult:
     and every phase.
     """
     if stream_plan.active(run.contract):
-        return _stream_check(run)
+        return _stream_check(run, private_hourly)
     rules = _rules(run)
     # The claims are the contract's: an index of units that names none would leave every pair unchecked.
     claims = sorted(claim["id"] for claim in run.contract["claims"])
