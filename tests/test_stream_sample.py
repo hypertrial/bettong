@@ -183,3 +183,172 @@ def test_reference_streams_one_shot_long_unit():
         tracemalloc.stop()
     assert result == (line("daily-max", "SAT"), line("daily-mean", "SAT"))
     assert peak < 2_000_000
+
+
+@pytest.fixture
+def coordinator(monkeypatch):
+    import time
+    from pathlib import Path
+
+    from bettong import stream_sample
+    from bettong.stream import Part, ReaderOutput
+    from bettong.stream_phase import Edition, Evidence, FrozenPart
+
+    parts = tuple(
+        Part("a" * 64, f"p{i}", "hourly", 1, 0, f"u{i}", f"u{i}", "b" * 64, "c" * 64) for i in (1, 2)
+    )
+    edition = Edition("a" * 64, "d" * 64, tuple(FrozenPart(p, "e" * 64) for p in parts), 2, 0)
+    evidence = Evidence("1" * 64, "2" * 64, "3" * 64)
+    reader = ReaderOutput(Path("/synthetic"), {"daily": "b" * 64, "hourly": "c" * 64})
+
+    def check(
+        directory,
+        path,
+        expected,
+        profile,
+        selected,
+        start,
+        deadline,
+        selection,
+        answers,
+        checks,
+        decision_sha256,
+    ):
+        assert decision_sha256 == "9" * 64
+        selected = list(selected)
+        for i in selected:
+            selection.update(f"{start + i}".encode())
+            answers.update(b"both claims")
+        return len(selected)
+
+    monkeypatch.setattr(stream_sample, "_check_part", check)
+
+    def make(e=evidence, candidate="4" * 64, head="5" * 64, salt="6" * 64):
+        return stream_sample.Sample(
+            edition, edition.digest(), e, candidate, head, salt, time.monotonic() + 30, None
+        )
+
+    return make, reader, evidence
+
+
+def test_sample_requires_each_part_once_in_order_and_binds_receipt(coordinator):
+    from pathlib import Path
+
+    from bettong.canonical import digest_of
+
+    make, reader, evidence = coordinator
+    sample = make()
+    sample.part(0, reader, Path("/ignored"), "9" * 64)
+    sample.part(1, reader, Path("/ignored"), "9" * 64)
+    receipt = sample.receipt()
+    assert receipt["units"] == 2 and receipt["pairs"] == 4
+    assert all(v == {"attempted": 2, "completed": 2, "excluded": 0} for v in receipt["by_claim"].values())
+    assert receipt["binding"] == digest_of(
+        [sample.trusted, "4" * 64, "5" * 64, evidence.agreements, evidence.marker, evidence.results]
+    )
+    assert receipt["salt"] == "6" * 64
+    with pytest.raises(ValidationError):
+        sample.receipt()
+
+
+@pytest.mark.parametrize("fault", ["partial", "reordered", "repeated", "source"])
+def test_sample_rejects_incomplete_reordered_repeated_or_unbound_part(coordinator, fault):
+    from pathlib import Path
+
+    from bettong.stream import ReaderOutput
+
+    make, reader, _ = coordinator
+    sample = make()
+    if fault == "partial":
+        sample.part(0, reader, Path("/ignored"), "9" * 64)
+        with pytest.raises(ValidationError):
+            sample.receipt()
+    else:
+        if fault == "repeated":
+            sample.part(0, reader, Path("/ignored"), "9" * 64)
+        if fault == "source":
+            reader = ReaderOutput(reader.directory, {"daily": "0" * 64, "hourly": "c" * 64})
+        with pytest.raises(ValidationError):
+            sample.part(1 if fault == "reordered" else 0, reader, Path("/ignored"), "9" * 64)
+    with pytest.raises(ValidationError):
+        sample.receipt()
+
+
+def test_sample_binding_changes_with_committed_evidence(coordinator):
+    from dataclasses import replace
+
+    make, _, evidence = coordinator
+    baseline = make().bound
+    assert make(candidate="7" * 64).bound != baseline
+    assert make(head="7" * 64).bound != baseline
+    for field in ("agreements", "marker", "results"):
+        assert make(e=replace(evidence, **{field: "7" * 64})).bound != baseline
+
+
+def test_transient_unselected_decision_substitution_rejected_before_final_hash(tmp_path, monkeypatch):
+    import time
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from bettong import stream_sample
+    from bettong.stream import Part, ReaderOutput
+    from bettong.stream_phase import Edition, Evidence, FrozenPart
+
+    directory = tmp_path / "reader"
+    directory.mkdir(mode=0o700)
+    units = ["a/day", "b/day"]
+    pq.write_table(
+        pa.table({"unit": units, "mean": ["1.0"] * 2, "max": ["1.0"] * 2}), directory / "daily.parquet"
+    )
+    hourly = [(unit, hour, value, flag) for unit in units for hour, value, flag in hours()]
+    pq.write_table(
+        pa.table(
+            {name: [row[i] for row in hourly] for i, name in enumerate(("unit", "hour", "value", "flag"))}
+        ),
+        directory / "hourly.parquet",
+    )
+    original = b"".join(line for unit in units for line in reference(unit, "1.0", "1.0", hours()))
+    lines = original.splitlines(keepends=True)
+    # The second unit is not sampled: alter its verdict, changing Lean eligibility.
+    lines[2] = lines[2].replace(b"\tSAT\t", b"\tUNKNOWN\t", 1)
+    altered = b"".join(lines)
+    assert altered != original
+    artifact = tmp_path / "decisions.tsv.zst"
+    with pa.output_stream(str(artifact), compression="zstd") as output:
+        output.write(original)
+    physical = artifact.read_bytes()
+    physical_sha = hashlib.sha256(physical).hexdigest()
+    part = Part("a" * 64, "p1", "hourly", 2, 48, units[0], units[1], "b" * 64, "c" * 64)
+    edition = Edition("a" * 64, "d" * 64, (FrozenPart(part, "e" * 64),), 2, 48)
+    evidence = Evidence("1" * 64, "2" * 64, "3" * 64)
+    monkeypatch.setattr(stream_sample, "ordinals", lambda *args: iter([0]))
+    real_check = stream_sample._check_part
+    primary = ReaderOutput(directory, {"daily": "b" * 64, "hourly": "c" * 64})
+    baseline = stream_sample.Sample(
+        edition, edition.digest(), evidence, "4" * 64, "5" * 64, "6" * 64, time.monotonic() + 30, None
+    )
+    baseline.part(0, primary, artifact, hashlib.sha256(original).hexdigest())
+
+    def replace_temporarily(*args, **kwargs):
+        with pa.output_stream(str(artifact), compression="zstd") as output:
+            output.write(altered)
+        try:
+            return real_check(*args, **kwargs)
+        finally:
+            artifact.write_bytes(physical)
+
+    monkeypatch.setattr(stream_sample, "_check_part", replace_temporarily)
+    sample = stream_sample.Sample(
+        edition, edition.digest(), evidence, "4" * 64, "5" * 64, "6" * 64, time.monotonic() + 30, None
+    )
+    with pytest.raises(ValidationError):
+        sample.part(
+            0,
+            ReaderOutput(directory, {"daily": "b" * 64, "hourly": "c" * 64}),
+            artifact,
+            hashlib.sha256(original).hexdigest(),
+        )
+    assert hashlib.sha256(artifact.read_bytes()).hexdigest() == physical_sha
+    with pytest.raises(ValidationError):
+        sample.receipt()

@@ -95,10 +95,12 @@ class _Hours:
             self.block = next(self.blocks, None) if n == len(ids) else batch.slice(n)
 
 
-def _lines(source: Any) -> Iterator[bytes]:
+def _lines(source: Any, digest: Any = None) -> Iterator[bytes]:
     """Split bounded decompression blocks on LF only and reject a partial tail."""
     tail = b""
     while chunk := source.read(262144):
+        if digest is not None:
+            digest.update(chunk)
         lines = (tail + chunk).split(b"\n")
         tail = lines.pop()
         _require(len(tail) < 2048 and max(map(len, lines), default=0) < 2048)
@@ -117,7 +119,10 @@ def _check_part(
     selection: Any,
     answers: Any,
     checks: CertificateChecks | None = None,
+    decision_sha256: str | None = None,
 ) -> int:
+    _require(decision_sha256 is None or _hash(decision_sha256))
+    digest = hashlib.sha256() if decision_sha256 is not None else None
     chosen = next(selected, None)
     matched = rows = 0
     previous = ""
@@ -126,7 +131,7 @@ def _check_part(
         pq.ParquetFile(directory / "hourly.parquet") as hourly,
         pa.input_stream(str(artifact), compression="zstd") as source,
     ):
-        decisions = _lines(source)
+        decisions = _lines(source, digest)
         cursor = _Hours(hourly, deadline)
         for batch in daily.iter_batches(batch_size=8192, use_threads=False):
             _require(time.monotonic() < deadline and rows + len(batch) <= expected)
@@ -179,7 +184,117 @@ def _check_part(
         _require(
             rows == expected and chosen is None and cursor.block is None and next(decisions, None) is None
         )
+    _require(digest is None or digest.hexdigest() == decision_sha256)
     return matched
+
+
+class Sample:
+    """Coordinate an ordered sample over already authenticated part assets.
+
+    The caller must authenticate each reader and replayed artifact against the
+    committed evidence, and reconcile those bindings before accepting a receipt.
+    """
+
+    def __init__(
+        self,
+        edition: Edition,
+        trusted: str,
+        evidence: Evidence,
+        candidate: str,
+        head: str,
+        salt: str,
+        deadline: float,
+        checker_engine: Engine | None,
+    ) -> None:
+        _require(0 < deadline - time.monotonic() <= 3600 and edition.digest() == trusted)
+        _require(
+            all(
+                _hash(x)
+                for x in (candidate, head, salt, evidence.agreements, evidence.marker, evidence.results)
+            )
+        )
+        if checker_engine is not None:
+            _require(
+                checker_engine.sha256 == edition.engine
+                and all(f.part.profile == "hourly" for f in edition.parts)
+            )
+        self.edition, self.trusted, self.candidate, self.head = edition, trusted, candidate, head
+        self.salt, self.deadline = salt, deadline
+        self.bound = digest_of(
+            [trusted, candidate, head, evidence.agreements, evidence.marker, evidence.results]
+        )
+        self.draw = ordinals(edition.units, self.bound, salt)
+        self.next_index = next(self.draw, None)
+        self.offset = self.completed = self.index = 0
+        self.selected, self.answers = hashlib.sha256(), hashlib.sha256()
+        self.checks = CertificateChecks(checker_engine, deadline) if checker_engine else None
+        self.closed = False
+
+    def part(self, index: int, primary: ReaderOutput, path: Path, decision_sha256: str) -> None:
+        try:
+            _require(
+                not self.closed and type(index) is int and index == self.index and _hash(decision_sha256)
+            )
+            _require(index < len(self.edition.parts) and time.monotonic() < self.deadline)
+            part = self.edition.parts[index].part
+            _require(primary.sources == part.fields()["sources"])
+            start, stop = self.offset, self.offset + part.units
+
+            def in_part() -> Iterator[int]:
+                while self.next_index is not None and self.next_index < stop:
+                    _require(self.next_index >= start)
+                    yield self.next_index - start
+                    self.next_index = next(self.draw, None)
+
+            self.completed += _check_part(
+                primary.directory,
+                path,
+                part.units,
+                part.profile,
+                in_part(),
+                start,
+                self.deadline,
+                self.selected,
+                self.answers,
+                self.checks,
+                decision_sha256,
+            )
+            self.offset = stop
+            self.index += 1
+        except BaseException:
+            self.closed = True
+            raise
+
+    def receipt(self) -> dict[str, Any]:
+        try:
+            _require(not self.closed and time.monotonic() < self.deadline)
+            _require(self.index == len(self.edition.parts) and self.offset == self.edition.units)
+            _require(self.next_index is None and self.completed == target(self.edition.units))
+            lean_receipt = self.checks.receipt() if self.checks else None
+            completed = self.completed
+            result: dict[str, Any] = {
+                "algorithm": _ALGORITHM,
+                "lean": lean_receipt,
+                "candidate": self.candidate,
+                "head": self.head,
+                "population": self.trusted,
+                "binding": self.bound,
+                "salt": self.salt,
+                "selected": self.selected.hexdigest(),
+                "reference": self.answers.hexdigest(),
+                "units": completed,
+                "pairs": 2 * completed,
+                "by_claim": {
+                    name: {"attempted": completed, "completed": completed, "excluded": 0}
+                    for name in ("daily-max", "daily-mean")
+                },
+                "exclusions": [],
+            }
+            self.closed = True
+            return result
+        except BaseException:
+            self.closed = True
+            raise
 
 
 def check_sample(
@@ -197,33 +312,12 @@ def check_sample(
     checker_engine: Engine | None = None,
 ) -> dict[str, Any]:
     """Check both claims for every selected ordinal after full replay of these assets."""
-    _require(0 < deadline - time.monotonic() <= 3600 and edition.digest() == trusted)
-    _require(
-        all(_hash(x) for x in (candidate, head, salt, evidence.agreements, evidence.marker, evidence.results))
-    )
-    if checker_engine is not None:
-        _require(
-            checker_engine.sha256 == edition.engine and all(f.part.profile == "hourly" for f in edition.parts)
-        )
-    checks = CertificateChecks(checker_engine, deadline) if checker_engine else None
+    sample = Sample(edition, trusted, evidence, candidate, head, salt, deadline, checker_engine)
     _private(results.parent)
     _require(_complete(results, edition, deadline) == evidence.results)
     entries = _validated(edition, trusted, readers, agreements, evidence.agreements, deadline)
-    bound = digest_of([trusted, candidate, head, evidence.agreements, evidence.marker, evidence.results])
-    draw = ordinals(edition.units, bound, salt)
-    next_index = next(draw, None)
-    offset = completed = 0
-    selected = hashlib.sha256()
-    answers = hashlib.sha256()
     manifest = hashlib.sha256()
     files = []
-
-    def in_part(start: int, stop: int) -> Iterator[int]:
-        nonlocal next_index
-        while next_index is not None and next_index < stop:
-            _require(next_index >= start)
-            yield next_index - start
-            next_index = next(draw, None)
 
     with results.open("rb") as stream:
         for i, (primary, row) in enumerate(entries):
@@ -244,42 +338,12 @@ def check_sample(
             sha = _digest(path, part.units * 2048)
             _require(sha == result["artifact"]["sha256"])
             files.append((path, sha))
-            completed += _check_part(
-                primary.directory,
-                path,
-                part.units,
-                part.profile,
-                in_part(offset, offset + part.units),
-                offset,
-                deadline,
-                selected,
-                answers,
-                checks,
-            )
-            offset += part.units
+            sample.part(i, primary, path, result.get("decision_sha256"))
         _require(not stream.read(1) and manifest.hexdigest() == evidence.results)
-    _require(next_index is None and completed == target(edition.units) and offset == edition.units)
-    lean_receipt = checks.receipt() if checks else None
+    receipt = sample.receipt()
     _reconcile(edition, entries, files, deadline)
     _require(
         _complete(results, edition, deadline) == evidence.results
         and _complete(agreements, edition, deadline) == evidence.agreements
     )
-    return {
-        "algorithm": _ALGORITHM,
-        "lean": lean_receipt,
-        "candidate": candidate,
-        "head": head,
-        "population": trusted,
-        "binding": bound,
-        "salt": salt,
-        "selected": selected.hexdigest(),
-        "reference": answers.hexdigest(),
-        "units": completed,
-        "pairs": 2 * completed,
-        "by_claim": {
-            name: {"attempted": completed, "completed": completed, "excluded": 0}
-            for name in ("daily-max", "daily-mean")
-        },
-        "exclusions": [],
-    }
+    return receipt
