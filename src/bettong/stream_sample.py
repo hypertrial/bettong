@@ -11,7 +11,7 @@ import hashlib
 import struct
 import time
 from collections.abc import Iterable, Iterator
-from itertools import groupby
+from itertools import groupby, islice
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +20,9 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from bettong.canonical import canonical_json_bytes, digest_of, loads_strict
+from bettong.engine import Engine
 from bettong.stream import ReaderOutput, _digest, _hash, _private, _require
+from bettong.stream_lean import CertificateChecks
 from bettong.stream_phase import _LINE, Edition, Evidence, _complete, _reconcile, _validated
 from bettong.stream_reference import reference
 
@@ -114,6 +116,7 @@ def _check_part(
     deadline: float,
     selection: Any,
     answers: Any,
+    checks: CertificateChecks | None = None,
 ) -> int:
     chosen = next(selected, None)
     matched = rows = 0
@@ -133,39 +136,45 @@ def _check_part(
                 _require(chosen >= rows)
                 offsets.append(chosen - rows)
                 chosen = next(selected, None)
-            daily_rows = batch.take(pa.array(offsets, type=pa.int64()))
-            keys = daily_rows.column(0).to_pylist()
-            groups = groupby(cursor.through(last, keys), key=lambda row: row[0])
-            current = next(groups, None)
-            offset = 0
+            positions = set(offsets)
+            requests = []
             for i in range(len(batch)):
                 first, second = next(decisions, None), next(decisions, None)
                 if not first or not second:
                     _require(False)
                     raise AssertionError
-                if offset == len(offsets) or offsets[offset] != i:
-                    continue
+                lean = checks.allocate(first, second) if checks else ()
+                if i in positions or lean:
+                    requests.append((i, first, second, lean))
+            daily_rows = batch.take(pa.array([r[0] for r in requests], type=pa.int64()))
+            keys = daily_rows.column(0).to_pylist()
+            groups = groupby(cursor.through(last, keys), key=lambda row: row[0])
+            current = next(groups, None)
+            for offset, (i, first, second, lean) in enumerate(requests):
                 unit = keys[offset]
                 _require(previous < unit and (current is None or current[0] >= unit))
                 present = current is not None and current[0] == unit
                 values = () if current is None or current[0] != unit else current[1]
-                result = reference(
-                    unit,
-                    daily_rows.column(1)[offset].as_py(),
-                    daily_rows.column(2)[offset].as_py(),
-                    ((hour, value, flag) for _, hour, value, flag in values),
-                    profile=profile,
-                )
+                mean = daily_rows.column(1)[offset].as_py()
+                maximum = daily_rows.column(2)[offset].as_py()
+                hours = ((hour, value, flag) for _, hour, value, flag in values)
+                if checks and lean:
+                    bounded = tuple(islice(hours, 25))
+                    _require(len(bounded) == 24)
+                    result = reference(unit, mean, maximum, bounded, profile=profile)
+                    checks.submit(unit, mean, maximum, bounded, result, lean)
+                else:
+                    result = reference(unit, mean, maximum, hours, profile=profile)
                 _require((first + b"\n", second + b"\n") == result)
-                selection.update(canonical_json_bytes([start + rows + i, unit]) + b"\n")
-                for line in result:
-                    answers.update(line)
-                offset += 1
-                matched += 1
+                if i in positions:
+                    selection.update(canonical_json_bytes([start + rows + i, unit]) + b"\n")
+                    for line in result:
+                        answers.update(line)
+                    matched += 1
                 previous = unit
                 if present:
                     current = next(groups, None)
-            _require(current is None and offset == len(offsets))
+            _require(current is None)
             rows += len(batch)
         _require(
             rows == expected and chosen is None and cursor.block is None and next(decisions, None) is None
@@ -185,12 +194,18 @@ def check_sample(
     head: str,
     salt: str,
     deadline: float,
+    checker_engine: Engine | None = None,
 ) -> dict[str, Any]:
     """Check both claims for every selected ordinal after full replay of these assets."""
     _require(0 < deadline - time.monotonic() <= 3600 and edition.digest() == trusted)
     _require(
         all(_hash(x) for x in (candidate, head, salt, evidence.agreements, evidence.marker, evidence.results))
     )
+    if checker_engine is not None:
+        _require(
+            checker_engine.sha256 == edition.engine and all(f.part.profile == "hourly" for f in edition.parts)
+        )
+    checks = CertificateChecks(checker_engine, deadline) if checker_engine else None
     _private(results.parent)
     _require(_complete(results, edition, deadline) == evidence.results)
     entries = _validated(edition, trusted, readers, agreements, evidence.agreements, deadline)
@@ -239,10 +254,12 @@ def check_sample(
                 deadline,
                 selected,
                 answers,
+                checks,
             )
             offset += part.units
         _require(not stream.read(1) and manifest.hexdigest() == evidence.results)
     _require(next_index is None and completed == target(edition.units) and offset == edition.units)
+    lean_receipt = checks.receipt() if checks else None
     _reconcile(edition, entries, files, deadline)
     _require(
         _complete(results, edition, deadline) == evidence.results
@@ -250,6 +267,7 @@ def check_sample(
     )
     return {
         "algorithm": _ALGORITHM,
+        "lean": lean_receipt,
         "candidate": candidate,
         "head": head,
         "population": trusted,
