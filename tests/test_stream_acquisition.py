@@ -851,3 +851,41 @@ def test_failed_full_recompute_cannot_return_sample_receipt(committed, monkeypat
         stream_decisions.check_sampled_results(
             store, lab.ledger, head, work, workers=1, deadline=time.monotonic() + 30
         )
+
+
+def test_reader_wave_shrinks_before_launch_under_joint_cap(setup, lifecycle, monkeypatch):
+    import time
+    from dataclasses import replace
+
+    from bettong import stream_lifecycle, stream_readers
+
+    lab, _, _ = setup
+    with lab.open() as run:
+        prepare(lab, run)
+        pins = run.state.digests
+        original = stream_lifecycle._edition(run.contract, run.folder, run.store, pins)
+        (first,) = original.parts
+        second = replace(
+            first, part=replace(first.part, part="p002", first="S/2023-01-02", last="S/2023-01-02")
+        )
+        edition = replace(original, parts=(first, second), units=2)
+        monkeypatch.setattr(stream_lifecycle, "_edition", lambda *args: edition)
+        monkeypatch.setattr(
+            stream_readers, "execute_wave", lambda *a, **kw: pytest.fail("over-budget wave launched")
+        )
+        run.store.max_total_bytes = run.store._used + 60_000_000
+
+        def decode(workers):
+            return stream_lifecycle.run_phase(
+                "decode_population",
+                run.contract,
+                run.folder,
+                run.store,
+                pins,
+                workers=workers,
+                deadline=time.monotonic() + 60,
+            )
+
+        assert decode(2) == decode(1)
+        assert lifecycle.calls == ["primary"] * 4
+        assert not any((run.store.root / "scratch").iterdir())

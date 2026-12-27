@@ -1,5 +1,8 @@
 """Authenticate the frozen native reader inventory before any execution."""
 
+from __future__ import annotations
+
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -10,8 +13,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +62,16 @@ def _absolute_file(path: str, expected: str, *, executable: bool = False) -> Non
     require((end.st_dev, end.st_ino) == (opened.st_dev, opened.st_ino), "native_binding_invalid")
 
 
-def _reader(folder: Path, item: Any) -> str:
+def _reader(folder: Path, item: Any, checked: dict[str, str]) -> str:
+    def check(path: str, digest: str, *, executable: bool = False) -> None:
+        if path in checked:
+            require(checked[path] == digest, "native_binding_invalid")
+            if executable:
+                require(os.access(path, os.X_OK), "native_binding_invalid")
+        else:
+            _absolute_file(path, digest, executable=executable)
+            checked[path] = digest
+
     require(
         type(item) is dict and item.keys() == {"command", "executable", "files", "dependencies"},
         "native_binding_invalid",
@@ -70,7 +83,7 @@ def _reader(folder: Path, item: Any) -> str:
     )
     require(not path_problem(command[1], set()) and not command[1].startswith("-"), "native_binding_invalid")
     require(_sha(item["executable"]), "native_binding_invalid")
-    _absolute_file(command[0], item["executable"], executable=True)
+    check(command[0], item["executable"], executable=True)
     require(type(files) is list and bool(files), "native_binding_invalid")
     seen: set[str] = set()
     for entry in files:
@@ -100,7 +113,7 @@ def _reader(folder: Path, item: Any) -> str:
         )
         require(entry["path"] not in dependencies_seen, "native_binding_invalid")
         dependencies_seen.add(entry["path"])
-        _absolute_file(entry["path"], entry["sha256"])
+        check(entry["path"], entry["sha256"])
     return str(scripts[0])
 
 
@@ -119,8 +132,9 @@ def validate(contract: Mapping[str, Any], folder: Path) -> dict[str, Any]:
             and spec["schema"] == "bettong.hourly-readers/1",
             "native_binding_invalid",
         )
-        primary_hash = _reader(folder, spec["primary"])
-        second_hash = _reader(folder, spec["second"])
+        checked: dict[str, str] = {}
+        primary_hash = _reader(folder, spec["primary"], checked)
+        second_hash = _reader(folder, spec["second"], checked)
         frozen = contract["second_reader"]
         require(
             primary_hash != second_hash
@@ -262,6 +276,100 @@ def execute(
         raise AssertionError("unreachable") from None
 
 
+_wave_local = threading.local()
+
+
+class _Wave:
+    """Coordinate process groups so cancellation cannot race a new launch."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.processes: set[subprocess.Popen[Any]] = set()
+
+    def start(self, launch: Callable[[], subprocess.Popen[Any]]) -> subprocess.Popen[Any]:
+        with self.lock:
+            require(not self.cancelled, "native_binding_invalid")
+            process = launch()
+            self.processes.add(process)
+            return process
+
+    def finished(self, process: subprocess.Popen[Any]) -> None:
+        with self.lock:
+            self.processes.discard(process)
+
+    def cancel(self) -> None:
+        with self.lock:
+            self.cancelled = True
+            for process in self.processes:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def execute_wave(
+    contract: Mapping[str, Any],
+    folder: Path,
+    jobs: tuple[tuple[Path, Path, Part], ...],
+    *,
+    role: str,
+    deadline: float,
+) -> list[ReaderOutput]:
+    """Execute up to six independently confined readers with all-or-nothing results.
+
+    Callers must reserve the aggregate storage before launching the wave.
+    """
+    require(type(jobs) is tuple and 1 <= len(jobs) <= 6, "native_binding_invalid")
+    require(role in ("primary", "second"), "native_binding_invalid")
+    require(type(deadline) in (int, float) and math.isfinite(deadline), "native_binding_invalid")
+    require(0 < deadline - time.monotonic() <= 3600, "native_binding_invalid")
+    previous_part = previous_key = ""
+    directories: set[Path] = set()
+    for job in jobs:
+        require(type(job) is tuple and len(job) == 3, "native_binding_invalid")
+        source, output, part = job
+        require(
+            isinstance(source, Path) and isinstance(output, Path) and isinstance(part, Part),
+            "native_binding_invalid",
+        )
+        part.fields()
+        require(part.part > previous_part and part.first > previous_key, "native_binding_invalid")
+        require(
+            source.parent == output.parent and source.parent.resolve() not in directories,
+            "native_binding_invalid",
+        )
+        directories.add(source.parent.resolve())
+        previous_part, previous_key = part.part, part.last
+
+    wave = _Wave()
+
+    def run(job: tuple[Path, Path, Part]) -> ReaderOutput:
+        try:
+            source, output, part = job
+            _wave_local.current = wave
+            return execute(contract, folder, source, output, role=role, part=part, deadline=deadline)
+        except BaseException:
+            wave.cancel()
+            raise
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs))
+    try:
+        futures = [executor.submit(run, job) for job in jobs]
+        results = [future.result(timeout=max(0, deadline - time.monotonic())) for future in futures]
+        require(time.monotonic() <= deadline, "native_binding_invalid")
+        return results
+    except concurrent.futures.TimeoutError:
+        wave.cancel()
+        require(False, "native_binding_invalid")
+        raise AssertionError("unreachable") from None
+    except BaseException:
+        wave.cancel()
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
 def _launch(
     contract: Mapping[str, Any],
     folder: Path,
@@ -271,6 +379,7 @@ def _launch(
     limit: int,
     deadline: float,
 ) -> None:
+    wave: _Wave | None = getattr(_wave_local, "current", None)
     role = job["role"]
     require(sys.platform == "darwin" and role in ("primary", "second"), "native_binding_invalid")
     output = job_dir / "output"
@@ -302,29 +411,36 @@ def _launch(
     policy.chmod(0o400)
     remaining = deadline - time.monotonic()
     require(0 < remaining <= 3600, "native_binding_invalid")
-    process = subprocess.Popen(
-        [
-            "/usr/bin/sandbox-exec",
-            "-f",
-            str(policy),
-            reader["command"][0],
-            "-I",
-            "-B",
-            "-S",
-            "-c",
-            _BOOTSTRAP,
-            str(limit),
-            str(program / reader["command"][1]),
-            str(job_file),
-        ],
-        cwd=job_dir,
-        env={"LANG": "C", "LC_ALL": "C"},
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+
+    def start() -> subprocess.Popen[Any]:
+        require(time.monotonic() < deadline, "native_binding_invalid")
+        return subprocess.Popen(
+            [
+                "/usr/bin/sandbox-exec",
+                "-f",
+                str(policy),
+                reader["command"][0],
+                "-I",
+                "-B",
+                "-S",
+                "-c",
+                _BOOTSTRAP,
+                str(limit),
+                str(program / reader["command"][1]),
+                str(job_file),
+            ],
+            cwd=job_dir,
+            env={"LANG": "C", "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    process = wave.start(start) if wave is not None else start()
     try:
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "native_binding_invalid")
         code = process.wait(timeout=remaining)
     except BaseException:
         try:
@@ -333,6 +449,9 @@ def _launch(
             pass
         process.wait()
         raise
+    finally:
+        if wave is not None:
+            wave.finished(process)
     require(code == 0 and time.monotonic() <= deadline, "native_binding_invalid")
     require(validate(contract, folder) == spec, "native_binding_invalid")
     program_sha256(program, reader["files"])

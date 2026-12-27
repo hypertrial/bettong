@@ -88,12 +88,16 @@ def sample(tmp_path):
         dest = folder / f"part-{index:06d}"
         dest.mkdir(mode=0o700)
         path = dest / "decisions.tsv.zst"
+        logical = hashlib.sha256()
         with pa.output_stream(str(path), compression="zstd") as stream:
             for key in keys:
-                stream.write(output(key, "daily-max") + output(key, "daily-mean"))
+                pair = output(key, "daily-max") + output(key, "daily-mean")
+                logical.update(pair)
+                stream.write(pair)
         results.append(
             {
                 "part": part.part,
+                "decision_sha256": logical.hexdigest(),
                 "roots": roots,
                 "artifact": {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
             }

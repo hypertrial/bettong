@@ -340,7 +340,7 @@ class _Prepared:
             files.add(self.decisions.name)
         _require({item.name for item in self.decisions.parent.iterdir()} == files)
         result = _validate(
-            reply, job.part, self.request, job.second is not None, self.decisions, job.compression
+            reply, job.part, self.request, job.agreement is None, self.decisions, job.compression
         )
         if job.agreement is not None:
             _require(
@@ -361,10 +361,13 @@ class _Prepared:
         return result
 
 
-def _prepare(job: Job, stage: Path) -> _Prepared:
+def _prepare(job: Job, stage: Path, *, inspecting: bool = False) -> _Prepared:
     part, primary, second, agreement = job.part, job.primary, job.second, job.agreement
     compression, replay, trusted_artifact = job.compression, job.replay, job.trusted_artifact
-    _require((second is None) == (agreement is not None))
+    if inspecting:
+        _require(second is None and agreement is None and compression is None)
+    else:
+        _require((second is None) == (agreement is not None))
     _require(replay is None or agreement is not None)
     _require(compression is None or type(compression) is int and compression in (1, 3, 5))
     _require((trusted_artifact is not None) == (compression is not None and replay is not None))
@@ -376,7 +379,7 @@ def _prepare(job: Job, stage: Path) -> _Prepared:
     request = canonical_json_bytes(
         {
             "schema": "bettong.stream/1",
-            "operation": job.operation,
+            "operation": "inspect" if inspecting else job.operation,
             **part.fields(),
             "primary": str(primary.directory),
             "second": str(second.directory) if second else None,
@@ -473,6 +476,27 @@ def _batch_replies(
     return responses
 
 
+def inspect_batch(
+    engine: Engine,
+    items: tuple[tuple[Part, ReaderOutput], ...],
+    work: Path,
+    *,
+    deadline: float,
+    parallel: Parallelism,
+) -> list[tuple[dict[str, str], int]]:
+    """Inspect primary columns only. Never return agreement receipts for a single reader."""
+    _require(type(items) is tuple and 1 <= len(items) <= 100 and type(parallel) is Parallelism)
+    _require(
+        all(
+            type(item) is tuple and len(item) == 2 and type(item[0]) is Part and type(item[1]) is ReaderOutput
+            for item in items
+        )
+    )
+    jobs = tuple(Job(part, primary) for part, primary in items)
+    checked = _execute(engine, jobs, work, deadline, batch=True, parallel=parallel, inspecting=True)
+    return [(row["roots"], row["largest"]) for row in checked]
+
+
 def execute_batch(
     engine: Engine, jobs: tuple[Job, ...], work: Path, *, deadline: float, parallel: Parallelism | None = None
 ) -> list[dict[str, Any]]:
@@ -487,6 +511,7 @@ def _execute(
     deadline: float,
     *,
     batch: bool,
+    inspecting: bool = False,
     parallel: Parallelism | None = None,
 ) -> list[dict[str, Any]]:
     _require(0 < deadline - time.monotonic() <= 3600)
@@ -516,7 +541,7 @@ def _execute(
                     if batch:
                         folder = stage / f"job-{i:03d}"
                         folder.mkdir(mode=0o700)
-                    items.append(_prepare(job, folder))
+                    items.append(_prepare(job, folder, inspecting=inspecting))
                 if batch:
                     replies = _batch_replies(engine, stage, items, deadline, parallel)
                 else:
@@ -524,7 +549,7 @@ def _execute(
                 _require(installed_proof(engine) == proof)
                 results = [item.validate(reply) for item, reply in zip(items, replies, strict=True)]
                 _require(time.monotonic() <= deadline)
-                if jobs[0].operation == "decide":
+                if not inspecting and jobs[0].operation == "decide":
                     for i, item in enumerate(items):
                         dest = work
                         if batch:

@@ -1651,7 +1651,13 @@ def _stream_phase(run: Run, phase: str) -> PhaseResult:
     if phase == "compare_readers":
         seconds = min(seconds, run.contract["second_reader"]["timeout_seconds"])
     outputs, counts = stream_lifecycle.run_phase(
-        phase, run.contract, run.folder, run.store, run.state.digests, deadline=time.monotonic() + seconds
+        phase,
+        run.contract,
+        run.folder,
+        run.store,
+        run.state.digests,
+        workers=run.workers.count,
+        deadline=time.monotonic() + seconds,
     )
     return PhaseResult(phase, outputs, counts)
 
