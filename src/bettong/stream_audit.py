@@ -3,7 +3,7 @@
 import hashlib
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,14 @@ def audit_suffix(events: list[dict[str, Any]], seq: int) -> bool:
     return all(event["phase"] == "build_audit_report" for event in events[seq:])
 
 
+def qualification_suffix(events: list[dict[str, Any]], seq: int) -> bool:
+    """Only the latest successful audit and attempts to qualify it may follow."""
+    suffix = events[seq:]
+    while suffix and suffix[-1]["phase"] == "qualify_investigation":
+        suffix.pop()
+    return bool(suffix and suffix[-1]["status"] == "ok" and audit_suffix(suffix, 0))
+
+
 def build(
     store: Store,
     ledger: Ledger,
@@ -64,13 +72,18 @@ def build(
     window: str,
     example: Mapping[str, Any],
     restrictions: list[dict[str, Any]],
+    select: Callable[[Path, Path, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Build a private first-exposure projection, with no claim about prior editions."""
     _require(type(window) is str and bool(window.strip()) and len(window) <= 4096)
     _require(not restrictions)
     events = ledger.events()
     contract, pins, marker, manifest = stream_decisions._anchor(store, events, terminal)
-    _require(audit_suffix(events, terminal["seq"]))
+    _require(
+        audit_suffix(events, terminal["seq"])
+        if select is None
+        else qualification_suffix(events, terminal["seq"])
+    )
     edition = retained_edition(contract, store, pins)
     headline = Headline(contract)
     claims = {
@@ -105,7 +118,15 @@ def build(
             headline.claims[name]["fits_wider"] += wider[name]
 
     count, _ = stream_decisions._recompute(
-        store, ledger, terminal, work, workers, deadline, sample=False, observe=account
+        store,
+        ledger,
+        terminal,
+        work,
+        workers,
+        deadline,
+        sample=False,
+        observe=account,
+        select=select,
     )
     _require(count == edition.units * 2 and ledger.events() == events)
     for name in _CLAIMS:
@@ -150,7 +171,13 @@ def build(
 
 
 def admit(
-    store: Store, contract: Mapping[str, Any], pins: Mapping[str, str], workers: int, deadline: float
+    store: Store,
+    contract: Mapping[str, Any],
+    pins: Mapping[str, str],
+    workers: int,
+    deadline: float,
+    *,
+    extra: int = 0,
 ) -> int:
     """Bound simultaneous private input, compressed answer and protocol file copies."""
     from bettong.errors import PolicyDeniedError
@@ -172,7 +199,7 @@ def admit(
     width = min(workers, len(columns), 8)
     while True:
         try:
-            store._reserve(width * (maximum + answer + 131072) + 131072)
+            store._reserve(extra + width * (maximum + answer + 131072) + 131072)
             return width
         except PolicyDeniedError as error:
             if error.code != "store_cap_exceeded" or width == 1:

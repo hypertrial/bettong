@@ -13,7 +13,7 @@ import hashlib
 import time
 from typing import Any
 
-from bettong.canonical import canonical_json_bytes
+from bettong.canonical import canonical_json_bytes, loads_strict
 from bettong.engine import Engine, installed_proof
 from bettong.leanbridge import check_lines, check_program
 from bettong.stream import _require
@@ -21,6 +21,51 @@ from bettong.stream_certificates import questions
 
 _LIMIT = 10000
 _CLAIMS = ("daily-max", "daily-mean")
+
+
+def regression_coverage(records: list[dict[str, Any]]) -> dict[str, int]:
+    """Refuse omitted questions before sending worked or golden records to ask_second."""
+    ordinary = wider = 0
+    for record in records:
+        decision = loads_strict(record["derivation"]["payload"])
+        _require(len(decision["readings"]) == 1)
+        reading = decision["readings"][0]
+        _require(reading["id"] == "kept-hours")
+        verdict = decision["verdict"]
+        _require(record["verdict"] in (verdict, "UNAVAILABLE"))
+        if verdict == "UNKNOWN":
+            _require(
+                reading["result"] == "undecided"
+                and reading["reason"]
+                in (
+                    "missing_value",
+                    "missing_key",
+                    "repeated_key",
+                    "unexpected_records",
+                    "no_records",
+                    "unlisted_code",
+                    "nothing_selected",
+                    "no_row",
+                    "repeated_row",
+                    "not_a_number",
+                )
+            )
+            _require(reading["certificate"] is None and reading["wider"] is None)
+            continue
+        _require(verdict in ("SAT", "UNSAT") and reading["certificate"] is not None)
+        _require(reading["result"] == ("fits" if verdict == "SAT" else "fails"))
+        ordinary += 1
+        outer = reading["wider"]
+        if verdict == "UNSAT":
+            _require(
+                isinstance(outer, dict)
+                and outer["result"] in ("fits", "fails")
+                and outer["certificate"] is not None
+            )
+            wider += 1
+        else:
+            _require(outer is None)
+    return {"cases": len(records), "ordinary": ordinary, "wider": wider}
 
 
 class CertificateChecks:

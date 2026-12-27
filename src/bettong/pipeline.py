@@ -10,6 +10,7 @@ import math
 import os
 import pickle
 import re
+import sqlite3
 import tempfile
 import time
 from bisect import bisect_right
@@ -36,6 +37,7 @@ from bettong import (
     stream_lifecycle,
     stream_plan,
     stream_readers,
+    stream_selection,
 )
 from bettong.audit import FRAME_KIND, build_audit, gate_failures
 from bettong.canonical import (
@@ -116,7 +118,7 @@ from bettong.ledger import (
     build_attestation,
     verify_attestation,
 )
-from bettong.policy import Policy, Usage, can_promote
+from bettong.policy import Policy, Usage, _publication_policy, _regression_failures, can_promote
 from bettong.publication import (
     FIELDS,
     FormatterAdapter,
@@ -126,7 +128,7 @@ from bettong.publication import (
     lab_result,
     validate_manifest,
 )
-from bettong.regression import NegativeControl, check_golden, qualify, run_negative_controls
+from bettong.regression import NegativeControl, RegressionCase, check_golden, qualify, run_negative_controls
 from bettong.rules import MAX_CLAIM_CELLS, Rules, claim_cells, solver_work
 from bettong.schemas import raise_problems, validate_author_draft, validate_instance
 from bettong.second import (
@@ -313,6 +315,7 @@ class Run:
     # The re-decider's program, as this phase resolved and hashed it; None until the phase first starts it.
     _program: str | None = field(default=None, init=False, repr=False)
     _attempt: _Attempt | None = field(default=None, init=False, repr=False)
+    _stream_lean: dict[str, dict[str, int]] = field(default_factory=dict, init=False, repr=False)
     _stream_marker: str | None = field(default=None, init=False, repr=False)
     _opened_contract: dict[str, Any] = field(init=False, repr=False)
 
@@ -597,6 +600,7 @@ def _phase[**P](
         run.ledger.verify(run.state.ledger_head)
         run._action = f"run {run._opened_contract['mode']}"  # exploratory findings are tagged in the ledger
         run._kept, run._judged_on, run._then, run._aside, run._program = {}, None, None, False, None
+        run._stream_lean = {}
         inputs = {"contract": run.state.contract_content_sha256}
         if phase in (
             "review_contradictions",
@@ -659,6 +663,7 @@ def _phase[**P](
                             *stream_lifecycle.PHASES,
                             "check_population",
                             "build_audit_report",
+                            "qualify_investigation",
                         ),
                         "native_unsupported",
                     )
@@ -1417,6 +1422,20 @@ def _check_example_verdicts(run: Run) -> None:
     """
     example, read = _ingest_example(run)
     rules = _rules(run)
+    if stream_plan.active(run.contract):
+        actual = {
+            sha: [
+                (
+                    row["unit_ref"],
+                    row["table"],
+                    [row["values"][name] for name in rules.tables[row["table"]].fields],
+                )
+                for row in rows
+            ]
+            for sha, rows in read.items()
+        }
+        if changed := _example_differences(rules, example, actual, "regression"):
+            raise _mismatch(changed)
     under = replayer(run.contract)._replace(second=_second_checker(run))
     declared: list[dict[str, Any]] = []
     found = []
@@ -1451,7 +1470,7 @@ def _check_example_verdicts(run: Run) -> None:
             found.append(f"cases[{at}]: verdict")
     if found:
         raise _mismatch(found)
-    _check_certificates(run, under, declared)
+    _check_certificates(run, under, declared, "example")
 
 
 def _worked_facts(run: Run) -> dict[str, Any] | None:
@@ -3286,13 +3305,27 @@ def build_audit_report(run: Run, *, window: str) -> PhaseResult:
 
 def _stream_first_audit(run: Run, window: str) -> PhaseResult:
     """Rebuild only the initial hourly exposure. Keep the legacy pack path separate."""
+    report = _stream_projection(run, window)
+    outputs = {"stream_audit": run.store.put_asset(report)}
+    return PhaseResult(
+        "build_audit_report",
+        outputs,
+        {name: report[name] for name in ("counts", "claims", "headline", "failures")},
+    )
+
+
+def _stream_projection(
+    run: Run, window: str, *, selection: stream_selection.Selection | None = None
+) -> dict[str, Any]:
     from bettong import stream_audit
 
     terminal = next(_proofs(run, "check_population"), None)
     native.require(terminal is not None and run._judged_on is not None, "native_unsupported")
     assert terminal is not None
     native.require(
-        stream_audit.audit_suffix(run.ledger.events(), terminal["seq"]),
+        (stream_audit.audit_suffix if selection is None else stream_audit.qualification_suffix)(
+            run.ledger.events(), terminal["seq"]
+        ),
         "native_unsupported",
     )
     deadline = time.monotonic() + min(3600.0, _time_left(run))
@@ -3304,7 +3337,10 @@ def _stream_first_audit(run: Run, window: str) -> PhaseResult:
     restrictions = _restrictions(run)
     head = {"seq": terminal["seq"], "hash": terminal["hash"]}
     with Store(run.store.root, readonly=True) as reader:
-        workers = stream_audit.admit(run.store, run.contract, run.state.digests, run.workers.count, deadline)
+        extra = 0 if selection is None else stream_selection.scratch_bytes(selection.expected)
+        workers = stream_audit.admit(
+            run.store, run.contract, run.state.digests, run.workers.count, deadline, extra=extra
+        )
         with tempfile.TemporaryDirectory(dir=run.store.root.parent) as temp:
             report = stream_audit.build(
                 reader,
@@ -3316,6 +3352,7 @@ def _stream_first_audit(run: Run, window: str) -> PhaseResult:
                 window=window,
                 example=example,
                 restrictions=restrictions,
+                select=selection.part if selection is not None else None,
             )
     native.require(
         report["contract_content_sha256"] == run.state.contract_content_sha256
@@ -3324,12 +3361,62 @@ def _stream_first_audit(run: Run, window: str) -> PhaseResult:
         and time.monotonic() < deadline
     )
     _check_sources_on_disk(run.folder, run.contract)
-    outputs = {"stream_audit": run.store.put_asset(report)}
-    return PhaseResult(
-        "build_audit_report",
-        outputs,
-        {name: report[name] for name in ("counts", "claims", "headline", "failures")},
+    return report
+
+
+def _stream_qualify(run: Run, golden_path: Path) -> PhaseResult:
+    """Check the first hourly exposure. A passing receipt cannot authorize publication."""
+    native.require("x_stream_truth" in run.contract["extensions"], "native_unsupported")
+    prior = next(_proofs(run, "build_audit_report"), None)
+    native.require(prior is not None and run._judged_on is not None)
+    assert prior is not None
+    native.require("stream_audit" in run.state.digests, "audit_mismatch")
+    receipt = run.state.digests["stream_audit"]
+    latest = next(e for e in reversed(run.ledger.events()) if e["phase"] == "build_audit_report")
+    native.require(prior == latest and prior["outputs"] == {"stream_audit": receipt})
+    signed = _load(run, "stream_audit")
+    native.require(signed["schema"] == "bettong.hourly-first-audit/1")
+    results, _, _ = _regression_checks(run, golden_path)
+    expected = signed["verdict_totals"]["UNSAT"]
+    run.store._reserve(stream_selection.scratch_bytes(expected))
+    deadline = time.monotonic() + min(3600, _time_left(run))
+    try:
+        with (
+            tempfile.TemporaryDirectory(dir=run.store.root.parent) as temp,
+            closing(
+                stream_selection.Selection(run.contract, Path(temp) / "review.sqlite", expected, deadline)
+            ) as selection,
+        ):
+            report = _stream_projection(run, signed["frame"]["window"], selection=selection)
+            native.require(
+                digest_of(report) == receipt and canonical_json_bytes(report) == canonical_json_bytes(signed),
+                "audit_mismatch",
+            )
+            entries = selection.entries()
+    except sqlite3.Error as error:
+        raise BlockedError(
+            "Review index unavailable.",
+            code="not_qualified",
+            next_action="Check scratch capacity and repeat qualification.",
+        ) from error
+    declared, failures = _publication_policy(run.contract, run.policy)
+    failures.extend(report["failures"])
+    failures.extend(_regression_failures(results, run.contract if declared else None))
+    native.require(run.store.get_asset(receipt) == signed)
+    review_digest = run.store.put_asset(entries)
+    results.update(
+        schema="bettong.hourly-first-qualification/1",
+        contract=run.state.contract_content_sha256,
+        audit=receipt,
+        results=report["inputs"]["stream_results"],
+        review=review_digest,
+        head=run._judged_on,
+        replay=report["counts"]["processed"],
+        failures=failures,
     )
+    run._kept = {"stream_qualification": run.store.put_asset(results), "review": review_digest}
+    _stop_on(failures, "not_qualified", "Inspect the streaming qualification and repeat the failed checks.")
+    return PhaseResult("qualify_investigation", run._kept, results)
 
 
 def _needs_verdicts(run: Run) -> bool:
@@ -3478,15 +3565,19 @@ def qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult:
     _check_sources_on_disk(run.folder, run.contract)
     if _has_example(run.contract):
         _check_example_verdicts(run)
+    if stream_plan.active(run.contract):
+        return _stream_qualify(run, golden_path)
     results = _evaluate(run, "qualification", golden_path)
     entries = review.select_entries(run.contract, _review_records(run, _load(run, "audit")))
     run._kept["review"] = run.store.put_asset(entries)
     return PhaseResult("qualify_investigation", run._kept, results)
 
 
-def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
-    """Compute every result that can be computed again, store them as the output name, and stop on a failure."""
-    audit, checker = _checked_audit(run), run.adapters.checker
+def _regression_checks(
+    run: Run, golden_path: Path
+) -> tuple[dict[str, Any], list[RegressionCase], dict[str, int]]:
+    """Run both regression sets, including the installed engine for native claims."""
+    checker = run.adapters.checker
     readings = {claim["id"]: len(claim.get("readings", ())) for claim in run.contract["claims"]}
     if checker is None and not all(readings.values()):
         raise checker_missing()
@@ -3532,6 +3623,17 @@ def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
         ]
         if cases:
             results["native_controls"] = native.check_regression(run.contract, control_rows, goals)
+    if stream_plan.active(run.contract):
+        native.require(run._stream_lean.keys() == {"example", "golden"})
+        results["regression_lean"] = dict(run._stream_lean)
+    return results, list(golden), readings
+
+
+def _evaluate(run: Run, name: str, golden_path: Path) -> dict[str, Any]:
+    """Compute every result that can be computed again, store them as the output name, and stop on a failure."""
+    audit = _checked_audit(run)
+    results, golden, readings = _regression_checks(run, golden_path)
+    controls = results["controls"]
     packs = _evidence(run, audit)
     failures: list[dict[str, str]] | None = None
     replayed = 0
@@ -3616,7 +3718,7 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
             else:
                 record = _check_unit(run, rules, claim_id, unit, items, {sha256: source})
             verdicts.setdefault(claim_id, {})[unit] = record["verdict"]
-    _check_certificates(run, under, declared)
+    _check_certificates(run, under, declared, "golden")
     if native.active(run.contract):
         native.check_regression(
             run.contract,
@@ -3626,8 +3728,25 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
     return verdicts
 
 
-def _check_certificates(run: Run, under: Replayer, declared: list[dict[str, Any]]) -> None:
+def _check_certificates(run: Run, under: Replayer, declared: list[dict[str, Any]], kind: str) -> None:
     """Check example and golden certificates with the same independent program and solver budget."""
+    if stream_plan.active(run.contract):
+        from bettong.stream_lean import regression_coverage
+
+        coverage = regression_coverage(declared)
+        engine = native.binding(run.contract)
+        command = (str(engine.path.with_name("bettong-check")),)
+        checker = run.contract["extensions"]["x_native"]["checker"]
+        check_program(command, checker)
+        _charge_solver(run, len(declared))
+        pinned = under._replace(
+            second=(command, run.contract["solver"]["timeout_seconds"], time.monotonic() + _time_left(run))
+        )
+        for refused in ask_second(dict(enumerate(declared)), pinned).values():
+            raise refused
+        check_program(command, checker)
+        native.require(native.binding(run.contract) == engine)
+        run._stream_lean[kind] = coverage
     if under.second is not None and declared:
         _charge_solver(run, len(declared))
         for refused in ask_second(dict(enumerate(declared)), under).values():

@@ -118,6 +118,31 @@ class GateResult:
     failures: tuple[dict[str, str], ...]
 
 
+def _publication_policy(
+    contract: Mapping[str, Any], policy: Policy
+) -> tuple[Policy | None, list[dict[str, str]]]:
+    """Apply the same contract and publication policy gates across evidence formats."""
+    failures: list[dict[str, str]] = []
+    declared = None
+    try:
+        declared = Policy.from_contract(contract)
+    except BettongError as error:
+        failures.append(failure_from(error))
+    if declared is not None and policy != declared:
+        failures.append(
+            _failure("contract_mismatch", "Use Policy.from_contract on the contract being promoted.")
+        )
+    if getattr(policy, "publish_enabled", False) is not True or (declared and not declared.publish_enabled):
+        failures.append(
+            _failure("publish_disabled", "Set policy.publish to true in a new contract version, or stop.")
+        )
+    if declared is not None and contract["mode"] == "exploratory":
+        failures.append(
+            _failure("exploratory_not_promotable", "Freeze the contract and run the investigation under it.")
+        )
+    return declared, failures
+
+
 def can_promote(
     contract: Mapping[str, Any],
     audit: Mapping[str, Any],
@@ -150,24 +175,7 @@ def can_promote(
     comes from a separate session and matches the claim digest (promote_publication checks this), that the
     audit's frame is the real unit list, and that budgets were kept.
     """
-    failures: list[dict[str, str]] = []
-    declared = None
-    try:
-        declared = Policy.from_contract(contract)
-    except BettongError as error:
-        failures.append(failure_from(error))
-    if declared is not None and policy != declared:
-        failures.append(
-            _failure("contract_mismatch", "Use Policy.from_contract on the contract being promoted.")
-        )
-    if getattr(policy, "publish_enabled", False) is not True or (declared and not declared.publish_enabled):
-        failures.append(
-            _failure("publish_disabled", "Set policy.publish to true in a new contract version, or stop.")
-        )
-    if declared is not None and contract["mode"] == "exploratory":
-        failures.append(
-            _failure("exploratory_not_promotable", "Freeze the contract and run the investigation under it.")
-        )
+    declared, failures = _publication_policy(contract, policy)
     valid_contract = None if declared is None else contract
     try:
         validate_instance("audit-report", audit)

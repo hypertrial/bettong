@@ -331,6 +331,7 @@ def _recompute(
     *,
     sample: bool,
     observe: Callable[[Row, Path], None] | None = None,
+    select: Callable[[Path, Path, Row], None] | None = None,
 ) -> tuple[int, Row | None]:
     _require(store.readonly and 0 < deadline - time.monotonic() <= 3600)
     stream._private(work)
@@ -390,9 +391,12 @@ def _recompute(
                 count += reply["pairs"]
                 if observe is not None:
                     observe(reply, _raw(store, result["artifact"]["sha256"]))
-                if sampling is not None:
+                if sampling is not None or select is not None:
                     artifact = _raw(store, result["artifact"]["sha256"])
-                    sampling.part(index, job.primary, artifact, result["decision_sha256"])
+                    if select is not None:
+                        select(job.primary.directory, artifact, reply)
+                    if sampling is not None:
+                        sampling.part(index, job.primary, artifact, result["decision_sha256"])
                     _require(job.primary.inventory(job.part) == row["readers"][0])
                     _require(stream._digest(artifact, job.part.units * 2048) == result["artifact"]["sha256"])
     receipt = sampling.receipt() if sampling is not None else None

@@ -1493,7 +1493,7 @@ first exposure of the daily mean and maximum. The private `stream_audit` asset u
 documents and worked example. A fresh replay verifies each pair before the report counts verdicts,
 reasons, wider fits and decisions with gaps. The phase returns counts, claims, headline and gate
 failures. A successful audit can report a failed gate. Only audit retries may follow the decision
-before a rebuild. Streaming corrections, restricted sources, qualification, promotion and kit export
+before a rebuild. Streaming corrections, restricted sources, promotion and kit export
 remain unsupported. Reader staging uses at most six separate sandboxed processes and reduces
 concurrency when the joint reservation exceeds the store cap.
 
@@ -1548,6 +1548,18 @@ contains the facts used to build the audit.
 ```python
 qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult
 ```
+
+For the closed hourly development profile, qualification requires frozen `x_stream_truth`.
+It rechecks the documents and worked cases, golden cases, controls and installed proof,
+runs the packaged checker on the worked and golden certificates, recomputes every decision
+and compares the entire rebuilt audit with the latest successful audit. For each contradiction
+it checks both answers against the independent reference and reconstructs the review entries
+from exact source values. A private, size-limited index sorts full group membership hashes.
+Only the selected entries and group digests persist in `review`. The `stream_qualification`
+receipt binds these to the results, contract, audit and pre-qualification ledger head.
+It grants no attestation or promotion authority. A verifier still has to draw a fresh
+post-commit sample, repeat the independent read and all required checks on the candidate.
+The remaining description covers the evidence-pack path.
 
 Runs every gate that needs no attestation, and stores the assets `qualification` and `review`. Retrieve the latter with `run.store.get_asset(run.state.digests["review"])`. See [REVIEW.md](REVIEW.md) for selection and the review gate. Every phase from here on counts again
 from the packs of evidence, and never trusts a stored count. A record of another source than the run acquired, or an evidence asset that is not an index of packs, is

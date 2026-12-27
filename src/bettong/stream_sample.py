@@ -78,7 +78,9 @@ class _Hours:
         self.block = next(self.blocks, None)
         self.deadline = deadline
 
-    def through(self, last: str, selected: list[str]) -> Iterator[tuple[str, str, str, str]]:
+    def through(
+        self, last: str, selected: list[str], daily_keys: pa.Array | None = None
+    ) -> Iterator[tuple[str, str, str, str]]:
         keys = pa.array(selected, type=pa.string())
         while self.block is not None:
             _require(time.monotonic() < self.deadline)
@@ -89,6 +91,8 @@ class _Hours:
                 n = pc.sum(pc.less_equal(ids, last)).as_py()
             if not n:
                 break
+            if daily_keys is not None:
+                _require(pc.all(pc.is_in(ids.slice(0, n), value_set=daily_keys)).as_py() is True)
             if selected:
                 kept = batch.slice(0, n).filter(pc.is_in(ids.slice(0, n), value_set=keys))
                 yield from zip(*(c.to_pylist() for c in kept.columns), strict=True)
