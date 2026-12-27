@@ -27,7 +27,16 @@ from types import TracebackType
 from typing import Any, Concatenate, Protocol, Self, cast
 
 import bettong
-from bettong import findings, native, privacy, review, stream_lifecycle, stream_plan, stream_readers
+from bettong import (
+    findings,
+    native,
+    privacy,
+    review,
+    stream_decisions,
+    stream_lifecycle,
+    stream_plan,
+    stream_readers,
+)
 from bettong.audit import FRAME_KIND, build_audit, gate_failures
 from bettong.canonical import (
     canonical_json_bytes,
@@ -304,6 +313,7 @@ class Run:
     # The re-decider's program, as this phase resolved and hashed it; None until the phase first starts it.
     _program: str | None = field(default=None, init=False, repr=False)
     _attempt: _Attempt | None = field(default=None, init=False, repr=False)
+    _stream_marker: str | None = field(default=None, init=False, repr=False)
     _opened_contract: dict[str, Any] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -599,9 +609,16 @@ def _phase[**P](
         ):
             run._judged_on = run.ledger.head() or {}
         run._attempt = None
+        run._stream_marker = None
+        committed: RunState | None = None
         run._started = time.monotonic()
 
         def append(outputs: Mapping[str, str], error: BettongError | None = None) -> dict[str, Any]:
+            if run._stream_marker is not None:
+                inputs["results_started"] = run._stream_marker
+                if error is not None:
+                    # No subprocess failure can prove a zero-decision attempt.
+                    outputs = {**outputs, "decided": run.store.put_asset({"decided": None})}
             if run._attempt is not None:
                 inputs["results_started"] = run._attempt.marker
                 if error is not None:
@@ -620,6 +637,7 @@ def _phase[**P](
             )
 
         def attempt() -> PhaseResult:
+            nonlocal committed
             try:
                 _require_contract_identity(run)
                 if _has_example(run.contract):
@@ -632,10 +650,15 @@ def _phase[**P](
                             raise _separate_session()
                 _require_role(phase, run.actor)
                 if stream_plan.active(run.contract):
-                    # The new profile has no supported evidence, history or
-                    # promotion route yet. Never fall through to the small reader.
+                    # Never pass a streaming edition to the small-frame evidence or promotion paths.
                     native.require(
-                        phase in ("register_sources", "acquire_sources", *stream_lifecycle.PHASES),
+                        phase
+                        in (
+                            "register_sources",
+                            "acquire_sources",
+                            *stream_lifecycle.PHASES,
+                            "check_population",
+                        ),
                         "native_unsupported",
                     )
                     run._judged_on = run.ledger.head() or {}
@@ -669,11 +692,29 @@ def _phase[**P](
                 digests = {**inputs, **result.outputs}
                 del digests["contract"]
                 state = replace(state, phase=phase, digests=digests)
+            if run._stream_marker is not None:
+                committed = state
             state.save(run.state_path)
             run.state = state
             return result
 
         def record(error: BettongError) -> None:
+            if committed is not None:
+                # The durable terminal already exists. Retry only the state write
+                # under its exact head and report the original persistence error.
+                with run.ledger.unchanged(committed.ledger_head or {}):
+                    committed.save(run.state_path)
+                    run.state = committed
+                return
+            if run._stream_marker is not None:
+                # A terminal append may have failed after writing the event.
+                # Never add a contradictory second terminal to the same start.
+                if any(
+                    e["phase"] == "check_population"
+                    and e["inputs"].get("results_started") == run._stream_marker
+                    for e in run.ledger.events()
+                ):
+                    return
             try:
                 run.state = replace(run.state, ledger_head=append(run._kept, error))
             finally:  # what was spent stays spent, even when the ledger refuses the event
@@ -684,6 +725,7 @@ def _phase[**P](
             return _guarded(phase, attempt, record, sensitive=lambda: _sensitive_phase(run, phase))
         finally:
             run._attempt = None
+            run._stream_marker = None
             run.workers.close()  # once the event is recorded: a Ctrl-C while they stop changes nothing in it
 
     return run_phase
@@ -2196,6 +2238,71 @@ def _begin_results(run: Run) -> _Attempt:
     return run._attempt
 
 
+def _stream_check(run: Run) -> PhaseResult:
+    """Start only the first complete exposure. History-dependent attempts require streaming history."""
+    pins = dict(run.state.digests)
+    native.require("example" in pins and "supersedes" not in pins, "native_unsupported")
+    _check_sources_on_disk(run.folder, run.contract)
+    _check_second_identity(run)
+    native.require(not _restrictions(run), "native_unsupported")
+    run.store.check_asset(pins["example"])
+    run.store.check_asset(pins["registry"])
+    events = _events_of(run.ledger, run.contract["investigation"])
+    native.require(
+        not any(e["phase"] in ("results_started", "open_correction") for e in events), "native_unsupported"
+    )
+    comparison = next(
+        (
+            e
+            for e in reversed(events)
+            if e["phase"] in ("register_sources", "acquire_sources", *stream_lifecycle.PHASES)
+        ),
+        None,
+    )
+    native.require(comparison is not None)
+    assert comparison is not None
+    native.require(
+        comparison["phase"] == "compare_readers"
+        and comparison["status"] == "ok"
+        and comparison["engine"] == native.binding(run.contract).sha256
+        and {**comparison["inputs"], **comparison["outputs"]}
+        == {"contract": run.state.contract_content_sha256, **pins}
+    )
+
+    def begin() -> str:
+        _require_contract_identity(run)
+        native.require(run.state.digests == pins and run._judged_on is not None)
+        started = run.store.put_asset(
+            {"version": bettong.__version__, "contract": run.contract, "sources": pins["sources"]}
+        )
+        outputs = stream_decisions.marker_outputs(run.contract, pins, started, comparison["hash"])
+        head = _append(
+            run.ledger,
+            run.contract,
+            run.actor,
+            "results_started",
+            run._action,
+            inputs={"contract": run.state.contract_content_sha256},
+            outputs=outputs,
+            expected_head=run._judged_on,
+        )
+        run._judged_on = head
+        run._stream_marker = str(head["hash"])
+        return run._stream_marker
+
+    outputs, counts = stream_decisions.decide(
+        run.contract,
+        run.folder,
+        run.store,
+        run.state.digests,
+        begin,
+        workers=run.workers.count,
+        deadline=time.monotonic() + min(3600.0, _time_left(run)),
+    )
+    native.require(run._stream_marker is not None and run.state.digests == pins)
+    return PhaseResult("check_population", outputs, counts)
+
+
 @_phase
 def check_population(run: Run) -> PhaseResult:
     """Check every claim of every unit that is not missing, a pack of units at a time, and store the asset
@@ -2252,6 +2359,8 @@ def check_population(run: Run) -> PhaseResult:
     is not the contract's, claim_invalid and the other errors of build_evidence), and the errors of the adapters
     and every phase.
     """
+    if stream_plan.active(run.contract):
+        return _stream_check(run)
     rules = _rules(run)
     # The claims are the contract's: an index of units that names none would leave every pair unchecked.
     claims = sorted(claim["id"] for claim in run.contract["claims"])

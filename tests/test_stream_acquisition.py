@@ -441,3 +441,205 @@ def test_stream_example_rejects_wrong_rows_without_legacy_reader(setup, lifecycl
             pipeline._read_example_twice(run)
         assert error.value.code == "worked_example_mismatch"
     assert roles == ["primary", "second"]
+
+
+@pytest.fixture
+def decisions(lifecycle, monkeypatch):
+    from bettong import stream, stream_phase
+
+    state = SimpleNamespace(run=None, fail=False, markers=[])
+    monkeypatch.setattr(pipeline, "_has_example", lambda contract: True)
+    monkeypatch.setattr(pipeline, "_read_example_twice", lambda run: ({"example": "verified"}, "4" * 64))
+    monkeypatch.setattr(pipeline, "_check_second_identity", lambda *args: None)
+
+    def dispatch(engine, jobs, work, start, deadline, parallel):
+        markers = [e for e in state.run.ledger.events() if e["phase"] == "results_started"]
+        assert len(markers) == 1
+        state.markers.append(markers[0])
+        if state.fail:
+            raise BettongError("ambiguous engine failure", code="engine_failed")
+        replies = []
+        for index, job in enumerate(jobs, start):
+            folder = work / f"part-{index:06d}"
+            folder.mkdir(mode=0o700)
+            data = b"compressed decision bytes"
+            (folder / "decisions.tsv.zst").write_bytes(data)
+            body = stream._agreement(job.part, job.agreement["roots"], job.agreement["largest"])
+            body.update(
+                schema="bettong.stream-result/1",
+                decisions="7" * 64,
+                decision_sha256="8" * 64,
+                counts={"daily-mean/SAT/": 1, "daily-max/SAT/": 1},
+            )
+            replies.append(
+                {
+                    **body,
+                    "digest": digest_of(body),
+                    "artifact": {
+                        "encoding": "zstd",
+                        "level": 3,
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "bytes": len(data),
+                    },
+                }
+            )
+        return replies
+
+    monkeypatch.setattr(stream_phase, "_dispatch", dispatch)
+    return state
+
+
+def ready_decisions(lab, run, state):
+    state.run = run
+    prepare(lab, run)
+    for phase in ("decode_population", "validate_population", "compare_readers"):
+        lab.phase(run, phase)
+
+
+def test_first_decision_marker_and_results_receipt(setup, decisions):
+    lab, _, _ = setup
+    with lab.open() as run:
+        ready_decisions(lab, run, decisions)
+        lab.phase(run, "check_population")
+        assert len(decisions.markers) == 1
+        marker = decisions.markers[0]
+        event = [e for e in run.ledger.events() if e["phase"] == "check_population" and e["status"] == "ok"][
+            -1
+        ]
+        assert event["inputs"]["results_started"] == marker["hash"]
+        assert "stream_results" in run.state.digests
+        assert run.store.get_pack(run.state.digests["stream_results"])
+        with pytest.raises(BettongError):
+            lab.phase(run, "check_population")
+        with pytest.raises(BettongError) as error:
+            lab.phase(run, "build_audit_report")
+        assert error.value.code == "native_unsupported"
+
+
+def test_ambiguous_dispatch_failure_records_unknown_and_blocks_retry(setup, decisions):
+    lab, _, _ = setup
+    with lab.open() as run:
+        ready_decisions(lab, run, decisions)
+        decisions.fail = True
+        with pytest.raises(BettongError):
+            lab.phase(run, "check_population")
+        events = [
+            e for e in run.ledger.events() if e["phase"] == "check_population" and e["status"] == "failed"
+        ]
+        assert len(events) == 1 and events[0]["inputs"]["results_started"] == decisions.markers[0]["hash"]
+        assert run.store.get_asset(events[0]["outputs"]["decided"]) == {"decided": None}
+        decisions.fail = False
+        with pytest.raises(BettongError):
+            lab.phase(run, "check_population")
+        assert len(decisions.markers) == 1
+
+
+def test_tampered_agreement_refused_before_results_marker(setup, decisions):
+    lab, _, _ = setup
+    with lab.open() as run:
+        ready_decisions(lab, run, decisions)
+        path = run.store._object("assets", run.state.digests["stream_agreements"] + ".jsonl")
+        path.chmod(0o600)
+        path.write_bytes(b"{}\n")
+        with pytest.raises(BettongError):
+            lab.phase(run, "check_population")
+        assert not decisions.markers
+        assert not any(e["phase"] == "results_started" for e in run.ledger.events())
+
+
+def test_ledger_head_race_before_decision_marker_prevents_dispatch(setup, decisions, monkeypatch):
+    from bettong import stream_decisions
+
+    lab, _, _ = setup
+    agreements = stream_decisions.agreements
+    with lab.open() as run:
+        ready_decisions(lab, run, decisions)
+
+        def race(*args, **kwargs):
+            yield from agreements(*args, **kwargs)
+            run.ledger.append(
+                {
+                    "investigation": run.contract["investigation"],
+                    "phase": "external",
+                    "actor": run.actor.to_dict(),
+                    "action": "external",
+                    "status": "ok",
+                    "engine": "b" * 64,
+                }
+            )
+
+        monkeypatch.setattr(stream_decisions, "agreements", race)
+        with pytest.raises(BettongError):
+            lab.phase(run, "check_population")
+        assert not decisions.markers
+        assert not any(e["phase"] == "results_started" for e in run.ledger.events())
+        assert "stream_results" not in run.state.digests
+
+
+def test_failed_recomparison_blocks_decisions_until_fresh_success(setup, decisions, lifecycle):
+    lab, _, _ = setup
+    with lab.open() as run:
+        ready_decisions(lab, run, decisions)
+        prior = dict(run.state.digests)
+        lifecycle.mismatch = True
+        with pytest.raises(BettongError):
+            lab.phase(run, "compare_readers")
+        assert run.state.digests == prior
+        with pytest.raises(BettongError):
+            lab.phase(run, "check_population")
+        assert not decisions.markers
+        assert not any(e["phase"] == "results_started" for e in run.ledger.events())
+        lifecycle.mismatch = False
+        lab.phase(run, "compare_readers")
+        lab.phase(run, "check_population")
+        assert len(decisions.markers) == 1
+        assert "stream_results" in run.state.digests
+
+
+def test_terminal_state_save_failure_repairs_without_reexecution(setup, decisions, monkeypatch):
+    from bettong.errors import ValidationError
+    from bettong.ledger import RunState
+
+    lab, _, _ = setup
+    original_save = RunState.save
+    failure = ValidationError("injected state save failure", code="write_failed")
+    hits = []
+    with lab.open() as run:
+        ready_decisions(lab, run, decisions)
+
+        def fail_once(state, path):
+            terminals = [
+                e for e in run.ledger.events() if e["phase"] == "check_population" and e["status"] == "ok"
+            ]
+            if terminals and not hits:
+                hits.append(terminals[0]["hash"])
+                raise failure
+            return original_save(state, path)
+
+        monkeypatch.setattr(RunState, "save", fail_once)
+        with pytest.raises(ValidationError) as error:
+            lab.phase(run, "check_population")
+        assert error.value is failure
+        assert len(hits) == 1
+        assert len(decisions.markers) == 1
+        terminals = [
+            e for e in run.ledger.events() if e["phase"] == "check_population" and e["status"] == "ok"
+        ]
+        assert len(terminals) == 1 and terminals[0]["hash"] == hits[0]
+        assert run.state.ledger_head == run.ledger.head()
+        assert run.state.phase == "check_population"
+        assert "stream_results" in run.state.digests
+    with lab.open() as reopened:
+        assert reopened.state.phase == "check_population"
+        assert reopened.state.ledger_head == reopened.ledger.head()
+        assert (
+            len(
+                [
+                    e
+                    for e in reopened.ledger.events()
+                    if e["phase"] == "check_population" and e["status"] == "ok"
+                ]
+            )
+            == 1
+        )
+        assert len(decisions.markers) == 1

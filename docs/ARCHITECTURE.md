@@ -415,9 +415,15 @@ example in separate jobs with per-source comparison. The sandbox grants read acc
 the interpreter and declared dependencies, system libraries and the Homebrew runtime tree. A whole-investigation supervisor must account for staging, reader programs,
 metadata and other storage alongside these local limits.
 
-Streaming activation currently ends at reader agreement. Further phases refuse this profile before the
-small-frame evidence writer or promotion path can run. Separate development operations exercise evaluation,
-reference and certificate checks, and replay. Their receipts carry
+For a first streaming attempt, the investigator authenticates the complete agreement pack and the latest
+reader generation before syncing the results marker under the expected ledger head. A failed comparison
+invalidates an older agreement. Bounded waves produce compressed decisions. The owner verifies and stores
+each artifact, then authenticates the ordered manifest and inputs again before recording success. A failure
+after a start leaves possible exposure in the ledger. A state-write failure after success can retry only that
+state write under the committed head.
+
+Repeated exposure, correction, audit and promotion remain blocked for this profile. Separate development
+operations exercise reference and certificate checks and replay. Their receipts carry
 no promotion authority. The optional version 2 batch envelope schedules up to eight concurrent native jobs
 within the supplied byte reservation. It returns ordered replies after joining each wave. The external
 supervisor must independently enforce the total memory, storage and elapsed time limits.
