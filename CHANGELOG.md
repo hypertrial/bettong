@@ -2,6 +2,8 @@
 
 ## 3.0.0.dev0
 
+- Rebuild corrected hourly audits and contradiction reviews against both editions.
+
 - Recompute both private hourly editions and check every corrected decision against frozen truth.
 
 - Stage exact synthetic correction files from pinned sparse edits for independent reader comparison.

@@ -354,7 +354,8 @@ def test_recovery_with_exhausted_budget_never_releases(tmp_path, monkeypatch):
     assert run._commit_pending
 
 
-def test_phase_charges_failed_post_append_before_reload(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_request", [False, True])
+def test_phase_charges_failed_post_append_before_reload(tmp_path, monkeypatch, with_request):
     from bettong import pipeline, stream_plan
     from bettong.ledger import RunState
     from bettong.policy import Usage
@@ -404,7 +405,17 @@ def test_phase_charges_failed_post_append_before_reload(tmp_path, monkeypatch):
             adapters=SimpleNamespace(formatter=None),
         )
 
-        def promote_publication(run):
+        request = (
+            stream_edition.Request(
+                stream_kit.Trust("a" * 64, "b" * 64, "c" * 64), clock[0] + 30, lambda _: None
+            )
+            if with_request
+            else None
+        )
+
+        def promote_publication(run, *, private_hourly=None):
+            assert private_hourly is request
+
             def fail_after_append():
                 clock[0] += 10
                 raise BettongError("delivery failed", code="write_failed")
@@ -416,7 +427,7 @@ def test_phase_charges_failed_post_append_before_reload(tmp_path, monkeypatch):
             )
 
         with pytest.raises(BettongError):
-            pipeline._phase(promote_publication)(run)
+            pipeline._phase(promote_publication)(run, private_hourly=request)
         reloaded = RunState.load(run.state_path)
         assert reloaded.phase == "attest_publication"
         assert reloaded.counters["runtime_seconds"] == policy.max_runtime_seconds

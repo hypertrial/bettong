@@ -1485,7 +1485,7 @@ and the errors of
 ### `build_audit_report`
 
 ```python
-build_audit_report(run: Run, *, window: str) -> PhaseResult
+build_audit_report(run: Run, *, window: str, private_hourly: stream_followup.Request | None = None) -> PhaseResult
 ```
 
 In the development hourly profile with a frozen `x_stream_inventory`, the operator can audit the
@@ -1547,7 +1547,7 @@ contains the facts used to build the audit.
 ### `qualify_investigation`
 
 ```python
-qualify_investigation(run: Run, *, golden_path: Path) -> PhaseResult
+qualify_investigation(run: Run, *, golden_path: Path, private_hourly: stream_followup.Request | None = None) -> PhaseResult
 ```
 
 For the closed hourly development profile, qualification requires frozen `x_stream_truth`.
@@ -1794,7 +1794,17 @@ This reruns the predecessor and corrected calculations and checks the transition
 Recover a synced success with `stream_successor.resume_terminal(run, request, trusted_event=event_hash)`
 as the original operator. A pre-start failure can use `resume_phase`. An unresolved
 start blocks another attempt, including after a crash that left partial results.
-Corrected publication remains disabled.
+For corrected audit, qualification, review sheets and findings, supply
+`private_hourly=stream_followup.Request(prior, terminal, head)` to each phase.
+Keep the comparison head in `prior` with the original promotion receipts, reservation
+and remaining deadline. Pass the independently recorded corrected decision event
+hash as `terminal`. Update `head` to the current trusted ledger hash after each step.
+Use an operator session for audit and qualification and an independent falsifier
+session for review. Each rebuild checks both editions against the transition.
+A blocked qualification retains its completed failure report, review selection and
+resource charge. It leaves the audit in place. Resume an interrupted state write
+with `stream_followup.resume(run, request)` under the committing actor, with the
+independently held hash of the new event as `head`. Corrected publication remains disabled.
 
 For other profiles the operation works as follows.
 
@@ -1817,9 +1827,9 @@ ok `freeze_contract` events, or None. Pure.
 ### Review and private exports
 
 ```python
-review_contradictions(run: Run, findings_path: Path) -> PhaseResult
+review_contradictions(run: Run, findings_path: Path, *, private_hourly: stream_followup.Request | None = None) -> PhaseResult
 record_finding(run: Run, finding_path: Path) -> PhaseResult
-review_sheets(run: Run, directory: Path) -> PhaseResult
+review_sheets(run: Run, directory: Path, *, private_hourly: stream_followup.Request | None = None) -> PhaseResult
 export_summary(run: Run, path: Path) -> PhaseResult
 export_kit(run: Run, out_dir: Path, *, allow_private: bool = False, workers: int | None = None) -> dict[str, str]
 ```

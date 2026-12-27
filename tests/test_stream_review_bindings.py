@@ -83,7 +83,8 @@ def test_rebuild_checks_before_and_after_every_review(monkeypatch, fault):
     monkeypatch.setattr(pipeline, "_check_sources_on_disk", lambda *args: None)
     monkeypatch.setattr(pipeline, "_check_example_verdicts", lambda *args: None)
 
-    def evaluate(run, golden, *, qualified, verification):
+    def evaluate(run, golden, *, qualified, verification, request):
+        assert request is None
         assert verification is None
         assert golden == "golden" and qualified == bound
         rebuilt = deepcopy(receipt)
@@ -149,7 +150,7 @@ def test_no_sheet_success_before_complete_private_install(tmp_path, monkeypatch,
         monkeypatch.setattr(pipeline.stream_plan, "active", lambda c: True)
         monkeypatch.setattr(pipeline, "_established", lambda *a: {})
         monkeypatch.setattr(pipeline, "_check_second_identity", lambda *a: None)
-        monkeypatch.setattr(pipeline, "_stream_selected", lambda r: ([entry], []))
+        monkeypatch.setattr(pipeline, "_stream_selected", lambda r, request: ([entry], []))
         monkeypatch.setattr(pipeline.review, "sheet", lambda c, e, r: {"entry": e})
         replace = pipeline.os.replace
 
