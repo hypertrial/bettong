@@ -34,6 +34,7 @@ from bettong import (
     privacy,
     review,
     stream_audit,
+    stream_correction,
     stream_decisions,
     stream_edition,
     stream_lifecycle,
@@ -611,7 +612,13 @@ def _phase[**P](
                 next_action="Close the run and reopen it to recover the committed candidate.",
             )
         run.ledger.verify(run.state.ledger_head)
-        if stream_plan.active(run._opened_contract) and _current(run) is not None:
+        opening = stream_plan.active(run._opened_contract) and phase == "open_correction"
+        if opening:
+            request = kwargs.get("private_hourly")
+            native.require(isinstance(request, stream_correction.Request), "native_unsupported")
+            assert isinstance(request, stream_correction.Request)
+            stream_correction.preflight(run, request)
+        elif stream_plan.active(run._opened_contract) and _current(run) is not None:
             raise PreconditionError(
                 "A private hourly edition has already been committed.",
                 code="edition_committed",
@@ -678,6 +685,7 @@ def _phase[**P](
                     native.require(
                         phase
                         in (
+                            "open_correction",
                             "register_sources",
                             "acquire_sources",
                             *stream_lifecycle.PHASES,
@@ -738,6 +746,8 @@ def _phase[**P](
                 checkpoint = "stream_checkpoint"
             elif phase == "attest_publication" and "stream_verification" in result.outputs:
                 checkpoint = "verification_checkpoint"
+            elif phase == "open_correction" and "stream_history" in result.outputs:
+                checkpoint = "correction_checkpoint"
             elif phase == "promote_publication" and "destination" in result.outputs:
                 checkpoint = "delivery_checkpoint"
                 # Delivery rereads both files after the durable decision. Count it
@@ -749,7 +759,7 @@ def _phase[**P](
                 run.state = replace(run.state, counters=run.usage.to_dict(), ledger_head=run._judged_on)
                 run.state.save(run.state_path)
                 result.outputs[checkpoint] = digest_of(asdict(run.state))
-                if checkpoint == "delivery_checkpoint":
+                if checkpoint in ("delivery_checkpoint", "correction_checkpoint"):
                     native.require(run.store.put_asset(asdict(run.state)) == result.outputs[checkpoint])
                 prepared = dict(result.outputs)
                 run._commit_pending = True
@@ -4795,10 +4805,14 @@ def _find_record(run: Run, digest: str) -> dict[str, Any]:
 
 
 @_phase
-def open_correction(run: Run, *, reason: str) -> PhaseResult:
+def open_correction(
+    run: Run, *, reason: str, private_hourly: stream_correction.Request | None = None
+) -> PhaseResult:
     """Start a new edition that supersedes the promoted one, under this contract or a newer version of it.
 
-    Afterwards the state holds only "supersedes", the asset of the edition to replace, and what was spent.
+    Private hourly opening requires a trusted predecessor and a higher frozen version. It keeps
+    its history and checkpoint alongside supersedes. No downstream hourly phase is enabled by this.
+    For other contracts the state holds only "supersedes", the asset of the edition to replace, and what was spent.
     Run every phase from register_sources again. The edition stays as it is until promote_publication retires
     it, which also writes what is missing of it when its own promotion was cut short. reason goes to the ledger for a
     public correction, so it must hold no data. Private corrections omit the reason.
@@ -4814,6 +4828,11 @@ def open_correction(run: Run, *, reason: str) -> PhaseResult:
             code="reason_missing",
             next_action="Say in one sentence what is wrong with the promoted edition.",
         )
+    if stream_plan.active(run.contract):
+        native.require(isinstance(private_hourly, stream_correction.Request), "native_unsupported")
+        assert private_hourly is not None
+        return stream_correction.stage(run, private_hourly)
+    native.require(private_hourly is None, "native_unsupported")
     current = _current(run)
     if current is None:
         raise PreconditionError(

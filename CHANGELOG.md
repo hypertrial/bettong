@@ -2,6 +2,8 @@
 
 ## 3.0.0.dev0
 
+- Archive and fully replay the original private hourly edition before opening a data correction.
+
 - Bind private first-hourly delivery to an attested CSV and support recovery and disconnected replay.
 
 - Add `bettong compile` for data-independent routing and bounded slow-claim declarations.

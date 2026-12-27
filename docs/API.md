@@ -1729,8 +1729,20 @@ and every phase.
 ### `open_correction`
 
 ```python
-open_correction(run: Run, *, reason: str) -> PhaseResult
+open_correction(run: Run, *, reason: str, private_hourly: stream_correction.Request | None = None) -> PhaseResult
 ```
+
+For the private synthetic hourly profile, first freeze a higher contract version in the same ledger.
+Supply a `bettong.stream_correction.Request` with the independently held original promotion trust,
+inventory digest, original delivery directory, exact current ledger head hash, monotonic deadline and
+joint reservation callback. Opening archives the original ledger prefix, freshly replays the predecessor
+and commits its exposure, the superseded edition and a charged checkpoint. It keeps the original pointer.
+After an interruption following the append, reopen as the same operator and call
+`stream_correction.resume_opening(run, request, trusted_event=opening_event_hash)` with a fresh
+deadline, the original setup head and an independently held hash of the committed opening.
+This development path stops before corrected source ingestion and cannot publish a replacement.
+
+For other profiles the operation works as follows.
 
 Starts a new edition that supersedes the promoted one, under this contract or a newer version of it. The new
 state keeps only `supersedes`, the asset of the edition to replace, and what was spent. Every phase must then run
