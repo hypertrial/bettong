@@ -330,6 +330,8 @@ def _recompute(
     deadline: float,
     *,
     sample: bool,
+    commitment: Row | None = None,
+    charge: Callable[[int], None] | None = None,
     observe: Callable[[Row, Path], None] | None = None,
     select: Callable[[Path, Path, Row], None] | None = None,
 ) -> tuple[int, Row | None]:
@@ -343,6 +345,21 @@ def _recompute(
     engine = native.binding(contract)
     _require(engine.sha256 == edition.engine)
     sampling = None
+    subject, reference = sha, snapshot["hash"]
+    if commitment is not None:
+        # Keep the population anchor separate from the post-review draw.
+        _require(
+            sample
+            and charge is not None
+            and snapshot["seq"] < commitment["seq"] <= len(events)
+            and commitment == events[commitment["seq"] - 1]
+            and commitment["phase"] == "build_publication_candidate"
+            and commitment["status"] == "ok"
+            and commitment["inputs"]["stream_results"] == sha
+            and commitment["inputs"]["results_started"] == marker
+            and commitment["inputs"]["contract"] == contract["content_sha256"]
+        )
+        subject, reference = commitment["outputs"]["claim"], commitment["hash"]
     if sample:
         from bettong.stream_sample import Sample
 
@@ -351,11 +368,12 @@ def _recompute(
             edition,
             edition.digest(),
             evidence,
-            sha,
-            snapshot["hash"],
+            subject,
+            reference,
             secrets.token_hex(32),
             deadline,
             engine,
+            charge=charge,
         )
     width = min(workers, 8, len(edition.parts))
     parallel = stream.Parallelism(width, width * 1_000_000_000)

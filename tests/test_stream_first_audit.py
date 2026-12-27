@@ -150,9 +150,26 @@ def _audit_case(monkeypatch, tmp_path, *, stale=False, count=4, suffix=None):
     }
 
     def recompute(
-        store, active_ledger, active_terminal, work, workers, deadline, *, sample, observe, select=None
+        store,
+        active_ledger,
+        active_terminal,
+        work,
+        workers,
+        deadline,
+        *,
+        sample,
+        observe,
+        select=None,
+        commitment=None,
+        charge=None,
     ):
-        assert active_ledger is ledger and active_terminal == terminal and sample is False
+        assert (
+            active_ledger is ledger
+            and active_terminal == terminal
+            and sample is False
+            and commitment is None
+            and charge is None
+        )
         observe(result, path)
         if stale:
             ledger.current.append({"phase": "changed"})

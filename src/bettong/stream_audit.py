@@ -4,6 +4,7 @@ import hashlib
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,45 @@ from bettong.stream import _CLAIMS, _require
 from bettong.stream_lifecycle import retained_edition
 
 
-def _wider(path: Path, result: dict[str, Any], deadline: float) -> dict[str, int]:
+@dataclass
+class _OtherChecks:
+    """Count the exact other-claim allocation independently from the checker queue."""
+
+    units: int = 0
+    maximum: int = 0
+    mean: int = 0
+    pending: tuple[bytes, bytes] | None = None
+
+    def consume(self, block: bytes) -> None:
+        if self.units == 10000:
+            return
+        for line in block.split(b"\n"):
+            unit, claim, verdict, _ = line.split(b"\t", 3)
+            if self.pending is None:
+                _require(claim == b"daily-max")
+                self.pending = unit, verdict
+                continue
+            key, maximum = self.pending
+            self.pending = None
+            _require(claim == b"daily-mean" and unit == key)
+            if b"UNSAT" in (maximum, verdict) or b"SAT" not in (maximum, verdict):
+                continue
+            self.units += 1
+            self.maximum += maximum == b"SAT"
+            self.mean += verdict == b"SAT"
+            if self.units == 10000:
+                return
+
+    def reconcile(self, lean: dict[str, Any]) -> None:
+        _require(self.pending is None and self.units == lean["other_units"])
+        for key, expected in (("daily-max", self.maximum), ("daily-mean", self.mean)):
+            coverage = lean["by_claim"][key]
+            _require(coverage["completed"] == expected + 2 * coverage["contradictions"])
+
+
+def _wider(
+    path: Path, result: dict[str, Any], deadline: float, other: _OtherChecks | None = None
+) -> dict[str, int]:
     """Count the two allowed wider-flag forms over the exact logical bytes authenticated by Rust.
 
     Replay has already checked every field, both complete frames, ordering, EOF
@@ -41,6 +80,8 @@ def _wider(path: Path, result: dict[str, Any], deadline: float) -> dict[str, int
             body, sep, tail = (tail + block).rpartition(b"\n")
             _require(len(tail) < 2048)
             if sep:
+                if other is not None:
+                    other.consume(body)
                 rows += body.count(b"\n") + 1
                 for key, pattern in patterns.items():
                     totals[key] += body.count(pattern)
@@ -106,6 +147,22 @@ def review_suffix(events: list[dict[str, Any]], seq: int) -> bool:
     )
 
 
+@dataclass
+class Verification:
+    """Carry one authenticated candidate through the complete audit and fresh draw."""
+
+    events: list[dict[str, Any]]
+    commitment: dict[str, Any]
+    charge: Callable[[int], None]
+    sample: dict[str, Any] | None = None
+
+    def before(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seq = self.commitment["seq"]
+        _require(self.sample is None and events == self.events and 1 < seq <= len(events))
+        _require(events[seq - 1] == self.commitment)
+        return events[: seq - 1]
+
+
 def build(
     store: Store,
     ledger: Ledger,
@@ -119,16 +176,21 @@ def build(
     restrictions: list[dict[str, Any]],
     select: Callable[[Path, Path, dict[str, Any]], None] | None = None,
     reviewing: bool = False,
+    verification: Verification | None = None,
 ) -> dict[str, Any]:
     """Build a private first-exposure projection, with no claim about prior editions."""
     _require(type(window) is str and bool(window.strip()) and len(window) <= 4096)
     _require(not restrictions)
     events = ledger.events()
     contract, pins, marker, manifest = stream_decisions._anchor(store, events, terminal)
+    prefix = events
+    if verification is not None:
+        _require(reviewing and select is not None)
+        prefix = verification.before(events)
     _require(
-        audit_suffix(events, terminal["seq"])
+        audit_suffix(prefix, terminal["seq"])
         if select is None
-        else (review_suffix if reviewing else qualification_suffix)(events, terminal["seq"])
+        else (review_suffix if reviewing else qualification_suffix)(prefix, terminal["seq"])
     )
     edition = retained_edition(contract, store, pins)
     headline = Headline(contract)
@@ -140,8 +202,10 @@ def build(
     totals = dict.fromkeys(audit.COUNT_FOR, 0)
     reasons: Counter[str] = Counter()
 
+    other = _OtherChecks() if verification is not None else None
+
     def account(result: dict[str, Any], path: Path) -> None:
-        wider = _wider(path, result, deadline)
+        wider = _wider(path, result, deadline, other)
         for key, n in result["counts"].items():
             claim, kind, *reason = key.split("/")
             projection = headline.claims[claim]
@@ -163,14 +227,16 @@ def build(
             _require(wider[name] <= result["counts"].get(name + "/UNSAT/", 0))
             headline.claims[name]["fits_wider"] += wider[name]
 
-    count, _ = stream_decisions._recompute(
+    count, sample = stream_decisions._recompute(
         store,
         ledger,
         terminal,
         work,
         workers,
         deadline,
-        sample=False,
+        sample=verification is not None,
+        commitment=verification.commitment if verification else None,
+        charge=verification.charge if verification else None,
         observe=account,
         select=select,
     )
@@ -213,6 +279,11 @@ def build(
     }
     report["failures"] = audit.gate_failures(report, contract, claims)
     _require(time.monotonic() < deadline)
+    if verification is not None:
+        _require(sample is not None and other is not None)
+        assert other is not None and sample is not None
+        other.reconcile(sample["lean"])
+        verification.sample = sample
     return report
 
 
