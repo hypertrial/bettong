@@ -188,8 +188,17 @@ def compare(
     with _manifest(path, deadline) as (output, expected):
         for group in _groups(edition, batch_size):
             group_pairs = [_take(pairs) for _ in group]
+            _require(
+                all(
+                    type(pair) is tuple
+                    and len(pair) == 2
+                    and all(isinstance(reader, ReaderOutput) for reader in pair)
+                    for pair in group_pairs
+                )
+            )
             jobs = tuple(
-                Job(edition.parts[i].part, *pair) for i, pair in zip(group, group_pairs, strict=True)
+                Job(edition.parts[i].part, primary, second=second)
+                for i, (primary, second) in zip(group, group_pairs, strict=True)
             )
             snapshots = [job.inventory() for job in jobs]
             replies = _dispatch(engine, jobs, work, group.start, deadline)

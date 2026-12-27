@@ -431,3 +431,10 @@ def test_replay_rechecks_earlier_files_at_completion(context, tmp_path, monkeypa
     monkeypatch.setattr(phase, "execute_part", damage_previous)
     with pytest.raises((ValidationError, OSError)):
         run()
+
+
+def test_compare_cannot_inject_decision_arguments(context, monkeypatch):
+    primary, _ = context.readers[0]
+    monkeypatch.setattr(phase, "_dispatch", lambda *args: pytest.fail("malformed pair reached the engine"))
+    with pytest.raises(ValidationError):
+        context.compare([(primary, None, {"digest": "1" * 64}), context.readers[1]])

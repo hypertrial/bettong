@@ -457,9 +457,9 @@ def _execute(
                     items.append(_prepare(job, folder))
                 if batch:
                     replies = _batch_replies(engine, stage, items, deadline)
-                    _require(installed_proof(engine) == proof)
                 else:
                     replies = [_run(engine, stage, items[0].request, deadline)]
+                _require(installed_proof(engine) == proof)
                 results = [item.validate(reply) for item, reply in zip(items, replies, strict=True)]
                 _require(time.monotonic() <= deadline)
                 if jobs[0].operation == "decide":
