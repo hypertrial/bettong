@@ -191,7 +191,41 @@ def _declared(
     return edition, expected
 
 
+def on_demand(contract: Mapping[str, Any]) -> bool:
+    """Require the explicit synthetic format. Older contracts always deliver both files."""
+    ext = contract.get("extensions", {})
+    if "x_stream_csv" not in ext:
+        return False
+    native.require(
+        ext["x_stream_csv"] == "on-demand-v1"
+        and _hash(ext.get("x_stream_truth"))
+        and _hash(ext.get("x_stream_inventory"))
+        and contract.get("mode") == "frozen",
+        "native_binding_invalid",
+    )
+    return True
+
+
+def check_delivery(contract: Mapping[str, Any], claim: Mapping[str, Any]) -> None:
+    if on_demand(contract):
+        from bettong.stream_transfer import MAX_BYTES
+
+        item = claim.get("evidence_csv")
+        native.require(
+            claim.get("csv_delivery") == "on-demand-v1"
+            and type(item) is dict
+            and item.keys() == {"sha256", "bytes"}
+            and _hash(item["sha256"])
+            and type(item["bytes"]) is int
+            and 0 < item["bytes"] < MAX_BYTES,
+            "native_binding_invalid",
+        )
+    else:
+        native.require("csv_delivery" not in claim, "native_binding_invalid")
+
+
 def active(contract: Mapping[str, Any]) -> bool:
+    on_demand(contract)
     ext = contract.get("extensions", {})
     native.require("x_stream_truth" not in ext or "x_stream_inventory" in ext, "native_binding_invalid")
     return "x_stream_inventory" in ext
@@ -201,6 +235,7 @@ def configuration(contract: Mapping[str, Any], folder: Path) -> dict[str, Any]:
     """Authenticate a bounded pre-reader inventory independently of the compiled plan."""
     from bettong.stream_readers import validate
 
+    on_demand(contract)
     pin = contract["extensions"]["x_stream_inventory"]
     native.require(native.active(contract) and _hash(pin), "native_binding_invalid")
     validate(contract, folder)

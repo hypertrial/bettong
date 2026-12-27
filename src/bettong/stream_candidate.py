@@ -6,7 +6,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
-from bettong import stream_decisions
+from bettong import stream_decisions, stream_plan
 from bettong.canonical import canonical_json_bytes, digest_of
 from bettong.ledger import STATEMENTS, Actor, Ledger, RunState, build_attestation, verify_attestation
 from bettong.store import Store
@@ -94,6 +94,9 @@ def build(
         stream_decisions._pack(store, pins["stream_results"], edition, deadline), len(edition.parts)
     )
     body = claim(audit, qualification, reviews, root)
+    if stream_plan.on_demand(contract):
+        _require(include_csv)
+        body["csv_delivery"] = "on-demand-v1"
     if include_csv:
         from bettong import stream_csv
 

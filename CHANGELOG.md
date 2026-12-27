@@ -2,6 +2,8 @@
 
 ## 3.0.0.dev0
 
+- Stream exact evidence CSVs on demand for newly opted-in frozen synthetic hourly contracts.
+
 - Archive and fully replay the original private hourly edition before opening a data correction.
 
 - Bind private first-hourly delivery to an attested CSV and support recovery and disconnected replay.

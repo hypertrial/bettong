@@ -69,6 +69,7 @@ def _validate(
     _require(seq > 1 and events[seq - 2]["hash"] == prior["hash"] and _equal(manifest["head"], prior))
     engine = native.binding(contract).sha256
     claim = manifest["claim"]
+    stream_plan.check_delivery(contract, claim)
     _require(
         event["engine"] == engine
         and manifest["schema"] == "bettong.hourly-candidate/1"

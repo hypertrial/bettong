@@ -1666,13 +1666,28 @@ the shared budget and keep it charged throughout the operation. It must raise on
 
 Choose an unused absolute child of an existing private directory outside the store.
 An occupied destination fails preflight with `stream_delivery_preflight`. A fresh
-path may then be supplied. Successful delivery installs `edition.json` and
+path may then be supplied. By default, successful delivery installs `edition.json` and
 `evidence.csv` and sets only `stream_latest`. Subsequent phase calls refuse with
 `edition_committed`. For an interrupted delivery after the ledger commit, reopen
 the run and call `bettong.stream_edition.resume_delivery(run, destination, request,
 trusted_event=promotion_hash)` against the independently retained promotion event.
 A changed destination, failed binding or damaged file blocks recovery. The profile
-does not support corrections or public distribution.
+supports opening a correction. Replacement promotion and public distribution remain disabled.
+
+A new frozen synthetic contract with pinned `x_stream_inventory` and `x_stream_truth` can set
+`extensions.x_stream_csv` to `on-demand-v1` before freezing. This commits the mode, SHA-256
+and byte length to the claim and installs only `edition.json`. Candidate creation, attestation,
+promotion, recovery, inventory creation, export and replay regenerate and hash the complete CSV.
+The raw evidence, results and original claim order remain required. Existing two-file deliveries
+still require their original CSV.
+
+To receive the CSV, use `bettong.stream_promoted.consume_csv(store, ledger, trust, work,
+inventory=..., delivery=..., workers=..., deadline=..., reserve=..., write=...)` with a read-only
+store, independently retained promotion trust and inventory, and an empty private work directory.
+Pass the original delivery directory locally and `None` for a disconnected kit. The call replays
+the edition first. The trusted private sink must reserve its own capacity and return the exact
+number of bytes accepted for each chunk. Keep output private and provisional until the call
+returns the final digest and length receipt. Discard provisional output on any failure.
 
 For evidence packs, omit `private_hourly`. The call records the attested candidate as the current edition in the ledger, then writes it to `publication_dir`, which
 must exist. The ledger event comes first, and it is added only if no other event was added since the gates were

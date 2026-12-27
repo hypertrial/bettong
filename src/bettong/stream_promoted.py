@@ -123,11 +123,23 @@ def _checked(store: Store, ledger: Ledger, trust: Trust, delivery: Path | None, 
     return _Checked(inputs, archived, files, edition, actor, policy, events)
 
 
+def _check_projection(store: Store, checked: _Checked, deadline: float) -> None:
+    """Reconstruct the omitted file before issuing an index or copying a kit."""
+    from bettong import stream_csv, stream_plan
+
+    inputs = checked.inputs
+    if stream_plan.on_demand(inputs.contract):
+        expected = checked.edition["claim"]["evidence_csv"]
+        actual = stream_csv.descriptor(store, inputs.contract, inputs.pins, deadline=deadline)
+        _require(actual == expected and time.monotonic() < deadline)
+
+
 @stream_kit._guard
 def index(store: Store, ledger: Ledger, trust: Trust, delivery: Path, *, deadline: float) -> str:
     """Issue an inventory only after private delivery and the final checkpoint are complete."""
     _require(delivery is not None)
     checked = _checked(store, ledger, trust, delivery, deadline)
+    _check_projection(store, checked, deadline)
     result = digest_of(stream_transfer.snapshot(checked.files, deadline=deadline))
     _require(ledger.events() == checked.events)
     return result
@@ -150,6 +162,7 @@ def export(
     stream._private(destination.parent)
     _require(not destination.is_relative_to(store.root) and not destination.is_relative_to(delivery))
     checked = _checked(store, ledger, trust, delivery, deadline)
+    _check_projection(store, checked, deadline)
     with ledger.unchanged({"seq": len(checked.events), "hash": trust.promotion}):
         stream_transfer.export(
             checked.files, destination, trusted=inventory, deadline=deadline, reserve=reserve
@@ -255,3 +268,69 @@ def _replay(
             "lean_execution",
         ],
     }, checked
+
+
+@stream_kit._guard
+def consume_csv(
+    store: Store,
+    ledger: Ledger,
+    trust: Trust,
+    work: Path,
+    *,
+    inventory: str,
+    delivery: Path | None,
+    workers: int,
+    deadline: float,
+    reserve: Callable[[int], None],
+    write: Callable[[bytes], int],
+) -> Row:
+    """Stream a private CSV to a trusted, bounded consumer after complete promoted replay.
+
+    The consumer must acknowledge every byte, reserve its own storage and discard
+    its provisional output on failure. Only the final receipt authorizes use.
+    This operation does not publish any files or update any investigation state.
+    """
+    import hashlib
+
+    from bettong import stream_csv, stream_plan
+
+    _require(callable(write))
+    report, checked = _replay(
+        store,
+        ledger,
+        trust,
+        work,
+        inventory=inventory,
+        delivery=delivery,
+        workers=workers,
+        deadline=deadline,
+        reserve=reserve,
+    )
+    contract = checked.inputs.contract
+    _require(stream_plan.on_demand(contract))
+    stream_plan.check_delivery(contract, checked.edition["claim"])
+    expected = dict(report["evidence_csv"])
+    _require(expected == checked.edition["claim"]["evidence_csv"])
+    total = 0
+    digest = hashlib.sha256()
+    for piece in stream_csv.pieces(store, contract, checked.inputs.pins, deadline=deadline):
+        _require(type(piece) is bytes)
+        total += len(piece)
+        _require(total <= expected["bytes"] and time.monotonic() < deadline)
+        digest.update(piece)
+        used = write(piece)
+        _require(type(used) is int and used == len(piece))
+    _require({"bytes": total, "sha256": digest.hexdigest()} == expected)
+    if delivery is None:
+        stream_transfer.verify(store.root, trusted=inventory, deadline=deadline)
+    else:
+        again = _checked(store, ledger, trust, delivery, deadline)
+        _require(digest_of(stream_transfer.snapshot(again.files, deadline=deadline)) == inventory)
+    _require(ledger.events() == checked.events and time.monotonic() < deadline)
+    return {
+        "schema": "bettong.private-hourly-csv/1",
+        "edition": trust.edition,
+        "claim": trust.subject.claim,
+        "inventory": inventory,
+        "evidence_csv": expected,
+    }

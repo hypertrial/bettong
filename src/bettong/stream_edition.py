@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from bettong import stream_csv, stream_delivery, stream_kit, stream_transfer
+from bettong import stream_csv, stream_delivery, stream_kit, stream_plan, stream_transfer
 from bettong.canonical import canonical_json_bytes, digest_of, sync_directory
 from bettong.errors import BettongError, PreconditionError
 from bettong.ledger import Actor, Ledger
@@ -63,6 +63,7 @@ def _gates(inputs: stream_kit._Inputs, policy: Policy, actor: Actor) -> None:
         and not audit["restrictions"]
         and claim["supersedes"] is None
     )
+    stream_plan.check_delivery(inputs.contract, claim)
     csv = claim["evidence_csv"]
     _require(
         type(csv) is dict
