@@ -397,7 +397,10 @@ fn run(input: &Path, output: &Path) -> R<()> {
     }
     let schema: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| Error("invalid_request"))?;
-    if schema.get("schema").and_then(|v| v.as_str()) == Some("bettong.stream-batch/1") {
+    if matches!(
+        schema.get("schema").and_then(|v| v.as_str()),
+        Some("bettong.stream-batch/1" | "bettong.stream-batch/2")
+    ) {
         return batch::execute(input, output, &bytes).map_err(|_| Error("batch_error"));
     }
     if schema.get("schema").and_then(|v| v.as_str()) == Some("bettong.stream/1") {

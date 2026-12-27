@@ -438,3 +438,39 @@ def test_compare_cannot_inject_decision_arguments(context, monkeypatch):
     monkeypatch.setattr(phase, "_dispatch", lambda *args: pytest.fail("malformed pair reached the engine"))
     with pytest.raises(ValidationError):
         context.compare([(primary, None, {"digest": "1" * 64}), context.readers[1]])
+
+
+def test_invalid_parallel_phase_rejected_before_dispatch(context, tmp_path):
+    work = tmp_path / "invalid-parallel"
+    work.mkdir(mode=0o700)
+    with pytest.raises(ValidationError):
+        phase.compare(
+            context.engine,
+            context.edition,
+            context.edition.digest(),
+            context.readers,
+            work,
+            deadline=time.monotonic() + 30,
+            parallel={"workers": 2, "budget_bytes": 2_000_000_000},
+        )
+    assert context.state.events == []
+
+
+def test_invalid_parallel_decide_rejected_before_marker(context, tmp_path):
+    agreement, sha = context.compare()
+    work = tmp_path / "invalid-decide"
+    work.mkdir(mode=0o700)
+    with pytest.raises(ValidationError):
+        phase.decide(
+            context.engine,
+            context.edition,
+            context.edition.digest(),
+            [p[0] for p in context.readers],
+            work,
+            deadline=time.monotonic() + 30,
+            agreements=agreement,
+            agreement_sha=sha,
+            begin=context.begin,
+            parallel={"workers": 2, "budget_bytes": 2_000_000_000},
+        )
+    assert not any(event[0] in ("begin", "decide") for event in context.state.events)

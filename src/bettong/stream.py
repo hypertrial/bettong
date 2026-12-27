@@ -381,16 +381,39 @@ def _prepare(job: Job, stage: Path) -> _Prepared:
     return _Prepared(job, request, before, decisions, original)
 
 
-def _batch_replies(engine: Engine, stage: Path, items: list[_Prepared], deadline: float) -> list[Any]:
+@dataclass(frozen=True)
+class Parallelism:
+    """Native work reservation within a single process, excluding the supervisor.
+
+    The caller must admit the whole process tree and enforce its actual limits.
+    This reservation bounds scheduling, independently of observed peak RSS.
+    """
+
+    workers: int
+    budget_bytes: int
+
+    def __post_init__(self) -> None:
+        _require(type(self.workers) is int and 1 <= self.workers <= 8)
+        _require(
+            type(self.budget_bytes) is int
+            and self.workers * 1_000_000_000 <= self.budget_bytes < 16_000_000_000
+        )
+
+
+def _batch_replies(
+    engine: Engine, stage: Path, items: list[_Prepared], deadline: float, parallel: Parallelism | None
+) -> list[Any]:
     names = {"request.json", "response.json"}
     for item in items:
         folder = item.decisions.parent
         names.add(folder.name)
         with (folder / "request.json").open("xb") as handle:
             handle.write(item.request)
+    version = 1 if parallel is None else 2
     data = canonical_json_bytes(
         {
-            "schema": "bettong.stream-batch/1",
+            "schema": f"bettong.stream-batch/{version}",
+            **(asdict(parallel) if parallel is not None else {}),
             "requests": [hashlib.sha256(item.request).hexdigest() for item in items],
         }
     )
@@ -410,7 +433,7 @@ def _batch_replies(engine: Engine, stage: Path, items: list[_Prepared], deadline
     _require(
         receipt
         == {
-            "schema": "bettong.stream-batch-reply/1",
+            "schema": f"bettong.stream-batch-reply/{version}",
             "request_sha256": hashlib.sha256(data).hexdigest(),
             "responses": hashes,
         }
@@ -419,16 +442,23 @@ def _batch_replies(engine: Engine, stage: Path, items: list[_Prepared], deadline
 
 
 def execute_batch(
-    engine: Engine, jobs: tuple[Job, ...], work: Path, *, deadline: float
+    engine: Engine, jobs: tuple[Job, ...], work: Path, *, deadline: float, parallel: Parallelism | None = None
 ) -> list[dict[str, Any]]:
     """Run one bounded phase in a new process. Only the owner's final manifest commits it."""
-    return _execute(engine, jobs, work, deadline, batch=True)
+    return _execute(engine, jobs, work, deadline, batch=True, parallel=parallel)
 
 
 def _execute(
-    engine: Engine, jobs: tuple[Job, ...], work: Path, deadline: float, *, batch: bool
+    engine: Engine,
+    jobs: tuple[Job, ...],
+    work: Path,
+    deadline: float,
+    *,
+    batch: bool,
+    parallel: Parallelism | None = None,
 ) -> list[dict[str, Any]]:
     _require(0 < deadline - time.monotonic() <= 3600)
+    _require(parallel is None or (batch and type(parallel) is Parallelism))
     _require(type(jobs) is tuple and 0 < len(jobs) <= 100)
     previous = last = ""
     for job in jobs:
@@ -456,7 +486,7 @@ def _execute(
                         folder.mkdir(mode=0o700)
                     items.append(_prepare(job, folder))
                 if batch:
-                    replies = _batch_replies(engine, stage, items, deadline)
+                    replies = _batch_replies(engine, stage, items, deadline, parallel)
                 else:
                     replies = [_run(engine, stage, items[0].request, deadline)]
                 _require(installed_proof(engine) == proof)
