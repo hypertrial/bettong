@@ -149,7 +149,9 @@ def _audit_case(monkeypatch, tmp_path, *, stale=False, count=4, suffix=None):
         "daily-mean/decided_with_gaps": 1,
     }
 
-    def recompute(store, active_ledger, active_terminal, work, workers, deadline, *, sample, observe):
+    def recompute(
+        store, active_ledger, active_terminal, work, workers, deadline, *, sample, observe, select=None
+    ):
         assert active_ledger is ledger and active_terminal == terminal and sample is False
         observe(result, path)
         if stale:
