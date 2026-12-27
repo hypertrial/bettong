@@ -23,6 +23,14 @@ def _edition(contract: Mapping[str, Any], folder: Path, store: Store, pins: Mapp
     _require(pins.get("stream_inventory") == pin)
     inventory = store.get_asset(pin)
     _require(stream_plan.configuration(contract, folder) == inventory)
+    return retained_edition(contract, store, pins)
+
+
+def retained_edition(contract: Mapping[str, Any], store: Store, pins: Mapping[str, str]) -> Edition:
+    """Rebuild from authenticated store objects only, without access to the source folder."""
+    pin = contract["extensions"]["x_stream_inventory"]
+    _require(pins.get("stream_inventory") == pin)
+    inventory = store.get_asset(pin)
     sources = store.get_asset(pins["sources"])
     edition = stream_plan.bind_edition(contract, inventory, sources, inventory_sha=pin)
     receipt = {

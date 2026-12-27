@@ -447,7 +447,7 @@ def test_stream_example_rejects_wrong_rows_without_legacy_reader(setup, lifecycl
 def decisions(lifecycle, monkeypatch):
     from bettong import stream, stream_phase
 
-    state = SimpleNamespace(run=None, fail=False, markers=[])
+    state = SimpleNamespace(run=None, fail=False, markers=[], replays=[])
     monkeypatch.setattr(pipeline, "_has_example", lambda contract: True)
     monkeypatch.setattr(pipeline, "_read_example_twice", lambda run: ({"example": "verified"}, "4" * 64))
     monkeypatch.setattr(pipeline, "_check_second_identity", lambda *args: None)
@@ -455,7 +455,11 @@ def decisions(lifecycle, monkeypatch):
     def dispatch(engine, jobs, work, start, deadline, parallel):
         markers = [e for e in state.run.ledger.events() if e["phase"] == "results_started"]
         assert len(markers) == 1
-        state.markers.append(markers[0])
+        replaying = all(job.replay is not None for job in jobs)
+        if replaying:
+            state.replays.extend(job.part.part for job in jobs)
+        else:
+            state.markers.append(markers[0])
         if state.fail:
             raise BettongError("ambiguous engine failure", code="engine_failed")
         replies = []
@@ -463,7 +467,10 @@ def decisions(lifecycle, monkeypatch):
             folder = work / f"part-{index:06d}"
             folder.mkdir(mode=0o700)
             data = b"compressed decision bytes"
-            (folder / "decisions.tsv.zst").write_bytes(data)
+            if replaying:
+                assert job.replay[0].read_bytes() == data
+            else:
+                (folder / "decisions.tsv.zst").write_bytes(data)
             body = stream._agreement(job.part, job.agreement["roots"], job.agreement["largest"])
             body.update(
                 schema="bettong.stream-result/1",
@@ -471,18 +478,20 @@ def decisions(lifecycle, monkeypatch):
                 decision_sha256="8" * 64,
                 counts={"daily-mean/SAT/": 1, "daily-max/SAT/": 1},
             )
-            replies.append(
-                {
-                    **body,
-                    "digest": digest_of(body),
-                    "artifact": {
-                        "encoding": "zstd",
-                        "level": 3,
-                        "sha256": hashlib.sha256(data).hexdigest(),
-                        "bytes": len(data),
-                    },
-                }
-            )
+            result = {
+                **body,
+                "digest": digest_of(body),
+                "artifact": {
+                    "encoding": "zstd",
+                    "level": 3,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "bytes": len(data),
+                },
+            }
+            if replaying:
+                assert job.replay[1] == result["digest"]
+                assert job.trusted_artifact == result["artifact"]
+            replies.append(result)
         return replies
 
     monkeypatch.setattr(stream_phase, "_dispatch", dispatch)
@@ -643,3 +652,108 @@ def test_terminal_state_save_failure_repairs_without_reexecution(setup, decision
             == 1
         )
         assert len(decisions.markers) == 1
+
+
+@pytest.fixture
+def committed(setup, decisions, tmp_path):
+    import json
+
+    from bettong.contracts import contract_content_sha256
+
+    lab, _, _ = setup
+    contract = json.loads(lab.contract_path.read_bytes())
+    contract["content_sha256"] = contract_content_sha256(contract)
+    lab.contract_path.write_bytes(canonical_json_bytes(contract))
+    with lab.open() as run:
+        ready_decisions(lab, run, decisions)
+        lab.phase(run, "check_population")
+        head = run.ledger.head()
+        result_sha = run.state.digests["stream_results"]
+        artifact = run.store.get_pack(result_sha)[0]["result"]["artifact"]["sha256"]
+        earlier = run.ledger.events()[-2]
+        wrong_phase = {"seq": earlier["seq"], "hash": earlier["hash"]}
+    work = tmp_path / "recompute"
+    work.mkdir(mode=0o700)
+    return lab, decisions, head, result_sha, artifact, wrong_phase, work
+
+
+def test_readonly_recompute_every_pair(committed):
+    import time
+
+    from bettong import stream_decisions
+    from bettong.store import Store
+
+    lab, decisions, head, _, _, _, work = committed
+    with Store(lab.data_root, readonly=True) as store:
+        assert (
+            stream_decisions.recompute(
+                store, lab.ledger, head, work, workers=1, deadline=time.monotonic() + 30
+            )
+            == 2
+        )
+    assert decisions.replays == ["p001"]
+    assert len(decisions.markers) == 1
+    assert not list(work.iterdir())
+
+
+@pytest.mark.parametrize(
+    "damage", ["artifact", "missing_manifest", "wrong_hash", "wrong_phase", "late_failure"]
+)
+def test_recompute_rejects_damage_and_failure(committed, damage, monkeypatch):
+    import time
+
+    from bettong import stream_decisions, stream_phase
+    from bettong.store import Store
+
+    lab, decisions, head, result_sha, artifact, wrong_phase, work = committed
+    if damage == "artifact":
+        with Store(lab.data_root) as writer:
+            path = writer.raw_path(artifact)
+            path.chmod(0o600)
+            path.write_bytes(b"damaged compressed evidence")
+    elif damage == "missing_manifest":
+        with Store(lab.data_root) as writer:
+            writer._object("assets", result_sha + ".jsonl").unlink()
+    elif damage == "wrong_hash":
+        head = {**head, "hash": "0" * 64}
+    elif damage == "wrong_phase":
+        head = wrong_phase
+    else:
+        original = stream_phase._dispatch
+
+        def fail_after(*args, **kwargs):
+            original(*args, **kwargs)
+            raise BettongError("late replay failure", code="engine_failed")
+
+        monkeypatch.setattr(stream_phase, "_dispatch", fail_after)
+    with Store(lab.data_root, readonly=True) as store:
+        with pytest.raises((BettongError, OSError)):
+            stream_decisions.recompute(
+                store, lab.ledger, head, work, workers=1, deadline=time.monotonic() + 30
+            )
+    if damage == "late_failure":
+        assert decisions.replays == ["p001"]
+    else:
+        assert not decisions.replays
+    assert len(decisions.markers) == 1
+
+
+def test_recompute_refuses_work_inside_aliased_store(committed, tmp_path, monkeypatch):
+    import time
+
+    from bettong import stream_decisions
+    from bettong.store import Store
+
+    lab, decisions, head, *_ = committed
+    alias = tmp_path / "aliased-parent"
+    alias.symlink_to(lab.data_root.parent, target_is_directory=True)
+    work = lab.data_root.resolve() / "replay-scratch"
+    work.mkdir(mode=0o700)
+    monkeypatch.setattr(stream_decisions, "_anchor", lambda *args: pytest.fail("entered aliased store"))
+    with Store(alias / lab.data_root.name, readonly=True) as store:
+        with pytest.raises(BettongError) as exc:
+            stream_decisions.recompute(
+                store, lab.ledger, head, work, workers=1, deadline=time.monotonic() + 30
+            )
+    assert exc.value.code == "stream_mismatch"
+    assert not decisions.replays and not list(work.iterdir())
