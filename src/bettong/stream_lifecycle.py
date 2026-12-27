@@ -1,4 +1,4 @@
-"""Durable, ordered reader phases. Only one part's private staging exists at a time."""
+"""Durable, ordered reader phases. Private staging is bounded by the admitted wave."""
 
 import hashlib
 import os
@@ -11,6 +11,7 @@ from typing import Any
 
 from bettong import native, stream, stream_phase, stream_plan, stream_readers
 from bettong.canonical import canonical_json_bytes, digest_of
+from bettong.errors import PolicyDeniedError
 from bettong.store import Store
 from bettong.stream import _require
 from bettong.stream_phase import Edition
@@ -58,7 +59,13 @@ def _raw(store: Store, sha: str) -> Path:
     return store._object("raw", sha)
 
 
-def _stage(store: Store, path: Path, files: dict[str, str], deadline: float) -> None:
+def _size(store: Store, files: dict[str, str]) -> int:
+    return sum(_raw(store, sha).lstat().st_size for sha in files.values())
+
+
+def _stage(
+    store: Store, path: Path, files: dict[str, str], deadline: float, *, maximum: int | None = None
+) -> None:
     """Never expose the raw store inode or other parts to a reader via its inputs."""
     staged = 0
     for name, sha in files.items():
@@ -70,6 +77,7 @@ def _stage(store: Store, path: Path, files: dict[str, str], deadline: float) -> 
             _require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid() and before.st_nlink == 1)
             _require(0 < before.st_size < stream._LIMIT)
             staged += before.st_size
+            _require(maximum is None or staged <= maximum)
             store._reserve(staged)
             with target.open("xb") as dst:
                 digest = hashlib.sha256()
@@ -93,6 +101,7 @@ def run_phase(
     store: Store,
     digests: Mapping[str, str],
     *,
+    workers: int = 1,
     deadline: float,
 ) -> tuple[dict[str, str], dict[str, int]]:
     """Check all carried inputs before and after a complete phase, then return ledger outputs."""
@@ -116,81 +125,173 @@ def run_phase(
         frames = saved["parts"]
         _require(saved == _manifest("frame", trusted, frames) and len(frames) == len(edition.parts))
 
-    def process() -> Iterator[bytes]:
-        for index, frozen in enumerate(edition.parts):
-            part = frozen.part
+    _require(type(workers) is int and workers > 0)
+    width = min(6, workers)
+    pending = len(edition.parts) * stream_phase._LINE if phase == "compare_readers" else 0
+
+    role = "primary" if phase == "decode_population" else "second"
+
+    def stage_wave(
+        root: Path, indices: range
+    ) -> tuple[list[tuple[Path, Path, stream.Part]], list[tuple[stream.Part, stream.ReaderOutput]]]:
+        # The writer holds the store lock. Charge the whole wave, including
+        # the open pack and batch request/reply, before releasing any work.
+        reserve = pending + (len(indices) + 1) * (131072 + stream_phase._LINE)
+        jobs = []
+        retained_inputs = []
+        for i in indices:
+            part = edition.parts[i].part
             sources = part.fields()["sources"]
+            if phase != "validate_population":
+                job = _directory(root, f"job-{i}")
+                source = _directory(job, "input")
+                output = _directory(job, "output")
+                raw = _size(store, sources)
+                reserve += raw
+                store._reserve(reserve)
+                _stage(store, source, sources, deadline, maximum=raw)
+                limit = stream_readers.file_limit(source)
+                reserve += stream_readers.launch_bytes(
+                    contract, folder, role, output, stream_readers._OUTPUTS
+                )
+                reserve += len(stream_readers._OUTPUTS) * limit
+                if phase == "decode_population":
+                    reserve += limit  # durable frame installation
+                jobs.append((source, output, part))
+            if phase != "decode_population":
+                retained = columns[i]
+                _require(retained == {**sources, "frame": retained["frame"]})
+                if phase == "compare_readers":
+                    frame_limit = stream_readers.file_limit(jobs[-1][0])
+                    _require(_raw(store, retained["frame"]).lstat().st_size <= frame_limit)
+                    size = _size(store, sources) + frame_limit
+                else:
+                    size = _size(store, retained)
+                reserve += size
+                store._reserve(reserve)
+                path = _directory(root, f"retained-{i}")
+                _stage(store, path, retained, deadline, maximum=size)
+                primary = stream.ReaderOutput(path, sources)
+                _require(primary.inventory(part) == retained)
+                retained_inputs.append((part, primary))
+        store._reserve(reserve)
+        return jobs, retained_inputs
+
+    def process() -> Iterator[bytes]:
+        start, capacity = 0, width
+        while start < len(edition.parts):
             _require(time.monotonic() < deadline)
-            # The pack may still be a growing temporary file, outside Store._used.
-            pending = len(edition.parts) * stream_phase._LINE if phase == "compare_readers" else 0
-            work_bytes = 2 * 65536 + stream_phase._LINE
-            raw_bytes = sum(_raw(store, sha).lstat().st_size for sha in sources.values())
-            store._reserve(pending + work_bytes + raw_bytes)
+            indices = range(start, min(start + capacity, len(edition.parts)))
             with tempfile.TemporaryDirectory(dir=scratch) as temp:
                 root = Path(temp)
                 stream._private(root)
-                if phase != "validate_population":
-                    job = _directory(root, "job")
-                    source = _directory(job, "input")
-                    _stage(store, source, sources, deadline)
-                    # Both reader and durable copies can coexist. Charge the four
-                    # output paths plus the frame install or restored primary.
-                    limit = stream_readers.file_limit(source)
-                    role = "primary" if phase == "decode_population" else "second"
-                    extra = stream_readers.launch_bytes(
-                        contract, folder, role, job / "output", stream_readers._OUTPUTS
+                work = _directory(root, "work")
+                try:
+                    jobs, retained_inputs = stage_wave(root, indices)
+                except PolicyDeniedError as error:
+                    # Only staging is retryable. No reader, ledger or durable write has started.
+                    if len(indices) == 1 or error.code != "store_cap_exceeded":
+                        raise
+                    capacity = len(indices) // 2
+                    continue
+                start = indices.stop
+                group = edition.parts[indices.start : indices.stop]
+                n = len(group)
+                parallel = stream.Parallelism(n, n * 1_000_000_000)
+                if phase == "validate_population":
+                    if n == 1:
+                        part, primary = retained_inputs[0]
+                        inspected = [stream.inspect_primary(engine, part, primary, work, deadline=deadline)]
+                    else:
+                        inspected = stream.inspect_batch(
+                            engine, tuple(retained_inputs), work, deadline=deadline, parallel=parallel
+                        )
+                    for i, (part, primary), (roots, largest) in zip(
+                        indices, retained_inputs, inspected, strict=True
+                    ):
+                        _require(
+                            primary.inventory(part) == columns[i] and roots["frame"] == edition.parts[i].frame
+                        )
+                        frames.append(stream._agreement(part, roots, largest))
+                    continue
+                if n == 1:
+                    source, output, part = jobs[0]
+                    readers = [
+                        stream_readers.execute(
+                            contract, folder, source, output, role=role, part=part, deadline=deadline
+                        )
+                    ]
+                else:
+                    readers = stream_readers.execute_wave(
+                        contract, folder, tuple(jobs), role=role, deadline=deadline
                     )
-                    store._reserve(pending + work_bytes + extra + 2 * raw_bytes + 5 * limit)
-                    reader = stream_readers.execute(
-                        contract,
-                        folder,
-                        source,
-                        _directory(job, "output"),
-                        role=role,
-                        part=part,
-                        deadline=deadline,
-                    )
-                    files = reader.inventory(part)
-                    if phase == "decode_population":
-                        _require(files == {**sources, "frame": files["frame"]})
-                        frame = reader.directory / "frame.parquet"
-                        _require(store.ingest_file(frame, max_bytes=stream._LIMIT - 1) == files["frame"])
+                inventories = [
+                    reader.inventory(part) for (_, _, part), reader in zip(jobs, readers, strict=True)
+                ]
+                if phase == "decode_population":
+                    for (source, output, part), reader, files in zip(jobs, readers, inventories, strict=True):
+                        _require(
+                            reader.directory == output
+                            and files == {**part.fields()["sources"], "frame": files["frame"]}
+                        )
+                        frame = output / "frame.parquet"
+                        _require(
+                            store.ingest_file(frame, max_bytes=stream_readers.file_limit(source))
+                            == files["frame"]
+                        )
                         _require(reader.inventory(part) == files)
                         columns.append(files)
-                        continue
-                retained = columns[index]
-                _require(retained == {**sources, "frame": retained["frame"]})
-                frame_size = _raw(store, retained["frame"]).lstat().st_size
-                if phase == "validate_population":
-                    store._reserve(work_bytes + raw_bytes + frame_size)
-                else:
-                    _require(frame_size <= limit)
-                path = _directory(root, "retained")
-                _stage(store, path, retained, deadline)
-                primary = stream.ReaderOutput(path, sources)
-                _require(primary.inventory(part) == retained)
-                work = _directory(root, "work")
-                if phase == "validate_population":
-                    roots, largest = stream.inspect_primary(engine, part, primary, work, deadline=deadline)
-                    _require(roots["frame"] == frozen.frame)
-                    frames.append(stream._agreement(part, roots, largest))
                     continue
-                single = Edition(edition.plan, edition.engine, (frozen,), part.units, part.rows)
-                sha = stream_phase.compare(
-                    engine, single, single.digest(), [(primary, reader)], work, deadline=deadline
+                window = Edition(
+                    edition.plan,
+                    edition.engine,
+                    group,
+                    sum(f.part.units for f in group),
+                    sum(f.part.rows for f in group),
                 )
-                body = frames[index]
-                agreement = {**body, "digest": digest_of(body)}
-                stream._bound_agreement(part, agreement)
-                _require(agreement["roots"]["frame"] == frozen.frame)
-                _require(retained == primary.inventory(part) and files == reader.inventory(part))
-                row = {"edition": single.digest(), "agreement": agreement, "readers": [retained, files]}
-                expected = canonical_json_bytes(row) + b"\n"
-                _require(sha == hashlib.sha256(expected).hexdigest())
-                _require(stream._digest(work / "agreement.jsonl", len(expected)) == sha)
-                line = canonical_json_bytes({**row, "edition": trusted})
-                _require(len(line) + 1 <= stream_phase._LINE)
-                yield line
+                pairs = [
+                    (primary, reader) for (_, primary), reader in zip(retained_inputs, readers, strict=True)
+                ]
+                digest = window.digest()
+                if n == 1:
+                    sha = stream_phase.compare(engine, window, digest, pairs, work, deadline=deadline)
+                else:
+                    sha = stream_phase.compare(
+                        engine,
+                        window,
+                        digest,
+                        pairs,
+                        work,
+                        deadline=deadline,
+                        batch_size=n,
+                        parallel=parallel,
+                    )
+                expected = hashlib.sha256()
+                lines = []
+                for i, (_, output, part), (primary, reader), files in zip(
+                    indices, jobs, pairs, inventories, strict=True
+                ):
+                    body = frames[i]
+                    agreement = {**body, "digest": digest_of(body)}
+                    stream._bound_agreement(part, agreement)
+                    _require(agreement["roots"]["frame"] == edition.parts[i].frame)
+                    _require(
+                        reader.directory == output
+                        and columns[i] == primary.inventory(part)
+                        and files == reader.inventory(part)
+                    )
+                    row = {"edition": digest, "agreement": agreement, "readers": [columns[i], files]}
+                    expected.update(canonical_json_bytes(row) + b"\n")
+                    line = canonical_json_bytes({**row, "edition": trusted})
+                    _require(len(line) + 1 <= stream_phase._LINE)
+                    lines.append(line)
+                _require(
+                    sha
+                    == expected.hexdigest()
+                    == stream._digest(work / "agreement.jsonl", n * stream_phase._LINE)
+                )
+            _require(time.monotonic() < deadline)
+            yield from lines
 
     if phase == "compare_readers":
         outputs = {"stream_agreements": store.put_pack(process())}
