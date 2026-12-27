@@ -757,3 +757,97 @@ def test_recompute_refuses_work_inside_aliased_store(committed, tmp_path, monkey
             )
     assert exc.value.code == "stream_mismatch"
     assert not decisions.replays and not list(work.iterdir())
+
+
+def test_sampled_check_anchors_before_salt_and_recomputes_before_receipt(committed, monkeypatch):
+    import time
+
+    from bettong import stream_decisions, stream_sample
+    from bettong.store import Store
+
+    lab, decisions, head, result_sha, _, _, work = committed
+    order = []
+    anchor = stream_decisions._anchor
+
+    def checked_anchor(*args):
+        result = anchor(*args)
+        order.append("anchor")
+        return result
+
+    def salt(n):
+        assert order == ["anchor"] and n == 32
+        order.append("salt")
+        return "f" * 64
+
+    class FakeSample:
+        def __init__(self, edition, trusted, evidence, candidate, committed_head, fresh, deadline, engine):
+            assert order == ["anchor", "salt"]
+            assert candidate == result_sha and committed_head == head["hash"] and fresh == "f" * 64
+            assert trusted == edition.digest() and evidence.results == result_sha
+            order.append("sample")
+
+        def part(self, index, primary, artifact, decision_sha256):
+            assert decision_sha256 == "8" * 64
+            assert decisions.replays == ["p001"] and index == 0
+            order.append("part")
+
+        def receipt(self):
+            assert order == ["anchor", "salt", "sample", "part"]
+            order.append("receipt")
+            return {"checked": True}
+
+    monkeypatch.setattr(stream_decisions, "_anchor", checked_anchor)
+    monkeypatch.setattr(stream_decisions.secrets, "token_hex", salt)
+    monkeypatch.setattr(stream_sample, "Sample", FakeSample)
+    with Store(lab.data_root, readonly=True) as store:
+        result = stream_decisions.check_sampled_results(
+            store, lab.ledger, head, work, workers=1, deadline=time.monotonic() + 30
+        )
+    assert result == {
+        "schema": "bettong.first-exposure-check/1",
+        "recomputed": 2,
+        "sample": {"checked": True},
+    }
+    assert order == ["anchor", "salt", "sample", "part", "receipt", "anchor"]
+
+
+def test_sampled_check_never_draws_salt_for_untrusted_head(committed, monkeypatch):
+    import time
+
+    from bettong import stream_decisions
+    from bettong.store import Store
+
+    lab, _, head, _, _, _, work = committed
+    monkeypatch.setattr(
+        stream_decisions.secrets, "token_hex", lambda n: pytest.fail("salt drawn before anchor")
+    )
+    with Store(lab.data_root, readonly=True) as store, pytest.raises(BettongError):
+        stream_decisions.check_sampled_results(
+            store, lab.ledger, {**head, "hash": "0" * 64}, work, workers=1, deadline=time.monotonic() + 30
+        )
+
+
+def test_failed_full_recompute_cannot_return_sample_receipt(committed, monkeypatch):
+    import time
+
+    from bettong import stream_decisions, stream_sample
+    from bettong.store import Store
+
+    lab, decisions, head, _, _, _, work = committed
+    decisions.fail = True
+
+    class FakeSample:
+        def __init__(self, *args):
+            pass
+
+        def part(self, *args):
+            pytest.fail("sample cannot complete before recomputation")
+
+        def receipt(self):
+            pytest.fail("partial sample cannot yield a receipt")
+
+    monkeypatch.setattr(stream_sample, "Sample", FakeSample)
+    with Store(lab.data_root, readonly=True) as store, pytest.raises(BettongError):
+        stream_decisions.check_sampled_results(
+            store, lab.ledger, head, work, workers=1, deadline=time.monotonic() + 30
+        )

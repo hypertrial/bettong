@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import secrets
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -292,6 +293,33 @@ def recompute(
     The caller supplies an independently trusted check_population head. The pair
     count includes inconclusive readings. This does not verify a publication.
     """
+    count, _ = _recompute(store, ledger, trusted, work, workers, deadline, sample=False)
+    return count
+
+
+def check_sampled_results(
+    store: Store, ledger: Ledger, trusted: Mapping[str, Any], work: Path, *, workers: int, deadline: float
+) -> Row:
+    """Check a committed result set with full recomputation, an independent draw and Lean.
+
+    The digest here names the first decision manifest. A publication candidate
+    requires a new verifier session and a new draw after its own commitment.
+    """
+    count, receipt = _recompute(store, ledger, trusted, work, workers, deadline, sample=True)
+    _require(receipt is not None)
+    return {"schema": "bettong.first-exposure-check/1", "recomputed": count, "sample": receipt}
+
+
+def _recompute(
+    store: Store,
+    ledger: Ledger,
+    trusted: Mapping[str, Any],
+    work: Path,
+    workers: int,
+    deadline: float,
+    *,
+    sample: bool,
+) -> tuple[int, Row | None]:
     _require(store.readonly and 0 < deadline - time.monotonic() <= 3600)
     stream._private(work)
     _require(not any(work.iterdir()) and not work.is_relative_to(store.root.resolve(strict=True)))
@@ -301,6 +329,21 @@ def recompute(
     edition = retained_edition(contract, store, pins)
     engine = native.binding(contract)
     _require(engine.sha256 == edition.engine)
+    sampling = None
+    if sample:
+        from bettong.stream_sample import Sample
+
+        evidence = stream_phase.Evidence(pins["stream_agreements"], marker, sha)
+        sampling = Sample(
+            edition,
+            edition.digest(),
+            evidence,
+            sha,
+            snapshot["hash"],
+            secrets.token_hex(32),
+            deadline,
+            engine,
+        )
     width = min(workers, 8, len(edition.parts))
     parallel = stream.Parallelism(width, width * 1_000_000_000)
     count = 0
@@ -330,13 +373,19 @@ def recompute(
             replies = stream_phase._dispatch(
                 engine, tuple(jobs), _directory(root, "work"), group[0][0], deadline, parallel
             )
-            for (_, (_, result)), reply in zip(group, replies, strict=True):
+            for (index, (row, result)), job, reply in zip(group, jobs, replies, strict=True):
                 _require(canonical_json_bytes(reply) == canonical_json_bytes(result))
                 count += reply["pairs"]
+                if sampling is not None:
+                    artifact = _raw(store, result["artifact"]["sha256"])
+                    sampling.part(index, job.primary, artifact, result["decision_sha256"])
+                    _require(job.primary.inventory(job.part) == row["readers"][0])
+                    _require(stream._digest(artifact, job.part.units * 2048) == result["artifact"]["sha256"])
+    receipt = sampling.receipt() if sampling is not None else None
     for _ in _records(store, pins, edition, marker, sha, deadline):
         pass
     _require(retained_edition(contract, store, pins).digest() == edition.digest())
     _require(_anchor(store, events, snapshot) == (contract, pins, marker, sha))
     _require(ledger.events() == events and trusted == snapshot and count == 2 * edition.units)
     _require(not any(work.iterdir()) and time.monotonic() < deadline)
-    return count
+    return count, receipt

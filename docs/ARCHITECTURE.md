@@ -433,3 +433,10 @@ For diagnostic recomputation, `stream_decisions.recompute` takes an externally t
 start, comparison, contract and acquisition, then recomputes every pair in bounded waves. It uses the
 original engine digest and retained inputs. Its count includes inconclusive decisions. This check alone
 cannot establish reader independence, independent truth, attestation, correction history or promotion.
+
+`check_sampled_results` also draws a fresh sample after authenticating the terminal. It checks both claims
+on every selected unit with independent arithmetic and submits the bounded first-eligible certificate
+allocation to Lean. While selecting those checks, the coordinator hashes the complete decompressed
+decision stream for every part against its committed digest, including unselected records. It returns
+a receipt only after complete replay and final reconciliation. A publication attestation needs its own
+independent draw after the publication candidate has been committed.
