@@ -1,0 +1,18 @@
+[package]
+name = "bettong-engine"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+parquet = { version = "60.2.0", default-features = false, features = ["arrow","snap","zstd"] }
+serde_json = "1"
+sha2 = "0.10"
+rayon = "1"
+zstd = "0.13"
+
+[profile.release]
+overflow-checks = true
