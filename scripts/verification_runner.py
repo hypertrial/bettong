@@ -68,6 +68,9 @@ OUTLIER_SECONDS = {
 # an indivisible shard.
 BUCKETED_FILES = {"test_evidence_packs.py": 2}
 SERIAL_FILES = {"test_second_timing.py"}
+SERIAL_TESTS = {
+    "tests/test_pipeline_publication.py::test_a_failed_re_decision_stops_qualify_and_attest_and_publishes_nothing"
+}
 
 
 def schedule(collection, workers):
@@ -76,7 +79,11 @@ def schedule(collection, workers):
         raise ValueError("workers must be between 1 and 8")
     from pathlib import PurePosixPath
 
-    serial = [node for node in collection if PurePosixPath(node.split("::", 1)[0]).name in SERIAL_FILES]
+    serial = [
+        node
+        for node in collection
+        if PurePosixPath(node.split("::", 1)[0]).name in SERIAL_FILES or node.split("[", 1)[0] in SERIAL_TESTS
+    ]
     ordinary = [node for node in collection if node not in SLOW and node not in serial]
     counts = Counter(PurePosixPath(node.split("::", 1)[0]).name for node in ordinary)
     groups = {}

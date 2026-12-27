@@ -41,6 +41,20 @@ def test_schedule_balances_known_costs_and_keeps_order() -> None:
         assert shard == sorted(shard, key=nodes.index)
 
 
+def test_redecision_timeout_cases_run_in_the_isolated_wave() -> None:
+    case = next(iter(_runner.SERIAL_TESTS))
+    nodes = [
+        f"{case}[error-qualify_investigation]",
+        f"{case}[hang-attest_publication]",
+        "tests/test_cli.py::test_a",
+    ]
+    for workers in (1, 2, 4, 8):
+        for slow in (False, True):
+            shards, isolated = _runner.execution_plan(nodes, workers, slow)
+            assert isolated == [nodes[:2]]
+            _runner.audit_partition(nodes, shards, isolated)
+
+
 @pytest.mark.parametrize("workers", [0, 9, -1])
 def test_invalid_worker_count_rejected(workers: int) -> None:
     with pytest.raises(ValueError):
