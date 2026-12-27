@@ -636,7 +636,7 @@ def lab(drafted: Lab, tmp_path: Path) -> Lab:
 
 
 # Leaks. Every constant, limit, code, date and quote of the contract is one of these, and so is every number that
-# follows from them. None can be part of a hash or a time.
+# follows from them. Short markers can coincidentally occur inside a ledger digest.
 
 SECRETS = (
     "4817.0625",
@@ -674,9 +674,48 @@ def contract_only(contract: Row) -> None:
     del document["open_because"]
 
 
-def assert_clean(secrets: tuple[str, ...], *texts: str) -> None:
+def assert_clean(secrets: tuple[str, ...], *texts: str, ledgers: tuple[Path, ...] = ()) -> None:
+    # Only chain fields of an explicitly identified, fully validated ledger are exempt.
+    # Payloads, including digest-looking strings, remain subject to the original search.
+    for path in ledgers:
+        events = Ledger(path).events()
+        for event in events:
+            visible = {
+                key: "" if key in ("id", "prev_hash", "hash") else value for key, value in event.items()
+            }
+            texts += (canonical_json_bytes(visible).decode("utf-8"),)
     for found in texts:
         assert not [mark for mark in secrets if mark in found], found
+
+
+def test_clean_ledger_digest_collision_does_not_hide_payload_leaks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("bettong.ledger.utc_now", lambda: "2025-01-01T01:27:26Z")
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    event = {
+        "investigation": "test",
+        "phase": "freeze",
+        "actor": {"role": "operator", "agent_id": "a", "session_id": "s"},
+        "action": "freeze_contract",
+        "status": "ok",
+    }
+    recorded = ledger.append(event)
+    assert "86423" in recorded["hash"]
+    assert_clean(("86423",), ledgers=(ledger.path,))
+
+    with pytest.raises(AssertionError):
+        assert_clean(("86423",), "a genuine 86423 leak", ledgers=(ledger.path,))
+
+    # A 64-character hex value in untrusted event output is not a ledger chain field.
+    ledger.append({**event, "outputs": {"hash": "a" * 30 + "86423" + "b" * 29}})
+    with pytest.raises(AssertionError):
+        assert_clean(("86423",), ledgers=(ledger.path,))
+
+    # Tampering cannot turn an arbitrary digest-like string into an exemption.
+    ledger.path.write_text(ledger.path.read_text().replace(recorded["hash"], "a" * 64, 1))
+    with pytest.raises(BettongError):
+        assert_clean(("86423",), ledgers=(ledger.path,))
 
 
 def refusal(
@@ -695,9 +734,10 @@ def refusal(
         if path.is_file()
         and before.get(path) != path.read_bytes()
         and path.parent.name not in ("raw", "assets")
+        and path != lab.ledger.path
     ]
     said = [str(error), json.dumps(error.to_dict()), *getattr(error, "__notes__", [])]
-    assert_clean(secrets, *said, out.out, out.err, *written)
+    assert_clean(secrets, *said, out.out, out.err, *written, ledgers=(lab.ledger.path,))
     assert error.__cause__ is None and error.__context__ is None
     return error
 
@@ -966,7 +1006,7 @@ def test_the_marked_contract_leaks_nothing(lab: Lab, capsys: pytest.CaptureFixtu
     secrets = SECRETS + CONTRACT_ONLY
     refusal(lab, capsys, "example_missing", lab.freeze, secrets)
     lab.record()  # nothing is compared with the contract's rule
-    assert_clean(secrets, lab.ledger.path.read_text(encoding="utf-8"), *capsys.readouterr())
+    assert_clean(secrets, *capsys.readouterr(), ledgers=(lab.ledger.path,))
     as_operator = Actor("operator", AUTHOR.agent_id, AUTHOR.session_id)
     refusal(lab, capsys, "role_not_allowed", lambda: lab.record(Actor("verifier", "a", "s")), secrets)
     error = refusal(lab, capsys, "worked_example_mismatch", lab.freeze, secrets)
@@ -1001,7 +1041,7 @@ def test_the_command_shows_no_number_of_the_contract(
     )
     out = capsys.readouterr()
     assert code != 0 and "worked_example_mismatch" in out.out
-    assert_clean(secrets, out.out, out.err, lab.ledger.path.read_text(encoding="utf-8"))
+    assert_clean(secrets, out.out, out.err, ledgers=(lab.ledger.path,))
 
 
 def test_the_authors_unit_of_a_constant_is_not_told(drafted: Lab) -> None:
@@ -1018,7 +1058,7 @@ def test_the_command_records_and_a_refused_record_leaves_no_detail(
     assert "worked_example_mismatch" in capsys.readouterr().out
     (event,) = lab.ledger.events()
     assert (event["phase"], event["status"]) == ("record_example", "failed")
-    assert_clean(SECRETS + ("cases[", "4609"), lab.ledger.path.read_text(encoding="utf-8"))
+    assert_clean(SECRETS + ("cases[", "4609"), ledgers=(lab.ledger.path,))
 
 
 @pytest.mark.parametrize(
@@ -1159,7 +1199,7 @@ def test_a_wrong_case_is_refused_by_record_and_by_freeze(
 
     lab.rework(change)
     refused("worked_example_mismatch", lab.record)
-    assert_clean(SECRETS, lab.ledger.path.read_text(encoding="utf-8"))
+    assert_clean(SECRETS, ledgers=(lab.ledger.path,))
     lab.forge_record()
     refusal(lab, capsys, "worked_example_mismatch", lab.freeze)
 
@@ -1402,7 +1442,7 @@ def test_qualification_decides_every_case(lab: Lab, claim: str) -> None:
     error = refused("worked_example_mismatch", lab.go, "qualify_investigation")
     assert ("cases[2]" if claim == "net" else "cases[7]") in str(error)
     assert lab.ledger.events()[-1]["inputs"]["example_file"] == lab.contract()["example"]["sha256"]
-    assert_clean(SECRETS + CONTRACT_ONLY, str(error), lab.ledger.path.read_text(encoding="utf-8"))
+    assert_clean(SECRETS + CONTRACT_ONLY, str(error), ledgers=(lab.ledger.path,))
 
 
 def test_the_cases_are_charged_and_attestation_does_not_run_them_again(
