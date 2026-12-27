@@ -115,7 +115,9 @@ def qualification(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "_regression_checks", lambda run, path: ({"golden": "passed"}, None, None))
     monkeypatch.setattr(pipeline, "_time_left", lambda run: 30)
     monkeypatch.setattr(pipeline.stream_selection, "Selection", Selection)
-    monkeypatch.setattr(pipeline, "_stream_projection", lambda run, window, selection: deepcopy(report))
+    monkeypatch.setattr(
+        pipeline, "_stream_projection", lambda run, window, selection, reviewing=False: deepcopy(report)
+    )
     monkeypatch.setattr(pipeline, "_publication_policy", lambda contract, policy: (True, []))
     monkeypatch.setattr(pipeline, "_regression_failures", lambda results, contract: [])
     return SimpleNamespace(

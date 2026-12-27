@@ -1715,6 +1715,14 @@ export_summary(run: Run, path: Path) -> PhaseResult
 export_kit(run: Run, out_dir: Path, *, allow_private: bool = False, workers: int | None = None) -> dict[str, str]
 ```
 
+In the first hourly development investigation, an independent falsifier can use
+`review_sheets` and `review_contradictions` after successful qualification. Each attempt
+checks the ledger suffix and rebuilds the qualification, including the golden and control
+checks, complete replay and review membership. The reviewer environment needs the
+regression adapters and solver. A private sheet set is installed as one directory only
+after the selected records and all group identities have been checked. A partial submission
+records only the listed findings. Streaming publication and promotion remain unavailable.
+
 `review_contradictions` records a falsifier's strict JSON list, including a partial list. `record_finding` records one
 rule finding after results. Both store validated findings privately and return the `findings` asset digest. They raise
 `finding_invalid`, `citation_not_found`, `same_session` or `findings_missing` as applicable. `review_sheets` writes

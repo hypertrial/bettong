@@ -664,15 +664,26 @@ def _phase[**P](
                             "check_population",
                             "build_audit_report",
                             "qualify_investigation",
+                            "review_sheets",
+                            "review_contradictions",
                         ),
                         "native_unsupported",
                     )
                     run._judged_on = run.ledger.head() or {}
-                inputs.update(_established(run, phase))
-                if phase in ("build_audit_report", "qualify_investigation"):
+                if stream_plan.active(run.contract) and phase == "review_sheets":
+                    inputs.update(_established(run, "review_contradictions"))
+                else:
+                    inputs.update(_established(run, phase))
+                reviewing = stream_plan.active(run.contract) and phase in (
+                    "review_sheets",
+                    "review_contradictions",
+                )
+                if phase in ("build_audit_report", "qualify_investigation") or reviewing:
                     _check_second_identity(run)
                 _time_left(run)
-                pins = phase in ("check_population", "qualify_investigation", "attest_publication")
+                pins = (
+                    phase in ("check_population", "qualify_investigation", "attest_publication") or reviewing
+                )
                 if pins:
                     check_checker(run.contract, run.adapters.checker)
                 try:
@@ -3315,17 +3326,16 @@ def _stream_first_audit(run: Run, window: str) -> PhaseResult:
 
 
 def _stream_projection(
-    run: Run, window: str, *, selection: stream_selection.Selection | None = None
+    run: Run, window: str, *, selection: stream_selection.Selection | None = None, reviewing: bool = False
 ) -> dict[str, Any]:
     from bettong import stream_audit
 
     terminal = next(_proofs(run, "check_population"), None)
     native.require(terminal is not None and run._judged_on is not None, "native_unsupported")
     assert terminal is not None
+    suffix = stream_audit.review_suffix if reviewing else stream_audit.qualification_suffix
     native.require(
-        (stream_audit.audit_suffix if selection is None else stream_audit.qualification_suffix)(
-            run.ledger.events(), terminal["seq"]
-        ),
+        (stream_audit.audit_suffix if selection is None else suffix)(run.ledger.events(), terminal["seq"]),
         "native_unsupported",
     )
     deadline = time.monotonic() + min(3600.0, _time_left(run))
@@ -3353,6 +3363,7 @@ def _stream_projection(
                 example=example,
                 restrictions=restrictions,
                 select=selection.part if selection is not None else None,
+                reviewing=reviewing,
             )
     native.require(
         report["contract_content_sha256"] == run.state.contract_content_sha256
@@ -3366,6 +3377,18 @@ def _stream_projection(
 
 def _stream_qualify(run: Run, golden_path: Path) -> PhaseResult:
     """Check the first hourly exposure. A passing receipt cannot authorize publication."""
+    results, entries, _ = _stream_evaluate(run, golden_path)
+    review_digest = run.store.put_asset(entries)
+    native.require(review_digest == results["review"])
+    failures = results["failures"]
+    run._kept = {"stream_qualification": run.store.put_asset(results), "review": review_digest}
+    _stop_on(failures, "not_qualified", "Inspect the streaming qualification and repeat the failed checks.")
+    return PhaseResult("qualify_investigation", run._kept, results)
+
+
+def _stream_evaluate(
+    run: Run, golden_path: Path, *, qualified: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     native.require("x_stream_truth" in run.contract["extensions"], "native_unsupported")
     prior = next(_proofs(run, "build_audit_report"), None)
     native.require(prior is not None and run._judged_on is not None)
@@ -3387,12 +3410,15 @@ def _stream_qualify(run: Run, golden_path: Path) -> PhaseResult:
                 stream_selection.Selection(run.contract, Path(temp) / "review.sqlite", expected, deadline)
             ) as selection,
         ):
-            report = _stream_projection(run, signed["frame"]["window"], selection=selection)
+            report = _stream_projection(
+                run, signed["frame"]["window"], selection=selection, reviewing=qualified is not None
+            )
             native.require(
                 digest_of(report) == receipt and canonical_json_bytes(report) == canonical_json_bytes(signed),
                 "audit_mismatch",
             )
             entries = selection.entries()
+            records = [] if qualified is None else selection.selected_records(entries)
     except sqlite3.Error as error:
         raise BlockedError(
             "Review index unavailable.",
@@ -3403,20 +3429,64 @@ def _stream_qualify(run: Run, golden_path: Path) -> PhaseResult:
     failures.extend(report["failures"])
     failures.extend(_regression_failures(results, run.contract if declared else None))
     native.require(run.store.get_asset(receipt) == signed)
-    review_digest = run.store.put_asset(entries)
+    review_digest = digest_of(entries)
     results.update(
         schema="bettong.hourly-first-qualification/1",
         contract=run.state.contract_content_sha256,
         audit=receipt,
         results=report["inputs"]["stream_results"],
         review=review_digest,
-        head=run._judged_on,
+        head=run._judged_on if qualified is None else qualified,
         replay=report["counts"]["processed"],
         failures=failures,
     )
-    run._kept = {"stream_qualification": run.store.put_asset(results), "review": review_digest}
-    _stop_on(failures, "not_qualified", "Inspect the streaming qualification and repeat the failed checks.")
-    return PhaseResult("qualify_investigation", run._kept, results)
+    return results, entries, records
+
+
+def _stream_selected(run: Run) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Rebuild a successful qualification under the current independent review session."""
+    events = run.ledger.events()
+    findings.independent(events, run.actor.session_id)
+    proof = next(_proofs(run, "qualify_investigation"), None)
+    native.require(proof is not None and run._judged_on == run.ledger.head(), "findings_missing")
+    assert proof is not None
+    pins = run.state.digests
+    native.require(
+        proof["seq"] >= 2
+        and proof["outputs"].keys() == {"review", "stream_qualification"}
+        and proof["outputs"].items() <= pins.items(),
+        "findings_missing",
+    )
+    prior = events[proof["seq"] - 2]
+    bound = {"seq": prior["seq"], "hash": prior["hash"]}
+    expected = {**proof["inputs"], **proof["outputs"]}
+    for event in events[proof["seq"] :]:
+        native.require(event["phase"] in ("review_sheets", "review_contradictions"), "findings_missing")
+        if event["status"] == "ok":
+            native.require(
+                event["inputs"] == expected and event["actor"]["role"] == "falsifier", "findings_missing"
+            )
+    receipt = _load(run, "stream_qualification")
+    entries = _review_list(run, pins)
+    native.require(
+        receipt["head"] == bound and receipt["review"] == pins["review"] and receipt["failures"] == [],
+        "findings_missing",
+    )
+    _check_sources_on_disk(run.folder, run.contract)
+    _check_example_verdicts(run)
+    golden = run.store.raw_path(run.contract["regression"]["golden_sha256"])
+    rebuilt, current, records = _stream_evaluate(run, golden, qualified=bound)
+    native.require(
+        digest_of(rebuilt) == pins["stream_qualification"]
+        and canonical_json_bytes(receipt) == canonical_json_bytes(rebuilt)
+        and digest_of(current) == pins["review"]
+        and canonical_json_bytes(entries) == canonical_json_bytes(current)
+        and run.ledger.events() == events,
+        "findings_missing",
+    )
+    run.store.check_asset(pins["review"])
+    run.store.check_asset(pins["stream_qualification"])
+    return current, records
 
 
 def _needs_verdicts(run: Run) -> bool:
@@ -4650,6 +4720,8 @@ def _fresh(run: Run, manifest: Mapping[str, Any], *, event: Mapping[str, Any] | 
 
 
 def _selected(run: Run) -> list[dict[str, Any]]:
+    if stream_plan.active(run.contract):
+        return _stream_selected(run)[0]
     if not next(_proofs(run, "qualify_investigation"), None):
         raise PreconditionError(
             "contradiction review requires qualification",
@@ -4715,13 +4787,17 @@ def review_sheets(run: Run, directory: Path) -> PhaseResult:
     run._aside = True
     events = _events_of(run.ledger, run.contract["investigation"])
     findings.independent(events, run.actor.session_id)
-    entries = _selected(run)
+    selected_rows = None
+    if stream_plan.active(run.contract):
+        entries, selected_rows = _stream_selected(run)
+    else:
+        entries = _selected(run)
     prior = findings.rulings(run.store, events)
     by_key: defaultdict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for entry in entries:
         by_key[entry["claim"], entry["unit"]].append(entry)
 
-    def write() -> None:
+    def empty_destination() -> None:
         try:
             directory.mkdir(mode=0o700, exist_ok=True)
             privacy.private_directory(directory)
@@ -4730,7 +4806,11 @@ def review_sheets(run: Run, directory: Path) -> PhaseResult:
         except OSError:
             raise _private() from None
 
+    def populate(target: Path) -> None:
+        allocated = 0
+
         def one(entry: Mapping[str, Any], record: Mapping[str, Any] | None) -> None:
+            nonlocal allocated
             out = review.sheet(run.contract, entry, record)
             out["prior"] = [
                 {
@@ -4742,17 +4822,59 @@ def review_sheets(run: Run, directory: Path) -> PhaseResult:
                 for key, r in prior.items()
                 if r.item["target"]["entry"] == entry["entry"]
             ]
-            write_atomic(directory / (entry["entry"] + ".json"), canonical_json_bytes(out))
+            data = canonical_json_bytes(out)
+            if selected_rows is not None:
+                allocated += len(data) + 4096
+                run.store._reserve(allocated + 65536)
+            write_atomic(target / (entry["entry"] + ".json"), data)
 
         for item in entries:
             if item["unit"] is None:
                 one(item, None)
-        for record in _review_records(run, _load(run, "audit")):
+        records = selected_rows if selected_rows is not None else _review_records(run, _load(run, "audit"))
+        for record in records:
             subject = record["subject"]
             for entry in by_key.get((subject["grain"]["claim_id"], subject["ref"]), ()):
                 one(entry, record)
 
-    run._then = write
+    def write() -> None:
+        empty_destination()
+        if selected_rows is None:
+            populate(directory)
+            return
+        # A failed export must not expose a partial set as the review directory.
+        try:
+            with tempfile.TemporaryDirectory(dir=directory.parent) as temp:
+                target = Path(temp) / "sheets"
+                target.mkdir(mode=0o700)
+                privacy.private_directory(target)
+                populate(target)
+                native.require(
+                    {item.name for item in target.iterdir()}
+                    == {entry["entry"] + ".json" for entry in entries},
+                    "findings_missing",
+                )
+                native.require(run._judged_on is not None, "findings_missing")
+                assert run._judged_on is not None
+                _time_left(run)
+                _require_contract_identity(run)
+                with run.ledger.unchanged(run._judged_on):
+                    empty_destination()
+                    os.replace(target, directory)
+                    sync_directory(directory.parent)
+        except OSError:
+            raise PreconditionError(
+                "Cannot commit review sheets.",
+                code="write_failed",
+                next_action="Check the private destination and retry.",
+            ) from None
+
+    if selected_rows is None:
+        run._then = write
+    else:
+        # Finish and sync before recording success. A crash after the rename
+        # leaves a complete private copy, never a false successful ledger event.
+        write()
     return PhaseResult("review_sheets", {"review": digest_of(entries)}, {"entries": len(entries)})
 
 

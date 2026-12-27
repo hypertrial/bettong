@@ -48,17 +48,45 @@ def _wider(path: Path, result: dict[str, Any], deadline: float) -> dict[str, int
     return totals
 
 
+def _attempts(events: list[dict[str, Any]], seq: int) -> list[dict[str, Any]]:
+    """An early review denied before acquiring any inputs established no result."""
+    return [
+        event
+        for event in events[seq:]
+        if not (
+            event["phase"] in ("review_sheets", "review_contradictions")
+            and event.get("status") == "failed"
+            and (event.get("error") or {}).get("code") == "phase_out_of_order"
+            and event.get("outputs") == {}
+            and set(event.get("inputs", {})) == {"contract"}
+        )
+    ]
+
+
 def audit_suffix(events: list[dict[str, Any]], seq: int) -> bool:
-    """Once results are committed, only another audit may precede this rebuild."""
-    return all(event["phase"] == "build_audit_report" for event in events[seq:])
+    """A new audit may only follow prior audits and precondition refusals."""
+    return all(event["phase"] == "build_audit_report" for event in _attempts(events, seq))
 
 
 def qualification_suffix(events: list[dict[str, Any]], seq: int) -> bool:
     """Only the latest successful audit and attempts to qualify it may follow."""
-    suffix = events[seq:]
+    suffix = _attempts(events, seq)
     while suffix and suffix[-1]["phase"] == "qualify_investigation":
         suffix.pop()
     return bool(suffix and suffix[-1]["status"] == "ok" and audit_suffix(suffix, 0))
+
+
+def review_suffix(events: list[dict[str, Any]], seq: int) -> bool:
+    """Review attempts may follow a successful qualification, including partial submissions."""
+    suffix = _attempts(events, seq)
+    while suffix and suffix[-1]["phase"] in ("review_sheets", "review_contradictions"):
+        suffix.pop()
+    return bool(
+        suffix
+        and suffix[-1]["phase"] == "qualify_investigation"
+        and suffix[-1]["status"] == "ok"
+        and qualification_suffix(suffix, 0)
+    )
 
 
 def build(
@@ -73,6 +101,7 @@ def build(
     example: Mapping[str, Any],
     restrictions: list[dict[str, Any]],
     select: Callable[[Path, Path, dict[str, Any]], None] | None = None,
+    reviewing: bool = False,
 ) -> dict[str, Any]:
     """Build a private first-exposure projection, with no claim about prior editions."""
     _require(type(window) is str and bool(window.strip()) and len(window) <= 4096)
@@ -82,7 +111,7 @@ def build(
     _require(
         audit_suffix(events, terminal["seq"])
         if select is None
-        else qualification_suffix(events, terminal["seq"])
+        else (review_suffix if reviewing else qualification_suffix)(events, terminal["seq"])
     )
     edition = retained_edition(contract, store, pins)
     headline = Headline(contract)
