@@ -383,3 +383,30 @@ separate privacy checks. These checks assume stable directories, Git configurati
 The CLI builds kits through the same ledger checks as the library. It verifies the newly written directory with
 the same verification logic as replay. Generic kit creation loads no lab adapter. Errors, build status and
 verification counts have distinct meanings. See [the CLI reference](API.md#bettongcli).
+
+## V3 hourly acquisition boundary
+
+The development profile accepts a frozen two-claim hourly plan only. The compiler compares the complete
+compiled rules to the evaluator's supported fields, missing codes, hours, selection, precision and operations.
+A fast classification alone gives no permission to use this evaluator.
+
+The contract extension `x_stream_inventory` pins the canonical bytes of `stream.json`. This independently
+prepared inventory describes ordered parts, inclusive unit ranges, expected frame roots, counts and each
+table's registry ID and source SHA-256. It excludes the compiled plan digest to avoid hashing the contract
+into itself. The `x_native` extension identifies the installed engine, proof, checker and configuration.
+The reader configuration pins two distinct scripts, their commands, executable bytes, listed inputs and
+declared dependencies. File identity checks cannot establish that a declaration is complete or that the two
+programs use independent methods.
+
+Registration records the inventory alongside the normal registry. Acquisition checks the requested registry
+ID counts before transfer and binds every acquired digest to exactly one declared file. A registry ID can
+serve multiple files. The store rechecks the raw objects before success. The acquisition ledger event binds
+the source asset and an edition receipt to the contract, inventory, installed engine and plan. Re-registration
+invalidates later phase state while previous assets and events remain available.
+
+Streaming activation currently ends at acquisition. Calls to the remaining phases refuse this profile
+before the small-frame reader, evidence writer or promotion path can run. Separate development operations
+exercise ordered agreement, evaluation, reference and certificate checks, and replay. Their receipts carry
+no promotion authority. The optional version 2 batch envelope schedules up to eight concurrent native jobs
+within the supplied byte reservation. It returns ordered replies after joining each wave. The external
+supervisor must independently enforce the total memory, storage and elapsed time limits.
