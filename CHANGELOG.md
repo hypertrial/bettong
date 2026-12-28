@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Correct the role guidance in `Run.status()` for private hourly investigations. Report unfinished delivery when the pointer was written but the promotion checkpoint was not saved.
+
 ## 3.0.0
 
 ### Investigation and replay

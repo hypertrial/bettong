@@ -1246,6 +1246,11 @@ candidate has no further normal step. For `reopen`, close and reopen the run
 to reconcile its checkpoint. For `restore_contract`, recover the frozen
 version from version control. For `resume_delivery`, use the original or
 replacement delivery recovery operation with independently trusted pins.
+Private hourly delivery needs an operator. If the edition pointer was written
+before an interruption, status still reports `resume_delivery` when the saved
+attestation immediately precedes the promotion. An inconsistent checkpoint
+or pointer raises `state_mismatch`. Restore the trusted state before retrying.
+Only the operator can compare readers or qualify an hourly correction.
 
 Every phase that takes a `Run` first checks that the store is open, the ledger head, the role, the phase before it
 and the runtime left. It then does its work, stores its assets, appends one ledger event and saves the state. So
@@ -2635,10 +2640,15 @@ participants and approving publication remain separate responsibilities.
 
 ### Transfer compressed population evidence
 
-Use `bettong.population_compressed.export_compressed(files, destination,
-*, trusted, deadline, reserve)` for a new private export. Supply the two
-candidate TSVs and two target TSVs (each with `-a.tsv` and `-b.tsv`
-suffixes), `contract.json`, `history.jsonl`, `result.json`, `results.jsonl`
+Import the transport functions explicitly.
+
+```python
+from bettong.population_compressed import export_compressed, replay_compressed
+```
+
+Use `export_compressed(files, destination, *, trusted, deadline, reserve)`
+for a new private export. Supply `candidate-a.tsv`, `candidate-b.tsv`,
+`target-a.tsv`, `target-b.tsv`, `contract.json`, `history.jsonl`, `result.json`, `results.jsonl`
 and `verification.jsonl`. Map each filename to its own private file.
 Set `trusted` to the independently frozen `digest_of` of the mapping from
 filename to `{"bytes": size, "sha256": digest}` for the original bytes.

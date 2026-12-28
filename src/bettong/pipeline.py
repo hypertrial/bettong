@@ -493,10 +493,11 @@ class Run:
             and self.state.digests.get("supersedes") != current["outputs"]["edition"]
         ):
             streaming = stream_plan.active(self.contract)
-            if (
-                self.store.get_pointer("stream_latest" if streaming else "latest")
-                != current["outputs"]["edition"]
-            ):
+            pointer = self.store.get_pointer("stream_latest" if streaming else "latest")
+            pending = pointer != current["outputs"]["edition"]
+            if streaming:
+                pending = _delivery_pending(self.state, current, pointer, head)
+            if pending:
                 step = "resume_delivery" if streaming else "promote_publication"
                 missing.append("edition_committed")
             else:
@@ -541,18 +542,24 @@ class Run:
             step = order[order.index(phase) + 1]
         else:
             raise ValidationError("Unrecognized checkpoint", code="state_mismatch")
-        roles: tuple[str, ...] = ()
-        if step in ("restore_contract", "resume_delivery"):
+        roles = (PHASES | SIDE_PATHS).get(step, ()) if step else ()
+        if (
+            step in ("restore_contract", "resume_delivery")
+            or (step == "promote_publication" and stream_plan.active(self.contract))
+            or (
+                step in ("compare_readers", "qualify_investigation") and stream_plan.delta_mode(self.contract)
+            )
+        ):
             roles = ("operator",)
+        if roles and self.actor.role not in roles:
+            missing.append("role_not_allowed")
         if step in PHASES or step in SIDE_PATHS:
             assert step is not None
-            roles = (PHASES | SIDE_PATHS)[step]
             try:
                 if not exploratory and _has_example(self.contract) and step != "freeze_contract":
                     example = _pinned_example(self, events)
                     if example and example[1]["actor"]["session_id"] == self.actor.session_id:
                         raise _separate_session()
-                _require_role(step, self.actor)
                 if step == "review_contradictions":
                     findings.independent(events, self.actor.session_id)
                 if step == "attest_publication" and self.actor.session_id in _operating_sessions(self):
@@ -581,6 +588,32 @@ class Run:
             self.workers.close()
         finally:
             self.store.close()
+
+
+def _delivery_pending(
+    state: RunState, event: Mapping[str, Any], pointer: str | None, head: str | None
+) -> bool:
+    """Private delivery can set the pointer before saving the promotion checkpoint."""
+    edition = event["outputs"]["edition"]
+    # A corrected delivery binds the paired inventory on the attempt only.
+    inputs = {k: v for k, v in event["inputs"].items() if k != "paired_inventory"}
+    saved = {"contract": state.contract_content_sha256, **state.digests}
+    if (
+        state.phase == "promote_publication"
+        and state.ledger_head == {"seq": event["seq"], "hash": event["hash"]}
+        and pointer == edition
+        and saved == {**inputs, **event["outputs"]}
+    ):
+        return False
+    if (
+        state.phase == "attest_publication"
+        and event["hash"] == head
+        and state.ledger_head == {"seq": event["seq"] - 1, "hash": event["prev_hash"]}
+        and inputs == saved
+        and pointer in (state.digests.get("supersedes"), edition)
+    ):
+        return True
+    raise ValidationError("Inconsistent private delivery checkpoint", code="state_mismatch")
 
 
 def _state_folder(root: Path) -> Path:
