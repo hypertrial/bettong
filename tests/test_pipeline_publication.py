@@ -1459,6 +1459,9 @@ def test_a_newer_edition_is_not_corrected_under_an_older_contract(lab: Lab) -> N
     lab.reach(PROMOTE)
     lab.contract_path.write_bytes(older)
     with lab.open("session-2") as run:
+        status = run.status()
+        assert status.next_step == "restore_contract"
+        assert status.missing == ("contract_version_older",)
         refused("contract_version_older", lab.phase, run, "open_correction")
         refused("correction_not_opened", lab.phase, run, "register_sources")
     check_complete(lab)

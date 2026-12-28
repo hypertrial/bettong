@@ -4,6 +4,7 @@ import hashlib
 import os
 import stat
 import tempfile
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
@@ -16,7 +17,41 @@ from bettong.population_reference import recount
 from bettong.population_run import _StageLedger
 
 
-def recheck(
+def _recount_held(
+    spec: Search, pairs: list, stored: BinaryIO, raw: bytes, stable: Callable[[], None]
+) -> dict:
+    """Verify complete held streams and independently recount without reopening paths."""
+    stable()
+    for a, b, pin in pairs:
+        a.seek(0)
+        b.seek(0)
+        digest = hashlib.sha256()
+        left = pin.size
+        while left:
+            chunk = a.read(min(left, 1048576))
+            _require(bool(chunk) and chunk == b.read(len(chunk)))
+            digest.update(chunk)
+            left -= len(chunk)
+        _require(not a.read(1) and not b.read(1) and digest.hexdigest() == pin.sha256)
+        b.seek(0)
+    stable()
+    stored.seek(0)
+    actual = recount(spec, pairs[0][1], pairs[1][1], stored)
+    _require(canonical_json_bytes(actual) == raw)
+    for stream, sha in [
+        (stored, actual["sha256"]),
+        *((x, pin.sha256) for a, b, pin in pairs for x in (a, b)),
+    ]:
+        stream.seek(0)
+        digest = hashlib.sha256()
+        while block := stream.read(1048576):
+            digest.update(block)
+        _require(digest.hexdigest() == sha)
+    stable()
+    return actual
+
+
+def _recheck(
     spec: Search,
     root: Path,
     targets: tuple[Path, Path],
@@ -27,6 +62,8 @@ def recheck(
     destination: Path,
     *,
     expected_operator: Actor | None = None,
+    _held: dict | None = None,
+    _stable_extra: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Write a separate verification ledger after a complete independent recount.
 
@@ -54,6 +91,8 @@ def recheck(
             return file
 
         def stable() -> None:
+            if _stable_extra is not None:
+                _stable_extra()
             for path, file, old in files:
                 info = os.fstat(file.fileno())
                 _require(os.path.samestat(info, path.lstat()) and info.st_nlink == 1)
@@ -106,34 +145,19 @@ def recheck(
                 and event["outputs"] == outputs
             )
 
-        stored = hold(root / "results.jsonl", spec.output_bytes)
-        pairs = [
-            (hold(a, p.size), hold(b, p.size), p)
-            for (a, b), p in ((targets, spec.targets), (candidates, spec.candidates))
-        ]
-        stable()
-        for a, b, pin in pairs:
-            digest = hashlib.sha256()
-            left = pin.size
-            while left:
-                chunk = a.read(min(left, 1048576))
-                _require(bool(chunk) and chunk == b.read(len(chunk)))
-                digest.update(chunk)
-                left -= len(chunk)
-            _require(not a.read(1) and not b.read(1) and digest.hexdigest() == pin.sha256)
-            b.seek(0)
-        stable()
-        actual = recount(spec, pairs[0][1], pairs[1][1], stored)
-        _require(canonical_json_bytes(actual) == raw)
-        for stream, sha in [
-            (stored, actual["sha256"]),
-            *((x, p.sha256) for a, b, p in pairs for x in (a, b)),
-        ]:
-            stream.seek(0)
-            digest = hashlib.sha256()
-            while block := stream.read(1048576):
-                digest.update(block)
-            _require(digest.hexdigest() == sha)
+        if _held is None:
+            stored = hold(root / "results.jsonl", spec.output_bytes)
+            pairs = [
+                (hold(a, p.size), hold(b, p.size), p)
+                for (a, b), p in ((targets, spec.targets), (candidates, spec.candidates))
+            ]
+        else:
+            stored = _held["results.jsonl"]
+            pairs = [
+                (_held["target-a.tsv"], _held["target-b.tsv"], spec.targets),
+                (_held["candidate-a.tsv"], _held["candidate-b.tsv"], spec.candidates),
+            ]
+        actual = _recount_held(spec, pairs, stored, raw, stable)
         held_history.seek(0)
         _require(held_history.read(65537) == chain)
         stable()
@@ -175,3 +199,29 @@ def recheck(
         _require(published.st_ctime_ns == final.st_ctime_ns and stat.S_IMODE(published.st_mode) == 0o600)
         _require(os.pread(fd, 65537, 0) == canonical_json_bytes(event) + b"\n")
         return event
+
+
+def recheck(
+    spec: Search,
+    root: Path,
+    targets: tuple[Path, Path],
+    candidates: tuple[Path, Path],
+    investigation: str,
+    candidate_head: str,
+    verifier: Actor,
+    destination: Path,
+    *,
+    expected_operator: Actor | None = None,
+) -> dict[str, Any]:
+    """Independently recount and create a verification ledger."""
+    return _recheck(
+        spec,
+        root,
+        targets,
+        candidates,
+        investigation,
+        candidate_head,
+        verifier,
+        destination,
+        expected_operator=expected_operator,
+    )

@@ -10,45 +10,24 @@ import json
 import re
 from pathlib import Path
 
-VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
-DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+TAG = "v3.0.0"
+WHEEL = "bettong-3.0.0-py312-none-macosx_27_0_arm64.whl"
 
 
 def manifest(tag: str, annotation: str, release: dict) -> dict[str, str]:
-    match = VERSION.fullmatch(tag)
-    if not match:
+    if tag != TAG:
         raise ValueError("invalid tag")
-    version = tag[1:]
-    # Deliberately strict: annotation consists exclusively of three checksum lines.
-    entries = annotation.splitlines()
-    expected: dict[str, str] = {}
-    for line in entries:
-        parts = line.split("  ")
-        if len(parts) != 2 or not DIGEST.fullmatch(parts[0]):
-            raise ValueError("invalid annotation")
-        digest, name = parts
-        if name in expected or Path(name).name != name:
-            raise ValueError("duplicate or unsafe filename")
-        expected[name] = digest
-    mac = re.compile(rf"bettong-{re.escape(version)}-py312-none-macosx_[0-9]+_[0-9]+_arm64\.whl\Z")
-    linux = re.compile(rf"bettong-{re.escape(version)}-py312-none-manylinux_[0-9]+_[0-9]+_x86_64\.whl\Z")
-    names = set(expected)
-    if (
-        len(names) != 3
-        or f"bettong-{version}.tar.gz" not in names
-        or sum(bool(mac.fullmatch(n)) for n in names) != 1
-        or sum(bool(linux.fullmatch(n)) for n in names) != 1
-    ):
-        raise ValueError("invalid artifact set")
+    match = re.fullmatch(r"([0-9a-f]{64})  " + re.escape(WHEEL) + r"\n?", annotation)
+    if not match:
+        raise ValueError("invalid annotation")
     if release.get("draft") is not True or release.get("tag_name") != tag:
         raise ValueError("release is not matching draft")
     assets = release.get("assets")
-    if not isinstance(assets, list) or len(assets) != 3:
+    if not isinstance(assets, list) or len(assets) != 1:
         raise ValueError("invalid assets")
-    asset_names = [a.get("name") for a in assets if isinstance(a, dict)]
-    if len(asset_names) != 3 or len(set(asset_names)) != 3 or set(asset_names) != names:
+    if not isinstance(assets[0], dict) or assets[0].get("name") != WHEEL:
         raise ValueError("asset identity mismatch")
-    return expected
+    return {WHEEL: match[1]}
 
 
 def validate(tag: str, annotation: str, release: dict, directory: Path) -> None:
@@ -78,7 +57,7 @@ def fetch(repo: str, tag: str, commit: str, directory: Path) -> None:
             raise ValueError("expected annotated tag on main")
         return ref["sha"]
 
-    if not VERSION.fullmatch(tag) or not re.fullmatch("[a-f0-9]{40}", commit):
+    if tag != TAG or not re.fullmatch("[a-f0-9]{40}", commit):
         raise ValueError("unexpected ref")
     oid = binding()
     obj = api("git/tags/" + oid)
@@ -90,6 +69,8 @@ def fetch(repo: str, tag: str, commit: str, directory: Path) -> None:
     )
     (release,) = [r for page in pages for r in page if r["tag_name"] == tag and r["draft"] is True]
     manifest(tag, annotation, release)
+    if release.get("target_commitish") != commit:
+        raise ValueError("draft target changed")
     directory.mkdir()
     for asset in release["assets"]:
         asset_id = asset["id"]

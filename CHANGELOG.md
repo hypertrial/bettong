@@ -23,9 +23,10 @@
 ### Verification and packaging
 
 - Separate focused, routine, native and full verification. Full verification runs both memory tests.
-- Include Lean build inputs in the source distribution. Check Linux compatibility after wheel repair and verify staged native distributions against an annotated release manifest.
+- Supply one Python 3.12 Apple Silicon wheel with the Rust engine and Lean checker. Verify its SHA-256 against the annotated release tag.
+- Target macOS 27.0 and test on macOS 27.3 only. macOS 27.0 itself was not tested. No Linux wheel or source distribution is included in 3.0.0.
 
-This development build is unqualified. Keep released investigations in their original environments.
+Keep existing investigations in their original environments until separately verified.
 
 ## 2.0.0
 

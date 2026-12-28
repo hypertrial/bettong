@@ -157,3 +157,8 @@ def test_a_contract_uses_text_for_dates_and_needs_documents_to_freeze(lab: Lab, 
 def test_author_covers_missing_codes_used_only_for_dates(lab: Lab) -> None:
     lab.rework(lambda example: example["rule"]["tables"][0]["fields"][0]["missing"].append("9999-12-31"))
     refused("example_incomplete", lab.record)
+
+
+def test_status_warns_the_worked_example_author(frozen: Lab) -> None:
+    with frozen.open(session=AUTHOR.session_id) as run:
+        assert "same_session" in run.status().missing

@@ -1,6 +1,8 @@
 # Bettong
 
-> Version 3.0.0 targets Python 3.12 on macOS ARM64 and Linux x86-64.
+> Version 3.0.0 ships one Python 3.12 wheel for Apple Silicon Macs.
+> The deployment target is macOS 27.0. Testing used macOS 27.3 only. macOS 27.0 itself was not tested.
+> This version has no Linux wheel or source distribution.
 > Use only verified distributions. Keep older investigations in their original isolated environments.
 > See [development checks](AGENTS.md#4-make-targets) [logical trees](docs/TREES.md) and [private report evidence](docs/API.md#private-report-evidence).
 

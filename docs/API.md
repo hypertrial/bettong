@@ -1,6 +1,9 @@
 # Bettong API reference
 
-This file lists every name in `bettong.__all__`, then the pipeline, testing and CLI names that a lab imports.
+Use `import bettong`. The [migration guide](MIGRATION.md) maps former top-level
+functions to the 3.0 namespaces. Start with `bettong.Run.open`, `bettong.Actor`
+and `bettong.Adapters`. Use `bettong.pipeline` for the guarded phases,
+`bettong.cli` for the lab command and `bettong.testing` for synthetic cases.
 Each entry gives the signature, what the name does, what it returns, the errors it raises with their codes, and
 its side effects. The docstring of each name has the full contract; this file summarises it. The signatures
 match `inspect.signature`, with module prefixes removed from the annotations.
@@ -1227,6 +1230,22 @@ stops them when it ends, and the number is stored nowhere. A run resumes at the 
 `PolicyDeniedError` `contract_version_frozen`; `PreconditionError` `write_failed` or `data_root_shared`; and the
 errors of `load_contract`, `Store`, `Ledger` and `RunState.load`. Side effects: creates the data root and its state
 folder when they are missing.
+
+Call `run.status() -> RunStatus` while the session is open. The immutable
+result gives the last recorded `phase` (empty before the first checkpoint),
+the suggested `next_step`, permitted `roles`, known `missing` prerequisite
+codes and the observed `ledger_hash`. Use `bettong explain CODE` to interpret
+a code. The method reads the ledger and relevant stored review records.
+It writes nothing and invokes no lab adapters. A corrupt ledger or changed
+contract raises an error.
+
+The suggestion is advisory. An empty list of blockers cannot authorize a
+phase or certify historical findings. The phase itself rechecks evidence,
+roles, budgets and policy. A completed edition or a preliminary exploratory
+candidate has no further normal step. For `reopen`, close and reopen the run
+to reconcile its checkpoint. For `restore_contract`, recover the frozen
+version from version control. For `resume_delivery`, use the original or
+replacement delivery recovery operation with independently trusted pins.
 
 Every phase that takes a `Run` first checks that the store is open, the ledger head, the role, the phase before it
 and the runtime left. It then does its work, stores its assets, appends one ledger event and saves the state. So
@@ -2613,6 +2632,33 @@ The function checks the judgment before and after the fresh recount. The
 returned receipt identifies the result, review and ledger heads. Its
 `raw_recomputed` field is false. Decoding the sources, authenticating the
 participants and approving publication remain separate responsibilities.
+
+### Transfer compressed population evidence
+
+Use `bettong.population_compressed.export_compressed(files, destination,
+*, trusted, deadline, reserve)` for a new private export. Supply the two
+candidate TSVs and two target TSVs (each with `-a.tsv` and `-b.tsv`
+suffixes), `contract.json`, `history.jsonl`, `result.json`, `results.jsonl`
+and `verification.jsonl`. Map each filename to its own private file.
+Set `trusted` to the independently frozen `digest_of` of the mapping from
+filename to `{"bytes": size, "sha256": digest}` for the original bytes.
+
+The exporter measures the encoded streams before requesting a reservation.
+Each of the five large streams uses independently checked 1 MiB chunks.
+The writer checks every chunk against the first pass. Keep the returned
+envelope digest separately from the kit. An existing destination must
+match the complete export for a retry to succeed.
+
+Call `replay_compressed(spec, root, investigation, candidate_head,
+verifier_head, scratch, *, envelope_digest, deadline, reserve,
+expected_operator=None)` with the trusted heads, a private scratch directory
+outside the kit and the external digest. Both operations take an absolute
+monotonic deadline and a callback that must reject unavailable storage
+before writing. Keep the reservation until allocations are accounted for
+and scratch cleanup has been verified.
+
+Replay recounts the projected search. The caller must separately authenticate
+the review, verify raw inputs and repeat the independent decoding and comparison.
 
 ### Transfer private raw sources
 

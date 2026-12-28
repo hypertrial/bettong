@@ -3,7 +3,7 @@
 import re
 import stat
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
@@ -660,14 +660,19 @@ def _recompute_native(
             columns = read_columns(Path(temp), keys={t["id"]: t["key"] for t in contract["tables"]})
         except (OSError, ValueError, KeyError, TypeError):
             raise _refused("kit_audit_mismatch", "Invalid native columns.") from None
-    results = native.compute(contract, columns, offline=True)
+
+    def records() -> Iterator[dict[str, Any]]:
+        evidence = checked_packs(
+            kit_packs(folder, audit, workers, replayer(contract)), contract=contract, listed=audit["packs"]
+        )
+        for _, pack in evidence:
+            yield from pack
+
+    results = native.compute(contract, columns, records(), offline=True)
     native.require(native.roots(contract, columns, results) == audit["native"])
     attestation = loads_strict(documents["attestation.json"])
     native.validate_attestation(contract, columns, results, attestation)
-    evidence = checked_packs(
-        kit_packs(folder, audit, workers, replayer(contract)), contract=contract, listed=audit["packs"]
-    )
-    native.verify_records(contract, columns, results, (record for _, pack in evidence for record in pack))
+    native.verify_records(contract, columns, results, records(), _evidence_only=True)
 
     return columns, results
 

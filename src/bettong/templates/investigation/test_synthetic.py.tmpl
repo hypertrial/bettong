@@ -1,9 +1,12 @@
 """Synthetic smoke test: each synthetic case must get its expected verdict."""
 
-from bettong.testing import SYNTHETIC_EXPECTED, run_synthetic
+from bettong import testing
 
 from __MODULE__.cli import ADAPTERS, SYNTHETIC
 
 
 def test_synthetic_cases_get_their_verdicts() -> None:
-    assert run_synthetic(ADAPTERS.checker, ADAPTERS.solver, SYNTHETIC, ADAPTERS.replay) == SYNTHETIC_EXPECTED
+    assert (
+        testing.run_synthetic(ADAPTERS.checker, ADAPTERS.solver, SYNTHETIC, ADAPTERS.replay)
+        == testing.SYNTHETIC_EXPECTED
+    )
