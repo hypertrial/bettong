@@ -14,27 +14,25 @@ spec.loader.exec_module(module)
 
 def test_draft_binding_and_refusals(tmp_path):
     names = [
-        "bettong-1.2.3-py312-none-macosx_11_0_arm64.whl",
-        "bettong-1.2.3-py312-none-manylinux_2_17_x86_64.whl",
-        "bettong-1.2.3.tar.gz",
+        "bettong-3.0.0-py312-none-macosx_27_0_arm64.whl",
     ]
     for name in names:
         (tmp_path / name).write_bytes(name.encode())
     annotation = "\n".join(f"{hashlib.sha256(n.encode()).hexdigest()}  {n}" for n in names)
-    release = {"draft": True, "tag_name": "v1.2.3", "assets": [{"name": n} for n in names]}
-    module.validate("v1.2.3", annotation, release, tmp_path)
+    release = {"draft": True, "tag_name": "v3.0.0", "assets": [{"name": n} for n in names]}
+    module.validate("v3.0.0", annotation, release, tmp_path)
     for bad in (
         dict(release, draft=False),
-        dict(release, tag_name="v1.2.4"),
+        dict(release, tag_name="v3.0.1"),
         dict(release, assets=release["assets"] + [release["assets"][0]]),
     ):
         with pytest.raises(ValueError):
-            module.validate("v1.2.3", annotation, bad, tmp_path)
+            module.validate("v3.0.0", annotation, bad, tmp_path)
     with pytest.raises(ValueError):
-        module.validate("v1.2.3", annotation + "\n" + annotation.splitlines()[0], release, tmp_path)
+        module.validate("v3.0.0", annotation + "\n" + annotation.splitlines()[0], release, tmp_path)
     (tmp_path / names[0]).write_bytes(b"changed")
     with pytest.raises(ValueError):
-        module.validate("v1.2.3", annotation, release, tmp_path)
+        module.validate("v3.0.0", annotation, release, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -45,6 +43,7 @@ def test_draft_binding_and_refusals(tmp_path):
         "moved",
         "lightweight",
         "wrong-commit",
+        "wrong-draft-target",
         "extra",
         "damaged",
         "bad-length",
@@ -59,16 +58,16 @@ def test_download_only_exact_verified_draft(tmp_path, monkeypatch, capsys, fault
     tag, commit, oid = "v3.0.0", "a" * 40, "b" * 40
     names = [
         "bettong-3.0.0-py312-none-macosx_27_0_arm64.whl",
-        "bettong-3.0.0-py312-none-manylinux_2_39_x86_64.whl",
-        "bettong-3.0.0.tar.gz",
     ]
     annotation = "".join(hashlib.sha256(n.encode()).hexdigest() + "  " + n + "\n" for n in names)
     assets = [dict(id=i + 1, name=name, state="uploaded", size=len(name)) for i, name in enumerate(names)]
-    draft = dict(tag_name=tag, draft=True, assets=assets)
+    draft = dict(tag_name=tag, draft=True, assets=assets, target_commitish=commit)
+    if fault == "wrong-draft-target":
+        draft["target_commitish"] = "main"
     if fault == "bad-length":
         assets[0]["size"] += 1
     if fault == "extra":
-        assets.append(dict(id=4, name="../private", size=3, state="uploaded"))
+        assets.append(dict(id=4, name="unexpected.whl", size=3, state="uploaded"))
     requests = []
 
     def read(command):
@@ -104,10 +103,77 @@ def test_download_only_exact_verified_draft(tmp_path, monkeypatch, capsys, fault
     monkeypatch.setattr(subprocess, "run", download)
     if fault == "none":
         module.fetch("org/repo", tag, commit, tmp_path / "release")
-        assert requests == [0, 1, 2] and capsys.readouterr().out.strip() == oid
+        assert requests == [0] and capsys.readouterr().out.strip() == oid
     else:
         with pytest.raises(ValueError):
             module.fetch("org/repo", tag, commit, tmp_path / "release")
         assert not capsys.readouterr().out
         if fault not in ("bad-length", "damaged", "retag"):
             assert requests == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "bettong-3.0.0-py312-none-macosx_26_0_arm64.whl",
+        "bettong-3.0.0-py312-none-macosx_27_0_x86_64.whl",
+        "bettong-3.0.0-py312-none-manylinux_2_39_x86_64.whl",
+        "bettong-3.0.0.tar.gz",
+        "bettong-3.0.1-py312-none-macosx_27_0_arm64.whl",
+    ],
+)
+def test_only_exact_mac_wheel_is_accepted(tmp_path, name):
+    (tmp_path / name).write_bytes(b"synthetic")
+    annotation = hashlib.sha256(b"synthetic").hexdigest() + "  " + name
+    release = {"draft": True, "tag_name": "v3.0.0", "assets": [{"name": name}]}
+    with pytest.raises(ValueError):
+        module.validate("v3.0.0", annotation, release, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "fault", ["uppercase", "short", "single-space", "prefix", "blank", "extra-line", "wrong-tag"]
+)
+def test_strict_annotation_and_version_refused(tmp_path, fault):
+    name = "bettong-3.0.0-py312-none-macosx_27_0_arm64.whl"
+    (tmp_path / name).write_bytes(b"synthetic")
+    digest = hashlib.sha256(b"synthetic").hexdigest()
+    annotation = digest + "  " + name
+    release = {"draft": True, "tag_name": "v3.0.0", "assets": [{"name": name}]}
+    tag = "v3.0.0"
+    if fault == "uppercase":
+        annotation = digest.upper() + "  " + name
+    elif fault == "short":
+        annotation = digest[:-1] + "  " + name
+    elif fault == "single-space":
+        annotation = digest + " " + name
+    elif fault == "prefix":
+        annotation = "sha256 " + annotation
+    elif fault == "blank":
+        annotation += "\n\n"
+    elif fault == "extra-line":
+        annotation += "\n" + "0" * 64 + "  extra.whl"
+    else:
+        tag = "v3.0.1"
+        release["tag_name"] = tag
+    with pytest.raises(ValueError):
+        module.validate(tag, annotation, release, tmp_path)
+
+
+def test_extra_download_and_symlink_are_refused(tmp_path):
+    name = "bettong-3.0.0-py312-none-macosx_27_0_arm64.whl"
+    data = b"synthetic"
+    path = tmp_path / name
+    path.write_bytes(data)
+    annotation = hashlib.sha256(data).hexdigest() + "  " + name
+    release = {"draft": True, "tag_name": "v3.0.0", "assets": [{"name": name}]}
+    extra = tmp_path / "extra.whl"
+    extra.write_bytes(b"extra")
+    with pytest.raises(ValueError):
+        module.validate("v3.0.0", annotation, release, tmp_path)
+    extra.unlink()
+    target = tmp_path.parent / (tmp_path.name + "-target")
+    target.write_bytes(data)
+    path.unlink()
+    path.symlink_to(target)
+    with pytest.raises(ValueError):
+        module.validate("v3.0.0", annotation, release, tmp_path)

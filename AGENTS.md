@@ -221,11 +221,12 @@ The public API is `bettong.__all__`, plus the names of `bettong.pipeline`, `bett
    `uv lock`, and add the version to `CHANGELOG.md`.
 2. Follow [the native release procedure](docs/RELEASE.md). On the exact release commit, run fresh
    `make check`, `BETTONG_SLOW=1 make verify`, `make lean` and `make test-rust` serially. Complete consumer,
-   investigation and independent acceptance checks on the two installed wheels and test the source distribution.
+   investigation and independent acceptance checks on the installed distribution. Version 3.0.0 is limited to
+   the Python 3.12 Apple Silicon wheel tested on macOS 27.3. See the release procedure for its exact filename.
    Merge only after all required checks pass and main is unchanged. Recheck the exact merged commit.
-3. After scientific acceptance and explicit publication approval, stage only the tested public source distribution
-   and two wheels in a draft for the intended version. Bind their exact SHA-256 values and filenames in the
-   annotated tag at verified main as specified in the release procedure. Never use a free-text annotation.
+3. After acceptance, stage only the verified wheel in an unpublished draft at the exact main commit.
+   Keep the tag uncreated until explicit approval for that commit, filename and SHA-256. Bind that digest
+   and filename in the annotated tag as specified in the release procedure. Never use a free-text annotation.
 4. Pushing the approved tag triggers verification and Trusted Publishing of those exact files. Check the files
    downloaded from PyPI, fresh installs and disconnected replay before switching consumers. Never replace
    published files or move a release tag.

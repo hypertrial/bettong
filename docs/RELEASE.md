@@ -1,30 +1,38 @@
 # Native package release
 
-Keep the candidate private until scientific acceptance and explicit publication approval. Use a protected
-main branch, protected version tags and the tag-only PyPI environment. Freeze the release commit and
-run the full project, Rust, Lean, assurance and consumer checks. Recheck the main commit before tagging.
+## Version 3.0.0
 
-Build the sdist and two proof-bearing Python 3.12 wheels locally. Use macOS ARM64 and a local Linux x86-64
-VM. Verify wheel compatibility, platform tags, RECORD, executable permissions, engine and checker digests,
-and clean installs of each wheel and the sdist. Run the CLI smoke test, cross-platform replay, negative
-tests and complete investigation on the exact candidate. Inspect distribution contents for private material.
-Record the receipts privately. Never change the candidate bytes after verification.
+Release only `bettong-3.0.0-py312-none-macosx_27_0_arm64.whl`, the Python 3.12 Apple Silicon
+wheel with the Rust engine and Lean checker. The deployment target is macOS 27.0. Testing used
+macOS 27.3 only. macOS 27.0 itself was not tested. There is no Linux wheel or source distribution
+for this version. Tests on the workflow runner check the project and do not qualify another platform.
 
-Create a draft for the new version tag at the verified main commit, containing only these three public
-files. Keep the tag uncreated while staging. The approved annotated tag message must contain precisely
-three lines of lowercase SHA-256, two spaces and basename, as produced by running the following inside
-the isolated distribution directory. Keep the manifest outside that directory.
+Use protected main and version tags and a tag-only PyPI environment. Run the required checks in
+[the release checklist](../AGENTS.md#11-releasing) before merging and recheck the exact main commit.
+Build from a clean snapshot of verified main using `BETTONG_PROOF_BUILD=1`. Verify RECORD, internal
+and external tags, architecture, deployment targets, dynamic dependencies, executable permissions,
+proof and engine digests. Inspect the distribution for private material. Check a fresh installation,
+the CLI, representative disconnected replay, negative cases and the investigation. Retain private
+receipts. Recheck affected behavior when the bytes change. Never rebuild after acceptance.
+
+Stage only that wheel in an unpublished draft for `v3.0.0`. Set `target_commitish` to the verified
+40-character main commit SHA. A branch name will fail validation. Leave the tag uncreated.
+Recheck the returned `target_commitish` against that SHA before tagging. Download the draft asset by
+ID and compare the bytes with the accepted wheel.
+Keep the approval manifest outside the isolated distribution directory. From inside that directory
+generate the single line containing lowercase SHA-256, two spaces and the exact basename.
 
 ```sh
-shasum -a 256 bettong-*.whl bettong-*.tar.gz > ../approved.sha256
+shasum -a 256 bettong-3.0.0-py312-none-macosx_27_0_arm64.whl > ../approved.sha256
 ```
 
+Obtain explicit publication approval for this exact main commit and manifest before creating any tag.
 After approval, use the reviewed manifest as the complete annotated tag message with
 `git tag -a "$tag" -F "$manifest" "$commit"`. Verify its contents before pushing only that tag.
 Do not push a lightweight tag. Tag creation starts the release workflow. It checks the version and suite,
 requires an annotated tag at main, checks the matching draft and downloads assets by ID. Only this
 staging job needs push access to see drafts. The PyPI job checks main, the tag object and the downloaded
-bytes again and publishes just the three approved names. No draft asset executes with a publishing token.
+bytes again and publishes only the approved wheel. No draft asset executes with a publishing token.
 
 On failure inspect the failed gate and compare published PyPI hashes before taking further action.
 Never replace a released file or move an existing tag. Treat partial publication as an incident.
@@ -40,7 +48,10 @@ to the build host's major version with minor version zero. Leave `MACOSX_DEPLOYM
 or set that exact value. The hook checks the actual architecture, platform, minimum OS version
 and dynamic library paths. It also checks the deployment target of generated Lean project objects.
 Reject stale binaries and rebuild from a clean source snapshot on failure.
-Verify installation on the advertised minimum OS before release.
+
+## Future Linux and source distribution checks
+
+These instructions do not apply to 3.0.0. Revisit the release validator and workflow before adding platforms.
 
 On Linux, build the proof-bearing wheel in a clean x86-64 environment, then repair it with the
 pinned `auditwheel` and retain both the original and repaired artifacts. For a `manylinux_2_34`
