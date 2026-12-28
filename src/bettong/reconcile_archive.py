@@ -29,6 +29,14 @@ def _inflate(data: bytes, window: int, limit: int) -> bytes:
         raise ValueError("invalid compressed stream") from exc
 
 
+def _text_payload(content: bytes) -> bytes:
+    # A text suffix alone cannot rule out a nested container in an unselected member.
+    if b"\x00" in content or content.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b")):
+        raise ValueError("binary or nested payload")
+    content.decode("utf-8")
+    return content
+
+
 def unpack(raw: bytes, kind: str, member: str | None) -> bytes:
     """Decode a bounded gzip stream or one named member of a bounded ZIP archive.
 
@@ -38,7 +46,7 @@ def unpack(raw: bytes, kind: str, member: str | None) -> bytes:
     if len(raw) > _LIMIT:
         raise ValueError("container too large")
     if kind == "gz" and member is None:
-        return _inflate(raw, 31, min(_LIMIT, len(raw) * 100))
+        return _text_payload(_inflate(raw, 31, min(_LIMIT, len(raw) * 100)))
     if kind != "zip" or member is None or not _name(member):
         raise ValueError("unsupported container or member")
     return _unzip(raw, member)[member]
@@ -86,7 +94,7 @@ def _unzip(raw: bytes, selected: str | None) -> dict[str, bytes]:
         fields = struct.unpack_from("<4s6H3L5H2L", raw, position)
         (
             signature,
-            made,
+            _made,
             needed,
             flags,
             method,
@@ -113,7 +121,7 @@ def _unzip(raw: bytes, selected: str | None) -> dict[str, bytes]:
             or start_disk
             or flags & ~0x800
             or method not in (0, 8)
-            or (made >> 8 == 3 and stat.S_IFMT(external >> 16) not in (0, stat.S_IFREG))
+            or stat.S_IFMT(external >> 16) not in (0, stat.S_IFREG)
             or external & 0x10
         ):
             raise ValueError("unsupported ZIP entry")
@@ -170,6 +178,7 @@ def _unzip(raw: bytes, selected: str | None) -> dict[str, bytes]:
         content = data if method == 0 else _inflate(data, -15, decoded)
         if len(content) != decoded or zlib.crc32(content) != crc:
             raise ValueError("invalid ZIP member content")
+        _text_payload(content)
         name = name_bytes.decode("ascii")
         if selected is None or name == selected:
             result[name] = content

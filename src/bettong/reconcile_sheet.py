@@ -1,5 +1,6 @@
 """Read a deliberately restricted, text-only XLSX worksheet projection."""
 
+import io
 import re
 import xml.etree.ElementTree as ET
 
@@ -20,7 +21,7 @@ def _tag(namespace: str, name: str) -> str:
 
 
 def _parse(data: bytes) -> ET.Element:
-    if len(data) > _LIMIT or b"<!" in data or b"&" in data or b"\r" in data:
+    if len(data) > _LIMIT or b"\x00" in data or b"<!" in data or b"&" in data or b"\r" in data:
         raise ValueError("unsupported XML")
     try:
         text = data.decode("utf-8")
@@ -29,18 +30,22 @@ def _parse(data: bytes) -> ET.Element:
         )
         if "<?" in text:
             raise ValueError("unsupported processing instruction")
-        root = ET.fromstring(text)
+        # A dense sheet has three elements per cell, up to one row per cell,
+        # and the worksheet and sheetData containers. Bound the tree as it grows.
+        parser = ET.iterparse(io.StringIO(text), events=("start", "end"))
+        _, root = next(parser)
+        count = depth = 1
+        for event, _ in parser:
+            if event == "start":
+                count += 1
+                depth += 1
+                if count > 4 * _MAX_CELLS + 2 or depth > 8:
+                    raise ValueError("XML complexity limit")
+            else:
+                depth -= 1
+        return root
     except (UnicodeError, ET.ParseError, ValueError) as exc:
         raise ValueError("invalid XML") from exc
-    pending = [(root, 1)]
-    count = 0
-    while pending:
-        node, depth = pending.pop()
-        count += 1
-        if count > 3 * _MAX_CELLS + 100 or depth > 8:
-            raise ValueError("XML complexity limit")
-        pending.extend((child, depth + 1) for child in node)
-    return root
 
 
 def _node(node: ET.Element, tag: str, attrs: dict[str, str]) -> None:

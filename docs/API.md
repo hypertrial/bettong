@@ -2716,6 +2716,10 @@ log, reconstruct the complete frame and repeat the scientific checks.
 
 The [reconciliation commands](CLI.md#reconcile-groups) return versioned JSON in the usual CLI envelope.
 The plan digest binds both inputs, their interpretation, installed code and the checker receipt.
+The `sources` field in plans and detailed results includes `records` and `reports` digests.
+For Parquet, it also includes `records_export` or `reports_export` for each required CSV.
+A change to the export bytes appears in the comparison's `sources` factor even when the
+decoded rows and verdicts are unchanged.
 The checkpoint pins the agreed records and the evidence pins the decisions and questions.
 A proof establishes arithmetic on those operands. Source interpretation, independent findings and
 qualification remain separate. Existing lab APIs and promotion requirements are unchanged.

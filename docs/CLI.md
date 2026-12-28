@@ -14,6 +14,13 @@ on the two local files named in `reconcile.json`. The records contain a group, t
 integer amount. The reports contain a group and an exact result. Set `claim` to sum (default), count, mean, min or max. A mean may be an exact fraction or decimal. Count checks row multiplicity independently of the amounts. Specify all expected groups and the
 IDs required exactly once in each group. Cite the authority for exactness and completeness.
 
+Map each field to a distinct header within its own table. For example, with records headed
+`group,id,value` and reports headed `group,value`, use
+`"columns":{"group":"group","id":"id","amount":"value","total":"value"}`.
+For compressed text, supply a single gzip stream or a flat ZIP of UTF-8 text files.
+Bettong checks every member, including unselected ones, and rejects links and nested archives.
+The worksheet limit of 10,000 cells includes the header row.
+
 | Operation | Action and limits |
 | --- | --- |
 | `bettong inspect [--details]` | Read both tables with only their names and dialect declared. Show column counts, plus exploratory row and empty-cell counts on request. |
@@ -33,8 +40,8 @@ inside the evidence asset. Negative differences mean the recomputed total is low
 Use up to 2 MiB per source, 8 MiB per asset, 32 groups and 256 rows per group per source.
 Calculation checks a 120-second deadline between groups, with a 60-second checker limit per call.
 The two readers share UTF-8 decoding and decompression. Their agreement cannot prove completeness.
-An unexpected group, missing or repeated key or unavailable amount prevents a decisive equality
-for that group. A successful command can report a refutation. Independent qualification is always pending here.
+An unexpected group or a missing or repeated key prevents a decisive equality for that group.
+An empty amount also prevents a decision for every claim except count. A successful command can report a refutation. Independent qualification is always pending here.
 
 Use `bettong explain CODE` for next steps. Missing assumptions yield `population_required` before
 calculation. Malformed input, changed dependencies and damaged stored objects can yield

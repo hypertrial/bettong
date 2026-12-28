@@ -87,3 +87,18 @@ def test_rejects_extra_parts_and_oversize() -> None:
     parts["xl/workbook.xml"] += b" " * (2 * 1024 * 1024)
     with pytest.raises(ValueError):
         read_sheet(parts, "Widgets", "A1:B2", _BASE)
+
+
+def test_cell_limit_includes_a_row_element_for_each_pair_of_cells() -> None:
+    parts = workbook()
+    rows = "".join(
+        f'<row r="{n}"><c r="A{n}" t="inlineStr"><is><t>a</t></is></c>'
+        f'<c r="B{n}" t="inlineStr"><is><t>b</t></is></c></row>'
+        for n in range(1, 5001)
+    )
+    parts["xl/worksheets/sheet1.xml"] = (
+        f'<worksheet xmlns="{_MAIN}"><sheetData>{rows}</sheetData></worksheet>'.encode()
+    )
+    assert len(read_sheet(parts, "Widgets", "A1:B5000", _BASE)) == 5000
+    with pytest.raises(ValueError):
+        read_sheet(parts, "Widgets", "A1:B5001", _BASE)

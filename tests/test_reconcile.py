@@ -221,6 +221,10 @@ def test_json_and_compressed_edition(case):
     assert replay["proof"]["verified"] == 2 and len(calls) == 4
     Path("widgets.json.gz").write_bytes(gzip.compress(content, mtime=12))
     refused("reconciliation_mismatch", "verify", plan=pin, evidence=result["evidence"])
+    with zipfile.ZipFile("batch.zip", "a") as archive:
+        archive.writestr("other.csv", gzip.compress(b"widget", mtime=0))
+    refused("reconciliation_invalid", "plan")
+    assert len(calls) == 4
     Path("batch.zip").write_bytes(b"corrupt")
     refused("reconciliation_invalid", "inspect")
 
@@ -409,3 +413,46 @@ def test_declared_aggregates_require_population_and_exact_proofs(case, claim, re
 def test_reject_undeclared_aggregate(case):
     Path("reconcile.json").write_text(json.dumps({**SPEC, "claim": "ratio"}))
     refused("reconciliation_invalid", "plan")
+
+
+def test_mapping_uniqueness_is_per_table(case):
+    columns = {"group": "group", "id": "id", "amount": "value", "total": "value"}
+    Path("widgets.csv").write_text("group,id,value\nA,01,4\nA,02,6\n")
+    Path("reports.csv").write_text("group,value\nA,10\n")
+    spec = {**SPEC, "groups": ["A"], "columns": columns}
+    Path("reconcile.json").write_text(json.dumps(spec))
+    pin = reconcile.run("plan")["plan"]
+    assert reconcile.run("investigate", plan=pin)["verdicts"] == {"SAT": 1}
+    for key in ("id", "amount", "total"):
+        spec["columns"] = {**columns, key: "group"}
+        Path("reconcile.json").write_text(json.dumps(spec))
+        refused("reconciliation_invalid", "plan")
+
+
+def test_compare_detects_changed_parquet_reference_bytes(case):
+    from test_reconcile_parquet import export
+
+    from bettong.reconcile_compare import compare
+
+    reference = Path("widgets.csv")
+    rows = [line.split(",") for line in reference.read_text().splitlines()]
+    Path("widgets.parquet").write_bytes(export(rows[0], rows[1:], group_size=2))
+    spec = {
+        **SPEC,
+        "records": "widgets.parquet",
+        "exports": {"records": {"file": "widgets.csv", "group_size": 2}},
+    }
+    Path("reconcile.json").write_text(json.dumps(spec))
+
+    def replay():
+        pin = reconcile.run("plan")["plan"]
+        digest = reconcile.run("investigate", plan=pin)["evidence"]
+        return reconcile.run("verify", plan=pin, evidence=digest, details=True)
+
+    before = replay()
+    reference.write_bytes(reference.read_bytes().replace(b"\n", b"\r\n"))
+    after = replay()
+    comparison = compare(before, after, False)
+    assert comparison["counts"]["groups_changed"] == 0
+    assert comparison["changed_factors"] == ["sources"]
+    assert after["sources"]["records_export"] == file_sha256(reference)

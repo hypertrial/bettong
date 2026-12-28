@@ -63,15 +63,19 @@ def test_zip_malformed_and_expansion() -> None:
         unpack(bytes(damaged), "zip", "a.csv")
 
 
-def test_zip_rejects_symlink_and_encryption_flag() -> None:
+@pytest.mark.parametrize("creator", [3, 19])
+def test_zip_rejects_symlink(creator: int) -> None:
     target = io.BytesIO()
     with zipfile.ZipFile(target, "w") as output:
         info = zipfile.ZipInfo("a.csv")
-        info.create_system = 3
+        info.create_system = creator
         info.external_attr = (stat.S_IFLNK | 0o777) << 16
         output.writestr(info, b"target")
     with pytest.raises(ValueError):
         unpack(target.getvalue(), "zip", "a.csv")
+
+
+def test_zip_rejects_encryption_flag() -> None:
     raw = bytearray(archive([("a.csv", b"x")]))
     struct.pack_into("<H", raw, 6, 1)
     with pytest.raises(ValueError):
@@ -115,3 +119,15 @@ def test_local_directory_mismatch_and_extra_fields() -> None:
         output.writestr(info, b"a")
     with pytest.raises(ValueError):
         unpack(target.getvalue(), "zip", "a.csv")
+
+
+@pytest.mark.parametrize(
+    "nested", [gzip.compress(b"a,b\n", mtime=0), archive([("inner.csv", b"a,b\n")])], ids=["gzip", "zip"]
+)
+def test_rejects_disguised_archives_even_in_unselected_members(nested: bytes) -> None:
+    raw = archive([("first.csv", b"a,b\n"), ("second.csv", nested)])
+    for member in ("first.csv", "second.csv"):
+        with pytest.raises(ValueError):
+            unpack(raw, "zip", member)
+    with pytest.raises(ValueError):
+        unpack(gzip.compress(nested), "gz", None)

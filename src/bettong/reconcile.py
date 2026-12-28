@@ -23,7 +23,8 @@ from bettong.rules import compile_rules
 from bettong.store import Store, guard_git_destination
 
 type Document = dict[str, Any]
-_COLUMNS = ("group", "id", "amount", "total")
+_FIELDS = {"records": ("group", "id", "amount"), "reports": ("group", "total")}
+_DEFAULT_COLUMNS = {key: key for names in _FIELDS.values() for key in names}
 _MAX_FILE = 2 << 20
 _MAX_ASSET = 8 << 20
 _MAX_GROUPS = 32
@@ -109,11 +110,11 @@ def _specification(base: Path, *, structure: bool) -> Document:
 
 
 def _sources(spec: Document) -> Document:
-    columns = spec.setdefault("columns", dict(zip(_COLUMNS, _COLUMNS, strict=True)))
+    columns = spec.setdefault("columns", _DEFAULT_COLUMNS.copy())
     if (
         not isinstance(columns, dict)
-        or set(columns) != set(_COLUMNS)
-        or not _names(list(columns.values()), 4)
+        or columns.keys() != _DEFAULT_COLUMNS.keys()
+        or any(not _names([columns[key] for key in names], len(names)) for names in _FIELDS.values())
     ):
         raise _invalid()
     if spec.setdefault("delimiter", ",") not in (",", "\t"):
@@ -310,8 +311,7 @@ def _read_rows(spec: Document, kind: str, raw: bytes, exports: dict[str, bytes])
     fmt = _format(spec, kind)
     if fmt in ("csv", "tsv"):
         return _table(raw, spec["delimiter"])
-    names = ("group", "id", "amount") if kind == "records" else ("group", "total")
-    columns = [spec["columns"][name] for name in names]
+    columns = [spec["columns"][name] for name in _FIELDS[kind]]
     if fmt == "xlsx":
         from bettong.reconcile_archive import sheet_parts
         from bettong.reconcile_sheet import read_sheet
@@ -343,7 +343,7 @@ def _read_rows(spec: Document, kind: str, raw: bytes, exports: dict[str, bytes])
 
 def _project(spec: Document, inputs: dict[str, bytes], exports: dict[str, bytes]) -> Document:
     groups: Document = {group: {"records": [], "reports": []} for group in spec["groups"]}
-    for kind, names in (("records", ("group", "id", "amount")), ("reports", ("group", "total"))):
+    for kind, names in _FIELDS.items():
         rows = _read_rows(spec, kind, inputs[kind], exports)
         try:
             positions = [rows[0].index(spec["columns"][name]) for name in names]
@@ -437,6 +437,11 @@ def _save(root: Path, document: Document) -> str:
     return digest
 
 
+def _source_digests(binding: Document) -> dict[str, str]:
+    """Include the independent CSV inputs used to validate Parquet projections."""
+    return {**binding["sources"], **{f"{k}_export": v for k, v in binding["exports"].items()}}
+
+
 def _summary(result: Document, digest: str, mode: str, details: bool, agreement: Document) -> Document:
     outcomes = result["results"]
     plan = result["plan"]
@@ -481,7 +486,7 @@ def _summary(result: Document, digest: str, mode: str, details: bool, agreement:
     }
     if details:
         binding = agreement["binding"]
-        data["sources"] = binding["sources"]
+        data["sources"] = _source_digests(binding)
         spec = binding["spec"]
         data["population"] = digest_of({k: spec[k] for k in ("groups", "ids", "basis")})
         data["mapping"] = digest_of(
@@ -590,7 +595,7 @@ def run(
             "method": f"exact {method} of integer records",
             "sampling": binding["sampling"],
             "rule": digest_of(declared),
-            "sources": binding["sources"],
+            "sources": _source_digests(binding),
             "checker": environment["checker"],
             "unsupported": ["inferred populations", "fractional record amounts", "tolerance"],
             "selection": binding["proof_policy"],
