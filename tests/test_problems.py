@@ -20,9 +20,10 @@ from itertools import product
 import pytest
 from test_linear import JUNK, number, reference, replaced, solvable, splits
 
-from bettong import Verdict, linear
+from bettong import linear
 from bettong.errors import BettongError, ValidationError
 from bettong.linear import Equation, Extreme, Problem, System, Value, check_answer, solve_problem
+from bettong.solver import Verdict
 
 SAT, UNSAT, UNKNOWN = Verdict.SAT, Verdict.UNSAT, Verdict.UNKNOWN
 
@@ -545,7 +546,7 @@ import sys
 from fractions import Fraction as F
 sys.modules["z3"] = None
 from bettong.linear import Equation, Extreme, Problem, Value, check_answer
-from bettong import Verdict
+from bettong.solver import Verdict
 values = (Value(F(0), F(1), False), Value(F(0), F(2), True))
 p = Problem(values, (Extreme("max", (0, 1)),), (Equation(">=", (), ((0, F(1)),), F(-3)),))
 cases = [{"combine": [[1, "1"], [5, "1"]]}, {"combine": [[3, "1"], [5, "1"]]}]

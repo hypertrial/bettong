@@ -277,6 +277,14 @@ def test_freeze_of_a_file_sealed_by_hand_adds_only_the_event(tmp_path: Path) -> 
 EDITED = {"question": "An edited question?"}
 
 
+def test_status_distinguishes_a_new_stamp_from_an_unfrozen_version(lab: Lab) -> None:
+    write_json(lab.contract_path, sealed(lab.root, second_reader=second_reader(lab.root), **EDITED))
+    with lab.open() as run:
+        status = run.status()
+        assert status.next_step == "restore_contract"
+        assert status.missing == ("contract_version_frozen",)
+
+
 @pytest.mark.parametrize(
     ("edited", "code"),
     [

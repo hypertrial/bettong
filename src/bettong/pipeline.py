@@ -285,6 +285,17 @@ class _Attempt:
 _local_attempt: ContextVar[_Attempt | None] = ContextVar("local_attempt", default=None)
 
 
+@dataclass(frozen=True)
+class RunStatus:
+    """Advisory checkpoint. Only running a phase can establish whether it passes."""
+
+    phase: str
+    next_step: str | None
+    roles: tuple[str, ...]
+    missing: tuple[str, ...]
+    ledger_hash: str | None
+
+
 @dataclass
 class Run:
     """One session's work under one contract. Open it with Run.open, and use it as a context manager.
@@ -458,6 +469,105 @@ class Run:
             contract_path.absolute().parent,
             processes,
         )
+
+    def status(self) -> RunStatus:
+        """Read the recorded checkpoint and known blockers without running a phase or adapters."""
+        self.store.require_writer()
+        _require_contract_identity(self)
+        self.ledger.verify(self.state.ledger_head)
+        events = _events_of(self.ledger, self.state.investigation)
+        head = events[-1]["hash"] if events else None
+        phase = self.state.phase
+        exploratory = self.contract["mode"] == "exploratory"
+        current = _current(self)
+        pin = self.state.contract_content_sha256
+        frozen = frozen_as(events, self.contract["version"])
+        missing: list[str] = []
+        step: str | None
+        if self._commit_pending:
+            step = "reopen"
+            missing.append("write_failed")
+        elif (
+            current
+            and current["inputs"]["contract"] == pin
+            and self.state.digests.get("supersedes") != current["outputs"]["edition"]
+        ):
+            streaming = stream_plan.active(self.contract)
+            if (
+                self.store.get_pointer("stream_latest" if streaming else "latest")
+                != current["outputs"]["edition"]
+            ):
+                step = "resume_delivery" if streaming else "promote_publication"
+                missing.append("edition_committed")
+            else:
+                step = None
+        elif not exploratory and frozen is not None and frozen != pin:
+            step = "restore_contract"
+            missing.append("contract_version_frozen")
+        elif (
+            not exploratory
+            and current
+            and _version_of(self, current["inputs"]["contract"]) > self.contract["version"]
+        ):
+            step = "restore_contract"
+            missing.append("contract_version_older")
+        elif not exploratory and frozen is None:
+            step = "freeze_contract"
+        elif not exploratory and current and "supersedes" not in self.state.digests:
+            step = "open_correction"
+        elif phase in ("", "open_correction"):
+            step = "register_sources"
+        elif exploratory and phase == "build_audit_report":
+            step = "build_publication_candidate"
+        elif exploratory and phase == "build_publication_candidate":
+            step = None
+        elif phase in ("qualify_investigation", "review_contradictions"):
+            entries = _review_list(self, self.state.digests)
+            recent = events
+            if stream_plan.delta_mode(self.contract):
+                terminal = next(_proofs(self, "check_population"), None)
+                if terminal is None or "stream_transition" not in terminal["outputs"]:
+                    raise PreconditionError("Missing corrected population", code="phase_out_of_order")
+                recent = events[terminal["seq"] :]
+            try:
+                findings.check_selection(self.store, recent, self.contract, entries)
+            except BlockedError as error:
+                step = "review_contradictions"
+                missing.append(error.code)
+            else:
+                step = "build_publication_candidate"
+        elif phase in PHASES and phase != "promote_publication":
+            order = tuple(PHASES)
+            step = order[order.index(phase) + 1]
+        else:
+            raise ValidationError("Unrecognized checkpoint", code="state_mismatch")
+        roles: tuple[str, ...] = ()
+        if step in ("restore_contract", "resume_delivery"):
+            roles = ("operator",)
+        if step in PHASES or step in SIDE_PATHS:
+            assert step is not None
+            roles = (PHASES | SIDE_PATHS)[step]
+            try:
+                if not exploratory and _has_example(self.contract) and step != "freeze_contract":
+                    example = _pinned_example(self, events)
+                    if example and example[1]["actor"]["session_id"] == self.actor.session_id:
+                        raise _separate_session()
+                _require_role(step, self.actor)
+                if step == "review_contradictions":
+                    findings.independent(events, self.actor.session_id)
+                if step == "attest_publication" and self.actor.session_id in _operating_sessions(self):
+                    raise _separate_session()
+            except PolicyDeniedError as error:
+                missing.append(error.code)
+            if step != "freeze_contract":
+                try:
+                    _established(self, step)
+                    replace(self.usage).charge(self.policy, runtime_seconds=1)
+                except (PreconditionError, PolicyDeniedError) as error:
+                    missing.append(error.code)
+        if self.ledger.head() != ({"seq": events[-1]["seq"], "hash": head} if events else None):
+            raise PreconditionError("Ledger changed during status check", code="ledger_moved")
+        return RunStatus(phase, step, roles, tuple(missing), head)
 
     def __enter__(self) -> Self:
         """Return the open run."""
@@ -2700,9 +2810,10 @@ def check_population(run: Run, *, private_hourly: stream_correction.Request | No
     if columns is not None:
         native.validate_columns(run.contract, columns)
         native.require(not missing and not lab and not _restrictions(run), "native_unsupported")
+    needs_certificates = columns is not None and _native_slow(run)
     attempt = _begin_results(run)
     native_results = []
-    if columns is not None:
+    if columns is not None and not needs_certificates:
         # A killed or rejected batch cannot certify that it made zero decisions.
         attempt.outstanding += 1
         native_results = native.compute(run.contract, columns)
@@ -2736,7 +2847,15 @@ def check_population(run: Run, *, private_hourly: stream_correction.Request | No
     index = {"made_by": made_by, "observations": run.state.digests["observations"], "packs": entries}
     outputs = {"evidence": run.store.put_asset(index)}
     if columns is not None:
-        native.verify_records(run.contract, columns, native_results, _native_records(run, entries))
+        if needs_certificates:
+            # The linear pass has produced the certificates needed by the mixed batch.
+            attempt.outstanding += 1
+            native_results = native.compute(run.contract, columns, _native_records(run, entries))
+            attempt.decided += len(native_results)
+            attempt.outstanding -= 1
+        native.verify_records(
+            run.contract, columns, native_results, _native_records(run, entries), _evidence_only=True
+        )
         outputs["native_results"] = run.store.put_asset(native_results)
     data = {"missing": missing, "verdicts": {verdict.value: verdicts[verdict] for verdict in Verdict}}
     if verdicts["lean_errors"] or verdicts["lean_disagreements"]:
@@ -3992,6 +4111,12 @@ def qualify_investigation(
     return PhaseResult("qualify_investigation", run._kept, results)
 
 
+def _native_slow(run: Run) -> bool:
+    return native.active(run.contract) and any(
+        c["route"] == "slow" for c in native.plan_for(run.contract)["claims"]
+    )
+
+
 def _regression_checks(
     run: Run, golden_path: Path
 ) -> tuple[dict[str, Any], list[RegressionCase], dict[str, int]]:
@@ -4041,7 +4166,23 @@ def _regression_checks(
             for row in entries
         ]
         if cases:
-            results["native_controls"] = native.check_regression(run.contract, control_rows, goals)
+            certificates: list[dict[str, Any]] = []
+            if _native_slow(run):
+                under = replayer(run.contract)._replace(second=_second_checker(run))
+                for item in sorted(cases, key=lambda case: (case.claim_id, case.name)):
+                    sha = digest_of(item.rows)
+                    source = {"id": "control", "url": public_url("local:control"), "sha256": sha}
+                    rows = {
+                        table: [dict(row, source_sha256=sha) for row in entries]
+                        for table, entries in item.rows.items()
+                    }
+                    certificates.append(
+                        _decide_here(run, under, item.claim_id, item.name, rows, {sha: source})
+                    )
+                _check_certificates(run, under, certificates, "controls")
+            results["native_controls"] = native.check_regression(
+                run.contract, control_rows, goals, certificates
+            )
     if stream_plan.active(run.contract):
         native.require(run._stream_lean.keys() == {"example", "golden"})
         results["regression_lean"] = dict(run._stream_lean)
@@ -4143,6 +4284,7 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
             run.contract,
             [[row["unit_ref"], row["table"], sha256, row["ref"], row["values"]] for row in rows],
             {(name, unit): expected[name][unit] for name, unit in pairs},
+            declared,
         )
     return verdicts
 
@@ -4150,11 +4292,21 @@ def _golden_outcomes(run: Run, path: Path) -> dict[str, dict[str, str]]:
 def _check_certificates(run: Run, under: Replayer, declared: list[dict[str, Any]], kind: str) -> None:
     """Check example and golden certificates with the same independent program and solver budget."""
     calls = len(declared)
+    coverage = None
     if stream_plan.active(run.contract):
         from bettong.stream_lean import regression_coverage
 
         coverage = regression_coverage(declared)
         calls = coverage["ordinary"] + coverage["wider"]
+    elif _native_slow(run):
+        calls = sum(
+            part["certificate"] is not None
+            for record in declared
+            for entry in loads_strict(record["derivation"]["payload"])["readings"]
+            for part in (entry, entry["wider"])
+            if part is not None
+        )
+    if coverage is not None or _native_slow(run):
         engine = native.binding(run.contract)
         command = (str(engine.path.with_name("bettong-check")),)
         checker = run.contract["extensions"]["x_native"]["checker"]
@@ -4167,7 +4319,8 @@ def _check_certificates(run: Run, under: Replayer, declared: list[dict[str, Any]
             raise refused
         check_program(command, checker)
         native.require(native.binding(run.contract) == engine)
-        run._stream_lean[kind] = coverage
+        if coverage is not None:
+            run._stream_lean[kind] = coverage
     if under.second is not None and declared:
         _charge_solver(run, calls)
         for refused in ask_second(dict(enumerate(declared)), under).values():
@@ -5733,7 +5886,7 @@ def _native_attest(run: Run) -> dict[str, Any]:
     )
     for digest in original["files"].values():
         run.store.get_asset_bytes(digest)
-    results = native.compute(run.contract, fresh)
+    results = native.compute(run.contract, fresh, _native_records(run, _load(run, "evidence")["packs"]))
     native.require(results == _load(run, "native_results"))
     spec, edition = native.input_set(run.contract, run.folder, _load(run, "sources"))
     truth = native.check_truth(results, run.folder, edition, salt=salt)
@@ -5781,7 +5934,9 @@ def _replay_native_attempt(run: Run, event: Mapping[str, Any]) -> None:
             (Path(tmp) / name).write_bytes(run.store.get_asset_bytes(held["files"][name]))
         columns = read_columns(Path(tmp), keys={t["id"]: t["key"] for t in run.contract["tables"]})
     native.require(columns == {k: v for k, v in held.items() if k != "files"})
-    results = native.compute(run.contract, columns)
-    native.require(results == run.store.get_asset(event["outputs"]["native_results"]))
     index = _index(run, event["outputs"]["evidence"])
-    native.verify_records(run.contract, columns, results, _native_records(run, index["packs"]))
+    results = native.compute(run.contract, columns, _native_records(run, index["packs"]))
+    native.require(results == run.store.get_asset(event["outputs"]["native_results"]))
+    native.verify_records(
+        run.contract, columns, results, _native_records(run, index["packs"]), _evidence_only=True
+    )

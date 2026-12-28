@@ -19,8 +19,9 @@ from itertools import product
 
 import pytest
 
-from bettong import Verdict, linear
+from bettong import linear
 from bettong.errors import BettongError, PreconditionError, ValidationError
+from bettong.solver import Verdict
 
 Row, System, row = linear.Row, linear.System, linear.row
 find, check_point, check_refutation = linear.find, linear.check_point, linear.check_refutation

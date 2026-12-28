@@ -296,6 +296,19 @@ def judge_first_hourly(
     return _adjudicate(found, bases, unit_rows, entries, restricted=False)
 
 
+def check_selection(
+    store: Store,
+    events: Sequence[Mapping[str, Any]],
+    contract: Mapping[str, Any],
+    entries: list[dict[str, Any]],
+) -> None:
+    """Check recorded selection coverage for guidance. Full judgment also re-derives historical rows."""
+    found = rulings(store, events)
+    bases = {basis for claims in reading_bases(contract).values() for basis in claims.values()}
+    rows = {(entry["unit"], entry["rows"]) for entry in entries}
+    _adjudicate(found, bases, rows, entries, restricted=True)
+
+
 def _adjudicate(
     found: Mapping[str, Ruling],
     bases: set[str],

@@ -631,6 +631,13 @@ def _parser(
     return parser
 
 
+def _explain(args: argparse.Namespace) -> CommandResult:
+    """Explain a recognized code using static, non-private text."""
+    from bettong.explanations import explain
+
+    return CommandResult(explain(args.code))
+
+
 def _capabilities(args: argparse.Namespace) -> CommandResult:
     """Return the capability manifest as the data of the envelope."""
     return CommandResult(capability_manifest())
@@ -2384,6 +2391,13 @@ _KIT_FLAGS = (
 
 # The commands and their flags. The parser and capability_manifest() are both built from this table.
 COMMANDS: dict[str, _Command] = {
+    "explain": _Command(
+        purpose="Explain a recognized error or decision reason code.",
+        run=_explain,
+        arguments=((("code",), {"metavar": "CODE", "help": "recognized code"}),),
+        outputs=("code", "description", "next_action"),
+        exit_codes=(0, 1, 2),
+    ),
     "population": _Command(
         purpose="Recount a private population kit from trusted projections without verifying raw sources.",
         run=_population,

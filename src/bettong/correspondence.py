@@ -168,3 +168,81 @@ def compare_positions(
         )
         for i, (_, subject) in enumerate(frame[1:], 1)
     )
+
+
+@dataclass(frozen=True, init=False, slots=True)
+class PreparedPositions:
+    """Immutable, fully agreed ordered candidate group for one fresh pass."""
+
+    rows: tuple[PositionRow, ...]
+    occurrences: frozenset[str]
+    width: int
+
+    def __init__(self, primary: Iterable[PositionRow], secondary: Iterable[PositionRow]) -> None:
+        a, b = iter(primary), iter(secondary)
+        sentinel = object()
+        rows: list[PositionRow] = []
+        seen: set[str] = set()
+        for left in a:
+            _require(type(left) is tuple and len(left) == 4, "Missing or malformed slot.")
+            occurrence, subject = left[:2]
+            _require(
+                type(occurrence) is str
+                and type(subject) is str
+                and all(0 < len(s) <= 512 and bool(s.strip()) for s in (occurrence, subject))
+                and occurrence not in seen
+                and len(rows) < 1024,
+                "Expected distinct ordered occurrences and explicit subjects.",
+            )
+            key = (occurrence, subject)
+            validated = _position_row(iter((left,)), key)
+            _require(validated == _position_row(b, key), "Readers disagree on slot contents.")
+            if rows:
+                _require(len(validated[3]) == len(rows[0][3]), "Inconsistent slot widths.")
+            rows.append(validated)
+            seen.add(occurrence)
+        _require(next(b, sentinel) is sentinel, "Readers disagree on slot count.")
+        _require(bool(rows), "Expected at least one candidate slot.")
+        object.__setattr__(self, "rows", tuple(rows))
+        object.__setattr__(self, "occurrences", frozenset(seen))
+        object.__setattr__(self, "width", len(rows[0][3]))
+
+
+def prepare_positions(primary: Iterable[PositionRow], secondary: Iterable[PositionRow]) -> PreparedPositions:
+    """Consume and validate both complete bounded candidate streams exactly once."""
+    return PreparedPositions(primary, secondary)
+
+
+def compare_prepared_positions(
+    group: PreparedPositions, target: PositionRow, *, fields: int, slots: tuple[int, ...] | None = None
+) -> tuple[Position, ...]:
+    """Compare the target at all slots or specified one-based slots in request order."""
+    _require(type(group) is PreparedPositions, "Invalid prepared group.")
+    _require(type(target) is tuple and len(target) == 4, "Missing or malformed slot.")
+    occurrence, subject = target[:2]
+    _require(
+        type(occurrence) is str
+        and type(subject) is str
+        and all(0 < len(s) <= 512 and bool(s.strip()) for s in (occurrence, subject))
+        and occurrence not in group.occurrences,
+        "Expected distinct ordered occurrences and explicit subjects.",
+    )
+    target = _position_row(iter((target,)), (occurrence, subject))
+    _require(
+        type(fields) is int and 1 <= fields <= group.width == len(target[3]), "Invalid comparison width."
+    )
+    _require(None not in target[3][:fields], "Incomplete target.")
+    if slots is not None:
+        _require(
+            type(slots) is tuple
+            and len(slots) <= 1024
+            and all(type(i) is int and 1 <= i <= len(group.rows) for i in slots),
+            "Invalid candidate slots.",
+        )
+    return tuple(
+        Position(
+            i, row[1], None in row[3][:fields], row[1] != subject and row[3][:fields] == target[3][:fields]
+        )
+        for i in (range(1, len(group.rows) + 1) if slots is None else slots)
+        for row in (group.rows[i - 1],)
+    )

@@ -61,7 +61,7 @@ UNITS = {"widget-1": FEASIBLE, "widget-2": INFEASIBLE, "widget-3": EMPTY}
 ENVELOPE_KEYS = {"status", "command", "bettong_version", "artifacts", "errors", "data"}
 ERROR_KEYS = {"code", "message", "next_action", "retryable"}
 LOG_KEYS = {"at", "level", "event", "command", "exit_code", "codes"}
-PUBLIC_NAMES = (
+V2_NAMES = (
     "BettongError",
     "ValidationError",
     "BlockedError",
@@ -727,6 +727,7 @@ def test_the_capability_manifest_validates_against_its_schema(capsys: pytest.Cap
 def test_the_manifest_lists_the_parser_commands_in_order(capsys: pytest.CaptureFixture[str]) -> None:
     names = [command["name"] for command in capability_manifest()["commands"]]
     assert names == [
+        "explain",
         "population",
         "projection",
         "review",
@@ -2518,9 +2519,89 @@ def test_a_formatter_that_refuses_exits_with_the_code_of_its_refusal(
 # The package surface and the import rule.
 
 
-def test_the_package_exports_every_name_that_spec_6_lists() -> None:
-    assert len(set(PUBLIC_NAMES)) == len(PUBLIC_NAMES)
-    assert set(PUBLIC_NAMES) <= set(bettong.__all__)
+def test_v3_surface_and_all_v2_migration_paths() -> None:
+    public = set(bettong.__all__)
+    assert public == set(
+        [
+            "Actor",
+            "Adapters",
+            "BettongError",
+            "BlockedError",
+            "PolicyDeniedError",
+            "PreconditionError",
+            "Run",
+            "RunStatus",
+            "Store",
+            "ValidationError",
+            "__version__",
+            "audit",
+            "canonical",
+            "capability_manifest",
+            "cli",
+            "contracts",
+            "evidence",
+            "exact",
+            "fetch",
+            "init_investigation",
+            "leanbridge",
+            "ledger",
+            "pipeline",
+            "policy",
+            "publication",
+            "regression",
+            "replaykit",
+            "solver",
+            "testing",
+        ]
+    )
+    assert len(public) == len(bettong.__all__) < 30
+    moved = {
+        "audit": ["build_audit", "check_coverage"],
+        "canonical": ["canonical_json_bytes", "seal_record", "sha256_hex", "verify_seal"],
+        "contracts": [
+            "contract_content_sha256",
+            "load_contract",
+            "load_registry",
+            "rules_digest",
+            "validate_registry",
+        ],
+        "evidence": ["build_evidence", "replay_evidence"],
+        "exact": ["parse_rational", "scale_to_integers"],
+        "fetch": ["fetch_url", "ingest_bytes"],
+        "leanbridge": ["LeanBridge", "check_agreement"],
+        "ledger": ["Ledger", "RunState", "build_attestation", "verify_attestation"],
+        "pipeline": [
+            "acquire_sources",
+            "attest_publication",
+            "build_audit_report",
+            "build_publication_candidate",
+            "check_population",
+            "compare_readers",
+            "decode_population",
+            "freeze_contract",
+            "open_correction",
+            "promote_publication",
+            "qualify_investigation",
+            "record_example",
+            "register_sources",
+            "replay_evidence_record",
+            "replay_evidence_records",
+            "validate_population",
+        ],
+        "policy": ["Policy", "GateResult", "can_promote"],
+        "publication": ["build_manifest", "claim_digest_for", "validate_manifest"],
+        "regression": ["RegressionCase", "check_golden", "qualify", "run_negative_controls"],
+        "replaykit": ["build_replay_kit", "verify_replay_kit"],
+        "solver": ["Verdict", "FakeSolver", "SolverResult", "run_solver"],
+    }
+    covered = set(public)
+    for module, members in moved.items():
+        assert module in public
+        for member in members:
+            assert hasattr(getattr(bettong, module), member)
+            assert not hasattr(bettong, member)
+            covered.add(member)
+    assert set(V2_NAMES) <= covered
     assert all(hasattr(bettong, name) for name in bettong.__all__)
 
 

@@ -75,7 +75,6 @@ def plan_for(contract: Doc) -> dict[str, Any]:
     plan = compile_plan(contract)
     require(
         contract["mode"] == "frozen"
-        and all(c["route"] == "fast" for c in plan["claims"])
         and not plan["dates"]
         and "none_because" not in contract["second_reader"]
         and "file" in contract["example"],
@@ -85,6 +84,10 @@ def plan_for(contract: Doc) -> dict[str, Any]:
 
 
 def validate_columns(contract: Doc, columns: Doc) -> None:
+    _validate_columns(contract, columns, regression=False)
+
+
+def _validate_columns(contract: Doc, columns: Doc, *, regression: bool) -> None:
     frame = columns["frame"]
     rows = columns["rows"]
     require(
@@ -92,7 +95,13 @@ def validate_columns(contract: Doc, columns: Doc) -> None:
         "native_limit",
     )
     require(frame == sorted(frame) and len({tuple(pair) for pair in frame}) == len(frame), "frame_mismatch")
-    check_frame(plan_for(contract), Counter(c for c, _ in frame))
+    plan = plan_for(contract)
+    counts = Counter(c for c, _ in frame)
+    if regression:
+        # A control can deliberately exercise just one of the contract's claims.
+        for claim in plan["claims"]:
+            counts.setdefault(claim["id"], 0)
+    check_frame(plan, counts)
     units = {unit for _, unit in frame}
     fields = {t["id"]: {f["id"] for f in t["fields"]} for t in contract["tables"]}
     require(
@@ -159,21 +168,60 @@ def grouped(columns: Doc) -> dict[str, dict[str, list[dict[str, Any]]]]:
     return groups
 
 
-def compute(contract: Doc, columns: Doc, *, offline: bool = False) -> list[dict[str, Any]]:
-    """Decide every frame pair from the independently agreed columns, without stored outcomes."""
-    validate_columns(contract, columns)
+def compute(
+    contract: Doc, columns: Doc, records: Iterable[Doc] | None = None, *, offline: bool = False
+) -> list[dict[str, Any]]:
+    """Recompute fast pairs and validate certified slow evidence against agreed columns."""
+    return _compute(contract, columns, records, offline=offline, regression=False)
+
+
+def _compute(
+    contract: Doc, columns: Doc, records: Iterable[Doc] | None, *, offline: bool, regression: bool
+) -> list[dict[str, Any]]:
+    _validate_columns(contract, columns, regression=regression)
     engine = binding(contract, offline=offline)
     plan = plan_for(contract)
     rules = compile_contract(contract)
+    routes = {claim["id"]: claim["route"] for claim in plan["claims"]}
+    evidence: list[Doc] | None = None
+    if "slow" in routes.values():
+        require(records is not None, "native_unsupported")
+        assert records is not None
+        iterator = iter(records)
+        evidence = []
+        for _ in columns["frame"]:
+            record = next(iterator, None)
+            require(record is not None)
+            assert record is not None
+            evidence.append(record)
+        require(next(iterator, None) is None)
     groups = grouped(columns)
     decisions: list[dict[str, Any]] = []
     inputs = []
-    for name, unit in columns["frame"]:
+    for index, (name, unit) in enumerate(columns["frame"]):
         rows = {t: groups[unit].get(t, []) for t in rules.claim_tables(name)}
         data = read_rows(rules, name, rows, entries=False)
         values = {k: [r["values"] for r in v] for k, v in rows.items()}
         seen: dict[str, str] = {}
         inputs.append((data, _sorted_rows(rules, values), seen))
+        if routes[name] == "slow":
+            assert evidence is not None
+            record = evidence[index]
+            check_evidence(record)
+            stored = loads_strict(record["derivation"]["payload"])
+            decisions.append(
+                {
+                    "unit": unit,
+                    "claim": name,
+                    "late": [],
+                    "dropped": [],
+                    "assurance": "direct",
+                    "verdict": record["verdict"],
+                    "decision": _without_proof(stored),
+                    "slow_proof": digest_of(stored),
+                }
+            )
+            continue
         decisions.append(
             {
                 "unit": unit,
@@ -190,6 +238,8 @@ def compute(contract: Doc, columns: Doc, *, offline: bool = False) -> list[dict[
 
     def pending(radius: int) -> Iterable[tuple[Problem | str, bool, dict[str, Any]]]:
         for result, (_, ordered, cache) in zip(decisions, inputs, strict=True):
+            if routes[result["claim"]] == "slow":
+                continue
             claim = rules.claims[result["claim"]]
             decision = result["decision"]
             if radius == 2 and decision["verdict"] != "UNSAT":
@@ -202,16 +252,22 @@ def compute(contract: Doc, columns: Doc, *, offline: bool = False) -> list[dict[
 
     _batch(engine, plan["digest"], pending(1))
     for result, (data, _, _) in zip(decisions, inputs, strict=True):
+        if routes[result["claim"]] == "slow":
+            continue
         decision = result["decision"]
         decision["verdict"], decision["reason"] = _headline(decision["readings"], ())
         result["verdict"] = declared_verdict(data, decision).value
     _batch(engine, plan["digest"], pending(2))
     for result in decisions:
+        if routes[result["claim"]] == "slow":
+            continue
         decision = result["decision"]
         if decision["verdict"] == "UNSAT":
             decision["review"] = _review(
                 rules.claims[result["claim"]], [r["wider"]["result"] for r in decision["readings"]]
             )
+    if evidence is not None:
+        verify_records(contract, columns, decisions, evidence, _evidence_only=True)
     require(binding(contract, offline=offline) == engine)
     return decisions
 
@@ -236,11 +292,14 @@ def verify_records(
     checker: Path | None = None,
     remaining: Callable[[], float] | None = None,
     spent: list[int] | None = None,
+    _evidence_only: bool = False,
 ) -> int:
     """Check complete evidence, including every source and nondecisive reading."""
     under = replayer(contract)
     rules = under.rules
     groups = grouped(columns)
+    routes = {claim["id"]: claim["route"] for claim in plan_for(contract)["claims"]}
+    require(_evidence_only or checker is not None or "slow" not in routes.values(), "native_unsupported")
     require(len(decisions) == len(columns["frame"]))
     questions = []
     iterator = iter(records)
@@ -256,6 +315,7 @@ def verify_records(
         check_evidence(record)
         require(not replay_declared(record, under, timeout_seconds=None).unproven)
         subject = record["subject"]
+        require(result.get("assurance") == "direct" and subject == {"ref": unit, "grain": {"claim_id": name}})
         require([subject["grain"]["claim_id"], subject["ref"]] == [result["claim"], result["unit"]] == pair)
         require(record["verdict"] == record["with_late"] == result["verdict"])
         require(
@@ -270,6 +330,10 @@ def verify_records(
             )
         stored = loads_strict(record["derivation"]["payload"])
         require(result["decision"] == _without_proof(stored))
+        if routes[name] == "slow":
+            require(result.get("slow_proof") == digest_of(stored))
+        else:
+            require("slow_proof" not in result)
         if checker:
             values = {k: [r["values"] for r in v] for k, v in record["rows"].items()}
             timeout = contract["solver"]["timeout_seconds"]
@@ -281,7 +345,15 @@ def verify_records(
             require(
                 check_decision(rules, name, values, fresh) and _without_proof(fresh) == result["decision"]
             )
-            lines = list(checker_questions(rules, name, values, fresh))
+            checked_decision = stored if routes[name] == "slow" else fresh
+            lines = list(checker_questions(rules, name, values, checked_decision))
+            expected_questions = sum(
+                part["result"] in ("fits", "fails") or part["reason"] == "value_not_tested"
+                for entry in result["decision"]["readings"]
+                for part in (entry, entry["wider"])
+                if part is not None
+            )
+            require(len(lines) == expected_questions, "native_sample_invalid")
             require(bool(lines) or result["verdict"] not in ("SAT", "UNSAT"))
             questions.extend(lines)
     require(next(iterator, None) is None)
@@ -383,7 +455,28 @@ def reference_rows(decisions: Sequence[Doc]) -> list[list[Any]]:
     actual = []
     for result in decisions:
         d = result["decision"]
-        require(len(d["readings"]) == 1, "native_unsupported")
+        if len(d["readings"]) != 1:
+            require(len(d["readings"]) > 1, "native_unsupported")
+            actual.append(
+                [
+                    result["unit"],
+                    result["claim"],
+                    result["verdict"],
+                    d["reason"],
+                    "bettong.native.reference/2",
+                    [
+                        [
+                            r["id"],
+                            r["result"],
+                            r["reason"],
+                            None if r["wider"] is None else [r["wider"]["result"], r["wider"]["reason"]],
+                        ]
+                        for r in d["readings"]
+                    ],
+                    sorted(d["review"]),
+                ]
+            )
+            continue
         r = d["readings"][0]
         wider = r["wider"] or {}
         actual.append(
@@ -455,7 +548,12 @@ def validate_attestation(contract: Doc, columns: Doc, decisions: Sequence[Doc], 
     require(digest_of(reference_rows(decisions)) == receipt["sample"]["truth"], "native_sample_invalid")
 
 
-def check_regression(contract: Doc, rows: list[list[Any]], expected: Mapping[tuple[str, str], str]) -> str:
+def check_regression(
+    contract: Doc,
+    rows: list[list[Any]],
+    expected: Mapping[tuple[str, str], str],
+    records: Iterable[Doc] | None = None,
+) -> str:
     """Run a frozen set of golden cases or controls through the installed evaluator."""
     frame = [list(key) for key in sorted(expected)]
     columns = {
@@ -464,7 +562,7 @@ def check_regression(contract: Doc, rows: list[list[Any]], expected: Mapping[tup
         "frame_root": root("synthetic-frame/1", map(encode, frame), units=True),
         "row_root": root("synthetic-rows/1", map(encode, rows)),
     }
-    results = compute(contract, columns)
+    results = _compute(contract, columns, records, offline=False, regression=True)
     require(
         {(r["claim"], r["unit"]): r["verdict"] for r in results} == expected, "native_regression_mismatch"
     )

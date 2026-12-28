@@ -117,7 +117,10 @@ def recount(spec: Search, targets: BinaryIO, candidates: BinaryIO, stored: Binar
                     + "\n"
                 ).encode("utf-8")
                 size += len(line)
-                _check(size <= spec.output_bytes and stored.read(len(line)) == line)
+                _check(size <= spec.output_bytes)
+                for offset in range(0, len(line), 1048576):
+                    segment = line[offset : offset + 1048576]
+                    _check(stored.read(len(segment)) == segment)
                 digest.update(line)
                 count += 1
                 row = cursors[i].next()

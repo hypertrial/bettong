@@ -3,10 +3,7 @@
 import sys
 from pathlib import Path
 
-from bettong.canonical import load_json
-from bettong.cli import lab_main
-from bettong.pipeline import Adapters
-from bettong.testing import SyntheticCase
+from bettong import Adapters, canonical, cli, testing
 
 from __MODULE__.reader import Reader
 
@@ -16,10 +13,10 @@ REPO = Path(__file__).resolve().parents[2]
 ADAPTERS = Adapters(reader=Reader())  # a "lab" claim needs checker= too: see BETTONG_AGENT.md
 # Source requests for `fetch`, each {"source_id": ..., "url": ...} or {"source_id": ..., "path": ...}.
 REQUESTS: list[dict[str, str]] = []
-CONTRACT = load_json(REPO / "contracts/__SLUG__-contract-v1.json")
+CONTRACT = canonical.load_json(REPO / "contracts/__SLUG__-contract-v1.json")
 
 
-def _case(published: str, records: tuple[str, ...]) -> SyntheticCase:
+def _case(published: str, records: tuple[str, ...]) -> testing.SyntheticCase:
     rows = {
         "published": [{"ref": "row 1", "values": {"value": published}}],
         "records": [
@@ -27,7 +24,7 @@ def _case(published: str, records: tuple[str, ...]) -> SyntheticCase:
             for n, value in enumerate(records, 2)
         ],
     }
-    return SyntheticCase(CONTRACT, "main", "unit-1", rows)
+    return testing.SyntheticCase(CONTRACT, "main", "unit-1", rows)
 
 
 # Synthetic cases of the claim "main", with verdicts SAT, UNSAT and UNAVAILABLE. Keep the names and verdicts,
@@ -40,7 +37,7 @@ SYNTHETIC = {
 
 if __name__ == "__main__":
     raise SystemExit(
-        lab_main(
+        cli.lab_main(
             sys.argv[1:],
             slug=SLUG,
             data_env=DATA_ENV,
