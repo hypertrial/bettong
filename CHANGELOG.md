@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a bounded private workflow for reconciling exact sums, counts, means and extrema across two sources and comparing pinned revisions. Support delimited text, JSON arrays and lines, bounded text archives, minimal inline-text workbooks and reproducible text-only Parquet. Discover the installed guide with `bettong capabilities --task reconciliation`. Keep local proof replay separate from qualification.
+
 - Correct the role guidance in `Run.status()` for private hourly investigations. Report unfinished delivery when the pointer was written but the promotion checkpoint was not saved.
 
 ## 3.0.0

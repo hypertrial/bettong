@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from importlib.resources import files
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -727,6 +728,11 @@ def test_the_capability_manifest_validates_against_its_schema(capsys: pytest.Cap
 def test_the_manifest_lists_the_parser_commands_in_order(capsys: pytest.CaptureFixture[str]) -> None:
     names = [command["name"] for command in capability_manifest()["commands"]]
     assert names == [
+        "inspect",
+        "plan",
+        "investigate",
+        "verify",
+        "compare",
         "explain",
         "population",
         "projection",
@@ -2750,3 +2756,98 @@ def test_private_check_envelope_only_exposes_safe_check_fields(capsys: pytest.Ca
     assert json.loads(output.out)["data"]["checks"] == [
         {"name": "check-0", "status": "fail", "detail": "redacted"}
     ]
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["inspect"], ("inspect", None, None, False, False, None, None)),
+        (["plan"], ("plan", None, None, False, False, None, None)),
+        (
+            ["investigate", "--plan", "p", "--checkpoint-only"],
+            ("investigate", "p", None, False, True, None, None),
+        ),
+        (
+            ["investigate", "--plan", "p", "--resume", "c", "--details"],
+            ("investigate", "p", None, True, False, "c", None),
+        ),
+        (["investigate", "--plan", "p", "--retry", "r"], ("investigate", "p", None, False, False, None, "r")),
+        (
+            ["verify", "--plan", "p", "--evidence", "e", "--details"],
+            ("verify", "p", "e", True, False, None, None),
+        ),
+    ],
+)
+def test_reconciliation_dispatch(
+    argv: list[str],
+    expected: tuple[Any, ...],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    calls: list[tuple[Any, ...]] = []
+
+    def run(command: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append(
+            (
+                command,
+                *(
+                    kwargs[key]
+                    for key in ("plan", "evidence", "details", "checkpoint_only", "resume", "retry")
+                ),
+            )
+        )
+        return {"result": "visible"}
+
+    monkeypatch.setattr(bettong, "reconcile", SimpleNamespace(run=run), raising=False)
+    result = invoke(capsys, argv)
+    assert result.code == 0
+    assert result.envelope["data"] == {"result": "visible"}
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["investigate"],
+        ["verify", "--plan", "p"],
+        ["investigate", "--plan", "p", "--resume", "c", "--retry", "r"],
+        ["investigate", "--plan", "p", "--checkpoint-only", "--resume", "c"],
+    ],
+)
+def test_reconciliation_invalid_arguments(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    result = invoke(capsys, argv)
+    assert (result.code, _codes(result)) == (2, {"usage_invalid"})
+
+
+def test_reconciliation_failures_hide_private_diagnostics(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise ValidationError(
+            "private-marker-value", code="schema_invalid", next_action="private-marker-value"
+        )
+
+    monkeypatch.setattr(bettong, "reconcile", SimpleNamespace(run=fail), raising=False)
+    result = invoke(capsys, ["inspect", "--debug"])
+    assert (result.code, _codes(result)) == (2, {"schema_invalid"})
+    assert "private-marker-value" not in result.out + result.err
+
+
+def test_reconciliation_capabilities(capsys: pytest.CaptureFixture[str]) -> None:
+    result = invoke(capsys, ["capabilities", "--task", "reconciliation"])
+    assert result.code == 0
+    data = result.envelope["data"]
+    validate_instance("capability-manifest", data)
+    assert [entry["name"] for entry in data["commands"]] == [
+        "inspect",
+        "plan",
+        "investigate",
+        "verify",
+        "compare",
+    ]
+    assert isinstance(data["z3_available"], bool)
+    assert data["skill"] == files("bettong").joinpath("SKILL.md").read_text(encoding="utf-8")

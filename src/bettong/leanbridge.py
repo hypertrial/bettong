@@ -269,6 +269,10 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
     return (None if expired else process.returncode), bytes(output)
 
 
+class CheckerTimeout(BlockedError):
+    """No response before the deadline. Preserve the existing bridge error code."""
+
+
 def check_lines(command: Sequence[str], timeout_seconds: float, lines: Sequence[bytes]) -> list[bool]:
     """Ask the checker of lean/ (bettong-check), or a program that speaks its lines, one process for all of them.
 
@@ -280,7 +284,8 @@ def check_lines(command: Sequence[str], timeout_seconds: float, lines: Sequence[
     answers = output.splitlines()
     if status != 0 or len(answers) != len(lines) or not set(answers) <= {b"true", b"false"}:
         found = f"exit status {status}" if status else "not one answer for each question"
-        raise BlockedError(
+        error = CheckerTimeout if status is None else BlockedError
+        raise error(
             f"the re-decider gave no answers: {'no answer in time' if status is None else found}",
             code="redecider_failed",
             next_action="Check solver.independent.command and timeout_seconds, then run the phase again.",

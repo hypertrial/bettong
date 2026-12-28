@@ -282,6 +282,10 @@ def run_command(
             data = {"phases": [{"phase": phase["phase"], "data": phase["data"]} for phase in phases]}
         elif kit_command and data.get("private") is True:
             pass
+        elif name == "compare" and [err.code for err in errors] == ["revision_blocked"]:
+            pass
+        elif name in {"inspect", "plan", "investigate", "verify", "compare"} and not errors:
+            pass
         elif name == "population" and not errors:
             data = {key: data[key] for key in ("scope", "recounted")}
         elif name == "projection" and not errors:
@@ -521,7 +525,17 @@ def _contains_restricted(value: Any) -> bool:
 
 def _generic_sensitive(args: argparse.Namespace) -> bool:
     """Classify generic commands before they read potentially private inputs."""
-    if args.command in {"review", "kit", "projection", "population"}:
+    if args.command in {
+        "review",
+        "kit",
+        "projection",
+        "population",
+        "inspect",
+        "plan",
+        "investigate",
+        "verify",
+        "compare",
+    }:
         return True
     if args.command == "validate":
         if args.kind == "manifest":
@@ -626,8 +640,14 @@ def _parser(
     verbs = parser.add_subparsers(dest="command", metavar="command", required=True)
     for name, command in commands.items():
         subparser = verbs.add_parser(name, help=command.purpose)
+        exclusive = subparser.add_mutually_exclusive_group() if name == "investigate" else None
         for names, options in (*shared, *command.arguments):
-            subparser.add_argument(*names, **options)
+            target = (
+                exclusive
+                if exclusive is not None and names[0] in {"--checkpoint-only", "--resume", "--retry"}
+                else subparser
+            )
+            target.add_argument(*names, **options)
     return parser
 
 
@@ -640,7 +660,63 @@ def _explain(args: argparse.Namespace) -> CommandResult:
 
 def _capabilities(args: argparse.Namespace) -> CommandResult:
     """Return the capability manifest as the data of the envelope."""
-    return CommandResult(capability_manifest())
+    manifest = capability_manifest()
+    if args.task == "reconciliation":
+        manifest["commands"] = [
+            command
+            for command in manifest["commands"]
+            if command["name"] in {"inspect", "plan", "investigate", "verify", "compare"}
+        ]
+        from bettong.reconcile import solver_available
+
+        manifest["task"] = "reconciliation"
+        manifest["z3_available"] = solver_available()
+        manifest["skill"] = files("bettong").joinpath("SKILL.md").read_text(encoding="utf-8")
+        validate_instance("capability-manifest", manifest)
+    return CommandResult(manifest)
+
+
+def _compare_reconciliations(args: argparse.Namespace) -> CommandResult:
+    """Replay two pinned editions and check the new verdicts against an explicit CI policy."""
+    from bettong import reconcile, reconcile_compare
+
+    def edition(pins: list[str]) -> dict[str, Any]:
+        folder, plan, evidence = pins
+        return reconcile.run("verify", directory=folder, plan=plan, evidence=evidence, details=True)
+
+    before, after = edition(args.before), edition(args.after)
+    data = reconcile_compare.compare(before, after, args.details)
+    data["qualification"] = "pending"
+    data["block_on"] = args.block_on
+    if any(v in after["verdicts"] for v in args.block_on):
+        return CommandResult(
+            data,
+            errors=[
+                BlockedError(
+                    "A declared blocking verdict occurred.",
+                    code="revision_blocked",
+                    next_action="Review the affected groups and retain the prior baseline.",
+                )
+            ],
+        )
+    return CommandResult(data)
+
+
+def _reconcile(args: argparse.Namespace) -> CommandResult:
+    """Run a reconciliation command using the local declaration and private store."""
+    from bettong import reconcile
+
+    return CommandResult(
+        reconcile.run(
+            args.command,
+            plan=getattr(args, "plan", None),
+            evidence=getattr(args, "evidence", None),
+            details=getattr(args, "details", False),
+            checkpoint_only=getattr(args, "checkpoint_only", False),
+            resume=getattr(args, "resume", None),
+            retry=getattr(args, "retry", None),
+        )
+    )
 
 
 def _doctor(args: argparse.Namespace) -> CommandResult:
@@ -2391,6 +2467,63 @@ _KIT_FLAGS = (
 
 # The commands and their flags. The parser and capability_manifest() are both built from this table.
 COMMANDS: dict[str, _Command] = {
+    "inspect": _Command(
+        purpose="Inspect table structure, with optional exploratory counts.",
+        arguments=((("--details",), {"action": "store_true"}),),
+        run=_reconcile,
+        outputs=("reconciliation result",),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+    ),
+    "plan": _Command(
+        purpose="Plan the local reconciliation.",
+        run=_reconcile,
+        outputs=("reconciliation result",),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+    ),
+    "investigate": _Command(
+        purpose="Investigate a pinned reconciliation plan.",
+        run=_reconcile,
+        arguments=(
+            (("--plan",), {"required": True, "metavar": "DIGEST"}),
+            (("--details",), {"action": "store_true"}),
+            (("--checkpoint-only",), {"action": "store_true"}),
+            (("--resume",), {"metavar": "CHECKPOINT"}),
+            (("--retry",), {"metavar": "RECEIPT"}),
+        ),
+        outputs=("reconciliation result",),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+        side_effects=("writes to the private reconciliation store",),
+    ),
+    "verify": _Command(
+        purpose="Replay local evidence and proofs. Independent qualification remains separate.",
+        run=_reconcile,
+        arguments=(
+            (("--plan",), {"required": True, "metavar": "DIGEST"}),
+            (("--evidence",), {"required": True, "metavar": "DIGEST"}),
+            (("--details",), {"action": "store_true"}),
+        ),
+        outputs=("reconciliation result",),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+    ),
+    "compare": _Command(
+        purpose="Replay two private editions. Supply each directory, plan and evidence in that order.",
+        run=_compare_reconciliations,
+        arguments=(
+            (("--before",), {"required": True, "nargs": 3, "metavar": "PIN"}),
+            (("--after",), {"required": True, "nargs": 3, "metavar": "PIN"}),
+            (("--details",), {"action": "store_true"}),
+            (
+                ("--block-on",),
+                {
+                    "action": "append",
+                    "default": [],
+                    "choices": ("SAT", "UNSAT", "UNKNOWN", "ERROR", "TIMEOUT", "UNAVAILABLE"),
+                },
+            ),
+        ),
+        outputs=("verified revision comparison",),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+    ),
     "explain": _Command(
         purpose="Explain a recognized error or decision reason code.",
         run=_explain,
@@ -2480,9 +2613,9 @@ COMMANDS: dict[str, _Command] = {
         ),
     ),
     "capabilities": _Command(
-        purpose="Print the capability manifest: commands, flags, exit codes, modules, schemas, verdicts, modes, limits.",
+        purpose="List installed commands and flags or request the reconciliation task guide.",
         run=_capabilities,
-        arguments=(),
+        arguments=((("--task",), {"choices": ("reconciliation",)}),),
         outputs=("capability manifest",),
         exit_codes=(0, 1, 2, 5),
     ),

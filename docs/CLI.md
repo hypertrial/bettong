@@ -5,3 +5,39 @@
 A recursive static scan of Python `code=` keyword arguments and the literal call sites of `_refused`, `_refuse`, `_require_out`, `_denied`, `_private_denied`, findings `_error`, `_stop_on`, and native `require` found no uncatalogued literal codes. The catalog also covers the reader and checker adapter codes, standard exception defaults, rule claim and reading codes, and the engine's literal `Error("...")` variants. Engine internal errors are not necessarily exposed unchanged by every public interface.
 
 Dynamic codes propagated by a lab adapter or other caller cannot be enumerated as a closed set. Indirect call patterns outside the scan and future code additions also require review. Unknown codes must not be interpreted as successful checks.
+
+## Reconcile groups
+
+Use `bettong capabilities --task reconciliation` to read the installed [recipe](../src/bettong/SKILL.md).
+Work outside Git in a private directory. Use a proof-bearing installation. The commands operate
+on the two local files named in `reconcile.json`. The records contain a group, text ID and exact
+integer amount. The reports contain a group and an exact result. Set `claim` to sum (default), count, mean, min or max. A mean may be an exact fraction or decimal. Count checks row multiplicity independently of the amounts. Specify all expected groups and the
+IDs required exactly once in each group. Cite the authority for exactness and completeness.
+
+| Operation | Action and limits |
+| --- | --- |
+| `bettong inspect [--details]` | Read both tables with only their names and dialect declared. Show column counts, plus exploratory row and empty-cell counts on request. |
+| `bettong plan` | Pin the inputs, rules, method, installation and proof obligation. No totals are evaluated. Preserve the plan digest separately. |
+| `bettong investigate --plan P` | Recheck dependencies and compare both readers. Save private mapped records, decisions and proof questions under `.bettong-P` in the current directory. |
+| `bettong verify --plan P --evidence E` | Read the originals and both stored objects. Rerun the calculation and proofs and require the same evidence digest. |
+| `bettong compare --before old P E --after new Q F` | Replay both sibling directories under the current installation. Add `--details` for private changes. Repeat `--block-on VERDICT` to set a blocking policy on the new edition. |
+
+Add `--checkpoint-only` to stop after reader agreement. Use `--resume C` to validate that checkpoint
+against fresh readings before calculating. With `--retry E` use only a previously trusted digest.
+Retry returns the stored result after checking dependencies and integrity. It performs no new proof.
+Keep the three digests outside the store. A changed input or rule needs its own plan.
+On investigation or verification, `--details` exposes private operands and source locations. Delimited
+record positions count logical rows starting at 2 after the header. Each result references the group
+inside the evidence asset. Negative differences mean the recomputed total is lower.
+
+Use up to 2 MiB per source, 8 MiB per asset, 32 groups and 256 rows per group per source.
+Calculation checks a 120-second deadline between groups, with a 60-second checker limit per call.
+The two readers share UTF-8 decoding and decompression. Their agreement cannot prove completeness.
+An unexpected group, missing or repeated key or unavailable amount prevents a decisive equality
+for that group. A successful command can report a refutation. Independent qualification is always pending here.
+
+Use `bettong explain CODE` for next steps. Missing assumptions yield `population_required` before
+calculation. Malformed input, changed dependencies and damaged stored objects can yield
+`reconciliation_invalid`, `reconciliation_mismatch` or `object_corrupt`. Missing checker, timeout,
+process failure and rejection halt the operation without accepting a result. Restore pinned
+prerequisites and validate the checkpoint before resuming.

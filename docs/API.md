@@ -47,7 +47,7 @@ A population search alone does not establish a proof of raw source extraction.
 
 ### `__version__`
 
-The package version, `"3.0.0"`. It matches the version in `pyproject.toml`.
+The package version, `"4.0.0.dev2"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -2711,3 +2711,11 @@ open descriptors for the whole inventory and, during export, its source files.
 Keep the verified inputs read-only through their subsequent use. This check
 establishes byte identity. The domain adapter must also verify the retrieval
 log, reconstruct the complete frame and repeat the scientific checks.
+
+## Private group reconciliation
+
+The [reconciliation commands](CLI.md#reconcile-groups) return versioned JSON in the usual CLI envelope.
+The plan digest binds both inputs, their interpretation, installed code and the checker receipt.
+The checkpoint pins the agreed records and the evidence pins the decisions and questions.
+A proof establishes arithmetic on those operands. Source interpretation, independent findings and
+qualification remain separate. Existing lab APIs and promotion requirements are unchanged.
