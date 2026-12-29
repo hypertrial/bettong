@@ -70,7 +70,7 @@ def guide(task: str) -> dict[str, str]:
             '"item_group":"group","value":"count","unit_field":"unit","unit_value":"Items"}}}]}. '
             "1-8 distinct child dirs. Shared fields merge without overrides. One outer pin covers all jobs. "
             "Map keys explicitly. Start/end select labels. Unit fields optional together. Digit strings only. "
-            "Check end<=start and end+terms=start per period/group when terms exist. "
+            "Check end<=start for every period/group. Also check end+terms=start when terms exist. "
             "Tables sum group,id,amount vs group,total. Options by format: "
             'delimiter for tabs, paths.records=["key"] for nested JSON (.jsonl for lines, .gz for gzip), '
             'sheets.reports={"name":"Items","header":1,"range":"A1:B4","namespace":"http://schemas.example/"} '
