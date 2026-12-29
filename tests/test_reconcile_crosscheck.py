@@ -94,14 +94,70 @@ def test_census_checks_partition_and_unknown(tmp_path):
         "gaps": 0,
         "count": 1,
         "sum": "2",
-        "population": {"verdict": "SAT", "difference": "0"},
+        "population": {"verdict": "SAT", "proof": "accepted", "recomputed": "1", "difference": "0"},
+        "total_sum_proof": {
+            "verdict": "SAT",
+            "proof": "accepted",
+            "recomputed": "2000000",
+            "difference": "0",
+        },
+        "partition_count_proof": {
+            "verdict": "SAT",
+            "proof": "accepted",
+            "recomputed": "1",
+            "difference": "0",
+        },
         "buckets": {
-            "below": {"count": 1, "sum": "2"},
-            "at_or_above": {"count": 0, "sum": "0"},
-            "empty": {"count": 0, "sum": "0"},
+            "below": {
+                "count": 1,
+                "sum": "2",
+                "count_proof": {"verdict": "SAT", "proof": "accepted", "recomputed": "1", "difference": "0"},
+                "sum_proof": {
+                    "verdict": "SAT",
+                    "proof": "accepted",
+                    "recomputed": "2000000",
+                    "difference": "0",
+                },
+            },
+            "at_or_above": {
+                "count": 0,
+                "sum": "0",
+                "count_proof": {"verdict": "UNKNOWN", "proof": "inapplicable", "reason": "empty_population"},
+                "sum_proof": {"verdict": "UNKNOWN", "proof": "inapplicable", "reason": "empty_population"},
+            },
+            "empty": {
+                "count": 0,
+                "sum": "0",
+                "count_proof": {"verdict": "UNKNOWN", "proof": "inapplicable", "reason": "empty_population"},
+                "sum_proof": {"verdict": "UNKNOWN", "proof": "inapplicable", "reason": "empty_population"},
+            },
         },
     }
     check(tmp_path, binding, result)
+    slots = [(key,) for key in ("population", "total_sum_proof", "partition_count_proof")]
+    slots += [
+        ("buckets", bucket, key)
+        for bucket in ("below", "at_or_above", "empty")
+        for key in ("count_proof", "sum_proof")
+    ]
+    for path in slots:
+        for mutation in ("missing", "downgraded", "contradictory"):
+            changed = copy.deepcopy(result)
+            target = changed
+            for key in path[:-1]:
+                target = target[key]
+            if mutation == "missing":
+                del target[path[-1]]
+            elif mutation == "downgraded":
+                target[path[-1]]["proof"] = "other"
+            else:
+                target[path[-1]]["verdict"] = "UNSAT"
+            with pytest.raises(ValueError):
+                check(tmp_path, binding, changed)
+    changed = copy.deepcopy(result)
+    changed["buckets"]["extra"] = {}
+    with pytest.raises(ValueError):
+        check(tmp_path, binding, changed)
     result["buckets"]["below"]["sum"] = "3"
     with pytest.raises(ValueError):
         check(tmp_path, binding, result)
@@ -204,8 +260,12 @@ def test_real_detailed_table_replay_with_unknown(tmp_path, monkeypatch):
         check(tmp_path, bindings[-1], fresh)
 
 
-def test_census_empty_category_and_invalid_rows(tmp_path):
+@pytest.mark.parametrize("invalid_first", [False, True])
+def test_census_empty_category_and_invalid_rows(tmp_path, invalid_first):
     data = b"id,category,metric,time,label\na,,2,2024-01-01T00:00:00Z,yes\nb,2,bad,2024-01-01T00:00:00Z,yes\n"
+    if invalid_first:
+        header, first, last = data.splitlines(keepends=True)
+        data = header + last + first
     control = b"2\n"
     (tmp_path / "data.csv").write_bytes(data)
     (tmp_path / "control.txt").write_bytes(control)
@@ -253,7 +313,11 @@ def test_census_empty_category_and_invalid_rows(tmp_path):
             "bucket": None,
         },
     ]
-    unknown = {"verdict": "UNKNOWN", "proof": "inapplicable"}
+    if invalid_first:
+        rows.reverse()
+        for ordinal, row in enumerate(rows, 2):
+            row["row"] = ordinal
+    unknown = {"verdict": "UNKNOWN", "proof": "inapplicable", "reason": "invalid_rows"}
     result = {
         "mode": "replayed",
         "plan": digest_of(binding),
@@ -311,3 +375,27 @@ def test_table_count_does_not_parse_amounts(tmp_path):
         "recomputed": "2",
     }
     check(tmp_path, binding, {"mode": "replayed", "plan": digest_of(binding), "groups": {"A": group}})
+
+
+@pytest.mark.parametrize("data", [b"", b"id,category,metric,time,label\n"])
+def test_census_rejects_empty_population(tmp_path, data):
+    control = b"0\n"
+    (tmp_path / "data.csv").write_bytes(data)
+    (tmp_path / "control.txt").write_bytes(control)
+    spec = {
+        "source": "data.csv",
+        "control": "control.txt",
+        "id": "id",
+        "category": "category",
+        "metric": "metric",
+        "timestamp": "time",
+        "label": "label",
+    }
+    binding = {
+        "schema": "bettong.threshold-census-plan/1",
+        "spec": spec,
+        "source": sha256_hex(data),
+        "control": sha256_hex(control),
+    }
+    with pytest.raises(ValueError, match="Local reconstruction"):
+        check(tmp_path, binding, {"mode": "replayed", "plan": digest_of(binding)})

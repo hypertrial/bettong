@@ -194,6 +194,8 @@ def _census(folder: Path, binding: dict[str, Any], result: dict[str, Any]) -> No
     spec = binding["spec"]
     data = _table(_pinned(folder, spec["source"], binding["source"], 2 << 20), ",")
     control = int(_pinned(folder, spec["control"], binding["control"], 128).strip())
+    if not data or not 1 <= len(data) - 1 <= 256:
+        raise ValueError
     positions = [data[0].index(spec[k]) for k in ("id", "category", "metric", "timestamp", "label")]
     items = [[row[i] for i in positions] for row in data[1:]]
     counts = Counter(row[0] for row in items)
@@ -249,29 +251,56 @@ def _census(folder: Path, binding: dict[str, Any], result: dict[str, Any]) -> No
     gap_count = sum(bool(row["gaps"]) for row in rows)
     if result["rows"] != rows or result["gaps"] != gap_count:
         raise ValueError
+    if set(result["buckets"]) != set(buckets):
+        raise ValueError
+
+    def decisive(proof: dict[str, Any], actual: int, reported: int) -> None:
+        difference = actual - reported
+        if (
+            proof["proof"] != "accepted"
+            or proof["recomputed"] != str(actual)
+            or proof["difference"] != str(difference)
+            or proof["verdict"] != ("SAT" if difference == 0 else "UNSAT")
+        ):
+            raise ValueError
+
+    def unknown(proof: dict[str, Any], reason: str) -> None:
+        if proof["verdict"] != "UNKNOWN" or proof["proof"] != "inapplicable" or proof["reason"] != reason:
+            raise ValueError
+
     if gap_count:
         proofs = [result["population"], result["total_sum_proof"], result["partition_count_proof"]]
         proofs += [result["buckets"][k][p] for k in buckets for p in ("count_proof", "sum_proof")]
-        if any(p["verdict"] != "UNKNOWN" or p["proof"] != "inapplicable" for p in proofs):
-            raise ValueError
+        for proof in proofs:
+            unknown(proof, "invalid_rows")
         if result["count"] is not None or result["sum"] is not None:
             raise ValueError
     else:
-        population = result["population"]
-        if (
-            population["verdict"] not in ("SAT", "UNSAT")
-            or population["difference"] != str(len(items) - control)
-            or (population["verdict"] == "SAT") != (len(items) == control)
-        ):
+        decisive(result["population"], len(items), control)
+        total = sum((v for b in buckets.values() for v in b), Fraction())
+        scaled = total * 1_000_000
+        if scaled.denominator != 1:
             raise ValueError
+        decisive(result["total_sum_proof"], int(scaled), int(scaled))
+        decisive(result["partition_count_proof"], len(items), len(items))
         if result["count"] != len(items) or result["sum"] != str(
             sum((v for b in buckets.values() for v in b), Fraction())
         ):
             raise ValueError
     for name, values in buckets.items():
         entry = result["buckets"][name]
+        if not gap_count:
+            if values:
+                scaled = sum(values, Fraction()) * 1_000_000
+                if scaled.denominator != 1:
+                    raise ValueError
+                decisive(entry["count_proof"], len(values), len(values))
+                decisive(entry["sum_proof"], int(scaled), int(scaled))
+            else:
+                unknown(entry["count_proof"], "empty_population")
+                unknown(entry["sum_proof"], "empty_population")
         if entry["count"] != (None if gap_count else len(values)) or entry["sum"] != (
-            None if gaps else str(sum(values, Fraction()))
+            None if gap_count else str(sum(values, Fraction()))
         ):
             raise ValueError
 

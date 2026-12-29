@@ -282,3 +282,18 @@ def test_replayed_census_handoff(case):
     assert summary["verified"] == 9 and summary["verdicts"] == {"SAT": 9}
     assert len(summary["preview"]) == 4
     assert summary["preview"][0]["sum"] == "15/4"
+
+
+@pytest.mark.parametrize("line", [1, 4])
+def test_private_census_handoff_keeps_inconclusive_results_in_any_order(case, line):
+    from bettong.reconcile_suite import investigate_verified
+
+    source = Path("source.csv")
+    lines = source.read_text().splitlines()
+    lines[line] = lines[line].replace(",yes", ",no")
+    source.write_text("\n".join(lines) + "\n")
+    summary = investigate_verified(reconcile.run("plan")["plan"], False, handoff=True, summary=True)
+    assert summary["verified"] == 0 and summary["verdicts"] == {"UNKNOWN": 9}
+    assert summary["preview"][-1]["row"] == line + 1
+    assert summary["preview"][-1]["gaps"] == ["label_mismatch"]
+    assert all(item["sum"] is None for item in summary["preview"] if "bucket" in item)
