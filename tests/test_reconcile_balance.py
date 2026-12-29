@@ -369,3 +369,113 @@ def test_overlapping_sibling_fields_are_refused_before_planning(case, a, b):
     write_spec(spec)
     refused("reconciliation_invalid", "plan")
     assert not calls
+
+
+@pytest.fixture
+def grouped(case):
+    source, spec, calls = case
+    Path("first.json").write_text(json.dumps(source["studies"][0]))
+    second = copy.deepcopy(source["studies"][0])
+    second["flow"]["periods"][0] = period(a=(10, 7, 2))
+    Path("second.json").write_text(json.dumps(second))
+    spec["source"] = ["first.json", "second.json"]
+    spec["parents"] = [{"path": [i], "groups": ["A", "B"]} for i in range(2)]
+    write_spec(spec)
+    return spec, calls
+
+
+def test_grouped_sources_compact_details_certificates_and_replay(grouped):
+    pin, result = investigate()
+    by_key = units(result)
+    assert set(by_key) == {((i, "flow", "periods", 0), group) for i in (0, 1) for group in ("A", "B")}
+    assert by_key[((0, "flow", "periods", 0), "A")]["balance"]["verdict"] == "SAT"
+    assert by_key[((1, "flow", "periods", 0), "A")]["balance"]["difference"] == "-1"
+    for unit in by_key.values():
+        assert set(unit) == {"group", "locator", "gaps", "inequality", "balance"}
+        for name in ("inequality", "balance"):
+            assert {"verdict", "difference", "proof"} <= unit[name].keys()
+            assert "questions" not in unit[name]
+    root = Path.cwd() / (".bettong-" + pin)
+    evidence = reconcile._asset(root / result["evidence"], result["evidence"])
+    for parent in evidence["parents"]:
+        for unit in parent["units"]:
+            assert unit["inequality"]["questions"] and unit["balance"]["questions"]
+    replay = reconcile.run("verify", plan=pin, evidence=result["evidence"], details=True)
+    assert units(replay) == by_key
+
+
+def test_grouped_source_order_and_bytes_bound_to_plan(grouped):
+    spec, calls = grouped
+    pin, result = investigate()
+    spec["source"].reverse()
+    write_spec(spec)
+    refused("reconciliation_mismatch", "verify", plan=pin, evidence=result["evidence"])
+    assert reconcile.run("plan")["plan"] != pin
+    spec["source"].reverse()
+    write_spec(spec)
+    Path("second.json").write_text(Path("second.json").read_text() + " ")
+    calls.clear()
+    refused("reconciliation_mismatch", "verify", plan=pin, evidence=result["evidence"])
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [
+        [],
+        ["first.json", "FIRST.JSON"],
+        [str(Path("..") / "bad.json")],
+        ["first.json", "missing.json"],
+        ["first.json"] * 33,
+    ],
+)
+def test_grouped_invalid_source_roster_refused(grouped, sources):
+    spec, calls = grouped
+    spec["source"] = sources
+    write_spec(spec)
+    refused("reconciliation_invalid", "plan")
+    assert not calls
+
+
+@pytest.mark.parametrize("paths", [[[0]], [[0], [2]], [[0, "flow"], [1]], [[1]]])
+def test_grouped_incomplete_population_refused(grouped, paths):
+    spec, calls = grouped
+    spec["parents"] = [{"path": path, "groups": ["A", "B"]} for path in paths]
+    write_spec(spec)
+    refused("population_required", "plan")
+    assert not calls
+
+
+def test_grouped_combined_bytes_budget(grouped):
+    _, calls = grouped
+    Path("first.json").write_bytes(b" " * (1 << 20) + b"{}")
+    Path("second.json").write_bytes(b" " * (1 << 20) + b"{}")
+    refused("budget_exceeded", "plan")
+    assert not calls
+
+
+def test_grouped_duplicate_parent_is_invalid(grouped):
+    spec, calls = grouped
+    spec["parents"] = [{"path": [0], "groups": ["A", "B"]}] * 2
+    write_spec(spec)
+    refused("reconciliation_invalid", "plan")
+    assert not calls
+
+
+def test_grouped_malformed_json_is_invalid(grouped):
+    _, calls = grouped
+    Path("second.json").write_text("{invalid}")
+    refused("reconciliation_invalid", "plan")
+    assert not calls
+
+
+def test_single_file_array_uses_ordinal_and_compact_details(grouped):
+    spec, _ = grouped
+    spec["source"] = ["first.json"]
+    spec["parents"] = spec["parents"][:1]
+    write_spec(spec)
+    _, result = investigate()
+    assert set(units(result)) == {((0, "flow", "periods", 0), "A"), ((0, "flow", "periods", 0), "B")}
+    assert all(
+        set(unit) == {"group", "locator", "gaps", "inequality", "balance"} for unit in units(result).values()
+    )

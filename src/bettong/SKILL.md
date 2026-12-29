@@ -5,13 +5,13 @@ Start with the exact question, authorized population and decision rule. Keep an 
 | Input and question | Route |
 | --- | --- |
 | Exact group statistic and one report per group | Use the two-table recipe below. The same recipe works across supported formats. |
-| Nested arrays of counts with separate opening, closing and adjustment entries | Use **Reconcile a nested balance** below. Map sibling arrays once. Each period occurrence and group gets two separate results. |
+| Nested arrays of counts with separate opening, closing and adjustment entries | Use **Reconcile a nested balance** below. For many files, one list and one mapping cover the collection in a single plan. Each period occurrence and group gets two separate results. |
 | Every row of a CSV, an independent count file and exact sums by a numeric cutoff | Use **Check a complete snapshot** below. Use the original count file directly. |
 | Keyed CSV outputs across revisions | Use **Verify a restored program and its outputs** below. Include all editions in one declaration. |
 | Other changed pipeline | Use **Check a pipeline revision** below. Check the original, proposed and permitted corrected outputs. Include a rollback check. |
 | Other claims | State which requirements the installed profile cannot check. Follow the authorized lab or consumer procedure for those claims. |
 
-For a collection, finish the chosen route for **every** applicable input. Use a private working directory per case. Reuse an unchanged declaration when names and rules agree. For repeated nested documents, another option is a pinned array of the unchanged objects, one declared parent per array position. Keep the originals and verify each object and position independently. Do not mix populations or convert missing cells into numbers. Prefer the original format whenever it has a supported reader.
+For collections, run every applicable profile. **Start with a batch for repeated nested documents.** One declaration in the directory containing the JSON files gives one investigation and one fresh replay for all of them. Then check each separate tabular format in its own directory. Keep source formats and missing states intact. Before writing any custom code, finish the built-in checks. Verify the number of replayed units against your inventory.
 
 A useful handoff has a row for each case with the input hash, population, signed discrepancy, gaps, plan, evidence and fresh replay status. Save detailed outputs when the terminal only displays a prefix. A successful example cannot establish coverage for its siblings. Do not replace supported proof checks with a second implementation. When a claim is outside the profile, keep the exact computation and a separate cross-check reproducible. Preserve the limits of each method. Check every statement against recorded evidence, including incidental claims about boundary values and ties. Omit unsupported inferences.
 
@@ -47,7 +47,7 @@ For gzip, append `.gz` to a supported text suffix. For a ZIP file add `"members"
 
 ## Check a complete snapshot
 
-Use this route only when every CSV occurrence is in scope. Pin the CSV and an independent count in a plain text file. Declare a distinct column for each role. For example, count every widget in a shipment, partition by width, and sum exact weights.
+Use this route only when every CSV occurrence is in scope. Pin the CSV and an independent count in a plain text file. Declare a distinct column for each role. Set `label` to a column name and `required` to the exact text that every row must contain there. For example, count every widget in a shipment, partition by width, and sum exact weights.
 
 ```json
 {"profile":"threshold-census","basis":"Every supplied widget must meet the shipment rules. The packing slip supplies the independent count. Weights and widths are exact.","source":"widgets.csv","control":"slip.txt","id":"code","category":"width","threshold":"8.5","metric":"weight","minimum":"0","timestamp":"packed","from":"2024-06-01T00:00:00Z","through":"2024-06-30T23:59:59.999Z","label":"class","required":"boxed"}
@@ -89,11 +89,19 @@ The default claim is an exact sum. To check a different claim, declare "claim" a
 
 ## Reconcile a nested balance
 
-For a bounded nested JSON document, declare `"profile":"nested-balance"`, one plain `.json` source, a basis for exact counts and the complete parent paths and expected group IDs before planning. Parent paths contain object keys and zero-based array indexes. Each array occurrence must be declared; extra occurrences are reported. Configure every source field and both milestone selectors. For example, with an invented `flow` object in each object of a `batches` array:
+For one bounded nested JSON document, declare `"profile":"nested-balance"`, one plain `.json` source, a basis for exact counts and the complete parent paths and expected group IDs before planning. Parent paths contain object keys and zero-based array indexes. Each array occurrence must be declared; extra occurrences are reported. Configure every source field and both milestone selectors. For example, with an invented `flow` object in each object of a `batches` array:
 
 ```json
 {"profile":"nested-balance","source":"flow.json","basis":"The declared groups and exact whole-item counts are required for every batch.","parents":[{"path":["batches",0],"groups":["A","B"]}],"mapping":{"parent_path":["flow"],"groups":"groups","group_id":"id","periods":"periods","milestones":"milestones","milestone_kind":"kind","start":"opened","end":"closed","milestone_items":"items","terms":"reasons","term_id":"id","term_items":"items","item_group":"group","value":"count","unit_field":"units","unit_value":"items"}}
 ```
+
+For **multiple JSON files** with the same layout, replace just `source` and `parents` in the example. List the plain names in the desired order. Declare every file exactly once by zero-based position and give its expected groups. Set `mapping.parent_path` to the object keys leading to the counts inside each file.
+
+```json
+{"source":["first.json","next.json"],"parents":[{"path":[0],"groups":["A","B"]},{"path":[1],"groups":["A","B"]}]}
+```
+
+All files share a 2 MiB limit, 32 parents and 256 group-period units. Run one plan, one investigation and one verify with `--details`. The first component of each locator identifies the file. Check both relations in every unit and include parent gaps. The private evidence retains the full operands, locators and certificates. Batch details show concise outcomes.
 
 The optional unit field and value must be supplied together. An absent unit field is permitted; a conflicting present value blocks the affected checks. Values must be nonnegative integer strings. Group and term IDs are exact text. Every declared group must appear once in the parent and once in each selected milestone and each supplied term. Sibling arrays are matched by group ID, never by position. Empty or absent terms make the balance check inapplicable. Missing, malformed, duplicate or extra entries produce gaps; they are not zero. Report each period by its zero-based index and keep the locator. Repeated titles do not identify a period. Treat a gap in term identity as unresolved even if adding the displayed numbers would yield equality.
 

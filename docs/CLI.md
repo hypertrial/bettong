@@ -66,6 +66,13 @@ unresolved. Details include source positions and gaps. Independent review must s
 establish whether the declared population, mapping and units are appropriate.
 
 Use up to 32 parents, 32 groups per parent, 256 group-period units and a 2 MiB source.
+For a batch, list 1 to 32 distinct JSON filenames in `source`. Use a single shared mapping
+and one parent per file with `path` equal to the one-element array of its zero-based index.
+The same limits apply across the entire batch, including 2 MiB of combined source bytes.
+File order and every individual digest are pinned. A missing parent declaration blocks
+planning. Batch details retain parent and unit gaps, signed differences and proof status.
+Full operands, locators and certificates remain in the sealed evidence.
+
 An excessive expansion or a failed certificate blocks the diagnostic. The same
 private storage, installation and trusted digest requirements apply.
 

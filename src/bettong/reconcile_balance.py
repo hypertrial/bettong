@@ -58,10 +58,18 @@ def _config(base: Path, read: Any, invalid: Any, *, structure: bool) -> dict[str
     spec = loads_strict(read(base / "reconcile.json", 65536))
     if not isinstance(spec, dict) or set(spec) - {"profile", "source", "basis", "parents", "mapping"}:
         raise invalid()
+    source = spec.get("source")
+    names: list[Any] = source if isinstance(source, list) else [source]
     if (
         spec.get("profile") != "nested-balance"
-        or not isinstance(spec.get("source"), str)
-        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}\.json", spec["source"])
+        or not 1 <= len(names) <= 32
+        or any(
+            not isinstance(name, str)
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}\.json", name)
+            or (isinstance(source, list) and name.casefold() == "reconcile.json")
+            for name in names
+        )
+        or len({name.casefold() for name in names}) != len(names)
     ):
         raise invalid()
     mapping = spec.get("mapping")
@@ -125,6 +133,8 @@ def _config(base: Path, read: Any, invalid: Any, *, structure: bool) -> dict[str
         paths.append(tuple(p))
     if len(set(paths)) != len(paths):
         raise invalid()
+    if isinstance(source, list) and set(paths) != {(i,) for i in range(len(source))}:
+        raise BlockedError("Declare one parent per document.", code="population_required")
     if not isinstance(spec.get("basis"), str) or not spec["basis"].strip() or len(spec["basis"]) > 1024:
         raise BlockedError("A population and exactness basis is required.", code="population_required")
     return spec
@@ -567,6 +577,19 @@ def _calculate(
     return parents
 
 
+def _batch_parent(parent: dict[str, Any]) -> dict[str, Any]:
+    """Keep locators and both outcomes visible. Full operands and certificates stay sealed."""
+    units = []
+    for unit in parent["units"]:
+        item = {key: unit[key] for key in ("locator", "group", "gaps")}
+        for relation in ("inequality", "balance"):
+            item[relation] = {
+                key: unit[relation][key] for key in ("verdict", "proof", "difference", "reason")
+            }
+        units.append(item)
+    return {"locator": parent["locator"], "gaps": parent["gaps"], "units": units}
+
+
 def _summary(result: dict[str, Any], digest: str, mode: str, details: bool) -> dict[str, Any]:
     units = [u for p in result["parents"] for u in p["units"]]
     checks = [u[k] for u in units for k in ("inequality", "balance")]
@@ -590,8 +613,12 @@ def _summary(result: dict[str, Any], digest: str, mode: str, details: bool) -> d
         "replay": f"bettong verify --plan {result['plan']} --evidence {digest}",
         "next_action": "Have an independent verifier reconstruct all source mappings and replay proofs.",
     }
+    batch = isinstance(result["source"], list)
+    if batch:
+        output["schema"] = "bettong.nested-balance-batch/1"
+        output["documents"] = len(result["source"])
     if details:
-        output["parents"] = result["parents"]
+        output["parents"] = [_batch_parent(p) for p in result["parents"]] if batch else result["parents"]
         output["source"] = result["source"]
     return output
 
@@ -607,28 +634,38 @@ def run(
     retry: str | None,
     directory: str | None,
 ) -> dict[str, Any]:
-    from bettong.reconcile import _asset, _environment, _invalid, _mismatch, _read, _save
+    from bettong.reconcile import _asset, _environment, _invalid, _mismatch, _read, _save, solver_available
 
     if directory is not None or checkpoint_only or resume is not None or retry is not None:
         raise _invalid()
     base = Path.cwd()
     spec = _config(base, _read, _invalid, structure=command == "inspect")
-    raw = _read(base / spec["source"], 2 << 20)
+    batch = isinstance(spec["source"], list)
+    names = spec["source"] if batch else [spec["source"]]
+    documents = []
+    sources = []
+    size = 0
     try:
-        root = _decode(raw)
+        for i, name in enumerate(names):
+            raw = _read(base / name, 2 << 20)
+            size += len(raw)
+            if size > 2 << 20:
+                raise BlockedError("Combined source limit reached.", code="budget_exceeded")
+            sources.append({"ordinal": i, "name": name, "sha256": sha256_hex(raw)})
+            documents.append(_decode(raw))
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise _invalid() from None
     if command == "inspect":
         return {
             "schema": "bettong.structure/1",
-            "source_bytes": len(raw),
+            "source_bytes": size,
             "next_action": "Declare the parent paths, groups and exactness basis before planning.",
         }
     environment, checker = _environment()
     binding = {
-        "schema": "bettong.nested-balance-plan/1",
+        "schema": "bettong.nested-balance-batch-plan/1" if batch else "bettong.nested-balance-plan/1",
         "spec": spec,
-        "source": sha256_hex(raw),
+        "source": sources if batch else sources[0]["sha256"],
         "environment": environment,
         "rules": ["end <= start", "end + sum(terms) = start when terms are present"],
         "proof_policy": "every eligible relation",
@@ -639,9 +676,11 @@ def run(
         return {
             "schema": binding["schema"],
             "plan": pin,
-            "source": binding["source"],
+            "source": [s["sha256"] for s in sources] if batch else binding["source"],
             "checker": environment["checker"],
             "sampling": "all",
+            "selection": binding["proof_policy"],
+            "z3_available": solver_available(),
             "proof_scope": "Exact relations on configured operands; extraction and population need independent review.",
             "solver_required": False,
             "limits": {"source_bytes": 2 << 20, "units": 256, "calculation_seconds": 120},
@@ -660,9 +699,11 @@ def run(
         info = folder.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
             raise _mismatch()
-        parents = _extract(root, spec)
+        parents = _extract(documents if batch else documents[0], spec)
         result = {
-            "schema": "bettong.nested-balance-evidence/1",
+            "schema": "bettong.nested-balance-batch-evidence/1"
+            if batch
+            else "bettong.nested-balance-evidence/1",
             "plan": pin,
             "source": binding["source"],
             "binding": binding,
