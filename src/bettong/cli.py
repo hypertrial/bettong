@@ -711,6 +711,12 @@ def _reconcile(args: argparse.Namespace) -> CommandResult:
     """Run a reconciliation command using the local declaration and private store."""
     from bettong import reconcile, reconcile_handoff
 
+    if getattr(args, "structure", None) is not None:
+        from bettong.reconcile_structure import structure
+
+        if args.details:
+            raise reconcile._invalid()
+        return CommandResult(structure(args.structure))
     if getattr(args, "before_revision", False):
         if args.freeze or args.details:
             raise reconcile._invalid()
@@ -721,12 +727,16 @@ def _reconcile(args: argparse.Namespace) -> CommandResult:
         if args.details:
             raise reconcile._invalid()
         return CommandResult(reconcile_handoff.finding(args.plan, args.evidence, args.finding))
+    if getattr(args, "summary", False) and (not args.handoff or args.details):
+        raise reconcile._invalid()
     if getattr(args, "handoff", False) and not args.verify:
         raise reconcile._invalid()
     if getattr(args, "verify", False):
         from bettong.reconcile_suite import investigate_verified
 
-        return CommandResult(investigate_verified(args.plan, args.details, handoff=args.handoff))
+        return CommandResult(
+            investigate_verified(args.plan, args.details, handoff=args.handoff, summary=args.summary)
+        )
     return CommandResult(
         reconcile.run(
             args.command,
@@ -2490,7 +2500,17 @@ _KIT_FLAGS = (
 COMMANDS: dict[str, _Command] = {
     "inspect": _Command(
         purpose="Inspect table structure, with optional exploratory counts.",
-        arguments=((("--details",), {"action": "store_true"}),),
+        arguments=(
+            (("--details",), {"action": "store_true"}),
+            (
+                ("--structure",),
+                {
+                    "nargs": "+",
+                    "metavar": "FILE",
+                    "help": "show private JSON field paths and types before mapping",
+                },
+            ),
+        ),
         run=_reconcile,
         outputs=("reconciliation result",),
         exit_codes=(0, 1, 2, 3, 4, 5),
@@ -2517,6 +2537,7 @@ COMMANDS: dict[str, _Command] = {
             (("--plan",), {"required": True, "metavar": "DIGEST"}),
             (("--details",), {"action": "store_true"}),
             (("--verify",), {"action": "store_true", "help": "replay locally and return a compact handoff"}),
+            (("--summary",), {"action": "store_true", "help": "include private findings with --handoff"}),
             (("--handoff",), {"action": "store_true", "help": "save private findings after --verify"}),
             (("--checkpoint-only",), {"action": "store_true"}),
             (("--resume",), {"metavar": "CHECKPOINT"}),

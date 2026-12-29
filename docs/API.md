@@ -47,7 +47,7 @@ A population search alone does not establish a proof of raw source extraction.
 
 ### `__version__`
 
-The package version, `"4.1.0.dev1"`. It matches the version in `pyproject.toml`.
+The package version, `"4.1.0.dev2"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -2776,3 +2776,20 @@ response binds the index to both pins and the job. Indexes start at zero in repo
 Tables sort by group. Nested parents and units retain extraction order, including parent gaps.
 The census lists the population, sorted buckets and then source rows. Each revision edition lists source,
 proposed and repaired tables followed by source updates. An absent index is an error.
+
+### Structure discovery and private summaries
+
+Use `bettong inspect --structure a.json b.json` before declaring mappings. The ordered files list includes
+source digests. Each path lists observed types. A null path component denotes an array item. Missing lists
+zero-based file positions with an absent field or unavailable ancestor, including within-file variation.
+Variants identify files with a narrower set of types. Field names and paths can be sensitive. This command
+does not extract values or infer a population. It accepts up to 32 distinct local JSON names, 2 MiB total,
+100,000 nodes, 16 levels, 2,048 paths and 20,000 bytes of default JSON data. Exceeding a limit stops discovery.
+
+Every saved handoff requires successful local reconstruction from the pinned sources after fresh proof replay.
+This uses the installed readers and a separate calculation. It cannot provide independent acceptance.
+Use `bettong investigate --plan PLAN --verify --handoff --summary` in an authorized private session for
+`bettong.reconciliation-summary/1`. The output includes all job pins, verdict counts and an indexed preview.
+Check `omitted_entries` and consult the report for the full record, including valid census rows. Revision
+restoration notes have no finding index. Omit `--summary` to suppress the private preview. Use `--details`
+instead for expanded private results. Output limits refer to default JSON formatting.

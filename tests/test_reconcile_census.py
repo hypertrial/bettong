@@ -273,3 +273,12 @@ def test_report_includes_population_buckets_and_row_locations(case):
     item = finding(pin, handoff["evidence"], "4")["finding"]
     assert item["source_row"]["row"] == 2 and item["source_row"]["id"] == "A"
     assert '"bucket": "below"' in Path(handoff["report"]["path"]).read_text()
+
+
+def test_replayed_census_handoff(case):
+    from bettong.reconcile_suite import investigate_verified
+
+    summary = investigate_verified(reconcile.run("plan")["plan"], False, handoff=True, summary=True)
+    assert summary["verified"] == 9 and summary["verdicts"] == {"SAT": 9}
+    assert len(summary["preview"]) == 4
+    assert summary["preview"][0]["sum"] == "15/4"

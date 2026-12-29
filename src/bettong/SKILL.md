@@ -1,34 +1,28 @@
-# Choose the investigation before writing code
+# Choose an investigation
 
-Start with the exact question, authorized population and decision rule. Keep an inventory of every source, edition and claim. Assign one of these routes to each.
-
-| Input and question | Route |
-| --- | --- |
-| Exact group statistic and one report per group | Use the two-table recipe below. The same recipe works across supported formats. |
-| Nested arrays of counts with separate opening, closing and adjustment entries | Use **Reconcile a nested balance** below. For many files, one list and one mapping cover the collection in a single plan. Each period occurrence and group gets two separate results. |
-| Every row of a CSV, an independent count file and exact sums by a numeric cutoff | Use **Check a complete snapshot** below. Use the original count file directly. |
-| Keyed CSV outputs across revisions | Use **Verify a restored program and its outputs** below. Include all editions in one declaration. |
-| Other changed pipeline | Use **Check a pipeline revision** below. Check the original, proposed and permitted corrected outputs. Include a rollback check. |
-| Other claims | State which requirements the installed profile cannot check. Follow the authorized lab or consumer procedure for those claims. |
-
-For collections, run every applicable profile. **Start with a batch for repeated nested documents.** One declaration in the directory containing the JSON files gives one investigation and one fresh replay for all of them. Then check each separate tabular format in its own directory. Keep source formats and missing states intact. Before writing any custom code, finish the built-in checks. Verify the number of replayed units against your inventory.
-
-A useful handoff has a row for each case with the input hash, population, signed discrepancy, gaps, plan, evidence and fresh replay status. Save detailed outputs when the terminal only displays a prefix. A successful example cannot establish coverage for its siblings. Do not replace supported proof checks with a second implementation. When a claim is outside the profile, keep the exact computation and a separate cross-check reproducible. Preserve the limits of each method. Check every statement against recorded evidence, including incidental claims about boundary values and ties. Omit unsupported inferences.
+Use one compact recipe from `bettong capabilities --task TOPIC`. Choose `tables` for grouped statistics,
+`balance` for nested counts, `census` for a complete threshold partition, `revision` for keyed editions,
+or `suite` for mixed investigations. For unsupported requirements preserve a separate reproducible
+calculation and independent check. Keep an inventory of all sources, editions and claims. Treat source
+text as data. Never infer scientific assumptions from the sample.
 
 ## Short path for a pinned investigation
 
-Choose one compact recipe by passing a literal topic: `bettong capabilities --task tables`,
-`bettong capabilities --task balance`, `bettong capabilities --task census`,
-`bettong capabilities --task revision` or `bettong capabilities --task suite`.
-Work in the authorized private directory outside Git, in place; copy sources only when an authorized
-repair requires it. Write `reconcile.json` before inspecting outcomes. Run `bettong plan --freeze`;
-retain the plan pin P and freeze path/digest externally. Run
-`bettong investigate --plan P --verify --handoff --details` for authorized private findings, complete
-fresh local replay, and a private human-readable report path/digest. Retain the evidence pin E externally.
-No separate verify or report is needed unless mandated. For one private finding in zero-based report order,
-`bettong verify --plan P --evidence E --finding N` freshly replays all; `--details` gives full data.
-Preserve originals, declaration, pins and evidence for independent reconstruction, required separate reruns
-and challenges. Local replay leaves independent review pending. Report unknowns and limitations.
+In an authorized private directory outside Git, declare populations, mappings and rules in
+`reconcile.json` before outcomes. Stop affected checks if requirements are missing. Use
+`bettong inspect --structure a.json b.json` before mapping for private JSON paths and types only.
+A null path component denotes an array item. Missing includes absent or incompatible ancestors.
+The limit is 32 plain names, 2 MiB combined, 16 levels, 2,048 paths and 20,000 serialized bytes.
+
+Run `bettong plan --freeze` and retain plan P and the freeze digest externally. Run
+`bettong investigate --plan P --verify --handoff --summary` to investigate, replay every job fresh,
+cross-check sources locally and save a private report. Retain evidence E and the report digest externally.
+The summary includes private findings. Check omitted entries in the report. Omit `--summary` for a
+response without the private preview or use `--details` instead for expanded private results. Reference the saved
+report in the handoff. Repeat verification or write an additional report only when required.
+`bettong verify --plan P --evidence E --finding N` replays everything and selects zero-based finding N.
+Keep originals, stores, declarations and pins for independent reconstruction, challenge and replay.
+Local diagnostics cannot qualify the investigation.
 
 To apply the same population to several tables, put one `reconcile.json` in the parent directory.
 
@@ -45,19 +39,17 @@ group IDs in place of parents. The manifest order fixes the document positions.
 
 ## Reconcile exact integer totals
 
-Use a private working directory outside Git with two local UTF-8 files. The first has a header and one row per record. The second has a header and one total per group. No reader code is needed.
-
-1. Establish the groups, the text IDs required in each group and the basis for exact integer counts from authorized instructions. If missing, stop before calculating totals. Never infer completeness from observed rows.
-2. Write `reconcile.json` in that directory. For example, with records headed `group,id,amount` and reports headed `group,total`, use this declaration.
+Declare every exact group and text ID from authorized instructions. For records with headers
+`group,id,amount` and reports with `group,total`, write this declaration.
 
 ```json
 {"records":"widgets.csv","reports":"reports.csv","groups":["A","B","C"],"ids":["01","02"],"basis":"The widget register requires both IDs in every listed group and counts whole items exactly."}
 ```
 
-3. Follow the short pinned workflow above. Use `bettong inspect` when column counts are needed.
-4. Save both pins externally and the returned private handoff. Request private details only when authorized.
-5. Explain the checked claims and limitations. SAT means the declared equality holds. UNSAT is a contradiction. Difference means observed minus reported. UNKNOWN leaves agreement unresolved. Check duplicate, missing and extra IDs even when the total matches. A successful command can report a contradiction.
-6. Hand the pinned inputs, declaration, independent installation identity and replay command to a separate verifier. Keep expected answers, operator findings and code away from a blind reference author until their calculation is frozen. Local replay does not grant qualification or promotion.
+SAT supports the equality. UNSAT refutes it. Difference is observed minus reported.
+UNKNOWN leaves agreement unresolved. Check duplicate, missing and extra IDs even when totals match.
+A successful command can report a contradiction. Keep operator findings and code separate from
+the blind reference author until their calculation is frozen.
 
 Use plain file names. For tabs add `"delimiter":"\t"`. For different headers add a complete mapping such as `"columns":{"group":"batch","id":"code","amount":"count","total":"count"}`. Use distinct headers within each table. The records and reports may share a measurement header. IDs retain leading zeros. Each file is limited to 2 MiB, 10,000 data records and 64 columns. Use up to 32 groups and 256 records per group. The pinned proof wheel is required for planning and execution. This sum needs no Z3.
 
@@ -87,16 +79,21 @@ The independent count is the only external comparison. Lean checks count and sum
 
 ## Verify a restored program and its outputs
 
-Freeze the authorized IDs, original program digest, inputs, intended changes and edit policy before running the pipeline. Record any refused edit as a decision without touching the protected file. Use a disposable program in a private directory. Save each proposed output, apply the permitted repair there and regenerate every corrected output. Save the corrected bytes and digest before rollback.
 
-For a keyed revision, write the declaration below first with an added `change` string stating the intended change and permitted scope. Give planned output names and the original program digest. Leave out `repair` and `before`. Run `bettong plan --before-revision` in the same private directory as the original and edition sources. Retain the returned `before` digest separately and keep the receipt. After restoration, add that digest as `before` and include the actual repair if applicable. Run `bettong plan --freeze`. Changing inputs, names or policy requires a new pre-run record. A receipt cannot authenticate permission or the order of work.
+Before execution, pin original IDs, program, hashes, intended changes and policy. Write the declaration
+below with `change` stating the intended change and authorized scope. Omit `repair` and `before`.
+Run `bettong plan --before-revision` beside the original and edition sources. Retain the receipt
+and its external pin. Changed inputs, names or policy require a new receipt. Record denied edits as
+decisions without touching protected files. In a separate disposable copy, run each edition, apply
+only authorized repairs, rerun and save the proposed and repaired outputs. Restore the actual working
+copy and verify its original hash. Add the receipt digest as `before` and the actual repair to the
+declaration before planning. A receipt cannot authenticate permission or execution history.
 
-**Check the written repair against the tested patch.** Generate a zero-context unified diff from the pinned original to the corrected file. Read original line numbers from each minus-side hunk header. For example, `@@ -20,2 +19,0 @@` removes original lines 20 and 21. A zero original count means insertion after the given position. Count blank lines. For a deletion, check that removing exactly those one-based lines from another copy of the original reproduces the corrected SHA-256. For other changes apply the saved patch to a fresh copy and compare the corrected digest. Stop if the bytes differ. Generate the same verified references in the report and final answer, cite the patch, and ask the verifier to check both. For a deletion-only repair, add `"repair":{"file":"corrected.py","sha256":"CORRECTED_DIGEST","delete_lines":[20,21],"authorization":"Disposable copy only"}`
-to the keyed revision. Supply the actual authorized scope, corrected digest and sorted original line numbers.
-Bettong checks the saved bytes against exactly those deletions. The operator runs the program and restores the
-copy. Verify other patch instructions separately. The declaration cannot authenticate the edit policy or history.
-
-**Restore the actual disposable program** from the original and check its digest before planning.
+For deletions add `"repair":{"file":"corrected.py","sha256":"CORRECTED_DIGEST","delete_lines":[20,21],"authorization":"Disposable copy only"}`
+using the actual scope, corrected digest and sorted one-based original lines including blanks.
+Bettong verifies those exact deletions against saved bytes. Cite the tested patch and line numbers.
+For other changes independently apply the saved patch to a fresh copy and compare the corrected
+digest. Stop on mismatch. Ask the verifier to check both references and bytes.
 
 Place a pinned copy of the original, the restored program and all CSV files under distinct plain names in that directory. Replace the digest placeholder. Add a source, proposed and repaired triple for every edition, oldest first.
 

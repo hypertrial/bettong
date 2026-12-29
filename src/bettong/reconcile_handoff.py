@@ -4,6 +4,7 @@ import json
 import os
 import re
 import stat
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -150,15 +151,140 @@ def _label(item: Document) -> str:
     return "Parent coverage"
 
 
+def _crosscheck(document: Document, fresh: Document) -> None:
+    """Compare fresh results with the originals before publishing any local handoff."""
+    from bettong import reconcile_crossbalance, reconcile_crosscheck
+
+    jobs = fresh.get("jobs", [fresh])
+    try:
+        for i, (binding, job) in enumerate(zip(document["bindings"], jobs, strict=True)):
+            if digest_of(binding) != job["plan"]:
+                raise reconcile._mismatch()
+            folder = Path.cwd()
+            if "jobs" in fresh:
+                folder /= document["declaration"]["jobs"][i]["dir"]
+                if folder.is_symlink() or not folder.is_dir():
+                    raise reconcile._mismatch()
+            module = reconcile_crossbalance if "parents" in job else reconcile_crosscheck
+            module.check(folder, binding, job)
+    except (OSError, ValueError, ArithmeticError, KeyError, IndexError, TypeError):
+        raise reconcile._mismatch() from None
+
+
+def _checks(item: Document) -> Iterator[Document]:
+    if "verdict" in item:
+        yield item
+    for name in (
+        "population",
+        "inequality",
+        "balance",
+        "count_proof",
+        "sum_proof",
+        "partition_count_proof",
+        "total_sum_proof",
+    ):
+        if name in item:
+            yield item[name]
+
+
+def _excerpt(item: Document) -> Document:
+    """Keep actionable discrepancies and locations. Full records stay in the report."""
+    if "inequality" in item:
+        return {
+            "group": item["group"],
+            "locator": item["locator"],
+            "end-start": [item["inequality"]["verdict"], item["inequality"]["difference"]],
+            "end+terms-start": [item["balance"]["verdict"], item["balance"]["difference"]],
+            "gaps": sorted({gap["reason"] for gap in item["gaps"]}),
+        }
+    if "source_row" in item:
+        row = item["source_row"]
+        return {"row": row["row"], "gaps": row["gaps"]} if row["gaps"] else {}
+    if "verdict" in item:
+        return {
+            k: item[k]
+            for k in (
+                "group",
+                "verdict",
+                "difference",
+                "recomputed",
+                "reported",
+                "reason",
+                "missing",
+                "extra",
+                "duplicates",
+            )
+            if k in item and item[k] not in ([], None)
+        }
+    if "role" in item:
+        return {
+            k: v
+            for k, v in item.items()
+            if k not in ("rows", "population", "plan", "evidence", "job") and v != []
+        } | {"population": item["population"]["verdict"]}
+    return {k: v for k, v in item.items() if k not in ("job", "plan", "evidence")}
+
+
+def summary(fresh: Document) -> Document:
+    """Count every outcome even if the bounded private preview overflows."""
+    counts: Counter[str] = Counter()
+    verified = omitted = 0
+    preview = []
+    remaining = 12000
+    jobs = fresh.get("jobs", [fresh])
+    for i, job in enumerate(jobs):
+        if "restoration" in job:
+            preview.append(
+                {
+                    "job": i,
+                    "restoration": job["restoration"],
+                    "repair": job.get("repair", {}).get("bytes", "undeclared"),
+                    "scope": "Proofs cover population counts only. Review authorization and execution history separately.",
+                }
+            )
+    for i, item in enumerate(_findings(fresh)):
+        for check in _checks(item):
+            verdict = check["verdict"]
+            counts[verdict] += 1
+            if verdict in ("SAT", "UNSAT"):
+                if check["proof"] != "accepted":
+                    raise reconcile._mismatch()
+                verified += 1
+        excerpt = _excerpt(item)
+        if not excerpt:
+            continue
+        entry = {"index": i, "job": item["job"], **excerpt}
+        size = len(_display(entry)) + 2
+        if size > remaining:
+            omitted += 1
+            continue
+        remaining -= size
+        preview.append(entry)
+    return {
+        "schema": "bettong.reconciliation-summary/1",
+        "plan": fresh["plan"],
+        "evidence": fresh["evidence"],
+        "jobs_total": len(jobs),
+        "jobs": [{"plan": j["plan"], "evidence": j["evidence"]} for j in jobs],
+        "verdicts": dict(counts),
+        "verified": verified,
+        "preview": preview,
+        "omitted_entries": omitted,
+        "scope": "Private report contains full findings, sources and job pins. Valid census rows are report-only. Table difference is observed minus reported. For each indexed finding use verify --plan P --evidence E --finding N.",
+    }
+
+
 def report(document: Document, fresh: Document) -> Document:
     """Publish a bounded plaintext companion after successful replay of the entire investigation."""
     pin = fresh["plan"]
     if document["plan"] != pin or fresh["mode"] != "replayed":
         raise reconcile._mismatch()
+    _crosscheck(document, fresh)
     frozen = _save(pin, document)
     lines = [
         "Bettong private investigation | Fresh local replay complete",
         "Independent review pending. Qualification pending.",
+        "Local source cross-check complete. This cannot authenticate the declaration or replace independent reconstruction.",
         f"Plan {pin}",
         f"Evidence {fresh['evidence']}",
         f"Freeze {frozen['sha256']}",
@@ -227,7 +353,12 @@ def report(document: Document, fresh: Document) -> Document:
         lines.append(f"[{i}] Job {j}  " + _label(item))
         lines.append("    " + _display(item))
         total += 1
-    return {"report": _save(pin, ("\n".join(lines) + "\n").encode()), "findings": total, "freeze": frozen}
+    return {
+        "local_crosscheck": "matched",
+        "report": _save(pin, ("\n".join(lines) + "\n").encode()),
+        "findings": total,
+        "freeze": frozen,
+    }
 
 
 def before_revision() -> Document:

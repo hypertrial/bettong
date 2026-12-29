@@ -204,3 +204,49 @@ def test_private_receipts_reject_modified_report_and_redirected_store(case, caps
     root.symlink_to(tmp_path / "preserved", target_is_directory=True)
     assert invoke(capsys, "plan", "--freeze")[0] != 0
     assert report.read_text() == "changed"
+
+
+def test_private_summary_and_diagnostic_gate(case, capsys, monkeypatch):
+    from bettong import reconcile_crosscheck
+
+    pin, calls = case
+    args = ("investigate", "--plan", pin, "--verify", "--handoff", "--summary")
+
+    def disagree(*_):
+        raise ValueError("private diagnostic detail")
+
+    with monkeypatch.context() as m:
+        m.setattr(reconcile_crosscheck, "check", disagree)
+        status, result = invoke(capsys, *args)
+        assert status != 0 and "private diagnostic detail" not in json.dumps(result)
+        assert not list(Path(".bettong-" + pin).rglob("raw/*"))
+    status, result = invoke(capsys, *args)
+    assert status == 0 and len(calls) == 4
+    data = result["data"]
+    assert data["verified"] == 2 and data["local_crosscheck"] == "matched"
+    assert data["independent_review"] == data["qualification"] == "pending"
+    assert data["verdicts"] == {"SAT": 1, "UNSAT": 1, "UNKNOWN": 1}
+    assert data["preview"][1]["difference"] == "-1"
+    assert data["preview"][2]["duplicates"] == ["01"]
+    assert data["omitted_entries"] == 0 and data["jobs_total"] == 1
+    assert invoke(capsys, *args, "--details")[0] != 0
+    assert invoke(capsys, *args[:-2], "--summary")[0] != 0
+
+
+def test_bounded_summary_counts_every_finding(case):
+    from bettong.reconcile_handoff import summary
+
+    result = {
+        "mode": "replayed",
+        "plan": "p",
+        "evidence": "e",
+        "qualification": "pending",
+        "independent_review": "pending",
+        "groups": {
+            str(i): {"verdict": "UNKNOWN", "proof": "inapplicable", "missing": ["x" * 128] * 256}
+            for i in range(32)
+        },
+    }
+    data = summary(result)
+    assert data["omitted_entries"] == 32
+    assert data["verdicts"] == {"UNKNOWN": 32} and not data["preview"]

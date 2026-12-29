@@ -82,13 +82,18 @@ def guide(task: str) -> dict[str, str]:
         "task": task,
         "recipe": recipes[task],
         "workflow": (
-            "Write reconcile.json beside the inputs in an authorized private directory outside Git. Plain names only. "
-            "Declare population and exactness before outcomes. Stop if missing. Run bettong plan --freeze and keep "
-            "pin P and freeze digest externally. Run bettong investigate --plan P --verify --handoff --details for "
-            "authorized private findings, fresh local replay of all jobs and a saved report. Retain evidence pin E "
-            "and report hash externally. Separate verify or report only if required. For one finding in zero-based "
-            "report order, bettong verify --plan P --evidence E --finding N replays all. Use --details instead for "
-            "full data. Report unknowns and limits. Preserve originals and stores for required reruns, independent "
-            "reconstruction, challenge and replay. Qualification pending. Optional manual: bettong capabilities --task reconciliation."
+            "In an authorized private folder outside Git, write reconcile.json beside inputs (plain names). "
+            "Declare population and exactness before outcomes. Stop if missing. "
+            "bettong plan --freeze saves inputs and policy hashes. Retain plan P and freeze digest externally. "
+            "bettong investigate --plan P --verify --handoff --summary performs investigation, fresh replay and "
+            "a local source cross-check. Cite its private report for all findings, locators, limits and rerun. "
+            "Retain evidence E and report hash externally. Separate verify or report only if required. "
+            "bettong verify --plan P --evidence E --finding N replays all for index N. Use --details instead for full data. "
+            "Preserve originals and stores. Independent reconstruction, challenge and replay pending."
+            + (
+                " Before mapping, bettong inspect --structure FILE.json ... shows private paths (null=array item), types and missing fields only."
+                if task in ("balance", "suite")
+                else ""
+            )
         ),
     }

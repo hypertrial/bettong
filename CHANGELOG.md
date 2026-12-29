@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.1.0.dev2
+
+- Inspect bounded JSON shapes before declaring mappings. The result contains paths and types without field values or inferred populations.
+- Cross-check local source operands before saving a private handoff. Request a bounded private summary with job pins, signed differences and gaps. Independent verification is still required.
+- Shorten the installed manual to fit a 24,000-byte command response.
+
 ## 4.1.0.dev1
 
 - Freeze declared mappings and pre-run revision inputs. Save a private report after full local replay and retrieve individual findings with both pins.

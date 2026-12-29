@@ -242,10 +242,14 @@ def _brief(result: Document) -> Document:
     return out
 
 
-def investigate_verified(plan: str, details: bool, *, handoff: bool = False) -> Document:
+def investigate_verified(
+    plan: str, details: bool, *, handoff: bool = False, summary: bool = False
+) -> Document:
     """Replay from original inputs, pinned installation and stored evidence. No retries or qualification."""
     from bettong import reconcile_handoff
 
+    if summary and (not handoff or details):
+        raise reconcile._invalid()
     record = reconcile_handoff.record(plan) if handoff else None
     first = reconcile.run("investigate", plan=plan)
     fresh = reconcile.run("verify", plan=plan, evidence=first["evidence"], details=details or handoff)
@@ -253,6 +257,8 @@ def investigate_verified(plan: str, details: bool, *, handoff: bool = False) -> 
         raise reconcile._mismatch()
     result = _brief(fresh if details or not handoff else first)
     if record is not None:
+        if summary:
+            result = reconcile_handoff.summary(fresh)
         result.update(reconcile_handoff.report(record, fresh))
     return result | {
         "mode": "replayed",

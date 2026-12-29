@@ -248,3 +248,13 @@ def test_before_revision_binds_inputs_and_policy_without_running(case, capsys):
     with pytest.raises(BettongError):
         reconcile.run("plan")
     assert not calls
+
+
+def test_replayed_revision_handoff(case):
+    from bettong.reconcile_suite import investigate_verified
+
+    summary = investigate_verified(reconcile.run("plan")["plan"], False, handoff=True, summary=True)
+    assert summary["verified"] == 5
+    assert summary["preview"][-1]["updates"] == ["A"]
+    assert summary["preview"][2]["duplicates"] == ["A"]
+    assert summary["preview"][6]["changed_missing_state"] == ["A"]
