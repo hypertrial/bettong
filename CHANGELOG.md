@@ -2,6 +2,8 @@
 
 ## 4.0.0
 
+- Guide operators through every supported input, independent cross-checks, protected edit decisions, repair verification and rollback.
+
 - Check nested JSON balances by parent, period occurrence and group ID. Replay separate proofs for count ordering and conditional totals. Preserve incomplete units and explain missing terms.
 
 - Add a bounded private workflow for reconciling exact sums, counts, means and extrema across two sources and comparing pinned revisions. Support delimited text, JSON arrays and lines, bounded text archives, minimal inline-text workbooks and reproducible text-only Parquet. Discover the installed guide with `bettong capabilities --task reconciliation`. Keep local proof replay separate from qualification.

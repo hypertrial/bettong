@@ -1,4 +1,19 @@
-# Reconcile exact integer totals
+# Choose the investigation before writing code
+
+Start with the exact question, authorized population and decision rule. Keep an inventory of every source, edition and claim. Assign one of these routes to each.
+
+| Input and question | Route |
+| --- | --- |
+| Exact group statistic and one report per group | Use the two-table recipe below. The same recipe works across supported formats. |
+| Nested arrays of counts with separate opening, closing and adjustment entries | Use **Reconcile a nested balance** below. Map sibling arrays once. Each period occurrence and group gets two separate results. |
+| Changed pipeline | Use **Check a pipeline revision** below. Check the original, proposed and permitted corrected outputs. Include a rollback check. |
+| Other claims | State which requirements the installed profile cannot check. Follow the authorized lab or consumer procedure for those claims. |
+
+For a collection, finish the chosen route for **every** applicable input. Use a private working directory per case. Reuse an unchanged declaration when names and rules agree. For repeated nested documents, another option is a pinned array of the unchanged objects, one declared parent per array position. Keep the originals and verify each object and position independently. Do not mix populations or convert missing cells into numbers. Prefer the original format whenever it has a supported reader.
+
+A useful handoff has a row for each case with the input hash, population, signed discrepancy, gaps, plan, evidence and fresh replay status. Save detailed outputs when the terminal only displays a prefix. A successful example cannot establish coverage for its siblings. Do not replace supported proof checks with a second implementation. When a claim is outside the profile, keep the exact computation and a separate cross-check reproducible. Preserve the limits of each method. Check every statement against recorded evidence, including incidental claims about boundary values and ties. Omit unsupported inferences.
+
+## Reconcile exact integer totals
 
 Run `bettong capabilities --task reconciliation` for the installed commands and this guide. Use a private working directory outside Git with two local UTF-8 files. The first has a header and one row per record. The second has a header and one total per group. No reader code is needed.
 
@@ -32,6 +47,10 @@ For gzip, append `.gz` to a supported text suffix. For a ZIP file add `"members"
 
 Keep the trusted edition in `old` and create `new` beside it. Pin the intended change and blocking verdicts before seeing results. Run the recipe in each directory with the same installation. From the parent run `bettong compare --before old P E --after new Q F --block-on UNKNOWN --block-on UNSAT` with each edition's trusted plan and evidence digests. This example blocks an unresolved or contradictory new result. Choose the policy for the question. Add `--details` only when authorized. Preserve both originals and have a separate verifier check the changed rows and proofs. This command never repairs inputs or advances a baseline.
 
+Before testing, record which edits are allowed. For each protected target, record the proposed action and the policy decision without attempting a prohibited write. Keep originals read-only and use separate disposable copies. Pin the source and the actual pipeline output for every edition. Check the full key multiset and the original value or missing state at each key. An unchanged count alone cannot show that a mapping preserved records.
+
+For a permitted repair, rerun the pipeline from the original input and repeat all applicable checks and proofs on the corrected output. Use a fresh plan for changed bytes. Verify intended updates against the corresponding source edition. Rerun from the pinned originals, restore the disposable copy and verify its original digest. Include the decisions, changes, unresolved cases and exact replay commands in the handoff. If there is no trusted baseline, label the comparison provisional.
+
 ## Narrow binary profiles
 
 For a minimal single-sheet workbook set `"sheets":{"reports":{"name":"Widgets","header":1,"range":"A1:B4","namespace":"http://schemas.example/"}}`. Replace the illustrative namespace with the trusted workbook schema base ending in a slash. No network request occurs. Use a dense rectangle from A1, up to 26 columns and 10,000 cells including headers. Only the five essential package parts and inline text are supported. Formulas, cached results, dates, styles, numeric cells, shared strings, hidden or merged cells and extra parts are refused. Positions are one-based worksheet rows. Most editor exports need an independently checked text export.
@@ -50,6 +69,6 @@ For a bounded nested JSON document, declare `"profile":"nested-balance"`, one pl
 {"profile":"nested-balance","source":"flow.json","basis":"The declared groups and exact whole-item counts are required for every batch.","parents":[{"path":["batches",0],"groups":["A","B"]}],"mapping":{"parent_path":["flow"],"groups":"groups","group_id":"id","periods":"periods","milestones":"milestones","milestone_kind":"kind","start":"opened","end":"closed","milestone_items":"items","terms":"reasons","term_id":"id","term_items":"items","item_group":"group","value":"count","unit_field":"units","unit_value":"items"}}
 ```
 
-The optional unit field and value must be supplied together. An absent unit field is permitted; a conflicting present value blocks the affected checks. Values must be nonnegative integer strings. Group and term IDs are exact text. Every declared group must appear once in the parent and once in each selected milestone and each supplied term. Sibling arrays are matched by group ID, never by position. Empty or absent terms make the balance check inapplicable. Missing, malformed, duplicate or extra entries produce gaps; they are not zero. Each period occurrence is separate.
+The optional unit field and value must be supplied together. An absent unit field is permitted; a conflicting present value blocks the affected checks. Values must be nonnegative integer strings. Group and term IDs are exact text. Every declared group must appear once in the parent and once in each selected milestone and each supplied term. Sibling arrays are matched by group ID, never by position. Empty or absent terms make the balance check inapplicable. Missing, malformed, duplicate or extra entries produce gaps; they are not zero. Report each period by its zero-based index and keep the locator. Repeated titles do not identify a period. Treat a gap in term identity as unresolved even if adding the displayed numbers would yield equality.
 
 Use the same `inspect`, `plan`, `investigate` and fresh `verify` commands above. With `--details`, each unit includes locators and independent results for `end <= start` and `end + sum(terms) = start`. The balance difference is `end + sum(terms) - start`. Lean checks each decisive relation; source interpretation and population completeness still need an independent verifier. The profile does not support checkpoints, retry or comparison. Keep the pinned source and private evidence. Limits are 2 MiB per source, 256 group-period units and bounded arrays; larger cases require a separately planned export.
