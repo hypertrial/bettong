@@ -59,6 +59,8 @@ def suite(
     evidence: str | None,
     details: bool,
     bindings: list[Document] | None = None,
+    *,
+    for_handoff: bool = False,
 ) -> Document:
     """Preflight every job before outcomes. Publish a receipt only for a complete ordered set."""
     if command not in ("plan", "investigate", "verify"):
@@ -109,7 +111,9 @@ def suite(
         results = []
         size = 0
         for job, child, prior in zip(jobs, pins, previous, strict=True):
-            result = reconcile.run(command, job=job, plan=child, evidence=prior, details=details)
+            result = reconcile.run(
+                command, job=job, plan=child, evidence=prior, details=details, for_handoff=for_handoff
+            )
             result.pop("replay", None)
             result.pop("next_action", None)
             size += len(canonical_json_bytes(result))
@@ -254,7 +258,9 @@ def investigate_verified(
     if frozen is not None and record is not None:
         reconcile_handoff.check_freeze(record, frozen)
     first = reconcile.run("investigate", plan=plan)
-    fresh = reconcile.run("verify", plan=plan, evidence=first["evidence"], details=details or handoff)
+    fresh = reconcile.run(
+        "verify", plan=plan, evidence=first["evidence"], details=details or handoff, for_handoff=True
+    )
     if fresh["mode"] != "replayed" or fresh["plan"] != plan or fresh["evidence"] != first["evidence"]:
         raise reconcile._mismatch()
     result = _brief(fresh if details or not handoff else first)

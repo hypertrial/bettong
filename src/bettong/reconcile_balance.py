@@ -375,7 +375,7 @@ def _extract(root: Any, spec: dict[str, Any]) -> list[dict[str, Any]]:
                 else:
                     ids = [t.get(m["term_id"]) if isinstance(t, dict) else None for t in terms]
                     ids = [x if type(x) is str and 0 < len(x) <= 128 else None for x in ids]
-                    if any(type(x) is not str or not x for x in ids) or len(
+                    if any(type(x) is not str or not x.strip() for x in ids) or len(
                         set(x for x in ids if type(x) is str)
                     ) != len(ids):
                         entry["gaps"].append({"reason": "term_identity", "locator": loc + [m["terms"]]})

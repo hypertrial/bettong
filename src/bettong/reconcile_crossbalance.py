@@ -89,7 +89,9 @@ def _operands(
     if not isinstance(terms, list) or len(terms) > 256:
         return base[0], base[1], None, supplied
     ids = [t.get(m["term_id"]) if isinstance(t, dict) else None for t in terms]
-    if any(type(x) is not str or not x or len(x) > 128 for x in ids) or len(set(ids)) != len(ids):
+    if any(type(x) is not str or not x or x.isspace() or len(x) > 128 for x in ids) or len(set(ids)) != len(
+        ids
+    ):
         return base[0], base[1], None, supplied
     records = [
         _item(t.get(m["term_items"]), group, groups, m, loc + [m["terms"], i, m["term_items"]], ids[i])

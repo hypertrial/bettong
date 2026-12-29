@@ -258,3 +258,26 @@ def test_replayed_revision_handoff(case):
     assert summary["preview"][-1]["updates"] == ["A"]
     assert summary["preview"][2]["duplicates"] == ["A"]
     assert summary["preview"][6]["changed_missing_state"] == ["A"]
+
+
+@pytest.mark.parametrize(
+    "original,proposed,changed",
+    [
+        ("A,\n", "A,4\nA,5\n", True),
+        ("A,4\nA,5\n", "A,\n", True),
+        ("A,4\n", "A,4\nA,4\n", False),
+        ("A,\n", "A,\nA,4\n", False),
+    ],
+)
+def test_missing_state_is_independent_of_multiplicity(case, original, proposed, changed):
+    from bettong.reconcile_suite import investigate_verified
+
+    for filename, rows in (("s1.csv", original), ("p1.csv", proposed)):
+        Path(filename).write_text("id,quantity\n" + rows + "B,7\n")
+    result = investigate_verified(reconcile.run("plan")["plan"], True, handoff=True)
+    replay = reconcile.run("verify", plan=result["plan"], evidence=result["evidence"], details=True)
+    table = replay["editions"][0]["tables"]["proposed"]
+    assert table["changed_missing_state"] == (["A"] if changed else [])
+    assert result["roles"]["proposed"]["missing_state_changes"] == 1 + int(changed)
+    assert ("A" in table["unknown"]) == ("A,\n" in original or "A,\n" in proposed)
+    assert result["local_crosscheck"] == "matched"

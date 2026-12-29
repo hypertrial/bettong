@@ -2713,7 +2713,7 @@ COMMANDS: dict[str, _Command] = {
         ),
     ),
     "capabilities": _Command(
-        purpose="List installed commands and flags or request the reconciliation task guide.",
+        purpose="List commands and flags. For reconciliation use bettong capabilities --task start.",
         run=_capabilities,
         arguments=(
             (

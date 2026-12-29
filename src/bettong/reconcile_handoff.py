@@ -154,7 +154,7 @@ def _findings(fresh: Document) -> Iterator[Document]:
 def finding(plan: str, evidence: str, selector: str) -> Document:
     if not re.fullmatch("0|[1-9][0-9]{0,5}", selector):
         raise reconcile._invalid()
-    fresh = reconcile.run("verify", plan=plan, evidence=evidence, details=True)
+    fresh = reconcile.run("verify", plan=plan, evidence=evidence, details=True, for_handoff=True)
     if any(job["schema"] == "bettong.nested-balance-batch/1" for job in fresh.get("jobs", [fresh])):
         fresh = with_operands(record(plan), fresh)
     for i, item in enumerate(_findings(fresh)):
@@ -225,6 +225,15 @@ def _label(item: Document) -> str:
     return "Parent coverage"
 
 
+def project_nested(job: Document) -> Document:
+    """Keep operand locations and verdicts while leaving full proof payloads in verified evidence."""
+    parents = []
+    for parent in job["parents"]:
+        units = [unit | {k: _check(unit[k]) for k in ("inequality", "balance")} for unit in parent["units"]]
+        parents.append(parent | {"units": units})
+    return job | {"parents": parents}
+
+
 def with_operands(document: Document, fresh: Document) -> Document:
     """Recover exact item locators from batch evidence already matched by fresh replay."""
     from bettong.reconcile_balance import _batch_parent
@@ -248,16 +257,7 @@ def with_operands(document: Document, fresh: Document) -> Document:
                     or [_batch_parent(p) for p in asset["parents"]] != job["parents"]
                 ):
                     raise reconcile._mismatch()
-                # Keep proof certificates in the sealed asset. The response budget
-                # covers the projected operands, locators, gaps and checked outcomes.
-                parents = []
-                for parent in asset["parents"]:
-                    units = [
-                        unit | {k: _check(unit[k]) for k in ("inequality", "balance")}
-                        for unit in parent["units"]
-                    ]
-                    parents.append(parent | {"units": units})
-                job = job | {"parents": parents}
+                job = project_nested(job | {"parents": asset["parents"]})
             except (OSError, KeyError, TypeError):
                 raise reconcile._mismatch() from None
         jobs.append(job)

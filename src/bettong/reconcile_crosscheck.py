@@ -162,10 +162,7 @@ def _revision(folder: Path, binding: dict[str, Any], result: dict[str, Any]) -> 
                     if k and all(source[k]) and all(current[k]) and Counter(source[k]) != Counter(current[k])
                 ),
                 "changed_missing_state": sorted(
-                    k
-                    for k in shared
-                    if len(source[k]) == len(current[k])
-                    and Counter(map(bool, source[k])) != Counter(map(bool, current[k]))
+                    k for k in shared if source[k].count("") != current[k].count("")
                 ),
                 "source_only": [] if kind == "source" else sorted(source.keys() - current.keys()),
                 "table_only": [] if kind == "source" else sorted(current.keys() - source.keys()),

@@ -2,6 +2,10 @@
 
 ## 4.1.0.dev3
 
+- Reject whitespace-only term identities in nested balances and local reconstruction. Preserve exact nonblank IDs and independently supported ordering checks.
+
+- Preserve missing-value changes when key multiplicity changes. Keep nested proof certificates in sealed evidence when sizing a verified handoff or a finding lookup.
+
 - `investigate --frozen DIGEST --verify --handoff` validates the pre-run freeze before calculation and after replay. Missing or changed records block the handoff.
 
 - `plan --freeze --summary` returns compact pins while retaining full private bindings. Verified summaries include source operands and references to numbered findings.

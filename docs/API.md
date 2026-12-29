@@ -2772,6 +2772,8 @@ digest and all edition sources. No outputs or restored copy are needed yet. Keep
 retained `before` digest to the same declaration together with any optional `repair`. The final plan and
 replay require the matching record and unchanged original, sources, population, policy and planned names.
 The operator and independent reviewer remain responsible for establishing authority and chronology.
+For a key present in both tables, `changed_missing_state` records a change in the number of empty
+values, including when a duplicate appears or disappears. Population gaps and unknown values remain separate.
 
 For edition sources in a direct child directory use `bettong plan --before-revision --stage TARGET --sources DIR`.
 Place the declaration and original program in the current private directory outside Git. TARGET must be a
@@ -2810,6 +2812,9 @@ Check `omitted_entries` and consult the report for the full record, including va
 restoration notes have no finding index. Omit `--summary` to suppress the private preview. Use `--details`
 instead for expanded private results. Output limits refer to default JSON formatting.
 
+
+Within each period, term IDs must be distinct and nonblank. Keep padding on valid IDs. Blank or
+duplicate IDs leave the balance unknown without blocking a separately supported inequality.
 
 For nested balances, `mapping.item_unit_field` and `mapping.item_unit_value` form an optional pair.
 When supplied, every selected milestone and term item must contain that exact text unit. A missing or

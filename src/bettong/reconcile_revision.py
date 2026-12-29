@@ -298,8 +298,7 @@ def run(
                     "changed_missing_state": sorted(
                         k
                         for k in set(source) & set(current)
-                        if Counter(bool(v) for _, v in source[k]) != Counter(bool(v) for _, v in current[k])
-                        and len(source[k]) == len(current[k])
+                        if sum(not v for _, v in source[k]) != sum(not v for _, v in current[k])
                     ),
                     "source_only": sorted(set(source) - set(current)) if kind != "source" else [],
                     "table_only": sorted(set(current) - set(source)) if kind != "source" else [],

@@ -7,8 +7,8 @@ def guide(task: str) -> dict[str, str]:
         return {
             "schema": "bettong.guide/1",
             "task": task,
-            "recipe": "bettong capabilities --task TOPIC. Choose suite (mixed files or multiple jobs), balance (nested counts), census (snapshot vs external count), revision (keyed edits), tables (records vs totals).",
-            "workflow": "Check eligibility before viewing outcomes. Recipes include replay and handoff. Full manual: reconciliation.",
+            "recipe": "bettong capabilities --task TOPIC. Choose suite (mixed files or multiple jobs), balance (nested counts), census (snapshot vs external count), revision (keyed edits), tables (grouped records vs separate totals table).",
+            "workflow": "Use --task start for all profiles. Check eligibility before outcomes. Full manual: reconciliation.",
         }
     recipes = {
         "tables": (

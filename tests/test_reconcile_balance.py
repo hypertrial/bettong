@@ -629,3 +629,81 @@ def test_multi_batch_handoff_budget_excludes_sealed_certificates(grouped, monkey
         unit = job["parents"][0]["units"][0]
         assert unit["start"] and unit["terms"]
         assert "questions" not in unit["balance"] and "decision" not in unit["inequality"]
+
+
+def test_scalar_suite_projects_before_budget_for_verified_finding(case, monkeypatch):
+    from bettong.canonical import canonical_json_bytes
+    from bettong.reconcile_handoff import finding
+    from bettong.reconcile_suite import investigate_verified
+
+    _, spec, _ = case
+    jobs = []
+    for name in ("alpha", "beta", "gamma"):
+        folder = Path(name)
+        folder.mkdir()
+        (folder / spec["source"]).write_bytes(Path(spec["source"]).read_bytes())
+        jobs.append({"dir": name, "spec": spec})
+    write_spec({"profile": "suite", "jobs": jobs})
+    pin, result = investigate()
+    options = {"plan": pin, "evidence": result["evidence"], "details": True}
+    full = reconcile.run("verify", **options)
+    compact = reconcile.run("verify", **options, for_handoff=True)
+    projected = sum(len(canonical_json_bytes(job)) for job in compact["jobs"])
+    largest = max(
+        (
+            Path.cwd()
+            / d["dir"]
+            / (".bettong-" + j["plan"])
+            / j["evidence"]
+            / "assets"
+            / (j["evidence"] + ".json")
+        )
+        .stat()
+        .st_size
+        for d, j in zip(jobs, full["jobs"], strict=True)
+    )
+    limit = max(largest, projected)
+    assert limit < sum(len(canonical_json_bytes(job)) for job in full["jobs"])
+    assert full["jobs"][0]["parents"][0]["units"][0]["balance"]["questions"]
+    monkeypatch.setattr(reconcile, "_MAX_ASSET", limit)
+    refused("budget_exceeded", "verify", **options)
+    brief = investigate_verified(pin, True)
+    assert brief["mode"] == "replayed" and len(brief["jobs"]) == 3
+    assert brief["jobs"][0]["parents"][0]["units"][0]["balance"] == ["SAT", "0"]
+    selected = finding(pin, result["evidence"], "0")["finding"]
+    assert "questions" not in selected["balance"] and selected["start"] and selected["terms"]
+
+
+@pytest.mark.parametrize("identity", ["", " ", "\t", "\u00a0", " \u2003 ", "withdrawn", " withdrawn "])
+def test_term_identity_is_nonblank_distinct_and_exact(case, identity):
+    from bettong.reconcile_crossbalance import check
+    from bettong.reconcile_suite import investigate_verified
+
+    source, _, _ = case
+    periods = source["studies"][0]["flow"]["periods"]
+    periods[0]["reasons"].append({"id": identity, "items": [item("A", 0), item("B", 0)]})
+    periods.append(period())
+    write_source(source)
+    bindings = []
+    pin = reconcile.run("plan", bindings=bindings)["plan"]
+    data = investigate_verified(pin, False, handoff=True, summary=True)
+    valid = identity == " withdrawn "
+    assert data["verified"] == (8 if valid else 6)
+    assert data["local_crosscheck"] == "matched" and data["independent_review"] == "pending"
+    replay = reconcile.run("verify", plan=pin, evidence=data["evidence"], details=True)
+    check(Path.cwd(), bindings[-1], replay)
+    for (loc, _), unit in units(replay).items():
+        assert unit["inequality"]["verdict"] == "SAT"
+        if loc[-1] == 1 or valid:
+            assert unit["balance"]["verdict"] == "SAT" and not unit["gaps"]
+            if loc[-1] == 0:
+                assert [term["id"] for term in unit["terms"]] == ["withdrawn", identity]
+        else:
+            assert [g["reason"] for g in unit["gaps"]] == ["term_identity"]
+            assert unit["balance"]["verdict"] == "UNKNOWN"
+            assert unit["balance"]["proof"] == "inapplicable"
+            assert not unit["balance"].get("questions")
+    forged = copy.deepcopy(replay)
+    forged["parents"][0]["units"][0]["balance"]["verdict"] = "UNKNOWN" if valid else "SAT"
+    with pytest.raises(ValueError):
+        check(Path.cwd(), bindings[-1], forged)

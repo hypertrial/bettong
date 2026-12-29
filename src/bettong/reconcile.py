@@ -555,6 +555,7 @@ def run(
     directory: str | None = None,
     bindings: list[dict[str, Any]] | None = None,
     job: tuple[str, Document] | None = None,
+    for_handoff: bool = False,
 ) -> Document:
     """Inspect, pin, investigate or replay a private case in the current directory."""
     if (
@@ -599,7 +600,7 @@ def run(
             or retry is not None
         ):
             raise _invalid()
-        return suite(candidate, command, plan, evidence, details, bindings)
+        return suite(candidate, command, plan, evidence, details, bindings, for_handoff=for_handoff)
     if profile in ("threshold-census", "keyed-revision", "nested-balance"):
         from bettong import reconcile_balance, reconcile_census, reconcile_revision
 
@@ -608,7 +609,7 @@ def run(
             "keyed-revision": reconcile_revision.run,
             "nested-balance": reconcile_balance.run,
         }[profile]
-        return handler(
+        result = handler(
             command,
             plan=plan,
             evidence=evidence,
@@ -620,6 +621,11 @@ def run(
             case=(base, candidate),
             bindings=bindings,
         )
+        if for_handoff and details and command == "verify" and result["schema"] == "bettong.nested-balance/1":
+            from bettong.reconcile_handoff import project_nested
+
+            return project_nested(result)
+        return result
     spec = _specification(candidate, structure=command == "inspect")
     originals = {k: _read(base / spec[k], _MAX_FILE) for k in ("records", "reports")}
     inputs = {k: _content(spec, k, v) for k, v in originals.items()}
