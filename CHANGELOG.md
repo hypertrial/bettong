@@ -4,7 +4,7 @@
 
 - Check a complete CSV snapshot against an independent count, with exact sums by threshold. Compare keyed CSV outputs across editions and require the restored program to match the pinned digest before reconciliation.
 
-- Guide operators through every supported input, independent cross-checks, protected edit decisions, repair verification and rollback.
+- Guide operators through every supported input, independent cross-checks, protected edit decisions, repair instructions checked against the tested patch and rollback.
 
 - Check one file or a batch of nested JSON balances by parent, period occurrence and group ID. Replay separate proofs for count ordering and conditional totals. Preserve incomplete units and explain missing terms.
 

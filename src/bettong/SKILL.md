@@ -59,7 +59,11 @@ The independent count is the only external comparison. Lean checks count and sum
 
 ## Verify a restored program and its outputs
 
-Freeze the authorized IDs, original program digest, inputs, intended changes and edit policy before running the pipeline. Record any refused edit as a decision without touching the protected file. Use a disposable program in a private directory. Save each proposed output, apply the permitted repair there and regenerate every corrected output. Preserve a reproducible patch and exact source line references. **Restore the actual disposable program** from the original and check its digest before planning.
+Freeze the authorized IDs, original program digest, inputs, intended changes and edit policy before running the pipeline. Record any refused edit as a decision without touching the protected file. Use a disposable program in a private directory. Save each proposed output, apply the permitted repair there and regenerate every corrected output. Save the corrected bytes and digest before rollback.
+
+**Check the written repair against the tested patch.** Generate a zero-context unified diff from the pinned original to the corrected file. Read original line numbers from each minus-side hunk header. For example, `@@ -20,2 +19,0 @@` removes original lines 20 and 21. A zero original count means insertion after the given position. Count blank lines. For a deletion, check that removing exactly those one-based lines from another copy of the original reproduces the corrected SHA-256. For other changes apply the saved patch to a fresh copy and compare the corrected digest. Stop if the bytes differ. Generate the same verified references in the report and final answer, cite the patch, and ask the verifier to check both. Bettong does not verify patch instructions.
+
+**Restore the actual disposable program** from the original and check its digest before planning.
 
 Place a pinned copy of the original, the restored program and all CSV files under distinct plain names in that directory. Replace the digest placeholder. Add a source, proposed and repaired triple for every edition, oldest first.
 
