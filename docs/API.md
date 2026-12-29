@@ -47,7 +47,7 @@ A population search alone does not establish a proof of raw source extraction.
 
 ### `__version__`
 
-The package version, `"4.0.0.dev2"`. It matches the version in `pyproject.toml`.
+The package version, `"4.0.0"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 

@@ -12,7 +12,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from types import FrameType
 from typing import Any, Protocol
 
 from bettong.errors import BlockedError, PreconditionError, ValidationError
@@ -182,30 +183,40 @@ def kill_running() -> None:
                 kill_group(process.pid)
 
 
+@contextlib.contextmanager
+def _defer_interrupt() -> Iterator[None]:
+    """Let the caller take ownership of a new child before delivering Ctrl-C.
+
+    Only the main thread handles Python signals. Blocking SIGINT at the OS level
+    would also block it in the external program after exec.
+    """
+    before = signal.getsignal(signal.SIGINT)
+    if threading.current_thread() is not threading.main_thread() or not callable(before):
+        yield
+        return
+
+    pending: list[FrameType | None] = []
+
+    def defer(number: int, frame: FrameType | None) -> None:
+        pending[:] = [frame]
+
+    try:
+        signal.signal(signal.SIGINT, defer)
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+        if pending:
+            before(signal.SIGINT, pending.pop())
+
+
 def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tuple[int | None, bytes]:
     """Return the exit status, None after a timeout, and at most one byte over the output limit."""
-    try:
-        with tempfile.TemporaryFile() as stdin:
-            stdin.write(payload)
-            stdin.seek(0)
-            with _starting:
-                process = subprocess.Popen(
-                    command,
-                    stdin=stdin,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    env={name: os.environ[name] for name in _ENVIRONMENT if name in os.environ},
-                    start_new_session=True,
-                )
-                lock = threading.Lock()
-                _running[process] = lock
-    except OSError as error:
-        raise _not_started(error) from error
-
     exited = threading.Event()
     errors: list[BaseException] = []
+    lock = threading.Lock()
 
     def observe() -> None:
+        assert process is not None
         try:
             wait_for_exit(process, None)
         except BaseException as error:
@@ -215,12 +226,32 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
                 kill_group(process.pid)
                 exited.set()
 
-    observer = threading.Thread(target=observe, daemon=True)
-    assert process.stdout is not None
+    process = None
+    observer = None
     output = bytearray()
     expired = False
     try:
-        observer.start()
+        try:
+            with tempfile.TemporaryFile() as stdin:
+                stdin.write(payload)
+                stdin.seek(0)
+                with _defer_interrupt():
+                    with _starting:
+                        process = subprocess.Popen(
+                            command,
+                            stdin=stdin,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            env={name: os.environ[name] for name in _ENVIRONMENT if name in os.environ},
+                            start_new_session=True,
+                        )
+                        _running[process] = lock
+        except OSError as error:
+            raise _not_started(error) from error
+        observer = threading.Thread(target=observe, daemon=True)
+        with _defer_interrupt():
+            observer.start()
+        assert process.stdout is not None
         deadline = time.monotonic() + timeout_seconds
         descriptor = process.stdout.fileno()
         os.set_blocking(descriptor, False)
@@ -256,14 +287,16 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
                         output.extend(chunk)
                     break
     finally:
-        with lock:
-            kill_group(process.pid)
-        if observer.ident is not None:
-            observer.join()
-        with lock:
-            process.wait()
-            _running.pop(process, None)
-        process.stdout.close()
+        if process is not None:
+            with lock:
+                kill_group(process.pid)
+            if observer is not None and observer.ident is not None:
+                observer.join()
+            with lock:
+                process.wait()
+                _running.pop(process, None)
+            if process.stdout is not None:
+                process.stdout.close()
     if errors:
         raise errors[0]
     return (None if expired else process.returncode), bytes(output)

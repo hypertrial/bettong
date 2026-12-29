@@ -991,3 +991,49 @@ def test_no_verdicts_requested_accepts_pairs_and_rejects_verdict_lines(bench: Be
     with pytest.raises(ValidationError) as error:
         bench.run(REPLAY, verdicts=False)
     assert error.value.code == "second_reader_invalid"
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_sigint_during_popen_return_reaps_and_closes(tmp_path, monkeypatch, custom):
+    import subprocess
+    import sys
+
+    from bettong import second
+
+    (tmp_path / "program").mkdir()
+    real_popen = subprocess.Popen
+    started = []
+
+    def interrupting_popen(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        started.append(process)
+        os.kill(os.getpid(), signal.SIGINT)
+        return process
+
+    def custom_handler(signum, frame):
+        raise KeyboardInterrupt
+
+    handler = custom_handler if custom else signal.default_int_handler
+    original = signal.signal(signal.SIGINT, handler)
+    monkeypatch.setattr(second.subprocess, "Popen", interrupting_popen)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            second._run([sys.executable, "-c", "import time; time.sleep(60)"], "fixture", tmp_path, 10)
+        assert signal.getsignal(signal.SIGINT) is handler
+        assert len(started) == 1
+        process = started[0]
+        assert process.returncode is not None
+        assert process.stderr is not None and process.stderr.closed
+        with pytest.raises(ProcessLookupError):
+            os.killpg(process.pid, 0)
+    finally:
+        signal.signal(signal.SIGINT, original)
+        for process in started:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+            if process.stderr is not None:
+                process.stderr.close()

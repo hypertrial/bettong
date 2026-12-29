@@ -34,7 +34,7 @@ from typing import IO, Any, cast
 
 from bettong.canonical import canonical_json_bytes, digest_of, file_sha256, loads_strict
 from bettong.errors import BettongError, BlockedError, PreconditionError, ValidationError
-from bettong.leanbridge import is_command, kill_group, wait_for_exit
+from bettong.leanbridge import _defer_interrupt, is_command, kill_group, wait_for_exit
 from bettong.solver import DECISIVE, Verdict, check_timeout
 from bettong.store import Store, _open_no_follow, _remove_tree, sort_key
 
@@ -465,29 +465,33 @@ def _run(argv: list[str], name: str, root: Path, timeout_seconds: float, *, priv
     environment = {"HOME": str(root), "TMPDIR": str(root), "LANG": "C.UTF-8"}
     if "PATH" in os.environ:
         environment["PATH"] = os.environ["PATH"]
-    try:
-        process = subprocess.Popen(
-            argv,
-            cwd=root / "program",
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-    except OSError as error:
-        raise _missing(name, type(error).__name__) from error
     tail = bytearray()
+    process = None
     try:
+        with _defer_interrupt():
+            try:
+                process = subprocess.Popen(
+                    argv,
+                    cwd=root / "program",
+                    env=environment,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except OSError as error:
+                raise _missing(name, type(error).__name__) from error
         late = _wait(process, root / "output.jsonl", tail, timeout_seconds)
     finally:
-        kill_group(process.pid)  # also what it left behind after it ended
-        process.wait()
-        stderr = cast(IO[bytes], process.stderr)
-        for _ in range(64):  # bounded: a process that left the group may write for ever
-            if not _keep(stderr.fileno(), tail):
-                break
-        stderr.close()
+        if process is not None:
+            kill_group(process.pid)  # also what it left behind after it ended
+            process.wait()
+            with closing(cast(IO[bytes], process.stderr)) as stderr:
+                # An interrupt at launch can bypass _wait's nonblocking setup.
+                os.set_blocking(stderr.fileno(), False)
+                for _ in range(64):  # bounded: a process that left the group may write for ever
+                    if not _keep(stderr.fileno(), tail):
+                        break
     if late:
         if not private:
             _show(name, tail)

@@ -48,3 +48,56 @@ calculation. Malformed input, changed dependencies and damaged stored objects ca
 `reconciliation_invalid`, `reconciliation_mismatch` or `object_corrupt`. Missing checker, timeout,
 process failure and rejection halt the operation without accepting a result. Restore pinned
 prerequisites and validate the checkpoint before resuming.
+
+### Nested balances
+
+Use the [nested balance recipe](../src/bettong/SKILL.md#reconcile-a-nested-balance)
+to map one JSON document by parent path, period occurrence and exact group ID.
+Declare the expected groups for each parent and the basis for using exact counts.
+Inspect reports the input size. Plan freezes the mapping and source. Investigate saves
+one evidence record. Verify reads the original document and checks the proofs again.
+Checkpoints, retries and comparison are unavailable for this profile.
+
+Each unit has two separate checks. The ending count must be at most the starting count.
+When terms are supplied, their sum plus the ending count must equal the starting count.
+The signed difference is that sum plus the ending count minus the starting count.
+Absent or empty terms make the second check inapplicable. Incomplete terms leave it
+unresolved. Details include source positions and gaps. Independent review must still
+establish whether the declared population, mapping and units are appropriate.
+
+Use up to 32 parents, 32 groups per parent, 256 group-period units and a 2 MiB source.
+For a batch, list 1 to 32 distinct JSON filenames in `source`. Use a single shared mapping
+and one parent per file with `path` equal to the one-element array of its zero-based index.
+The same limits apply across the entire batch, including 2 MiB of combined source bytes.
+File order and every individual digest are pinned. A missing parent declaration blocks
+planning. Batch details retain parent and unit gaps, signed differences and proof status.
+Full operands, locators and certificates remain in the sealed evidence.
+
+An excessive expansion or a failed certificate blocks the diagnostic. The same
+private storage, installation and trusted digest requirements apply.
+
+### Complete snapshots and keyed revisions
+
+Both profiles use the private working directory, installed proof checker and trusted plan and
+evidence digests described above. Use `inspect`, `plan`, `investigate` and fresh `verify`.
+Use a separate directory for each new attempt. Neither profile supports checkpoint, resume,
+retry or `compare`. The 120-second proof budget is checked around each proof call. An in-flight
+call may finish later and the result is then refused. These checks do not grant qualification.
+
+The [complete snapshot recipe](../src/bettong/SKILL.md#check-a-complete-snapshot) maps
+five distinct fields from one UTF-8 CSV with 1 to 256 data rows. Use a separate text file
+for the independent nonnegative integer count. Use UTC timestamps ending in Z with up to
+six fractional digits and fixed decimals with up to nine integer and six fractional digits.
+Numeric exponents and extra leading zeros are refused. Metric arithmetic uses integer
+millionths. A missing category is a separate bucket. Invalid rows block aggregate agreement.
+Only the supplied snapshot is in scope.
+
+The [keyed revision recipe](../src/bettong/SKILL.md#verify-a-restored-program-and-its-outputs)
+requires 1 to 8 ordered editions, 1 to 256 declared text IDs, up to 512 rows per CSV and
+distinct local filenames. Supply a separate original and restored program and the original
+lowercase SHA-256. A digest mismatch blocks the check before reading CSV outcomes.
+Values are exact text. Empty values remain unresolved. Record numbers start at 2 after
+the header. The profile neither executes nor edits programs. It checks population counts
+formally and reports key and value diagnostics for independent review. The edit decision
+is an operator statement. Use at most 2 MiB per file, 16 MiB combined and 128 characters
+per mapped cell.
