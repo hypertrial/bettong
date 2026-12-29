@@ -1,7 +1,9 @@
 """Private, exact reconciliation of one declared group of integer records."""
 
 import re
+import time
 from collections import Counter
+from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -79,6 +81,67 @@ def declaration(ids: list[str], basis: str, method: str = "sum") -> dict[str, An
     }
 
 
+_BATCH_BYTES = 512 << 10
+_BATCH_QUESTIONS = 64
+
+
+class ProofBatch:
+    """Collect ordered claims for one calculation. Never seal before finish succeeds."""
+
+    def __init__(self, checker: Path, digest: str, deadline: float) -> None:
+        self.checker, self.digest, self.deadline = checker, digest, deadline
+        self.claims: list[dict[str, Any]] = []
+
+    def add(self, result: dict[str, Any]) -> dict[str, Any]:
+        if result["questions"]:
+            result["proof"] = "pending"
+            self.claims.append(result)
+        return result
+
+    def remaining(self) -> float:
+        seconds = self.deadline - time.monotonic()
+        if seconds <= 0:
+            raise BlockedError("Time limit reached.", code="budget_exceeded")
+        return seconds
+
+    def finish(self, check: Callable[[list[str], float, list[bytes]], list[bool]] | None = None) -> None:
+        run = check or check_lines
+        frames: list[bytes] = []
+        size = 0
+
+        def flush() -> None:
+            try:
+                if file_sha256(self.checker) != self.digest:
+                    raise ValueError("checker digest mismatch")
+                if frames:
+                    answers = run(
+                        [str(self.checker.resolve()), "--batch-v1"], min(60, self.remaining()), frames
+                    )
+                    if len(answers) != len(frames) or any(answer is not True for answer in answers):
+                        raise ValueError("checker rejected proof")
+                if file_sha256(self.checker) != self.digest:
+                    raise ValueError("checker digest mismatch")
+                self.remaining()
+            except CheckerTimeout:
+                raise BlockedError("Proof deadline expired.", code="reconciliation_timeout") from None
+            except OSError:
+                raise BlockedError("Proof checker unavailable.", code="redecider_missing") from None
+
+        for i, claim in enumerate(self.claims):
+            for j, question in enumerate(claim["questions"]):
+                frame = f"{i}.{j}\t{question}".encode()
+                if any(c in question for c in "\n\r\t") or len(frame) + 1 > _BATCH_BYTES:
+                    raise BlockedError("Invalid or oversized question.", code="budget_exceeded")
+                if len(frames) == _BATCH_QUESTIONS or size + len(frame) + 1 > _BATCH_BYTES:
+                    flush()
+                    frames, size = [], 0
+                frames.append(frame)
+                size += len(frame) + 1
+        flush()
+        for claim in self.claims:
+            claim["proof"] = "accepted"
+
+
 def evaluate(
     declared: dict[str, Any],
     rows: list[tuple[str, str]],
@@ -87,6 +150,7 @@ def evaluate(
     checker_sha256: str,
     *,
     cached: dict[str, Any] | None = None,
+    batch: ProofBatch | None = None,
 ) -> dict[str, Any]:
     """Check one group against its declaration and its independently checked certificates."""
     rules = compile_rules(**declared)
@@ -105,7 +169,12 @@ def evaluate(
         "reported": [{"total": value if method == "mean" else integer_text(value)} for value in reports],
         "records": [{"id": key, "amount": integer_text(value)} for key, value in rows],
     }
-    decision = decide(rules, method, values, timeout_seconds=30) if cached is None else cached["decision"]
+    proofs = batch or ProofBatch(checker, checker_sha256, time.monotonic() + 120)
+    decision = (
+        decide(rules, method, values, timeout_seconds=min(30, proofs.remaining()))
+        if cached is None
+        else cached["decision"]
+    )
     if not check_decision(rules, method, values, decision):
         raise ValueError("decision failed its internal check")
     lines = list(checker_questions(rules, method, values, decision))
@@ -117,21 +186,6 @@ def evaluate(
     )
     if len(lines) != expected_lines or (decision["verdict"] in ("SAT", "UNSAT") and not lines):
         raise ValueError("decision proof questions do not match")
-    try:
-        if file_sha256(checker) != checker_sha256:
-            raise ValueError("checker digest mismatch")
-        if (
-            cached is None
-            and lines
-            and check_lines([str(checker.resolve())], 60, lines) != [True] * len(lines)
-        ):
-            raise ValueError("checker rejected proof")
-        if file_sha256(checker) != checker_sha256:
-            raise ValueError("checker digest mismatch")
-    except CheckerTimeout:
-        raise BlockedError("Proof deadline expired.", code="reconciliation_timeout") from None
-    except OSError:
-        raise BlockedError("Proof checker unavailable.", code="redecider_missing") from None
     difference = None
     recomputed = None
     if decision["verdict"] in ("SAT", "UNSAT"):
@@ -150,7 +204,7 @@ def evaluate(
         difference = str(actual - parse_rational(reports[0]))
         if (difference == "0") != (decision["verdict"] == "SAT"):
             raise ValueError("arithmetic disagrees with decision")
-    return {
+    result = {
         "verdict": decision["verdict"],
         "reason": decision["reason"],
         "proof": "accepted" if lines else "inapplicable",
@@ -162,3 +216,8 @@ def evaluate(
         "decision": decision,
         "questions": [line.decode("utf-8") for line in lines],
     }
+    if cached is None:
+        proofs.add(result)
+    if batch is None:
+        proofs.finish()
+    return result

@@ -47,7 +47,7 @@ A population search alone does not establish a proof of raw source extraction.
 
 ### `__version__`
 
-The package version, `"4.0.0"`. It matches the version in `pyproject.toml`.
+The package version, `"4.1.0.dev0"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -2723,3 +2723,27 @@ decoded rows and verdicts are unchanged.
 The checkpoint pins the agreed records and the evidence pins the decisions and questions.
 A proof establishes arithmetic on those operands. Source interpretation, independent findings and
 qualification remain separate. Existing lab APIs and promotion requirements are unchanged.
+
+
+## Private reconciliation in 4.1 development builds
+
+`bettong capabilities --task tables|balance|census|revision|suite` returns a short profile recipe.
+The full installed guide remains available with `--task reconciliation`. See [the installed recipes](../src/bettong/SKILL.md).
+
+`bettong plan --details` expands individual suite plans. A suite binds the ordered child plans and complete
+manifest in one digest. Shared fields are explicit, shallow and disjoint. Each job has a unique direct child
+directory. The limits are eight jobs, 64 KiB of declaration, 8 MiB per asset and 8 MiB of combined child
+results. Individual limits still apply. Use the same private directory and preserve every child store.
+
+`bettong investigate --plan PLAN --verify` saves local evidence then freshly reruns the readers, calculations
+and eligible proofs. It excludes checkpoint, resume and retry modes. A success returns a compact `bettong.reconciliation-handoff/1` with
+pending review. With `--details`, the handoff includes private findings. Nested pairs contain verdict and
+signed difference in that order. Census checks cover population, total sum, partition count and each category's
+count and sum. Original files, declarations, approved installation and both pins are needed for offline
+`bettong verify --plan PLAN --evidence EVIDENCE --details`. Local checks cannot promote a result.
+
+Each proof batch contains at most 64 questions and 512 KiB, within the original calculation deadline.
+The bundled checker echoes each claim and question ordinal and exact question. Missing, rejected, reordered
+or altered responses block the pass. There is no cross-pass cache. Use the original installation for older pins.
+Keyed revision checks can verify a declared deletion-only correction and the restored bytes without running
+untrusted programs. Missing-state transitions remain visible even for inconclusive value comparisons.

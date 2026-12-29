@@ -644,7 +644,8 @@ def _parser(
         for names, options in (*shared, *command.arguments):
             target = (
                 exclusive
-                if exclusive is not None and names[0] in {"--checkpoint-only", "--resume", "--retry"}
+                if exclusive is not None
+                and names[0] in {"--checkpoint-only", "--resume", "--retry", "--verify"}
                 else subparser
             )
             target.add_argument(*names, **options)
@@ -660,6 +661,10 @@ def _explain(args: argparse.Namespace) -> CommandResult:
 
 def _capabilities(args: argparse.Namespace) -> CommandResult:
     """Return the capability manifest as the data of the envelope."""
+    if args.task and args.task != "reconciliation":
+        from bettong.reconcile_guide import guide
+
+        return CommandResult(guide(args.task))
     manifest = capability_manifest()
     if args.task == "reconciliation":
         manifest["commands"] = [
@@ -706,6 +711,10 @@ def _reconcile(args: argparse.Namespace) -> CommandResult:
     """Run a reconciliation command using the local declaration and private store."""
     from bettong import reconcile
 
+    if getattr(args, "verify", False):
+        from bettong.reconcile_suite import investigate_verified
+
+        return CommandResult(investigate_verified(args.plan, args.details))
     return CommandResult(
         reconcile.run(
             args.command,
@@ -2476,6 +2485,7 @@ COMMANDS: dict[str, _Command] = {
     ),
     "plan": _Command(
         purpose="Plan the local reconciliation.",
+        arguments=((("--details",), {"action": "store_true", "help": "include individual suite plans"}),),
         run=_reconcile,
         outputs=("reconciliation result",),
         exit_codes=(0, 1, 2, 3, 4, 5),
@@ -2486,6 +2496,7 @@ COMMANDS: dict[str, _Command] = {
         arguments=(
             (("--plan",), {"required": True, "metavar": "DIGEST"}),
             (("--details",), {"action": "store_true"}),
+            (("--verify",), {"action": "store_true", "help": "replay locally and return a compact handoff"}),
             (("--checkpoint-only",), {"action": "store_true"}),
             (("--resume",), {"metavar": "CHECKPOINT"}),
             (("--retry",), {"metavar": "RECEIPT"}),
@@ -2615,7 +2626,12 @@ COMMANDS: dict[str, _Command] = {
     "capabilities": _Command(
         purpose="List installed commands and flags or request the reconciliation task guide.",
         run=_capabilities,
-        arguments=((("--task",), {"choices": ("reconciliation",)}),),
+        arguments=(
+            (
+                ("--task",),
+                {"choices": ("reconciliation", "tables", "balance", "census", "revision", "suite")},
+            ),
+        ),
         outputs=("capability manifest",),
         exit_codes=(0, 1, 2, 5),
     ),

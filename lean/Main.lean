@@ -23,16 +23,23 @@ def answer (line : String) : Bool := Id.run do
 
 end Reports
 
-partial def loop (reports : Bool) : IO Unit := do
+partial def loop (reports batch : Bool) : IO Unit := do
   let line ← (← IO.getStdin).getLine
   unless line.isEmpty do
     let output ← IO.getStdout
     let reportLine := if line.endsWith "\n" then (line.dropEnd 1).toString else line
-    output.putStrLn (toString (if reports then Reports.answer reportLine else Bettong.answer line))
+    if batch then
+      match reportLine.splitOn "\t" with
+      | [_, question] =>
+        output.putStrLn (reportLine ++ "\t" ++ toString (Bettong.answer (question ++ "\n")))
+      | _ => throw (IO.userError "invalid batch frame")
+    else
+      output.putStrLn (toString (if reports then Reports.answer reportLine else Bettong.answer line))
     output.flush
-    loop reports
+    loop reports batch
 
 def main (args : List String) : IO Unit := do
-  if args == [] then loop false
-  else if args == ["--reports-v1"] then loop true
+  if args == [] then loop false false
+  else if args == ["--batch-v1"] then loop false true
+  else if args == ["--reports-v1"] then loop true false
   else throw (IO.userError "unknown arguments")

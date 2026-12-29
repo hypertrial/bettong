@@ -56,11 +56,11 @@ def test_recovery(case):
     assert proof["groups"] == 3 and proof["inapplicable"] == 1
     digest = result["evidence"]
     assert reconcile.run("investigate", plan=pin, retry=digest)["mode"] == "retry"
-    assert len(calls) == 2
+    assert len(calls) == 1 and all(len(batch) >= 2 for batch in calls)
     fresh = reconcile.run("investigate", plan=pin)
-    assert fresh["evidence"] == digest and len(calls) == 4
+    assert fresh["evidence"] == digest and len(calls) == 2 and all(len(batch) >= 2 for batch in calls)
     replay = reconcile.run("verify", plan=pin, evidence=digest, details=True)
-    assert replay["mode"] == "replayed" and len(calls) == 6
+    assert replay["mode"] == "replayed" and len(calls) == 3 and all(len(batch) >= 2 for batch in calls)
     groups = replay["groups"]
     assert groups["A"]["difference"] == "0"
     assert groups["B"]["difference"] == "-1"
@@ -218,13 +218,13 @@ def test_json_and_compressed_edition(case):
     }
     assert result["groups"]["C"]["missing"] == ["02"]
     replay = reconcile.run("verify", plan=pin, evidence=result["evidence"])
-    assert replay["proof"]["verified"] == 2 and len(calls) == 4
+    assert replay["proof"]["verified"] == 2 and len(calls) == 2 and all(len(batch) >= 2 for batch in calls)
     Path("widgets.json.gz").write_bytes(gzip.compress(content, mtime=12))
     refused("reconciliation_mismatch", "verify", plan=pin, evidence=result["evidence"])
     with zipfile.ZipFile("batch.zip", "a") as archive:
         archive.writestr("other.csv", gzip.compress(b"widget", mtime=0))
     refused("reconciliation_invalid", "plan")
-    assert len(calls) == 4
+    assert len(calls) == 2 and all(len(batch) >= 2 for batch in calls)
     Path("batch.zip").write_bytes(b"corrupt")
     refused("reconciliation_invalid", "inspect")
 
@@ -289,7 +289,7 @@ def test_revision_replays_both_pins_and_preserves_old(case, monkeypatch, capsys)
     assert main([*args, "--block-on", "UNKNOWN", "--details"]) == 3
     assert json.loads(capsys.readouterr().out)["errors"][0]["code"] == "revision_blocked"
     assert main(["compare", "--before", *new, "--after", *old, "--block-on", "UNKNOWN"]) == 0
-    assert len(calls) == 4
+    assert len(calls) == 4 and all(len(batch) == 1 for batch in calls)
     refused("reconciliation_invalid", "verify", directory="..", plan=old[1], evidence=old[2])
 
 
@@ -456,3 +456,91 @@ def test_compare_detects_changed_parquet_reference_bytes(case):
     assert comparison["counts"]["groups_changed"] == 0
     assert comparison["changed_factors"] == ["sources"]
     assert after["sources"]["records_export"] == file_sha256(reference)
+
+
+def test_suite_preflight_and_fresh_handoff(case, monkeypatch, capsys):
+    from bettong.cli import main
+    from bettong.reconcile_suite import investigate_verified
+
+    _, calls = case
+    for name in ("first", "second"):
+        Path(name).mkdir()
+        for filename in ("widgets.csv", "reports.csv"):
+            (Path(name) / filename).write_bytes(Path(filename).read_bytes())
+    suite = {
+        "profile": "suite",
+        "shared": {"base": SPEC},
+        "jobs": [{"dir": "first", "use": "base", "spec": {}}, {"dir": "second", "use": "base", "spec": {}}],
+    }
+
+    def save():
+        Path("reconcile.json").write_text(json.dumps(suite))
+
+    save()
+    plan = reconcile.run("plan")
+    assert len(plan["jobs"]) == 2 and not calls
+    pin = plan["plan"]
+    assert main(["investigate", "--plan", pin, "--verify", "--details"]) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    assert data["mode"] == "replayed" and data["qualification"] == "pending"
+    assert len(calls) == 4 and calls[:2] == calls[2:]
+    assert data["jobs"][1]["groups"]["B"]["difference"] == "-1"
+    assert data["jobs"][0]["groups"]["C"]["verdict"] == "UNKNOWN"
+    assert "replay" not in data["jobs"][0]
+    assert data == investigate_verified(pin, True)
+    replay = reconcile.run("verify", plan=pin, evidence=data["evidence"])
+    assert replay["mode"] == "replayed" and all(r["mode"] == "replayed" for r in replay["jobs"])
+    assert "groups" not in replay["jobs"][0]
+    refused("reconciliation_mismatch", "verify", plan=pin, evidence="a" * 64)
+    calls.clear()
+    suite["jobs"].reverse()
+    save()
+    refused("reconciliation_mismatch", "investigate", plan=pin)
+    suite["jobs"][1] = {"dir": "first", "spec": {"records": "widgets.csv", "reports": "reports.csv"}}
+    save()
+    refused("population_required", "investigate", plan=pin)
+    assert not calls
+
+
+def test_replay_does_not_accept_a_previous_result(case, monkeypatch):
+    from bettong.reconcile_suite import investigate_verified
+
+    pin, calls = case
+
+    def reject_second(command, timeout, lines):
+        calls.append(lines)
+        return [len(calls) == 1] * len(lines)
+
+    monkeypatch.setattr(reconcile_rules, "check_lines", reject_second)
+    with pytest.raises(BettongError) as err:
+        investigate_verified(pin, False)
+    assert err.value.code == "reconciliation_unverified" and len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [],
+        [{"dir": "..", "spec": {}}],
+        [{"dir": "A", "spec": {}}, {"dir": "a", "spec": {}}],
+        [{"dir": "a", "use": "missing", "spec": {}}],
+        [{"dir": "a", "spec": {}}] * 9,
+        [{"dir": "a", "spec": {"basis": "override"}, "use": "base"}],
+    ],
+)
+def test_bad_suite(case, bad):
+    manifest = {"profile": "suite", "jobs": bad}
+    if bad and bad[0].get("use") == "base":
+        manifest["shared"] = {"base": {"basis": "exact"}}
+    Path("reconcile.json").write_text(json.dumps(manifest))
+    refused("reconciliation_invalid", "plan")
+
+
+@pytest.mark.parametrize("topic", ["tables", "balance", "suite", "revision", "census"])
+def test_short_guidance(topic, capsys):
+    from bettong.cli import main
+
+    assert main(["capabilities", "--task", topic]) == 0
+    streams = capsys.readouterr()
+    assert len((streams.out + streams.err).encode()) < 3000
+    assert "--verify" in json.loads(streams.out)["data"]["workflow"]

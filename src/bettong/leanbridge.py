@@ -312,8 +312,15 @@ def check_lines(command: Sequence[str], timeout_seconds: float, lines: Sequence[
     Returns one answer for each line, in order: True for "true". The process is run as LeanBridge.decide runs
     its own. Raises PreconditionError (redecider_missing), and BlockedError (redecider_failed) past the timeout,
     on another exit status, or unless there is exactly one "true" or "false" for each line.
+    The bundled --batch-v1 mode instead requires every complete frame echoed with a true answer.
     """
     status, output = _run(command, timeout_seconds, b"".join(line + b"\n" for line in lines))
+    if command and command[-1] == "--batch-v1" and status == 0:
+        # The trusted checker echoes the full ordered frame, even for equal questions.
+        expected = b"".join(line + b"\ttrue\n" for line in lines)
+        if len(output) > _MAX_OUTPUT_BYTES or output != expected:
+            raise BlockedError("Invalid or rejected proof batch.", code="redecider_failed")
+        return [True] * len(lines)
     answers = output.splitlines()
     if status != 0 or len(answers) != len(lines) or not set(answers) <= {b"true", b"false"}:
         found = f"exit status {status}" if status else "not one answer for each question"

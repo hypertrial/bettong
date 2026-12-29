@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.1.0.dev0
+
+- Add compact profile discovery, shared declarations and ordered suites. Investigate and freshly replay a pinned plan with `--verify`, returning a private handoff.
+- Batch ordered proof questions with integrity checks. Report missing-state changes and check declared deletion-only repairs and restored bytes.
+
 ## 4.0.0
 
 - Kill and reap the second reader and proof checker even when Ctrl-C arrives during launch.

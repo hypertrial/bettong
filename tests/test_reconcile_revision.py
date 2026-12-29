@@ -72,7 +72,7 @@ def test_editions_population_and_replay(case):
     assert second["tables"]["proposed"]["unknown"] == ["A"]
     assert second["tables"]["proposed"]["mismatched"] == []
     assert second["tables"]["repaired"]["mismatched"] == []
-    assert result["proofs"] == 5 and len(calls) == 5
+    assert result["proofs"] == 5 and len(calls) == 1 and len(calls[0]) >= 5
     replay = reconcile.run("verify", plan=pin, evidence=result["evidence"], details=True)
     assert replay["editions"] == result["editions"]
 
@@ -163,3 +163,49 @@ def test_plan_discloses_execution_policy(case):
     assert plan["solver_required"] is False
     assert isinstance(plan["z3_available"], bool)
     assert plan["limits"]["calculation_seconds"] == 120
+
+
+def test_declared_deletion_and_rollback(case):
+    from bettong.reconcile_suite import investigate_verified
+
+    spec, calls = case
+    Path("patched.py").write_bytes(b"")
+    spec["repair"] = {
+        "authorization": "Remove first line on disposable copy",
+        "delete_lines": [1],
+        "file": "patched.py",
+        "sha256": file_sha256(Path("patched.py")),
+    }
+
+    def save():
+        Path("reconcile.json").write_text(json.dumps(spec))
+
+    save()
+    pin = reconcile.run("plan")["plan"]
+    handoff = investigate_verified(pin, True)
+    assert handoff["repair"]["delete_lines"] == [1] and handoff["restoration"] == "matched"
+    assert handoff["editions"][1]["tables"]["proposed"]["changed_missing_state"] == ["A"]
+    calls.clear()
+    Path("patched.py").write_text("wrong bytes")
+    spec["repair"]["sha256"] = file_sha256(Path("patched.py"))
+    save()
+    refused("reconciliation_mismatch", "plan")
+    spec["repair"]["authorization"] = ""
+    save()
+    refused("reconciliation_invalid", "plan")
+    assert not calls
+
+
+def test_verified_handoff_preserves_unresolved_population(case):
+    from bettong.reconcile_suite import investigate_verified
+
+    pin = reconcile.run("plan")["plan"]
+    brief = investigate_verified(pin, False)
+    assert brief["schema"] == "bettong.reconciliation-handoff/1"
+    assert brief["profile"] == "bettong.keyed-revision/1"
+    assert brief["editions"] == 2
+    assert brief["roles"]["proposed"]["population_verdicts"] == {"UNKNOWN": 1, "SAT": 1}
+    full = investigate_verified(pin, True)
+    row = full["editions"][0]["tables"]["proposed"]["population"]
+    assert row["verdict"] == "UNKNOWN" and row["reason"] and row["proof"] == "inapplicable"
+    assert full["evidence"] == brief["evidence"]

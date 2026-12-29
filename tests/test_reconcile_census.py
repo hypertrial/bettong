@@ -121,7 +121,7 @@ def test_exact_boundaries_partition_proofs_and_replay(case):
     assert sum(bucket["count"] for bucket in buckets.values()) == result["count"]
     assert all(bucket["count_proof"]["proof"] == "accepted" for bucket in buckets.values())
     assert all(bucket["sum_proof"]["proof"] == "accepted" for bucket in buckets.values())
-    assert len(calls) >= 7
+    assert len(calls) == 1 and len(calls[0]) >= 9
     assert [r["id"] for r in result["rows"] if r["selected"]] == ["A", "B", "C", "D"]
     replay = reconcile.run("verify", plan=pin, evidence=result["evidence"], details=True)
     assert replay["rows"] == result["rows"] and replay["buckets"] == buckets

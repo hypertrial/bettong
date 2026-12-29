@@ -354,6 +354,7 @@ def test_checker_overrun_rejects_result_before_next_relation(case, monkeypatch):
         return [True] * len(questions)
 
     monkeypatch.setattr(reconcile_balance, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr("bettong.reconcile_rules.time", reconcile_balance.time)
     monkeypatch.setattr(reconcile_balance, "check_lines", slow_check)
     refused("budget_exceeded", "investigate", plan=reconcile.run("plan")["plan"])
     assert calls == [60]
@@ -479,3 +480,18 @@ def test_single_file_array_uses_ordinal_and_compact_details(grouped):
     assert all(
         set(unit) == {"group", "locator", "gaps", "inequality", "balance"} for unit in units(result).values()
     )
+
+
+def test_explicit_document_roster_for_batch(grouped):
+    from bettong.reconcile_suite import investigate_verified
+
+    spec, calls = grouped
+    spec["document_groups"] = spec.pop("parents")[0]["groups"]
+    Path("reconcile.json").write_text(json.dumps(spec))
+    pin = reconcile.run("plan")["plan"]
+    result = investigate_verified(pin, True)
+    assert result["parents"] and len(calls) == 2 and calls[0] == calls[1]
+    assert result["proof"]["verified"] > 0
+    spec["parents"] = []
+    Path("reconcile.json").write_text(json.dumps(spec))
+    refused("reconciliation_invalid", "plan")

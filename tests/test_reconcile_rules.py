@@ -92,3 +92,61 @@ def test_negative_values_ties_and_repeating_means(checker, method, report):
     assert missing["verdict"] == ("SAT" if method == "count" else "UNKNOWN")
     if method == "mean":
         assert evaluate(rule, rows, ["-0.333"], *checker)["verdict"] == "UNSAT"
+
+
+@pytest.mark.parametrize("change", ["swap", "duplicate", "truncated", "wrong", "rejected", "extra"])
+def test_ordered_frames_fail_closed(change, monkeypatch):
+    from bettong import leanbridge
+    from bettong.errors import BlockedError
+
+    lines = [b"0.0\tsame", b"1.0\tsame"]
+    a, b = [line + b"\ttrue\n" for line in lines]
+    bad = {
+        "swap": b + a,
+        "duplicate": a + a,
+        "truncated": a + b[:-1],
+        "wrong": a + b.replace(b"same", b"diff"),
+        "rejected": a + b.replace(b"true", b"false"),
+        "extra": a + b + a,
+    }[change]
+    monkeypatch.setattr(leanbridge, "_run", lambda *args: (0, bad))
+    with pytest.raises(BlockedError) as err:
+        leanbridge.check_lines(["fake", "--batch-v1"], 1, lines)
+    assert err.value.code == "redecider_failed"
+
+
+def test_bounded_batches_atomic_and_timed(tmp_path):
+    import time
+
+    from bettong.errors import BlockedError
+    from bettong.reconcile_rules import ProofBatch
+
+    path = tmp_path / "proof"
+    path.write_bytes(b"checker")
+    batch = ProofBatch(path, file_sha256(path), time.monotonic() + 10)
+    calls = []
+
+    def check(cmd, seconds, lines):
+        assert 0 < seconds <= 10 and cmd[-1] == "--batch-v1"
+        calls.append(lines)
+        return [len(calls) == 1] * len(lines)
+
+    claims = [batch.add({"questions": ["q"]}) for _ in range(65)]
+    with pytest.raises(ValueError):
+        batch.finish(check)
+    assert list(map(len, calls)) == [64, 1] and calls[1] == [b"64.0\tq"]
+    assert all(c["proof"] == "pending" for c in claims)
+    batch.add({"questions": ["x" * 524288]})
+    with pytest.raises(BlockedError) as err:
+        batch.finish(lambda cmd, seconds, lines: [True] * len(lines))
+    assert err.value.code == "budget_exceeded"
+    batch = ProofBatch(path, file_sha256(path), time.monotonic() + 10)
+    claim = batch.add({"questions": ["a"]})
+
+    def replace(cmd, seconds, lines):
+        path.write_bytes(b"changed")
+        return [True]
+
+    with pytest.raises(ValueError):
+        batch.finish(replace)
+    assert claim["proof"] == "pending"

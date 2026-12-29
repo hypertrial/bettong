@@ -15,6 +15,28 @@ For collections, run every applicable profile. **Start with a batch for repeated
 
 A useful handoff has a row for each case with the input hash, population, signed discrepancy, gaps, plan, evidence and fresh replay status. Save detailed outputs when the terminal only displays a prefix. A successful example cannot establish coverage for its siblings. Do not replace supported proof checks with a second implementation. When a claim is outside the profile, keep the exact computation and a separate cross-check reproducible. Preserve the limits of each method. Check every statement against recorded evidence, including incidental claims about boundary values and ties. Omit unsupported inferences.
 
+## Short path for a pinned investigation
+
+Choose one compact recipe with `bettong capabilities --task tables`, `balance`, `census`, `revision` or `suite`.
+Write the declaration before inspecting outcomes. Run `bettong plan` and retain its digest externally.
+Use `bettong investigate --plan PLAN --verify` to investigate and replay every job from the original inputs.
+Add `--details` for authorized private findings, including signed differences. Keep the returned plan and
+evidence pins and the replay command. Use `bettong verify --plan PLAN --evidence EVIDENCE --details` to
+retrieve detailed results with a fresh replay. Local replay leaves independent review pending.
+
+To apply the same population to several tables, put one `reconcile.json` in the parent directory.
+
+```json
+{"profile":"suite","shared":{"register":{"groups":["A"],"ids":["01"],"basis":"Every listed widget occurs once. Amounts are exact."}},"jobs":[{"dir":"one","use":"register","spec":{"records":"widgets.csv","reports":"reports.csv"}},{"dir":"two","use":"register","spec":{"records":"widgets.tsv","reports":"reports.tsv","delimiter":"\t"}}]}
+```
+
+Use one to eight distinct child directories. Put the sources in each child. Each spec uses an existing profile.
+Omit use for a self-contained spec. Never override shared fields. Run `bettong plan --details` to inspect
+each job. Only the outer pins replay the suite. A failed job leaves no completed suite result. Preserve any
+partial stores and rerun from the original plan. Missing population requirements block calculation.
+For a list of nested documents with identical authorized groups, supply `document_groups` as a list of
+group IDs in place of parents. The manifest order fixes the document positions.
+
 ## Reconcile exact integer totals
 
 Run `bettong capabilities --task reconciliation` for the installed commands and this guide. Use a private working directory outside Git with two local UTF-8 files. The first has a header and one row per record. The second has a header and one total per group. No reader code is needed.
@@ -61,7 +83,10 @@ The independent count is the only external comparison. Lean checks count and sum
 
 Freeze the authorized IDs, original program digest, inputs, intended changes and edit policy before running the pipeline. Record any refused edit as a decision without touching the protected file. Use a disposable program in a private directory. Save each proposed output, apply the permitted repair there and regenerate every corrected output. Save the corrected bytes and digest before rollback.
 
-**Check the written repair against the tested patch.** Generate a zero-context unified diff from the pinned original to the corrected file. Read original line numbers from each minus-side hunk header. For example, `@@ -20,2 +19,0 @@` removes original lines 20 and 21. A zero original count means insertion after the given position. Count blank lines. For a deletion, check that removing exactly those one-based lines from another copy of the original reproduces the corrected SHA-256. For other changes apply the saved patch to a fresh copy and compare the corrected digest. Stop if the bytes differ. Generate the same verified references in the report and final answer, cite the patch, and ask the verifier to check both. Bettong does not verify patch instructions.
+**Check the written repair against the tested patch.** Generate a zero-context unified diff from the pinned original to the corrected file. Read original line numbers from each minus-side hunk header. For example, `@@ -20,2 +19,0 @@` removes original lines 20 and 21. A zero original count means insertion after the given position. Count blank lines. For a deletion, check that removing exactly those one-based lines from another copy of the original reproduces the corrected SHA-256. For other changes apply the saved patch to a fresh copy and compare the corrected digest. Stop if the bytes differ. Generate the same verified references in the report and final answer, cite the patch, and ask the verifier to check both. For a deletion-only repair, add `"repair":{"file":"corrected.py","sha256":"CORRECTED_DIGEST","delete_lines":[20,21],"authorization":"Disposable copy only"}`
+to the keyed revision. Supply the actual authorized scope, corrected digest and sorted original line numbers.
+Bettong checks the saved bytes against exactly those deletions. The operator runs the program and restores the
+copy. Verify other patch instructions separately. The declaration cannot authenticate the edit policy or history.
 
 **Restore the actual disposable program** from the original and check its digest before planning.
 

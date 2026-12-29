@@ -7,11 +7,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from bettong.canonical import digest_of, file_sha256, loads_strict, sha256_hex
+from bettong.canonical import digest_of, sha256_hex
 from bettong.errors import BlockedError
-from bettong.leanbridge import CheckerTimeout, check_lines
+from bettong.leanbridge import check_lines
 from bettong.reconcile_json import _Scanner
-from bettong.reconcile_rules import declaration
+from bettong.reconcile_rules import ProofBatch, declaration
 from bettong.rules import check_decision, checker_questions, compile_rules, decide
 from bettong.store import guard_git_destination
 
@@ -54,8 +54,13 @@ def _get(root: Any, path: list[Any]) -> Any:
     return root
 
 
-def _config(base: Path, read: Any, invalid: Any, *, structure: bool) -> dict[str, Any]:
-    spec = loads_strict(read(base / "reconcile.json", 65536))
+def _config(spec: dict[str, Any], invalid: Any, *, structure: bool) -> dict[str, Any]:
+    if "document_groups" in spec:
+        documents = spec.get("source")
+        if "parents" in spec or not isinstance(documents, list) or not 1 <= len(documents) <= 32:
+            raise invalid()
+        groups = spec.pop("document_groups")
+        spec["parents"] = [{"path": [i], "groups": groups} for i in range(len(documents))]
     if not isinstance(spec, dict) or set(spec) - {"profile", "source", "basis", "parents", "mapping"}:
         raise invalid()
     source = spec.get("source")
@@ -455,8 +460,7 @@ def _proof(
     start: str,
     values: list[str],
     basis: str,
-    checker: Path,
-    checker_hash: str,
+    batch: ProofBatch,
     *,
     inequality: bool,
     deadline: float,
@@ -484,40 +488,30 @@ def _proof(
     )
     if len(lines) != expected or (decision["verdict"] in ("SAT", "UNSAT") and not lines):
         raise ValueError("proof questions missing")
-    try:
-        if file_sha256(checker) != checker_hash:
-            raise ValueError("checker mismatch")
-        if lines and check_lines([str(checker.resolve())], min(60, _remaining(deadline)), lines) != [
-            True
-        ] * len(lines):
-            raise ValueError("checker rejected proof")
-        if file_sha256(checker) != checker_hash:
-            raise ValueError("checker mismatch")
-    except CheckerTimeout:
-        raise BlockedError("Proof deadline expired.", code="reconciliation_timeout") from None
-    except OSError:
-        raise BlockedError("Proof checker unavailable.", code="redecider_missing") from None
     _remaining(deadline)
     difference = sum(map(int, values)) - int(start)
     if decision["verdict"] in ("SAT", "UNSAT"):
         holds = difference <= 0 if inequality else difference == 0
         if holds != (decision["verdict"] == "SAT"):
             raise ValueError("independent arithmetic disagrees")
-    return {
-        "verdict": decision["verdict"],
-        "reason": decision["reason"],
-        "proof": "accepted" if lines else "inapplicable",
-        "difference": str(difference),
-        "rule": rule,
-        "decision": decision,
-        "questions": [line.decode("utf-8") for line in lines],
-    }
+    return batch.add(
+        {
+            "verdict": decision["verdict"],
+            "reason": decision["reason"],
+            "proof": "accepted" if lines else "inapplicable",
+            "difference": str(difference),
+            "rule": rule,
+            "decision": decision,
+            "questions": [line.decode("utf-8") for line in lines],
+        }
+    )
 
 
 def _calculate(
     parents: list[dict[str, Any]], basis: str, checker: Path, checker_hash: str
 ) -> list[dict[str, Any]]:
     deadline = time.monotonic() + 120
+    batch = ProofBatch(checker, checker_hash, deadline)
     for parent in parents:
         for entry in parent["units"]:
             if time.monotonic() >= deadline:
@@ -551,9 +545,7 @@ def _calculate(
                 )
                 continue
             start, end = entry["start"][0]["value"], entry["end"][0]["value"]
-            entry["inequality"] = _proof(
-                start, [end], basis, checker, checker_hash, inequality=True, deadline=deadline
-            )
+            entry["inequality"] = _proof(start, [end], basis, batch, inequality=True, deadline=deadline)
             if not entry["terms_supplied"]:
                 entry["balance"] = {
                     "verdict": "INAPPLICABLE",
@@ -568,11 +560,11 @@ def _calculate(
                     start,
                     [end, *[x["value"] for x in entry["terms"]]],
                     basis,
-                    checker,
-                    checker_hash,
+                    batch,
                     inequality=False,
                     deadline=deadline,
                 )
+    batch.finish(check_lines)
     _remaining(deadline)
     return parents
 
@@ -633,13 +625,16 @@ def run(
     resume: str | None,
     retry: str | None,
     directory: str | None,
+    case: tuple[Path, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from bettong.reconcile import _asset, _environment, _invalid, _mismatch, _read, _save, solver_available
 
     if directory is not None or checkpoint_only or resume is not None or retry is not None:
         raise _invalid()
-    base = Path.cwd()
-    spec = _config(base, _read, _invalid, structure=command == "inspect")
+    if case is None:
+        raise _invalid()
+    base, spec = case
+    spec = _config(spec, _invalid, structure=command == "inspect")
     batch = isinstance(spec["source"], list)
     names = spec["source"] if batch else [spec["source"]]
     documents = []

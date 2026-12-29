@@ -75,8 +75,7 @@ def _names(value: Any, maximum: int) -> bool:
     )
 
 
-def _specification(base: Path, *, structure: bool) -> Document:
-    spec = loads_strict(_read(base / "reconcile.json", 65536))
+def _specification(spec: Document, *, structure: bool) -> Document:
     if not isinstance(spec, dict) or spec.keys() - {
         "records",
         "reports",
@@ -366,6 +365,7 @@ def _calculate(
 ) -> Document:
     results: Document = {}
     deadline = time.monotonic() + 120
+    batch = reconcile_rules.ProofBatch(checker, binding["environment"]["checker"], deadline)
     for group, source in groups.items():
         if time.monotonic() >= deadline:
             raise BlockedError("Time limit reached.", code="budget_exceeded")
@@ -385,6 +385,7 @@ def _calculate(
                 checker,
                 binding["environment"]["checker"],
                 cached=None if cached is None else cached[group],
+                batch=batch,
             )
         except ValueError:
             raise BlockedError(
@@ -393,6 +394,10 @@ def _calculate(
                 next_action="Check the pinned installation and the certificate.",
             ) from None
         results[group] = result
+    try:
+        batch.finish()
+    except ValueError:
+        raise BlockedError("The proof was not accepted.", code="reconciliation_unverified") from None
     if time.monotonic() >= deadline:
         raise BlockedError("Time limit reached.", code="budget_exceeded")
     return results
@@ -528,6 +533,7 @@ def run(
     resume: str | None = None,
     retry: str | None = None,
     directory: str | None = None,
+    job: tuple[str, Document] | None = None,
 ) -> Document:
     """Inspect, pin, investigate or replay a private case in the current directory."""
     if (
@@ -546,11 +552,40 @@ def run(
         base = base / directory
         if base.is_symlink() or not base.is_dir():
             raise _invalid()
-    candidate = loads_strict(_read(base / "reconcile.json", 65536))
-    if isinstance(candidate, dict) and candidate.get("profile") == "threshold-census":
-        from bettong.reconcile_census import run as run_census
+    if job is None:
+        candidate = loads_strict(_read(base / "reconcile.json", 65536))
+    else:
+        folder, candidate = job
+        if directory is not None or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", folder):
+            raise _invalid()
+        base = base / folder
+        if base.is_symlink() or not base.is_dir():
+            raise _invalid()
+        candidate = candidate.copy()
+    if not isinstance(candidate, dict):
+        raise _invalid()
+    profile = candidate.get("profile")
+    if profile == "suite":
+        from bettong.reconcile_suite import suite
 
-        return run_census(
+        if (
+            job is not None
+            or directory is not None
+            or checkpoint_only
+            or resume is not None
+            or retry is not None
+        ):
+            raise _invalid()
+        return suite(candidate, command, plan, evidence, details)
+    if profile in ("threshold-census", "keyed-revision", "nested-balance"):
+        from bettong import reconcile_balance, reconcile_census, reconcile_revision
+
+        handler = {
+            "threshold-census": reconcile_census.run,
+            "keyed-revision": reconcile_revision.run,
+            "nested-balance": reconcile_balance.run,
+        }[profile]
+        return handler(
             command,
             plan=plan,
             evidence=evidence,
@@ -559,34 +594,9 @@ def run(
             resume=resume,
             retry=retry,
             directory=directory,
+            case=(base, candidate),
         )
-    if isinstance(candidate, dict) and candidate.get("profile") == "keyed-revision":
-        from bettong.reconcile_revision import run as run_revision
-
-        return run_revision(
-            command,
-            plan=plan,
-            evidence=evidence,
-            details=details,
-            checkpoint_only=checkpoint_only,
-            resume=resume,
-            retry=retry,
-            directory=directory,
-        )
-    if isinstance(candidate, dict) and candidate.get("profile") == "nested-balance":
-        from bettong.reconcile_balance import run as run_balance
-
-        return run_balance(
-            command,
-            plan=plan,
-            evidence=evidence,
-            details=details,
-            checkpoint_only=checkpoint_only,
-            resume=resume,
-            retry=retry,
-            directory=directory,
-        )
-    spec = _specification(base, structure=command == "inspect")
+    spec = _specification(candidate, structure=command == "inspect")
     originals = {k: _read(base / spec[k], _MAX_FILE) for k in ("records", "reports")}
     inputs = {k: _content(spec, k, v) for k, v in originals.items()}
     exports = {k: _read(base / ex["file"], _MAX_FILE) for k, ex in spec["exports"].items()}

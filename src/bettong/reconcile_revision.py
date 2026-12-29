@@ -6,9 +6,9 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from bettong.canonical import digest_of, loads_strict, sha256_hex
+from bettong.canonical import digest_of, sha256_hex
 from bettong.errors import BlockedError
-from bettong.reconcile_rules import declaration, evaluate
+from bettong.reconcile_rules import ProofBatch, declaration, evaluate
 from bettong.store import guard_git_destination
 
 
@@ -22,6 +22,7 @@ def run(
     resume: str | None,
     retry: str | None,
     directory: str | None,
+    case: tuple[Path, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     import os
     import stat
@@ -40,8 +41,9 @@ def run(
 
     if directory is not None or checkpoint_only or resume is not None or retry is not None:
         raise _invalid()
-    base = Path.cwd()
-    spec = loads_strict(_read(base / "reconcile.json", 65536))
+    if case is None:
+        raise _invalid()
+    base, spec = case
     fields = {
         "profile",
         "basis",
@@ -62,6 +64,21 @@ def run(
         or (type(spec.get("basis")) is str and not spec["basis"].strip())
     ):
         raise BlockedError("Population and basis required.", code="population_required")
+    repair = spec.get("repair")
+    if "repair" in spec:
+        if (
+            not isinstance(repair, dict)
+            or set(repair) != {"file", "sha256", "delete_lines", "authorization"}
+            or type(repair["authorization"]) is not str
+            or not repair["authorization"].strip()
+            or len(repair["authorization"]) > 1024
+            or not isinstance(repair["delete_lines"], list)
+            or not 1 <= len(repair["delete_lines"]) <= 512
+            or any(type(n) is not int or n < 1 for n in repair["delete_lines"])
+            or sorted(set(repair["delete_lines"])) != repair["delete_lines"]
+        ):
+            raise _invalid()
+        fields.add("repair")
     if set(spec) != fields:
         raise _invalid()
     ids = spec["ids"]
@@ -92,6 +109,8 @@ def run(
         spec["restored"],
         *[e[k] for e in editions for k in ("source", "proposed", "repaired")],
     ]
+    if repair is not None:
+        names.append(repair["file"])
     if any(type(n) is not str or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", n) for n in names):
         raise _invalid()
     if len({n.casefold() for n in names}) != len(names):
@@ -107,6 +126,16 @@ def run(
     raw = {name: _read(base / name, 2 << 20) for name in names[2:]}
     if sum(map(len, raw.values())) + len(original) + len(restored) > 16 << 20:
         raise BlockedError("Input limit reached.", code="budget_exceeded")
+    if repair is not None:
+        patched = raw.pop(repair["file"])
+        lines = original.splitlines(keepends=True)
+        deleted = set(repair["delete_lines"])
+        if (
+            max(deleted) > len(lines)
+            or sha256_hex(patched) != repair["sha256"]
+            or patched != b"".join(line for i, line in enumerate(lines, 1) if i not in deleted)
+        ):
+            raise _mismatch()
     if command == "inspect":
         return {
             "schema": "bettong.revision-structure/1",
@@ -183,6 +212,7 @@ def run(
             return dict(out)
 
         deadline = time.monotonic() + 120
+        batch = ProofBatch(checker, environment["checker"], deadline)
         previous: dict[str, list[tuple[int, str]]] | None = None
         results: list[dict[str, Any]] = []
         for edition in editions:
@@ -217,7 +247,12 @@ def run(
                 if time.monotonic() >= deadline:
                     raise BlockedError("Time limit reached.", code="budget_exceeded")
                 population = evaluate(
-                    rule, [(k, "1") for _, k, _ in rows], [str(len(ids))], checker, environment["checker"]
+                    rule,
+                    [(k, "1") for _, k, _ in rows],
+                    [str(len(ids))],
+                    checker,
+                    environment["checker"],
+                    batch=batch,
                 )
                 if time.monotonic() >= deadline:
                     raise BlockedError("Time limit reached.", code="budget_exceeded")
@@ -227,6 +262,12 @@ def run(
                     "duplicates": duplicates,
                     "unknown": unknown,
                     "mismatched": mismatch,
+                    "changed_missing_state": sorted(
+                        k
+                        for k in set(source) & set(current)
+                        if Counter(bool(v) for _, v in source[k]) != Counter(bool(v) for _, v in current[k])
+                        and len(source[k]) == len(current[k])
+                    ),
                     "source_only": sorted(set(source) - set(current)) if kind != "source" else [],
                     "table_only": sorted(set(current) - set(source)) if kind != "source" else [],
                     "rows": [{"row": i, "key": k, "value": v} for i, k, v in rows],
@@ -243,6 +284,7 @@ def run(
             )
             results.append({"tables": tables, "updates": updates})
             previous = source
+        batch.finish()
         result = {
             "schema": "bettong.keyed-revision-evidence/1",
             "plan": pin,
@@ -288,11 +330,17 @@ def run(
         }
         out["roles"] = {
             kind: {
+                "population_verdicts": dict(
+                    Counter(e["tables"][kind]["population"]["verdict"] for e in results)
+                ),
                 "population_gaps": sum(
                     bool(t["missing"] or t["extra"] or t["duplicates"])
                     for t in (e["tables"][kind] for e in results)
                 ),
                 "value_mismatches": sum(len(e["tables"][kind]["mismatched"]) for e in results),
+                "missing_state_changes": sum(
+                    len(e["tables"][kind]["changed_missing_state"]) for e in results
+                ),
                 "unknown_values": sum(len(e["tables"][kind]["unknown"]) for e in results),
                 "eligible": sum(
                     e["tables"][kind]["population"]["verdict"] in ("SAT", "UNSAT") for e in results
@@ -302,6 +350,14 @@ def run(
             }
             for kind in ("source", "proposed", "repaired")
         }
+        if repair is not None:
+            out["repair"] = {
+                "bytes": "matched",
+                "sha256": repair["sha256"],
+                "scope": "Declared deletions and restored bytes only. Authorization and execution history require independent review.",
+            }
+            if details:
+                out["repair"]["delete_lines"] = repair["delete_lines"]
         if details:
             out["editions"] = results
             out["denied_edit"] = spec["denied_edit"]
