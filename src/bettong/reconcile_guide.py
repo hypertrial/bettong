@@ -59,14 +59,22 @@ def guide(task: str) -> dict[str, str]:
             "history and rollback independently. Only eligible population counts are formally proved."
         ),
         "suite": (
-            'Example: {"profile":"suite","shared":{"base":{"groups":["A"],"ids":["01"],'
-            '"basis":"Each listed ID occurs once per group; amounts are exact integers."}},'
-            '"jobs":[{"dir":"one","use":"base","spec":{"records":"items.csv","reports":"totals.csv"}},'
-            '{"dir":"two","use":"base","spec":{"records":"items.csv","reports":"totals.csv"}}]}. '
-            "Use one to eight distinct direct child directories with their own sources; each spec is an existing "
-            "profile. Discover child recipes with bettong capabilities --task tables, balance, census or revision. Shared fields merge without overrides; omit use for a self-contained spec. The example "
-            "uses table headers group,id,amount and group,total. One outer plan pins all jobs; a failed job "
-            "does not complete the suite. Preserve partial stores and rerun from the pinned original plan."
+            'Mixed example: {"profile":"suite","shared":{"base":{"groups":["A"],"ids":["01"],'
+            '"basis":"One exact integer per listed ID and group."}},'
+            '"jobs":[{"dir":"one","use":"base","spec":{"records":"rows.csv","reports":"totals.csv"}},'
+            '{"dir":"two","spec":{"profile":"nested-balance","basis":"Exact counts per batch and group.",'
+            '"source":["first.json","next.json"],"document_groups":["X","Y"],'
+            '"mapping":{"parent_path":["flow"],"groups":"groups","group_id":"id","periods":"periods",'
+            '"milestones":"steps","milestone_kind":"kind","start":"opened","end":"closed",'
+            '"milestone_items":"entries","terms":"reasons","term_id":"name","term_items":"items",'
+            '"item_group":"group","value":"count","unit_field":"unit","unit_value":"Items"}}}]}. '
+            "1-8 distinct child dirs. Shared fields merge without overrides. One outer pin covers all jobs. "
+            "Map keys explicitly. Start/end select labels. Unit fields optional together. Digit strings only. "
+            "Check end<=start and end+terms=start per period/group when terms exist. "
+            "Tables sum group,id,amount vs group,total. Options by format: "
+            'delimiter for tabs, paths.records=["key"] for nested JSON (.jsonl for lines, .gz for gzip), '
+            'sheets.reports={"name":"Items","header":1,"range":"A1:B4","namespace":"http://schemas.example/"} '
+            'for inline XLSX, exports.records={"file":"export.csv","group_size":2} for text Parquet with independent CSV.'
         ),
     }
     return {
@@ -74,16 +82,13 @@ def guide(task: str) -> dict[str, str]:
         "task": task,
         "recipe": recipes[task],
         "workflow": (
-            "Before outcomes, declare authorized scope, population and exactness; stop before calculation "
-            "if requirements are missing. Work in place in an authorized private directory outside Git; write "
-            "reconcile.json and use plain local filenames. Do not copy sources unless an authorized repair "
-            "requires it. Run bettong plan --freeze; retain its plan pin P and freeze path/digest externally. "
-            "Run bettong investigate --plan P --verify --handoff --details for authorized private findings, "
-            "complete fresh local replay and a private human-readable report path/digest. Retain evidence pin E "
-            "externally. No separate verify or report is needed unless mandated. For one finding in zero-based "
-            "report order, bettong verify --plan P --evidence E --finding N freshly replays all; use --details "
-            "for full data. Preserve sources, declarations, pins and private evidence for independent "
-            "reconstruction, required separate reruns and challenges. Report unknowns and limits; local replay "
-            "does not confer qualification. Full guide on demand: bettong capabilities --task reconciliation."
+            "Write reconcile.json beside the inputs in an authorized private directory outside Git. Plain names only. "
+            "Declare population and exactness before outcomes. Stop if missing. Run bettong plan --freeze and keep "
+            "pin P and freeze digest externally. Run bettong investigate --plan P --verify --handoff --details for "
+            "authorized private findings, fresh local replay of all jobs and a saved report. Retain evidence pin E "
+            "and report hash externally. Separate verify or report only if required. For one finding in zero-based "
+            "report order, bettong verify --plan P --evidence E --finding N replays all. Use --details instead for "
+            "full data. Report unknowns and limits. Preserve originals and stores for required reruns, independent "
+            "reconstruction, challenge and replay. Qualification pending. Optional manual: bettong capabilities --task reconciliation."
         ),
     }

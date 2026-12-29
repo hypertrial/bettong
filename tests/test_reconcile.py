@@ -544,3 +544,21 @@ def test_short_guidance(topic, capsys):
     streams = capsys.readouterr()
     assert len((streams.out + streams.err).encode()) < 3000
     assert "--verify" in json.loads(streams.out)["data"]["workflow"]
+
+
+def test_mixed_guide_is_self_contained(case):
+    from bettong.reconcile_guide import guide
+
+    recipe = guide("suite")["recipe"]
+    manifest, _ = json.JSONDecoder().raw_decode(recipe[recipe.index("{") :])
+    Path("one").mkdir()
+    Path("two").mkdir()
+    Path("one/rows.csv").write_text("group,id,amount\nA,01,4\n")
+    Path("one/totals.csv").write_text("group,total\nA,4\n")
+    for name in ("first.json", "next.json"):
+        Path("two", name).write_text('{"flow":{}}')
+    Path("reconcile.json").write_text(json.dumps(manifest))
+    assert len(reconcile.run("plan")["jobs"]) == 2
+    assert all(
+        field in recipe for field in ("paths.records", "delimiter", "sheets.reports", "exports.records")
+    )
