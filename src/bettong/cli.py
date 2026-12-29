@@ -413,6 +413,13 @@ def _envelope(
         "errors": [_console_error(error) for error in errors],
         "data": data,
     }
+    if (
+        not pretty
+        and isinstance(data, dict)
+        and data.get("schema")
+        in ("bettong.starter/1", "bettong.reconciliation-summary/1", "bettong.plan-receipt/1")
+    ):
+        return json.dumps(envelope, separators=(",", ":"), allow_nan=False)
     return json.dumps(envelope, indent=2 if pretty else None, allow_nan=False)
 
 
@@ -661,6 +668,10 @@ def _explain(args: argparse.Namespace) -> CommandResult:
 
 def _capabilities(args: argparse.Namespace) -> CommandResult:
     """Return the capability manifest as the data of the envelope."""
+    if args.task == "start":
+        from bettong.reconcile_guide import starter
+
+        return CommandResult(starter())
     if args.task and args.task != "reconciliation":
         from bettong.reconcile_guide import guide
 
@@ -717,6 +728,22 @@ def _reconcile(args: argparse.Namespace) -> CommandResult:
         if args.details:
             raise reconcile._invalid()
         return CommandResult(structure(args.structure))
+    if getattr(args, "command", None) == "plan" and getattr(args, "summary", False):
+        if (
+            not args.freeze
+            or args.details
+            or args.before_revision
+            or args.stage is not None
+            or args.sources is not None
+        ):
+            raise reconcile._invalid()
+        return CommandResult(reconcile_handoff.freeze(False, summary=True))
+    if getattr(args, "stage", None) is not None or getattr(args, "sources", None) is not None:
+        from bettong.reconcile_stage import stage
+
+        if not (args.before_revision and args.stage and args.sources) or args.freeze or args.details:
+            raise reconcile._invalid()
+        return CommandResult(stage(args.stage, args.sources))
     if getattr(args, "before_revision", False):
         if args.freeze or args.details:
             raise reconcile._invalid()
@@ -729,13 +756,17 @@ def _reconcile(args: argparse.Namespace) -> CommandResult:
         return CommandResult(reconcile_handoff.finding(args.plan, args.evidence, args.finding))
     if getattr(args, "summary", False) and (not args.handoff or args.details):
         raise reconcile._invalid()
+    if getattr(args, "frozen", None) is not None and not (args.verify and args.handoff):
+        raise reconcile._invalid()
     if getattr(args, "handoff", False) and not args.verify:
         raise reconcile._invalid()
     if getattr(args, "verify", False):
         from bettong.reconcile_suite import investigate_verified
 
         return CommandResult(
-            investigate_verified(args.plan, args.details, handoff=args.handoff, summary=args.summary)
+            investigate_verified(
+                args.plan, args.details, handoff=args.handoff, summary=args.summary, frozen=args.frozen
+            )
         )
     return CommandResult(
         reconcile.run(
@@ -2523,9 +2554,17 @@ COMMANDS: dict[str, _Command] = {
                 ("--before-revision",),
                 {"action": "store_true", "help": "pin inputs before running a disposable revision"},
             ),
+            (("--summary",), {"action": "store_true", "help": "print compact pins with --freeze"}),
+            (
+                ("--stage",),
+                {"metavar": "TARGET", "help": "new private child for --before-revision with --sources"},
+            ),
+            (("--sources",), {"metavar": "DIR", "help": "edition input directory for --stage"}),
             (("--freeze",), {"action": "store_true", "help": "save a private record of resolved bindings"}),
         ),
-        side_effects=("with --freeze or --before-revision writes to the private reconciliation store",),
+        side_effects=(
+            "writes private receipts with --freeze or --before-revision, copies declared inputs with --stage",
+        ),
         run=_reconcile,
         outputs=("reconciliation result",),
         exit_codes=(0, 1, 2, 3, 4, 5),
@@ -2537,6 +2576,13 @@ COMMANDS: dict[str, _Command] = {
             (("--plan",), {"required": True, "metavar": "DIGEST"}),
             (("--details",), {"action": "store_true"}),
             (("--verify",), {"action": "store_true", "help": "replay locally and return a compact handoff"}),
+            (
+                ("--frozen",),
+                {
+                    "metavar": "DIGEST",
+                    "help": "require existing freeze before and after the verified handoff run",
+                },
+            ),
             (("--summary",), {"action": "store_true", "help": "include private findings with --handoff"}),
             (("--handoff",), {"action": "store_true", "help": "save private findings after --verify"}),
             (("--checkpoint-only",), {"action": "store_true"}),
@@ -2672,7 +2718,18 @@ COMMANDS: dict[str, _Command] = {
         arguments=(
             (
                 ("--task",),
-                {"choices": ("index", "reconciliation", "tables", "balance", "census", "revision", "suite")},
+                {
+                    "choices": (
+                        "start",
+                        "index",
+                        "reconciliation",
+                        "tables",
+                        "balance",
+                        "census",
+                        "revision",
+                        "suite",
+                    )
+                },
             ),
         ),
         outputs=("capability manifest",),

@@ -250,3 +250,136 @@ def test_bounded_summary_counts_every_finding(case):
     data = summary(result)
     assert data["omitted_entries"] == 32
     assert data["verdicts"] == {"UNKNOWN": 32} and not data["preview"]
+
+
+def test_compact_freeze_has_same_full_bindings_and_citable_rows(case, capsys):
+    pin, calls = case
+    full = frozen(capsys)
+    status, envelope = invoke(capsys, "plan", "--freeze", "--summary")
+    compact = envelope["data"]
+    assert status == 0 and compact["plan"] == pin and compact["freeze"] == full["freeze"]
+    assert compact["jobs_total"] == 1 and not calls
+    assert compact["next_action"].endswith("--verify --handoff --summary")
+    status, response = invoke(capsys, "investigate", "--plan", pin, "--verify", "--handoff", "--summary")
+    data = response["data"]
+    assert status == 0 and len(calls) == 2 and data["local_crosscheck"] == "matched"
+    report = private_file(data["report"], pin).read_text()
+    assert data["preview"][1]["operands"] == {
+        "records": [[4, "01", "4"], [5, "02", "5"]],
+        "reports": [[3, "10"]],
+    }
+    assert data["preview"][2]["operands"]["records"] == [[6, "01", "5"], [7, "01", "5"]]
+    for entry in data["preview"]:
+        assert f"[{entry['index']}] Job {entry['job']} " in report
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        [],
+        ["--details", "--freeze"],
+        ["--before-revision", "--freeze"],
+        ["--stage", "new", "--freeze"],
+        ["--sources", "source", "--freeze"],
+    ],
+)
+def test_compact_freeze_requires_only_freeze(case, capsys, flags):
+    assert invoke(capsys, "plan", "--summary", *flags)[0] != 0
+    assert not list(Path(".").glob(".bettong-*"))
+
+
+def test_starter_table_and_suite_freeze(case, capsys):
+    from bettong.reconcile_guide import starter
+
+    spec = starter()["suite"]
+    folder = Path("one")
+    folder.mkdir()
+    (folder / "rows.csv").write_text("group,id,amount\nA,01,4\n")
+    (folder / "totals.csv").write_text("group,total\nA,4\n")
+    Path("reconcile.json").write_text(json.dumps(spec))
+    full = frozen(capsys)
+    status, envelope = invoke(capsys, "plan", "--freeze", "--summary")
+    compact = envelope["data"]
+    assert status == 0 and compact["plan"] == full["plan"] and compact["freeze"] == full["freeze"]
+    assert compact["jobs"] == [{"plan": j["plan"]} for j in full["jobs"]]
+    assert compact["jobs_total"] == 1
+
+
+def _run_frozen(capsys, pin, digest):
+    return invoke(
+        capsys, "investigate", "--plan", pin, "--frozen", digest, "--verify", "--handoff", "--summary"
+    )
+
+
+def test_preexisting_freeze_receipt_and_private_handoff(case, capsys):
+    pin, calls = case
+    _, envelope = invoke(capsys, "plan", "--freeze", "--summary")
+    p = envelope["data"]
+    receipt = p["freeze"]
+    assert receipt["sha256"] in p["next_action"] and pin in p["next_action"]
+    saved = json.loads(private_file(receipt, pin).read_text())
+    assert saved["declaration"] == SPEC
+    assert saved["bindings"][0]["spec"]["groups"] == SPEC["groups"]
+    status, envelope = _run_frozen(capsys, pin, receipt["sha256"])
+    assert status == 0 and len(calls) == 2
+    data = envelope["data"]
+    assert data["freeze"] == receipt and data["freeze_checked"] == "before and after calculation"
+    assert data["lookup"] == f"bettong verify --plan {pin} --evidence {data['evidence']} --finding N"
+    report = private_file(data["report"], pin).read_text()
+    assert "3 numbered findings" in report and "2 formally verified decisive checks" in report
+    assert "difference -1" in report and "UNKNOWN" in report and "repeated_key" in report
+    assert "Independent review pending" in report and "source reconstruction complete" in report
+    assert invoke(capsys, *data["lookup"].split()[1:-1], "1")[1]["data"]["finding"]["difference"] == "-1"
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("change", ["missing", "bytes", "pin", "permissions", "symlink", "drift"])
+def test_missing_or_untrusted_freeze_stops_before_calculation(case, capsys, change):
+    pin, calls = case
+    receipt = frozen(capsys)["freeze"]
+    path = private_file(receipt, pin)
+    digest = receipt["sha256"]
+    if change == "missing":
+        path.unlink()
+    elif change == "bytes":
+        path.write_text("{}")
+    elif change == "pin":
+        digest = "f" * 64
+    elif change == "permissions":
+        path.chmod(0o644)
+    elif change == "symlink":
+        copy = path.with_suffix(".backup")
+        path.rename(copy)
+        path.symlink_to(copy)
+    else:
+        Path("widgets.csv").write_text("group,id,amount\nA,01,1\n")
+    status, _ = _run_frozen(capsys, pin, digest)
+    assert status != 0 and not calls
+    assert not list(Path(".bettong-" + pin).rglob("raw/*"))
+    if change == "missing":
+        assert not path.exists()
+
+
+def test_removed_freeze_after_replay_is_never_recreated(case, capsys, monkeypatch):
+    from bettong import reconcile_handoff
+
+    pin, calls = case
+    receipt = frozen(capsys)["freeze"]
+    path = private_file(receipt, pin)
+    check = reconcile_handoff._crosscheck
+
+    def remove(document, fresh):
+        check(document, fresh)
+        path.unlink()
+
+    monkeypatch.setattr(reconcile_handoff, "_crosscheck", remove)
+    assert _run_frozen(capsys, pin, receipt["sha256"])[0] != 0
+    assert len(calls) == 2 and not path.exists()
+    assert not list(Path(".bettong-" + pin).rglob("raw/*"))
+
+
+@pytest.mark.parametrize("flags", [[], ["--verify"], ["--handoff"], ["--checkpoint-only"]])
+def test_freeze_check_cannot_be_ignored(case, capsys, flags):
+    pin, calls = case
+    assert invoke(capsys, "investigate", "--plan", pin, "--frozen", "f" * 64, *flags)[0] != 0
+    assert not calls

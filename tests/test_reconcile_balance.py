@@ -559,3 +559,73 @@ def test_unit_roles_must_be_complete_and_distinct(case, fields):
     spec["mapping"].update(fields)
     write_spec(spec)
     refused("reconciliation_invalid", "plan")
+
+
+def test_batch_summary_keeps_operands_and_addresses_original_findings(grouped):
+    from bettong.reconcile_handoff import finding
+    from bettong.reconcile_suite import investigate_verified
+
+    pin = reconcile.run("plan")["plan"]
+    result = investigate_verified(pin, False, handoff=True, summary=True)
+    entry = next(row for row in result["preview"] if row.get("group") == "A" and row["locator"][0] == 1)
+    assert entry["start"] == ["10"] and entry["end"] == ["7"]
+    assert [row[1] for row in entry["terms"]] == ["2"]
+    assert entry["end+terms-start"] == ["UNSAT", "-1"]
+    full = finding(pin, result["evidence"], str(entry["index"]))["finding"]
+    assert full["terms"][0]["value"] == "2" and full["terms"][0]["locator"][0] == 1
+    assert full["locator"] == entry["locator"]
+    assert "questions" not in full["balance"]
+    assert result["omitted_entries"] == 0
+
+
+def test_handoff_cannot_use_an_unbound_batch_asset(grouped, monkeypatch):
+    from bettong.reconcile_handoff import record, with_operands
+
+    pin, result = investigate()
+    fresh = reconcile.run("verify", plan=pin, evidence=result["evidence"], details=True)
+    binding = record(pin)
+    actual_asset = reconcile._asset
+
+    def changed(*args):
+        asset = actual_asset(*args)
+        asset["parents"][0]["units"][0]["group"] = "swapped"
+        return asset
+
+    monkeypatch.setattr(reconcile, "_asset", changed)
+    with pytest.raises(BettongError):
+        with_operands(binding, fresh)
+
+
+def test_multi_batch_handoff_budget_excludes_sealed_certificates(grouped, monkeypatch):
+    from bettong.canonical import canonical_json_bytes
+    from bettong.reconcile_handoff import record, with_operands
+
+    spec, _ = grouped
+    jobs = []
+    for name in ("alpha", "beta", "gamma"):
+        folder = Path(name)
+        folder.mkdir()
+        for source in spec["source"]:
+            (folder / source).write_bytes(Path(source).read_bytes())
+        jobs.append({"dir": name, "spec": spec})
+    write_spec({"profile": "suite", "jobs": jobs})
+    pin, result = investigate()
+    fresh = reconcile.run("verify", plan=pin, evidence=result["evidence"], details=True)
+    bindings = record(pin)
+    actual = with_operands(bindings, fresh)
+    projected = sum(len(canonical_json_bytes(job)) for job in actual["jobs"])
+    largest = 0
+    full = 0
+    for desc, job in zip(jobs, fresh["jobs"], strict=True):
+        folder = Path.cwd() / desc["dir"] / (".bettong-" + job["plan"]) / job["evidence"]
+        asset = reconcile._asset(folder, job["evidence"])
+        largest = max(largest, len(canonical_json_bytes(asset)))
+        full += len(canonical_json_bytes(job | {"parents": asset["parents"]}))
+    limit = max(largest, projected)
+    assert full > limit
+    monkeypatch.setattr(reconcile, "_MAX_ASSET", limit)
+    assert with_operands(bindings, fresh) == actual
+    for job in actual["jobs"]:
+        unit = job["parents"][0]["units"][0]
+        assert unit["start"] and unit["terms"]
+        assert "questions" not in unit["balance"] and "decision" not in unit["inequality"]

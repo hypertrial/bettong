@@ -7,7 +7,7 @@ def guide(task: str) -> dict[str, str]:
         return {
             "schema": "bettong.guide/1",
             "task": task,
-            "recipe": "bettong capabilities --task TOPIC. Choose suite (mixed files or multiple jobs), balance (nested counts), census (threshold partition), revision (keyed edits), tables (grouped statistics).",
+            "recipe": "bettong capabilities --task TOPIC. Choose suite (mixed files or multiple jobs), balance (nested counts), census (snapshot vs external count), revision (keyed edits), tables (records vs totals).",
             "workflow": "Check eligibility before viewing outcomes. Recipes include replay and handoff. Full manual: reconciliation.",
         }
     recipes = {
@@ -56,7 +56,7 @@ def guide(task: str) -> dict[str, str]:
             '"denied_edit":"Protected edit denied.","editions":[{"source":"input.csv",'
             '"proposed":"output.csv","repaired":"corrected.csv"}]}. '
             "Use actual digests and policy. Order editions. Put declaration, original and input CSVs together "
-            "in private scratch. Before execution run bettong plan --before-revision alone, without other flags. "
+            "in private scratch. Run bettong plan --before-revision first. For CSVs in a child DIR add --stage NEW --sources DIR and work in NEW. No --details or --freeze here. "
             "Retain its pin externally. Run only authorized disposable copies. Save both outputs per edition. "
             "Restore working copy and check original hash. Add before with that pin and any repair before final plan. "
             'Deletion repair: {"file":"corrected.py","sha256":"DIGEST","delete_lines":[20,21],"authorization":"Disposable only"}. '
@@ -98,4 +98,100 @@ def guide(task: str) -> dict[str, str]:
                 else ""
             )
         ),
+    }
+
+
+def starter() -> dict[str, object]:
+    """Self-contained starting declarations. No inspection or inference from a user's files."""
+    return {
+        "task": "start",
+        "schema": "bettong.starter/1",
+        "workflow": (
+            "Check eligibility first. Declare population, "
+            "fields and basis in reconcile.json (private, flat, outside Git). "
+            "bettong plan --freeze --summary. Pin P and freeze F externally (all input hashes and mappings). "
+            "bettong investigate --plan P --frozen F --verify --handoff --summary includes fresh replay, "
+            "source checks and private report. Cite numbered findings directly. Pin evidence and report. "
+            "Repeat if required. Keep inputs and stores for independent review and replay."
+        ),
+        "suite": {
+            "profile": "suite",
+            "jobs": [
+                {
+                    "dir": "one",
+                    "spec": {
+                        "records": "rows.csv",
+                        "reports": "totals.csv",
+                        "groups": ["A"],
+                        "ids": ["01"],
+                        "basis": "One integer per ID and group.",
+                    },
+                }
+            ],
+        },
+        "formats": (
+            'Up to 8 mixed jobs in distinct dirs. Single pair uses spec alone. Sum group,id,amount vs group,total. delimiter for tabs, paths.records=["key"] for JSON, .gz gzip, .jsonl lines. '
+            'XLSX sheets.reports={"name":"Items","header":1,"range":"A1:B4","namespace":"http://schemas.example/"}. '
+            'Parquet exports.records={"file":"export.csv","group_size":2} needs independent CSV.'
+        ),
+        "balance": {
+            "profile": "nested-balance",
+            "source": "flow.json",
+            "basis": "Exact counts per group.",
+            "parents": [{"path": ["batches", 0], "groups": ["A"]}],
+            "mapping": {
+                "parent_path": ["flow"],
+                "groups": "groups",
+                "group_id": "id",
+                "periods": "periods",
+                "milestones": "steps",
+                "milestone_kind": "kind",
+                "start": "opened",
+                "end": "closed",
+                "milestone_items": "items",
+                "terms": "reasons",
+                "term_id": "name",
+                "term_items": "items",
+                "item_group": "group",
+                "value": "count",
+            },
+        },
+        "nested": (
+            "Digit strings. Check end<=start and end+terms=start if supplied. start/end select labels. In mapping optional unit_field/unit_value (parent), item_unit_field/item_unit_value (require on each item). "
+            "Source list uses document_groups (IDs) instead of parents. In file dir run bettong inspect --structure FILE.json"
+        ),
+        "census": {
+            "profile": "threshold-census",
+            "source": "all.csv",
+            "control": "count.txt",
+            "basis": "Exact census.",
+            "id": "code",
+            "category": "width",
+            "threshold": "8",
+            "metric": "weight",
+            "minimum": "0",
+            "timestamp": "packed",
+            "from": "2024-01-01T00:00:00Z",
+            "through": "2024-12-31T23:59:59Z",
+            "label": "class",
+            "required": "boxed",
+        },
+        "revision": {
+            "profile": "keyed-revision",
+            "basis": "One value per ID. Empty unknown.",
+            "ids": ["01"],
+            "key": "code",
+            "value": "size",
+            "original": "old.py",
+            "restored": "work.py",
+            "original_sha256": "DIGEST",
+            "change": "scope",
+            "denied_edit": "policy",
+            "editions": [{"source": "in.csv", "proposed": "out.csv", "repaired": "fix.csv"}],
+        },
+        "before": (
+            "First bettong plan --before-revision (add --stage NEW --sources DIR if CSVs in DIR). Pin externally. Run authorized copies, "
+            "restore work.py, add before pin then plan."
+        ),
+        "more": "--task tables|balance|census|revision|suite|reconciliation",
     }

@@ -110,3 +110,20 @@ def test_discovery_index_and_recipe_share_transport_budget(topic, capsys):
         else:
             assert "--verify --handoff --summary" in data["workflow"]
     assert size <= 3000
+
+
+def test_starter_includes_all_profiles_and_fits_transport(capsys):
+    from bettong.cli import main
+
+    assert main(["capabilities", "--task", "start"]) == 0
+    streams = capsys.readouterr()
+    assert len(("exit=0\n" + streams.out + streams.err).encode()) <= 3000
+    data = json.loads(streams.out)["data"]
+    assert data["task"] == "start"
+    assert "plan --freeze --summary" in data["workflow"]
+    assert "--verify --handoff --summary" in data["workflow"]
+    assert data["suite"]["jobs"][0]["spec"]["reports"] == "totals.csv"
+    assert data["balance"]["profile"] == "nested-balance"
+    assert data["census"]["profile"] == "threshold-census"
+    assert data["revision"]["profile"] == "keyed-revision"
+    assert "--before-revision" in data["before"]

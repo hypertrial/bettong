@@ -47,7 +47,7 @@ A population search alone does not establish a proof of raw source extraction.
 
 ### `__version__`
 
-The package version, `"4.1.0.dev2"`. It matches the version in `pyproject.toml`.
+The package version, `"4.1.0.dev3"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -2728,9 +2728,18 @@ qualification remain separate. Existing lab APIs and promotion requirements are 
 ## Private reconciliation in 4.1 development builds
 
 `bettong capabilities --task tables|balance|census|revision|suite` returns a short profile recipe.
-Use `bettong capabilities --task index` to choose a single installed recipe. The full installed guide remains available with `--task reconciliation`. See [the installed recipes](../src/bettong/SKILL.md).
+Use `bettong capabilities --task start` for a single response with all five examples and a shared workflow, or `bettong capabilities --task index` to choose a single installed recipe. The full installed guide remains available with `--task reconciliation`. See [the installed recipes](../src/bettong/SKILL.md).
 
-`bettong plan --details` expands individual suite plans. A suite binds the ordered child plans and complete
+`bettong plan --details` expands individual suite plans. Use `bettong plan --freeze --summary` for a `bettong.plan-receipt/1` with the plan, ordered child pins for suites,
+freeze descriptor and replay workflow. Retain the full private freeze and pin its digest outside the store.
+This option cannot be combined with details or pre-run revision staging.
+Pass both external pins to `bettong investigate --plan P --frozen F --verify --handoff --summary`.
+The optional `--frozen F` requires a saved, private matching receipt before calculation and after fresh replay.
+It cannot establish the history of the files or the operator's authority. The pre-run receipt must be retained
+externally. Without this option, the handoff can still create a copy of the bindings after calculation. The investigation summary includes
+zero-based indexes into the saved report. Table operands start with their source ordinal. Use the complete
+report for every omitted entry and keep child evidence for independent verification.
+A suite binds the ordered child plans and complete
 manifest in one digest. Shared fields are explicit, shallow and disjoint. Each job has a unique direct child
 directory. The limits are eight jobs, 64 KiB of declaration, 8 MiB per asset and 8 MiB of combined child
 results. Individual limits still apply. Use the same private directory and preserve every child store.
@@ -2763,6 +2772,13 @@ digest and all edition sources. No outputs or restored copy are needed yet. Keep
 retained `before` digest to the same declaration together with any optional `repair`. The final plan and
 replay require the matching record and unchanged original, sources, population, policy and planned names.
 The operator and independent reviewer remain responsible for establishing authority and chronology.
+
+For edition sources in a direct child directory use `bettong plan --before-revision --stage TARGET --sources DIR`.
+Place the declaration and original program in the current private directory outside Git. TARGET must be a
+new direct child. DIR must already exist. Use plain names. This copies only the declared sources, program
+and declaration, creates a working copy named by `restored`, and returns a receipt path relative to the
+invocation directory. It never executes the program. Continue the disposable work in TARGET. On failure
+keep originals intact and use a new target for a new attempt. Never trust a receipt without its external pin.
 
 Add `--handoff` to `investigate --verify` to generate a deterministic private text report after fresh
 replay. It returns `report` and `freeze` paths and SHA-256 values plus a finding count. Only an explicit

@@ -243,28 +243,36 @@ def _brief(result: Document) -> Document:
 
 
 def investigate_verified(
-    plan: str, details: bool, *, handoff: bool = False, summary: bool = False
+    plan: str, details: bool, *, handoff: bool = False, summary: bool = False, frozen: str | None = None
 ) -> Document:
     """Replay from original inputs, pinned installation and stored evidence. No retries or qualification."""
     from bettong import reconcile_handoff
 
-    if summary and (not handoff or details):
+    if (summary and (not handoff or details)) or (frozen is not None and not handoff):
         raise reconcile._invalid()
     record = reconcile_handoff.record(plan) if handoff else None
+    if frozen is not None and record is not None:
+        reconcile_handoff.check_freeze(record, frozen)
     first = reconcile.run("investigate", plan=plan)
     fresh = reconcile.run("verify", plan=plan, evidence=first["evidence"], details=details or handoff)
     if fresh["mode"] != "replayed" or fresh["plan"] != plan or fresh["evidence"] != first["evidence"]:
         raise reconcile._mismatch()
     result = _brief(fresh if details or not handoff else first)
     if record is not None:
+        fresh = reconcile_handoff.with_operands(record, fresh)
         if summary:
             result = reconcile_handoff.summary(fresh)
-        result.update(reconcile_handoff.report(record, fresh))
+        report = (
+            reconcile_handoff.report(record, fresh)
+            if frozen is None
+            else reconcile_handoff.report(record, fresh, required_freeze=frozen)
+        )
+        result.update(report)
     return result | {
         "mode": "replayed",
         "proof_execution": "fresh",
         "replay": fresh["replay"],
         "qualification": "pending",
         "independent_review": "pending",
-        "handoff": "Retain both pins and private inputs. Independently reconstruct population, operands and mappings, challenge assumptions and replay every proof.",
+        "handoff": "First run and fresh replay complete. Retain pins and inputs. Independent reviewer must reconstruct population, operands and mappings, challenge assumptions and replay all proofs.",
     }

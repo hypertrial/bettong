@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.1.0.dev3
+
+- `investigate --frozen DIGEST --verify --handoff` validates the pre-run freeze before calculation and after replay. Missing or changed records block the handoff.
+
+- `plan --freeze --summary` returns compact pins while retaining full private bindings. Verified summaries include source operands and references to numbered findings.
+
+- `bettong capabilities --task start` gives one compact workflow with examples for all five reconciliation profiles.
+- `bettong plan --before-revision --stage TARGET --sources DIR` copies declared inputs to private scratch and records the intended change before execution.
+
 ## 4.1.0.dev2
 
 - Choose a recipe from `bettong capabilities --task index`. A separate item-unit mapping can now require each selected nested count to carry the declared unit. Missing or conflicting units block affected checks.
