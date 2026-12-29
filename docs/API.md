@@ -2728,7 +2728,7 @@ qualification remain separate. Existing lab APIs and promotion requirements are 
 ## Private reconciliation in 4.1 development builds
 
 `bettong capabilities --task tables|balance|census|revision|suite` returns a short profile recipe.
-The full installed guide remains available with `--task reconciliation`. See [the installed recipes](../src/bettong/SKILL.md).
+Use `bettong capabilities --task index` to choose a single installed recipe. The full installed guide remains available with `--task reconciliation`. See [the installed recipes](../src/bettong/SKILL.md).
 
 `bettong plan --details` expands individual suite plans. A suite binds the ordered child plans and complete
 manifest in one digest. Shared fields are explicit, shallow and disjoint. Each job has a unique direct child
@@ -2793,3 +2793,9 @@ Use `bettong investigate --plan PLAN --verify --handoff --summary` in an authori
 Check `omitted_entries` and consult the report for the full record, including valid census rows. Revision
 restoration notes have no finding index. Omit `--summary` to suppress the private preview. Use `--details`
 instead for expanded private results. Output limits refer to default JSON formatting.
+
+
+For nested balances, `mapping.item_unit_field` and `mapping.item_unit_value` form an optional pair.
+When supplied, every selected milestone and term item must contain that exact text unit. A missing or
+incompatible item unit prevents calculation of the affected relation. The separate parent-level
+`unit_field` and `unit_value` check a parent unit when present. Declare both pairs when both apply.

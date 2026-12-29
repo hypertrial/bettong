@@ -37,6 +37,11 @@ def _item(
         ):
             return None
         if item[m["item_group"]] == group:
+            unit_key = m.get("item_unit_field")
+            if unit_key is not None and (
+                type(item.get(unit_key)) is not str or item[unit_key] != m["item_unit_value"]
+            ):
+                return None
             value = item.get(m["value"])
             if type(value) is not str or not re.fullmatch(r"[0-9]{1,128}", value):
                 return None

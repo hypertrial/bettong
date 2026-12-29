@@ -509,3 +509,53 @@ def test_private_report_retains_exact_terms_and_positions(case):
     assert unit["start"][0]["locator"][-2:] == [1, "count"]
     assert unit["balance"]["difference"] == "0"
     assert "milestones" in Path(response["report"]["path"]).read_text()
+
+
+@pytest.mark.parametrize(
+    "part,index,position", [("milestones", 0, 1), ("milestones", 1, 0), ("reasons", 0, 1)]
+)
+@pytest.mark.parametrize("invalid", [None, 42, "boxes", "absent"])
+def test_scoped_item_units_pause_before_calculation(case, part, index, position, invalid):
+    from bettong.reconcile_suite import investigate_verified
+
+    source, spec, calls = case
+    spec["mapping"].update(item_unit_field="measure", item_unit_value="crates")
+    p = source["studies"][0]["flow"]["periods"][0]
+    for row in p["milestones"] + p["reasons"]:
+        for entry in row["items"]:
+            entry["measure"] = "crates"
+    write_source(source)
+    write_spec(spec)
+    pin = reconcile.run("plan")["plan"]
+    target = p[part][index]["items"][position]
+    assert target["group"] == "A"
+    if invalid == "absent":
+        del target["measure"]
+    else:
+        target["measure"] = invalid
+    write_source(source)
+    refused("reconciliation_mismatch", "investigate", plan=pin)
+    assert not calls
+    new = reconcile.run("plan")["plan"]
+    data = investigate_verified(new, True, handoff=True)
+    a, b = data["parents"][0]["units"]
+    assert a["inequality"][0] == ("SAT" if part == "reasons" else "UNKNOWN")
+    assert a["balance"] == ["UNKNOWN", None]
+    assert a["gaps"][0]["locator"][-5:] == [part, index, "items", position, "measure"]
+    assert b["balance"][0] == b["inequality"][0] == "SAT"
+    assert data["proof"]["verified"] == (3 if part == "reasons" else 2)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"item_unit_field": "units"},
+        {"item_unit_value": "kg"},
+        {"item_unit_field": "count", "item_unit_value": "kg"},
+    ],
+)
+def test_unit_roles_must_be_complete_and_distinct(case, fields):
+    _, spec, _ = case
+    spec["mapping"].update(fields)
+    write_spec(spec)
+    refused("reconciliation_invalid", "plan")

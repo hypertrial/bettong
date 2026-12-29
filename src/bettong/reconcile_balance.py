@@ -81,8 +81,11 @@ def _config(spec: dict[str, Any], invalid: Any, *, structure: bool) -> dict[str,
     if (
         not isinstance(mapping, dict)
         or not _KEYS <= mapping.keys()
-        or mapping.keys() - (_KEYS | {"parent_path", "unit_field", "unit_value"})
+        or mapping.keys()
+        - (_KEYS | {"parent_path", "unit_field", "unit_value", "item_unit_field", "item_unit_value"})
     ):
+        raise invalid()
+    if ("item_unit_field" in mapping) != ("item_unit_value" in mapping):
         raise invalid()
     if ("unit_field" in mapping) != ("unit_value" in mapping):
         raise invalid()
@@ -99,7 +102,7 @@ def _config(spec: dict[str, Any], invalid: Any, *, structure: bool) -> dict[str,
         ("terms", "milestones"),
         ("milestone_kind", "milestone_items"),
         ("term_id", "term_items"),
-        ("item_group", "value"),
+        ("item_group", "value", "item_unit_field"),
     ]
     if any(
         len({mapping[k] for k in keys if k in mapping}) != sum(k in mapping for k in keys)
@@ -432,6 +435,18 @@ def _items(
     if len(matches) != 1:
         entry["gaps"].append({"reason": "item_cardinality", "locator": loc, "part": name})
     for item, iloc in matches:
+        if "item_unit_field" in m:
+            unit = item.get(m["item_unit_field"], _MISSING)
+            if type(unit) is not str or unit != m["item_unit_value"]:
+                entry["gaps"].append(
+                    {
+                        "reason": "item_unit_mismatch",
+                        "locator": iloc + [m["item_unit_field"]],
+                        "part": name,
+                        "state": _state(unit),
+                    }
+                )
+                continue
         value = item.get(m["value"], _MISSING)
         if type(value) is not str or not re.fullmatch(r"[0-9]+", value) or len(value) > 128:
             entry["gaps"].append(

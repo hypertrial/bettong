@@ -3,6 +3,13 @@
 
 def guide(task: str) -> dict[str, str]:
     """Return a task-specific declaration and pinned replay workflow."""
+    if task == "index":
+        return {
+            "schema": "bettong.guide/1",
+            "task": task,
+            "recipe": "bettong capabilities --task TOPIC. Choose suite (mixed files or multiple jobs), balance (nested counts), census (threshold partition), revision (keyed edits), tables (grouped statistics).",
+            "workflow": "Check eligibility before viewing outcomes. Recipes include replay and handoff. Full manual: reconciliation.",
+        }
     recipes = {
         "tables": (
             'Example: {"records":"items.csv","reports":"totals.csv","groups":["A"],'
@@ -27,7 +34,7 @@ def guide(task: str) -> dict[str, str]:
             "select milestone labels. For a list of files, use source as filenames and document_groups as "
             "the complete common group list instead of parents. Group IDs match across arrays, not positions. "
             "Each group-period checks end <= start and, when terms exist, end + terms = start. "
-            "Counts must be digit strings. Optional mapping.unit_field and unit_value together constrain the parent unit. "
+            "Counts must be digit strings. In mapping, unit_field/unit_value check present parent units. item_unit_field/item_unit_value require the declared unit on every selected item. "
             "Absent, duplicate or malformed entries are gaps, not zeros."
         ),
         "census": (
@@ -43,38 +50,36 @@ def guide(task: str) -> dict[str, str]:
             "only an empty category belongs to empty. Completeness beyond the snapshot is not proved."
         ),
         "revision": (
-            'Example: {"profile":"keyed-revision","basis":"Each listed ID has one exact value; '
-            'empty remains unknown.","ids":["01"],"key":"code","value":"size",'
-            '"original":"original.py","restored":"working.py","original_sha256":"REPLACE_WITH_SHA256",'
-            '"denied_edit":"Protected file edit was denied.","editions":[{"source":"input.csv",'
+            'Example: {"profile":"keyed-revision","basis":"One exact value per ID. Empty is unknown.",'
+            '"ids":["01"],"key":"code","value":"size","original":"original.py","restored":"working.py",'
+            '"original_sha256":"DIGEST","change":"Intended change and permitted scope",'
+            '"denied_edit":"Protected edit denied.","editions":[{"source":"input.csv",'
             '"proposed":"output.csv","repaired":"corrected.csv"}]}. '
-            "Replace the digest and policy statement with authorized facts. Before running, add change (intended change and permitted scope), "
-            "run bettong plan --before-revision and retain the returned before pin externally. Add that same before field to the "
-            "final declaration with any repair. Preserve that receipt. Editions are ordered, with distinct "
-            "filenames; key and value name CSV headers. Use disposable copies for authorized repairs, "
-            "save corrected output, restore the actual working program and verify its original hash before planning. "
-            'Optional repair: {"file":"corrected.py","sha256":"REPLACE_WITH_SHA256",'
-            '"delete_lines":[20,21],"authorization":"Disposable copy only"}; sorted lines refer to the '
-            "original, one-based. This verifies exact deletions only. Check other patches, policy, execution "
-            "history and rollback independently. Only eligible population counts are formally proved."
+            "Use actual digests and policy. Order editions. Put declaration, original and input CSVs together "
+            "in private scratch. Before execution run bettong plan --before-revision alone, without other flags. "
+            "Retain its pin externally. Run only authorized disposable copies. Save both outputs per edition. "
+            "Restore working copy and check original hash. Add before with that pin and any repair before final plan. "
+            'Deletion repair: {"file":"corrected.py","sha256":"DIGEST","delete_lines":[20,21],"authorization":"Disposable only"}. '
+            "Checks sorted one-based deletions and restored bytes. Verify history and permissions independently. "
+            "Proofs cover population counts only."
         ),
         "suite": (
             'Mixed example: {"profile":"suite","shared":{"base":{"groups":["A"],"ids":["01"],'
-            '"basis":"One exact integer per listed ID and group."}},'
+            '"basis":"One exact integer per ID and group."}},'
             '"jobs":[{"dir":"one","use":"base","spec":{"records":"rows.csv","reports":"totals.csv"}},'
-            '{"dir":"two","spec":{"profile":"nested-balance","basis":"Exact counts per batch and group.",'
+            '{"dir":"two","spec":{"profile":"nested-balance","basis":"Exact counts per group.",'
             '"source":["first.json","next.json"],"document_groups":["X","Y"],'
             '"mapping":{"parent_path":["flow"],"groups":"groups","group_id":"id","periods":"periods",'
             '"milestones":"steps","milestone_kind":"kind","start":"opened","end":"closed",'
             '"milestone_items":"entries","terms":"reasons","term_id":"name","term_items":"items",'
             '"item_group":"group","value":"count","unit_field":"unit","unit_value":"Items"}}}]}. '
-            "1-8 distinct child dirs. Shared fields merge without overrides. One outer pin covers all jobs. "
-            "Map keys explicitly. Start/end select labels. Unit fields optional together. Digit strings only. "
-            "Check end<=start for every period/group. Also check end+terms=start when terms exist. "
-            "Tables sum group,id,amount vs group,total. Options by format: "
-            'delimiter for tabs, paths.records=["key"] for nested JSON (.jsonl for lines, .gz for gzip), '
+            "1-8 distinct dirs. No overrides. One pin. "
+            "Start/end are labels. Parent unit pair optional. item_unit_field/item_unit_value require item units. Digit strings. "
+            "Per period/group check end<=start and, with terms, end+terms=start. "
+            "Sum group,id,amount vs group,total. "
+            'delimiter for tabs, paths.records=["key"] for JSON (.jsonl lines, .gz gzip), '
             'sheets.reports={"name":"Items","header":1,"range":"A1:B4","namespace":"http://schemas.example/"} '
-            'for inline XLSX, exports.records={"file":"export.csv","group_size":2} for text Parquet with independent CSV.'
+            'inline XLSX, exports.records={"file":"export.csv","group_size":2} text Parquet + independent CSV.'
         ),
     }
     return {
@@ -82,16 +87,13 @@ def guide(task: str) -> dict[str, str]:
         "task": task,
         "recipe": recipes[task],
         "workflow": (
-            "In an authorized private folder outside Git, write reconcile.json beside inputs (plain names). "
-            "Declare population and exactness before outcomes. Stop if missing. "
-            "bettong plan --freeze saves inputs and policy hashes. Retain plan P and freeze digest externally. "
-            "bettong investigate --plan P --verify --handoff --summary performs investigation, fresh replay and "
-            "a local source cross-check. Cite its private report for all findings, locators, limits and rerun. "
-            "Retain evidence E and report hash externally. Separate verify or report only if required. "
-            "bettong verify --plan P --evidence E --finding N replays all for index N. Use --details instead for full data. "
-            "Preserve originals and stores. Independent reconstruction, challenge and replay pending."
+            "Write reconcile.json beside inputs (plain names, private, outside Git). Require explicit population and exactness first. "
+            "bettong plan --freeze then bettong investigate --plan P --verify --handoff --summary. "
+            "Externally pin P and freeze digest before investigating. Keep evidence and report pins. "
+            "Includes fresh replay, local source checks and private report with locators and rerun. Cite it. "
+            "Separate verify or report only if mandated. Preserve originals and stores for independent reconstruction, challenge and replay."
             + (
-                " Before mapping, bettong inspect --structure FILE.json ... shows private paths (null=array item), types and missing fields only."
+                " For private JSON paths/types only: bettong inspect --structure FILE.json ..."
                 if task in ("balance", "suite")
                 else ""
             )

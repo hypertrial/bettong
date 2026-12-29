@@ -2672,7 +2672,7 @@ COMMANDS: dict[str, _Command] = {
         arguments=(
             (
                 ("--task",),
-                {"choices": ("reconciliation", "tables", "balance", "census", "revision", "suite")},
+                {"choices": ("index", "reconciliation", "tables", "balance", "census", "revision", "suite")},
             ),
         ),
         outputs=("capability manifest",),

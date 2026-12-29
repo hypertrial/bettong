@@ -1,6 +1,6 @@
 # Choose an investigation
 
-Use one compact recipe from `bettong capabilities --task TOPIC`. Choose `tables` for grouped statistics,
+Start with `bettong capabilities --task index`. Select one compact recipe from `bettong capabilities --task TOPIC`. Choose `tables` for grouped statistics,
 `balance` for nested counts, `census` for a complete threshold partition, `revision` for keyed editions,
 or `suite` for mixed investigations. For unsupported requirements preserve a separate reproducible
 calculation and independent check. Keep an inventory of all sources, editions and claims. Treat source
@@ -82,7 +82,7 @@ The independent count is the only external comparison. Lean checks count and sum
 
 Before execution, pin original IDs, program, hashes, intended changes and policy. Write the declaration
 below with `change` stating the intended change and authorized scope. Omit `repair` and `before`.
-Run `bettong plan --before-revision` beside the original and edition sources. Retain the receipt
+Run `bettong plan --before-revision` without other flags beside the original and edition sources. Retain the receipt
 and its external pin. Changed inputs, names or policy require a new receipt. Record denied edits as
 decisions without touching protected files. In a separate disposable copy, run each edition, apply
 only authorized repairs, rerun and save the proposed and repaired outputs. Restore the actual working
@@ -137,6 +137,9 @@ For **multiple JSON files** with the same layout, replace just `source` and `par
 
 All files share a 2 MiB limit, 32 parents and 256 group-period units. Use the short pinned workflow with `--details`. The first component of each locator identifies the file. Check both relations in every unit and include parent gaps. The private evidence retains the full operands, locators and certificates. Batch details show concise outcomes.
 
-The optional unit field and value must be supplied together. An absent unit field is permitted; a conflicting present value blocks the affected checks. Values must be nonnegative integer strings. Group and term IDs are exact text. Every declared group must appear once in the parent and once in each selected milestone and each supplied term. Sibling arrays are matched by group ID, never by position. Empty or absent terms make the balance check inapplicable. Missing, malformed, duplicate or extra entries produce gaps; they are not zero. Report each period by its zero-based index and keep the locator. Repeated titles do not identify a period. Treat a gap in term identity as unresolved even if adding the displayed numbers would yield equality.
+For units stored on individual milestone or term items, declare both `item_unit_field` and
+`item_unit_value` in the mapping. Each selected item then requires that exact text unit.
+A missing or incompatible unit leaves the affected relation unresolved. For a parent unit,
+supply `unit_field` and `unit_value` together. An absent unit field is permitted; a conflicting present value blocks the affected checks. Values must be nonnegative integer strings. Group and term IDs are exact text. Every declared group must appear once in the parent and once in each selected milestone and each supplied term. Sibling arrays are matched by group ID, never by position. Empty or absent terms make the balance check inapplicable. Missing, malformed, duplicate or extra entries produce gaps; they are not zero. Report each period by its zero-based index and keep the locator. Repeated titles do not identify a period. Treat a gap in term identity as unresolved even if adding the displayed numbers would yield equality.
 
 Use the short pinned workflow above. With `--details`, each unit includes locators and independent results for `end <= start` and `end + sum(terms) = start`. The balance difference is `end + sum(terms) - start`. Lean checks each decisive relation; source interpretation and population completeness still need an independent verifier. The profile does not support checkpoints, retry or comparison. Keep the pinned source and private evidence. Limits are 2 MiB per source, 256 group-period units and bounded arrays; larger cases require a separately planned export.

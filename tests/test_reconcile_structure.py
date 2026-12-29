@@ -92,3 +92,21 @@ def test_installed_manual_fits_transport(capsys):
     streams = capsys.readouterr()
     assert len((streams.out + streams.err).encode()) + 7 <= 24000
     assert "--structure" in json.loads(streams.out)["data"]["skill"]
+
+
+@pytest.mark.parametrize("topic", ["suite", "balance", "census", "revision", "tables"])
+def test_discovery_index_and_recipe_share_transport_budget(topic, capsys):
+    from bettong.cli import main
+
+    size = 0
+    for task in ("index", topic):
+        assert main(["capabilities", "--task", task]) == 0
+        streams = capsys.readouterr()
+        size += len((streams.out + streams.err).encode()) + 7
+        data = json.loads(streams.out)["data"]
+        assert data["task"] == task
+        if task == "index":
+            assert topic in data["recipe"] and "reconciliation" in data["workflow"]
+        else:
+            assert "--verify --handoff --summary" in data["workflow"]
+    assert size <= 3000

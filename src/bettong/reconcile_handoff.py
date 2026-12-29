@@ -265,7 +265,11 @@ def summary(fresh: Document) -> Document:
         "plan": fresh["plan"],
         "evidence": fresh["evidence"],
         "jobs_total": len(jobs),
-        "jobs": [{"plan": j["plan"], "evidence": j["evidence"]} for j in jobs],
+        **(
+            {"jobs": [{"plan": j["plan"], "evidence": j["evidence"]} for j in jobs]}
+            if "jobs" in fresh
+            else {}
+        ),
         "verdicts": dict(counts),
         "verified": verified,
         "preview": preview,
@@ -326,6 +330,10 @@ def report(document: Document, fresh: Document) -> Document:
                 f"Job {j} in {_display(folder)}",
                 f"Plan {job['plan']}",
                 f"Evidence {job['evidence']}",
+                "Full evidence "
+                + _display(
+                    f"{folder}/.bettong-{job['plan']}/{job['evidence']}/assets/{job['evidence']}.json"
+                ),
                 "Declared rules and files " + _display(binding["spec"]),
                 "Input digests "
                 + _display(
