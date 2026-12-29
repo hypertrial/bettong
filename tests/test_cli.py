@@ -2784,7 +2784,7 @@ def test_reconciliation_dispatch(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
+    from bettong import reconcile
 
     calls: list[tuple[Any, ...]] = []
 
@@ -2800,7 +2800,7 @@ def test_reconciliation_dispatch(
         )
         return {"result": "visible"}
 
-    monkeypatch.setattr(bettong, "reconcile", SimpleNamespace(run=run), raising=False)
+    monkeypatch.setattr(reconcile, "run", run)
     result = invoke(capsys, argv)
     assert result.code == 0
     assert result.envelope["data"] == {"result": "visible"}
@@ -2824,14 +2824,14 @@ def test_reconciliation_invalid_arguments(argv: list[str], capsys: pytest.Captur
 def test_reconciliation_failures_hide_private_diagnostics(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from types import SimpleNamespace
+    from bettong import reconcile
 
     def fail(*args: Any, **kwargs: Any) -> Any:
         raise ValidationError(
             "private-marker-value", code="schema_invalid", next_action="private-marker-value"
         )
 
-    monkeypatch.setattr(bettong, "reconcile", SimpleNamespace(run=fail), raising=False)
+    monkeypatch.setattr(reconcile, "run", fail)
     result = invoke(capsys, ["inspect", "--debug"])
     assert (result.code, _codes(result)) == (2, {"schema_invalid"})
     assert "private-marker-value" not in result.out + result.err
