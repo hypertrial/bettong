@@ -337,3 +337,69 @@ def test_agreement_of_one_and_two_methods(first: Verdict) -> None:
 def test_agreement_of_several_methods(verdicts: list[Any], expected: Verdict) -> None:
     named = {f"method-{index}": verdict for index, verdict in enumerate(verdicts)}
     assert check_agreement(named) is expected
+
+
+def test_sigint_during_popen_return_reaps_and_unregisters(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    from bettong import leanbridge
+
+    real_popen = subprocess.Popen
+    started = []
+
+    class InterruptingPopen(real_popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    def custom_handler(signum, frame):
+        raise KeyboardInterrupt
+
+    original = signal.signal(signal.SIGINT, custom_handler)
+    monkeypatch.setattr(leanbridge.subprocess, "Popen", InterruptingPopen)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            leanbridge._run([sys.executable, "-c", "import time; time.sleep(60)"], 10, b"")
+        assert signal.getsignal(signal.SIGINT) is custom_handler
+        assert len(started) == 1
+        process = started[0]
+        assert process.returncode is not None
+        assert process.stdout is not None and process.stdout.closed
+        assert process not in leanbridge._running
+        with pytest.raises(ProcessLookupError):
+            os.killpg(process.pid, 0)
+    finally:
+        signal.signal(signal.SIGINT, original)
+        for process in started:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+            if process.stdout is not None:
+                process.stdout.close()
+
+
+def test_external_checker_inherits_the_original_sigint_mask() -> None:
+    from bettong import leanbridge
+
+    blocked = signal.SIGINT in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    script = "import signal; print(signal.SIGINT in signal.pthread_sigmask(signal.SIG_BLOCK, set()))"
+    assert leanbridge._run([sys.executable, "-c", script], 5, b"") == (0, f"{blocked}\n".encode())
+
+
+def test_launch_failure_restores_sigint_and_preserves_ignored_signal() -> None:
+    from bettong import leanbridge
+
+    original = signal.getsignal(signal.SIGINT)
+    try:
+        for handler in (signal.default_int_handler, signal.SIG_IGN):
+            signal.signal(signal.SIGINT, handler)
+            with pytest.raises(PreconditionError) as error:
+                leanbridge._run(["/no/such/checker"], 5, b"")
+            assert error.value.code == "redecider_missing"
+            assert signal.getsignal(signal.SIGINT) is handler
+    finally:
+        signal.signal(signal.SIGINT, original)

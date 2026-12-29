@@ -2,6 +2,8 @@
 
 ## 4.0.0
 
+- Kill and reap the second reader and proof checker even when Ctrl-C arrives during launch.
+
 - Check a complete CSV snapshot against an independent count, with exact sums by threshold. Compare keyed CSV outputs across editions and require the restored program to match the pinned digest before reconciliation.
 
 - Guide operators through every supported input, independent cross-checks, protected edit decisions, repair instructions checked against the tested patch and rollback.
