@@ -40,6 +40,7 @@ def run(
     resume: str | None,
     retry: str | None,
     directory: str | None,
+    bindings: list[dict[str, Any]] | None = None,
     case: tuple[Path, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     import os
@@ -131,6 +132,8 @@ def run(
     }
     pin = digest_of(binding)
     if command == "plan":
+        if bindings is not None:
+            bindings.append(binding)
         return {
             "schema": binding["schema"],
             "plan": pin,

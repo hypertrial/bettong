@@ -209,3 +209,42 @@ def test_verified_handoff_preserves_unresolved_population(case):
     row = full["editions"][0]["tables"]["proposed"]["population"]
     assert row["verdict"] == "UNKNOWN" and row["reason"] and row["proof"] == "inapplicable"
     assert full["evidence"] == brief["evidence"]
+
+
+def test_before_revision_binds_inputs_and_policy_without_running(case, capsys):
+    from bettong.cli import main
+    from bettong.reconcile_suite import investigate_verified
+
+    spec, calls = case
+    spec["change"] = "Repair only the disposable working copy and preserve members."
+    declaration = Path("reconcile.json")
+    declaration.write_text(json.dumps(spec))
+    files = {
+        path: path.read_bytes() for path in map(Path, ("p1.csv", "r1.csv", "p2.csv", "r2.csv", "after.py"))
+    }
+    for path in files:
+        path.unlink()
+    assert main(["plan", "--before-revision"]) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    assert not calls and not any(path.exists() for path in files)
+    frozen = Path(data["freeze"]["path"])
+    assert data["before"] == file_sha256(frozen)
+    for path, content in files.items():
+        path.write_bytes(content)
+    spec["before"] = data["before"]
+    declaration.write_text(json.dumps(spec))
+    pin = reconcile.run("plan")["plan"]
+    result = investigate_verified(pin, True, handoff=True)
+    text = Path(result["report"]["path"]).read_text()
+    assert data["before"] in text and "UNKNOWN" in text and "restoration" in text
+    calls.clear()
+    declaration.write_text(json.dumps(spec | {"change": "different scope"}))
+    refused("reconciliation_mismatch", "plan")
+    declaration.write_text(json.dumps(spec))
+    Path("s1.csv").write_text("id,quantity\nA,0\nB,7\n")
+    refused("reconciliation_mismatch", "plan")
+    Path("s1.csv").write_text("id,quantity\nA,5\nB,7\n")
+    frozen.write_text("{}")
+    with pytest.raises(BettongError):
+        reconcile.run("plan")
+    assert not calls

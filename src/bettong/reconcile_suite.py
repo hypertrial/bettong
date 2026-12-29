@@ -53,13 +53,18 @@ def _jobs(manifest: Document) -> list[tuple[str, Document]]:
 
 
 def suite(
-    manifest: Document, command: str, plan: str | None, evidence: str | None, details: bool
+    manifest: Document,
+    command: str,
+    plan: str | None,
+    evidence: str | None,
+    details: bool,
+    bindings: list[Document] | None = None,
 ) -> Document:
     """Preflight every job before outcomes. Publish a receipt only for a complete ordered set."""
     if command not in ("plan", "investigate", "verify"):
         raise reconcile._invalid()
     jobs = _jobs(manifest)
-    plans = [reconcile.run("plan", job=job) for job in jobs]
+    plans = [reconcile.run("plan", job=job, bindings=bindings) for job in jobs]
     for item in plans:
         item.pop("next_action", None)
     pins = [item["plan"] for item in plans]
@@ -237,13 +242,19 @@ def _brief(result: Document) -> Document:
     return out
 
 
-def investigate_verified(plan: str, details: bool) -> Document:
+def investigate_verified(plan: str, details: bool, *, handoff: bool = False) -> Document:
     """Replay from original inputs, pinned installation and stored evidence. No retries or qualification."""
+    from bettong import reconcile_handoff
+
+    record = reconcile_handoff.record(plan) if handoff else None
     first = reconcile.run("investigate", plan=plan)
-    fresh = reconcile.run("verify", plan=plan, evidence=first["evidence"], details=details)
+    fresh = reconcile.run("verify", plan=plan, evidence=first["evidence"], details=details or handoff)
     if fresh["mode"] != "replayed" or fresh["plan"] != plan or fresh["evidence"] != first["evidence"]:
         raise reconcile._mismatch()
-    return _brief(fresh) | {
+    result = _brief(fresh if details or not handoff else first)
+    if record is not None:
+        result.update(reconcile_handoff.report(record, fresh))
+    return result | {
         "mode": "replayed",
         "proof_execution": "fresh",
         "replay": fresh["replay"],

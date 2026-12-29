@@ -625,6 +625,7 @@ def run(
     resume: str | None,
     retry: str | None,
     directory: str | None,
+    bindings: list[dict[str, Any]] | None = None,
     case: tuple[Path, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from bettong.reconcile import _asset, _environment, _invalid, _mismatch, _read, _save, solver_available
@@ -668,6 +669,8 @@ def run(
     }
     pin = digest_of(binding)
     if command == "plan":
+        if bindings is not None:
+            bindings.append(binding)
         return {
             "schema": binding["schema"],
             "plan": pin,

@@ -709,12 +709,24 @@ def _compare_reconciliations(args: argparse.Namespace) -> CommandResult:
 
 def _reconcile(args: argparse.Namespace) -> CommandResult:
     """Run a reconciliation command using the local declaration and private store."""
-    from bettong import reconcile
+    from bettong import reconcile, reconcile_handoff
 
+    if getattr(args, "before_revision", False):
+        if args.freeze or args.details:
+            raise reconcile._invalid()
+        return CommandResult(reconcile_handoff.before_revision())
+    if getattr(args, "freeze", False):
+        return CommandResult(reconcile_handoff.freeze(args.details))
+    if getattr(args, "finding", None) is not None:
+        if args.details:
+            raise reconcile._invalid()
+        return CommandResult(reconcile_handoff.finding(args.plan, args.evidence, args.finding))
+    if getattr(args, "handoff", False) and not args.verify:
+        raise reconcile._invalid()
     if getattr(args, "verify", False):
         from bettong.reconcile_suite import investigate_verified
 
-        return CommandResult(investigate_verified(args.plan, args.details))
+        return CommandResult(investigate_verified(args.plan, args.details, handoff=args.handoff))
     return CommandResult(
         reconcile.run(
             args.command,
@@ -2485,7 +2497,15 @@ COMMANDS: dict[str, _Command] = {
     ),
     "plan": _Command(
         purpose="Plan the local reconciliation.",
-        arguments=((("--details",), {"action": "store_true", "help": "include individual suite plans"}),),
+        arguments=(
+            (("--details",), {"action": "store_true", "help": "include individual suite plans"}),
+            (
+                ("--before-revision",),
+                {"action": "store_true", "help": "pin inputs before running a disposable revision"},
+            ),
+            (("--freeze",), {"action": "store_true", "help": "save a private record of resolved bindings"}),
+        ),
+        side_effects=("with --freeze or --before-revision writes to the private reconciliation store",),
         run=_reconcile,
         outputs=("reconciliation result",),
         exit_codes=(0, 1, 2, 3, 4, 5),
@@ -2497,6 +2517,7 @@ COMMANDS: dict[str, _Command] = {
             (("--plan",), {"required": True, "metavar": "DIGEST"}),
             (("--details",), {"action": "store_true"}),
             (("--verify",), {"action": "store_true", "help": "replay locally and return a compact handoff"}),
+            (("--handoff",), {"action": "store_true", "help": "save private findings after --verify"}),
             (("--checkpoint-only",), {"action": "store_true"}),
             (("--resume",), {"metavar": "CHECKPOINT"}),
             (("--retry",), {"metavar": "RECEIPT"}),
@@ -2511,6 +2532,7 @@ COMMANDS: dict[str, _Command] = {
         arguments=(
             (("--plan",), {"required": True, "metavar": "DIGEST"}),
             (("--evidence",), {"required": True, "metavar": "DIGEST"}),
+            (("--finding",), {"metavar": "N", "help": "return private finding N after full replay"}),
             (("--details",), {"action": "store_true"}),
         ),
         outputs=("reconciliation result",),

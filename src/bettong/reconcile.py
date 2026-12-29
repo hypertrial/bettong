@@ -416,14 +416,27 @@ def _asset(root: Path, digest: str) -> Document:
         return data
 
 
-def _save(root: Path, document: Document) -> str:
-    if len(canonical_json_bytes(document)) > _MAX_ASSET:
+def _save(root: Path, document: Document | bytes) -> str:
+    payload = document if isinstance(document, bytes) else canonical_json_bytes(document)
+    if len(payload) > _MAX_ASSET:
         raise BlockedError("Evidence limit reached.", code="budget_exceeded")
     # Only open a writer on a new store. Never sweep an existing investigation's scratch.
-    digest = digest_of(document)
+    digest = sha256_hex(payload)
     folder = root / digest
+
+    def validate() -> None:
+        if isinstance(document, bytes):
+            with Store(folder, readonly=True) as store:
+                raw = folder / "raw"
+                if raw.is_symlink() or _read(raw / digest, _MAX_ASSET) != payload:
+                    raise _mismatch()
+                if store.raw_path(digest) != raw / digest:
+                    raise _mismatch()
+        else:
+            _asset(folder, digest)
+
     if folder.exists():
-        _asset(folder, digest)
+        validate()
         return digest
     # Only the invocation's own temporary directory is disposable. A competing
     # publisher may already have installed the same immutable object.
@@ -431,14 +444,21 @@ def _save(root: Path, document: Document) -> str:
         staging = Path(temporary) / "store"
         staging.mkdir(mode=0o700)
         with Store(staging, max_total_bytes=_MAX_ASSET) as store:
-            if store.put_asset(document) != digest:
+            stored = (
+                store.ingest_stream([document])[0]
+                if isinstance(document, bytes)
+                else store.put_asset(document)
+            )
+            if stored != digest:
                 raise _mismatch()
+            path = staging / ("raw" if isinstance(document, bytes) else "assets")
+            (path / (digest if isinstance(document, bytes) else digest + ".json")).chmod(0o600)
         try:
             staging.rename(folder)
         except OSError:
             if not folder.exists():
                 raise
-            _asset(folder, digest)
+            validate()
     return digest
 
 
@@ -533,6 +553,7 @@ def run(
     resume: str | None = None,
     retry: str | None = None,
     directory: str | None = None,
+    bindings: list[dict[str, Any]] | None = None,
     job: tuple[str, Document] | None = None,
 ) -> Document:
     """Inspect, pin, investigate or replay a private case in the current directory."""
@@ -554,6 +575,8 @@ def run(
             raise _invalid()
     if job is None:
         candidate = loads_strict(_read(base / "reconcile.json", 65536))
+        if bindings is not None and isinstance(candidate, dict):
+            bindings.append(candidate.copy())
     else:
         folder, candidate = job
         if directory is not None or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", folder):
@@ -576,7 +599,7 @@ def run(
             or retry is not None
         ):
             raise _invalid()
-        return suite(candidate, command, plan, evidence, details)
+        return suite(candidate, command, plan, evidence, details, bindings)
     if profile in ("threshold-census", "keyed-revision", "nested-balance"):
         from bettong import reconcile_balance, reconcile_census, reconcile_revision
 
@@ -595,6 +618,7 @@ def run(
             retry=retry,
             directory=directory,
             case=(base, candidate),
+            bindings=bindings,
         )
     spec = _specification(candidate, structure=command == "inspect")
     originals = {k: _read(base / spec[k], _MAX_FILE) for k in ("records", "reports")}
@@ -637,6 +661,8 @@ def run(
     }
     pin = digest_of(binding)
     if command == "plan":
+        if bindings is not None:
+            bindings.append(binding)
         return {
             "schema": binding["schema"],
             "plan": pin,

@@ -47,7 +47,7 @@ A population search alone does not establish a proof of raw source extraction.
 
 ### `__version__`
 
-The package version, `"4.1.0.dev0"`. It matches the version in `pyproject.toml`.
+The package version, `"4.1.0.dev1"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -2747,3 +2747,32 @@ The bundled checker echoes each claim and question ordinal and exact question. M
 or altered responses block the pass. There is no cross-pass cache. Use the original installation for older pins.
 Keyed revision checks can verify a declared deletion-only correction and the restored bytes without running
 untrusted programs. Missing-state transitions remain visible even for inconclusive value comparisons.
+
+
+### Private records and individual findings
+
+Use `bettong plan --freeze` to save a `bettong.reconciliation-freeze/1` asset in the private store.
+It contains the declaration, expanded bindings, source digests and current plan. Suite bindings follow
+manifest order. The returned `freeze` has a relative path and SHA-256. Retain both and the plan digest
+externally. All commands validate the current inputs. A receipt never supplies the trusted plan.
+
+For keyed revisions, add a nonblank `change` statement with intended scope to the initial declaration.
+Before running any code, use `bettong plan --before-revision` with the original program, its declared
+digest and all edition sources. No outputs or restored copy are needed yet. Keep the resulting private
+`bettong.before-revision/1` record. After the authorized disposable run and restoration, add its externally
+retained `before` digest to the same declaration together with any optional `repair`. The final plan and
+replay require the matching record and unchanged original, sources, population, policy and planned names.
+The operator and independent reviewer remain responsible for establishing authority and chronology.
+
+Add `--handoff` to `investigate --verify` to generate a deterministic private text report after fresh
+replay. It returns `report` and `freeze` paths and SHA-256 values plus a finding count. Only an explicit
+pre-run freeze establishes a record before calculation. The report includes sensitive source values,
+locations, checks, limitations and the independent review task. Keep the entire private store. Each asset
+is limited to 8 MiB. A failed report write does not invalidate already sealed evidence. Retain failures.
+
+Use `bettong verify --plan PLAN --evidence EVIDENCE --finding N` for one authorized private finding after
+complete fresh replay. Use `--details` separately for all results. The `bettong.reconciliation-finding/1`
+response binds the index to both pins and the job. Indexes start at zero in report order, across jobs.
+Tables sort by group. Nested parents and units retain extraction order, including parent gaps.
+The census lists the population, sorted buckets and then source rows. Each revision edition lists source,
+proposed and repaired tables followed by source updates. An absent index is an error.

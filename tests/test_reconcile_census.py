@@ -261,3 +261,15 @@ def test_plan_discloses_execution_policy(case):
     assert plan["solver_required"] is False
     assert isinstance(plan["z3_available"], bool)
     assert plan["limits"]["calculation_seconds"] == 120
+
+
+def test_report_includes_population_buckets_and_row_locations(case):
+    from bettong.reconcile_handoff import finding, freeze
+    from bettong.reconcile_suite import investigate_verified
+
+    pin = freeze(False)["plan"]
+    handoff = investigate_verified(pin, True, handoff=True)
+    assert handoff["findings"] == 8
+    item = finding(pin, handoff["evidence"], "4")["finding"]
+    assert item["source_row"]["row"] == 2 and item["source_row"]["id"] == "A"
+    assert '"bucket": "below"' in Path(handoff["report"]["path"]).read_text()

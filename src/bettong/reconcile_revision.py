@@ -22,6 +22,7 @@ def run(
     resume: str | None,
     retry: str | None,
     directory: str | None,
+    bindings: list[dict[str, Any]] | None = None,
     case: tuple[Path, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     import os
@@ -64,6 +65,19 @@ def run(
         or (type(spec.get("basis")) is str and not spec["basis"].strip())
     ):
         raise BlockedError("Population and basis required.", code="population_required")
+    if command == "before" or "before" in spec:
+        if (
+            not isinstance(spec.get("change"), str)
+            or not spec["change"].strip()
+            or len(spec["change"]) > 1024
+        ):
+            raise _invalid()
+        fields.add("change")
+        if command == "before":
+            if "repair" in spec:
+                raise _invalid()
+        else:
+            fields.add("before")
     repair = spec.get("repair")
     if "repair" in spec:
         if (
@@ -116,16 +130,33 @@ def run(
     if len({n.casefold() for n in names}) != len(names):
         raise _invalid()
     original = _read(base / spec["original"], 2 << 20)
+    if sha256_hex(original) != spec["original_sha256"]:
+        raise _mismatch()
+    if command == "before":
+        sources = {e["source"]: _read(base / e["source"], 2 << 20) for e in editions}
+        if sum(map(len, sources.values())) + len(original) > 16 << 20:
+            raise BlockedError("Input limit reached.", code="budget_exceeded")
+        return _before(spec, sources)
     restored = _read(base / spec["restored"], 2 << 20)
     if (
         os.path.samestat((base / spec["original"]).stat(), (base / spec["restored"]).stat())
-        or sha256_hex(original) != spec["original_sha256"]
         or sha256_hex(restored) != spec["original_sha256"]
     ):
         raise _mismatch()
     raw = {name: _read(base / name, 2 << 20) for name in names[2:]}
     if sum(map(len, raw.values())) + len(original) + len(restored) > 16 << 20:
         raise BlockedError("Input limit reached.", code="budget_exceeded")
+    if "before" in spec:
+        expected = _before(spec, raw)
+        before = digest_of(expected)
+        folder = base / (".bettong-" + before)
+        if spec["before"] != before or folder.is_symlink() or not folder.is_dir():
+            raise _mismatch()
+        try:
+            if _asset(folder / before, before) != expected:
+                raise _mismatch()
+        except OSError:
+            raise _mismatch() from None
     if repair is not None:
         patched = raw.pop(repair["file"])
         lines = original.splitlines(keepends=True)
@@ -157,6 +188,8 @@ def run(
     }
     pin = digest_of(binding)
     if command == "plan":
+        if bindings is not None:
+            bindings.append(binding)
         return {
             "schema": binding["schema"],
             "plan": pin,
@@ -368,3 +401,12 @@ def run(
         ) from None
     except OSError:
         raise _mismatch() from None
+
+
+def _before(spec: dict[str, Any], inputs: dict[str, bytes]) -> dict[str, Any]:
+    """Bind the intended change, protected input bytes and planned output names before execution."""
+    return {
+        "schema": "bettong.before-revision/1",
+        "declaration": {k: v for k, v in spec.items() if k not in ("before", "repair")},
+        "sources": {e["source"]: sha256_hex(inputs[e["source"]]) for e in spec["editions"]},
+    }

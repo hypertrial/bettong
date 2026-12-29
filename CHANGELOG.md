@@ -1,6 +1,8 @@
 # Changelog
 
-## 4.1.0.dev0
+## 4.1.0.dev1
+
+- Freeze declared mappings and pre-run revision inputs. Save a private report after full local replay and retrieve individual findings with both pins.
 
 - Add compact profile discovery, shared declarations and ordered suites. Investigate and freshly replay a pinned plan with `--verify`, returning a private handoff.
 - Batch ordered proof questions with integrity checks. Report missing-state changes and check declared deletion-only repairs and restored bytes.

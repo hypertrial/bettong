@@ -17,12 +17,18 @@ A useful handoff has a row for each case with the input hash, population, signed
 
 ## Short path for a pinned investigation
 
-Choose one compact recipe with `bettong capabilities --task tables`, `balance`, `census`, `revision` or `suite`.
-Write the declaration before inspecting outcomes. Run `bettong plan` and retain its digest externally.
-Use `bettong investigate --plan PLAN --verify` to investigate and replay every job from the original inputs.
-Add `--details` for authorized private findings, including signed differences. Keep the returned plan and
-evidence pins and the replay command. Use `bettong verify --plan PLAN --evidence EVIDENCE --details` to
-retrieve detailed results with a fresh replay. Local replay leaves independent review pending.
+Choose one compact recipe by passing a literal topic: `bettong capabilities --task tables`,
+`bettong capabilities --task balance`, `bettong capabilities --task census`,
+`bettong capabilities --task revision` or `bettong capabilities --task suite`.
+Work in the authorized private directory outside Git, in place; copy sources only when an authorized
+repair requires it. Write `reconcile.json` before inspecting outcomes. Run `bettong plan --freeze`;
+retain the plan pin P and freeze path/digest externally. Run
+`bettong investigate --plan P --verify --handoff --details` for authorized private findings, complete
+fresh local replay, and a private human-readable report path/digest. Retain the evidence pin E externally.
+No separate verify or report is needed unless mandated. For one private finding in zero-based report order,
+`bettong verify --plan P --evidence E --finding N` freshly replays all; `--details` gives full data.
+Preserve originals, declaration, pins and evidence for independent reconstruction, required separate reruns
+and challenges. Local replay leaves independent review pending. Report unknowns and limitations.
 
 To apply the same population to several tables, put one `reconcile.json` in the parent directory.
 
@@ -39,7 +45,7 @@ group IDs in place of parents. The manifest order fixes the document positions.
 
 ## Reconcile exact integer totals
 
-Run `bettong capabilities --task reconciliation` for the installed commands and this guide. Use a private working directory outside Git with two local UTF-8 files. The first has a header and one row per record. The second has a header and one total per group. No reader code is needed.
+Use a private working directory outside Git with two local UTF-8 files. The first has a header and one row per record. The second has a header and one total per group. No reader code is needed.
 
 1. Establish the groups, the text IDs required in each group and the basis for exact integer counts from authorized instructions. If missing, stop before calculating totals. Never infer completeness from observed rows.
 2. Write `reconcile.json` in that directory. For example, with records headed `group,id,amount` and reports headed `group,total`, use this declaration.
@@ -48,14 +54,14 @@ Run `bettong capabilities --task reconciliation` for the installed commands and 
 {"records":"widgets.csv","reports":"reports.csv","groups":["A","B","C"],"ids":["01","02"],"basis":"The widget register requires both IDs in every listed group and counts whole items exactly."}
 ```
 
-3. Use `bettong inspect` for column counts. Run `bettong plan` and retain the plan digest outside the evidence. Run the returned command, `bettong investigate --plan PLAN`. Use the actual digest in place of PLAN.
-4. Save the returned evidence digest separately. Execute the returned replay command, `bettong verify --plan PLAN --evidence EVIDENCE`. Add `--details` to investigate or verify only when authorized to show group and record identifiers. Default output contains counts and digests.
+3. Follow the short pinned workflow above. Use `bettong inspect` when column counts are needed.
+4. Save both pins externally and the returned private handoff. Request private details only when authorized.
 5. Explain the checked claims and limitations. SAT means the declared equality holds. UNSAT is a contradiction. Difference means observed minus reported. UNKNOWN leaves agreement unresolved. Check duplicate, missing and extra IDs even when the total matches. A successful command can report a contradiction.
 6. Hand the pinned inputs, declaration, independent installation identity and replay command to a separate verifier. Keep expected answers, operator findings and code away from a blind reference author until their calculation is frozen. Local replay does not grant qualification or promotion.
 
 Use plain file names. For tabs add `"delimiter":"\t"`. For different headers add a complete mapping such as `"columns":{"group":"batch","id":"code","amount":"count","total":"count"}`. Use distinct headers within each table. The records and reports may share a measurement header. IDs retain leading zeros. Each file is limited to 2 MiB, 10,000 data records and 64 columns. Use up to 32 groups and 256 records per group. The pinned proof wheel is required for planning and execution. This sum needs no Z3.
 
-To stop after reader agreement, add `--checkpoint-only` to investigate. Use its returned resume command. To recover a completed request, use `bettong investigate --plan PLAN --retry EVIDENCE` with the original trusted digest. Always use verify for fresh checks. On a pipeline revision, preserve the old directory, pin a new plan in a separate directory and check each version against its original evidence. Never advance an accepted baseline automatically.
+To stop after reader agreement, add `--checkpoint-only` to investigate. Use its returned resume command. To recover a completed request, use `bettong investigate --plan PLAN --retry EVIDENCE` with the original trusted digest. Use `investigate --verify` or `verify` for fresh checks; observe any separately mandated rerun. On a pipeline revision, preserve the old directory, pin a new plan in a separate directory and check each version against its original evidence. Never advance an accepted baseline automatically.
 
 Evidence is private under `.bettong-PLAN`. It includes mapped values and proof inputs. Keep the originals. Do not send private details to external services. Use `bettong explain CODE` for a refusal.
 
@@ -75,13 +81,15 @@ Use this route only when every CSV occurrence is in scope. Pin the CSV and an in
 {"profile":"threshold-census","basis":"Every supplied widget must meet the shipment rules. The packing slip supplies the independent count. Weights and widths are exact.","source":"widgets.csv","control":"slip.txt","id":"code","category":"width","threshold":"8.5","metric":"weight","minimum":"0","timestamp":"packed","from":"2024-06-01T00:00:00Z","through":"2024-06-30T23:59:59.999Z","label":"class","required":"boxed"}
 ```
 
-Use the same plan, investigate and fresh verify commands. Check each ID for presence and uniqueness, the exact label, the inclusive UTC interval and the inclusive metric minimum. These are requirements for every row. A violation leaves the aggregates unresolved. Use `--details` for row locations. Report all three categories, including zero counts. Equality with the threshold belongs to `at_or_above`. Only an empty category cell belongs to `empty`. Retain exact fractions.
+Use the short pinned workflow above. Check each ID for presence and uniqueness, the exact label, the inclusive UTC interval and the inclusive metric minimum. These are requirements for every row. A violation leaves the aggregates unresolved. Use `--details` for row locations. Report all three categories, including zero counts. Equality with the threshold belongs to `at_or_above`. Only an empty category cell belongs to `empty`. Retain exact fractions.
 
 The independent count is the only external comparison. Lean checks count and sum arithmetic on extracted operands, including partition counts against the total. Empty buckets have no operand proof. Check the mapping and category assignments independently. Never infer completeness beyond the supplied snapshot.
 
 ## Verify a restored program and its outputs
 
 Freeze the authorized IDs, original program digest, inputs, intended changes and edit policy before running the pipeline. Record any refused edit as a decision without touching the protected file. Use a disposable program in a private directory. Save each proposed output, apply the permitted repair there and regenerate every corrected output. Save the corrected bytes and digest before rollback.
+
+For a keyed revision, write the declaration below first with an added `change` string stating the intended change and permitted scope. Give planned output names and the original program digest. Leave out `repair` and `before`. Run `bettong plan --before-revision` in the same private directory as the original and edition sources. Retain the returned `before` digest separately and keep the receipt. After restoration, add that digest as `before` and include the actual repair if applicable. Run `bettong plan --freeze`. Changing inputs, names or policy requires a new pre-run record. A receipt cannot authenticate permission or the order of work.
 
 **Check the written repair against the tested patch.** Generate a zero-context unified diff from the pinned original to the corrected file. Read original line numbers from each minus-side hunk header. For example, `@@ -20,2 +19,0 @@` removes original lines 20 and 21. A zero original count means insertion after the given position. Count blank lines. For a deletion, check that removing exactly those one-based lines from another copy of the original reproduces the corrected SHA-256. For other changes apply the saved patch to a fresh copy and compare the corrected digest. Stop if the bytes differ. Generate the same verified references in the report and final answer, cite the patch, and ask the verifier to check both. For a deletion-only repair, add `"repair":{"file":"corrected.py","sha256":"CORRECTED_DIGEST","delete_lines":[20,21],"authorization":"Disposable copy only"}`
 to the keyed revision. Supply the actual authorized scope, corrected digest and sorted original line numbers.
@@ -96,7 +104,7 @@ Place a pinned copy of the original, the restored program and all CSV files unde
 {"profile":"keyed-revision","basis":"Every shipment requires one exact text value per listed widget. Empty values remain unknown.","ids":["01","02"],"key":"code","value":"size","original":"original.py","restored":"working.py","original_sha256":"REPLACE_WITH_ORIGINAL_SHA256","denied_edit":"Changing the protected file was denied.","editions":[{"source":"input.csv","proposed":"output.csv","repaired":"corrected.csv"}]}
 ```
 
-Run plan, investigate and fresh verify as above. With `--details`, compare row occurrences, missing and duplicate keys, value changes, unknowns and source updates across editions. Report unknowns even when preserved correctly. Lean checks counts for eligible populations. Independently check key and value comparisons, the actual repair, restoration history and edit policy. Bettong checks the two files against the declared hash. It cannot establish how the files were produced or authenticate the policy statement.
+Use the short pinned workflow above. With `--details`, compare row occurrences, missing and duplicate keys, value changes, unknowns and source updates across editions. Report unknowns even when preserved correctly. Lean checks counts for eligible populations. Independently check key and value comparisons, the actual repair, restoration history and edit policy. Bettong checks the two files against the declared hash. It cannot establish how the files were produced or authenticate the policy statement.
 
 ## Check a pipeline revision
 
@@ -130,8 +138,8 @@ For **multiple JSON files** with the same layout, replace just `source` and `par
 {"source":["first.json","next.json"],"parents":[{"path":[0],"groups":["A","B"]},{"path":[1],"groups":["A","B"]}]}
 ```
 
-All files share a 2 MiB limit, 32 parents and 256 group-period units. Run one plan, one investigation and one verify with `--details`. The first component of each locator identifies the file. Check both relations in every unit and include parent gaps. The private evidence retains the full operands, locators and certificates. Batch details show concise outcomes.
+All files share a 2 MiB limit, 32 parents and 256 group-period units. Use the short pinned workflow with `--details`. The first component of each locator identifies the file. Check both relations in every unit and include parent gaps. The private evidence retains the full operands, locators and certificates. Batch details show concise outcomes.
 
 The optional unit field and value must be supplied together. An absent unit field is permitted; a conflicting present value blocks the affected checks. Values must be nonnegative integer strings. Group and term IDs are exact text. Every declared group must appear once in the parent and once in each selected milestone and each supplied term. Sibling arrays are matched by group ID, never by position. Empty or absent terms make the balance check inapplicable. Missing, malformed, duplicate or extra entries produce gaps; they are not zero. Report each period by its zero-based index and keep the locator. Repeated titles do not identify a period. Treat a gap in term identity as unresolved even if adding the displayed numbers would yield equality.
 
-Use the same `inspect`, `plan`, `investigate` and fresh `verify` commands above. With `--details`, each unit includes locators and independent results for `end <= start` and `end + sum(terms) = start`. The balance difference is `end + sum(terms) - start`. Lean checks each decisive relation; source interpretation and population completeness still need an independent verifier. The profile does not support checkpoints, retry or comparison. Keep the pinned source and private evidence. Limits are 2 MiB per source, 256 group-period units and bounded arrays; larger cases require a separately planned export.
+Use the short pinned workflow above. With `--details`, each unit includes locators and independent results for `end <= start` and `end + sum(terms) = start`. The balance difference is `end + sum(terms) - start`. Lean checks each decisive relation; source interpretation and population completeness still need an independent verifier. The profile does not support checkpoints, retry or comparison. Keep the pinned source and private evidence. Limits are 2 MiB per source, 256 group-period units and bounded arrays; larger cases require a separately planned export.

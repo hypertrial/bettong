@@ -495,3 +495,17 @@ def test_explicit_document_roster_for_batch(grouped):
     spec["parents"] = []
     Path("reconcile.json").write_text(json.dumps(spec))
     refused("reconciliation_invalid", "plan")
+
+
+def test_private_report_retains_exact_terms_and_positions(case):
+    from bettong.reconcile_handoff import finding, freeze
+    from bettong.reconcile_suite import investigate_verified
+
+    pin = freeze(False)["plan"]
+    response = investigate_verified(pin, True, handoff=True)
+    assert response["findings"] == 2
+    unit = finding(pin, response["evidence"], "0")["finding"]
+    assert unit["group"] == "A"
+    assert unit["start"][0]["locator"][-2:] == [1, "count"]
+    assert unit["balance"]["difference"] == "0"
+    assert "milestones" in Path(response["report"]["path"]).read_text()
