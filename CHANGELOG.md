@@ -1,5 +1,32 @@
 # Changelog
 
+## 4.1.0.dev3
+
+- Reject whitespace-only term identities in nested balances and local reconstruction. Preserve exact nonblank IDs and independently supported ordering checks.
+
+- Preserve missing-value changes when key multiplicity changes. Keep nested proof certificates in sealed evidence when sizing a verified handoff or a finding lookup.
+
+- `investigate --frozen DIGEST --verify --handoff` validates the pre-run freeze before calculation and after replay. Missing or changed records block the handoff.
+
+- `plan --freeze --summary` returns compact pins while retaining full private bindings. Verified summaries include source operands and references to numbered findings.
+
+- `bettong capabilities --task start` gives one compact workflow with examples for all five reconciliation profiles.
+- `bettong plan --before-revision --stage TARGET --sources DIR` copies declared inputs to private scratch and records the intended change before execution.
+
+## 4.1.0.dev2
+
+- Choose a recipe from `bettong capabilities --task index`. A separate item-unit mapping can now require each selected nested count to carry the declared unit. Missing or conflicting units block affected checks.
+- Inspect bounded JSON shapes before declaring mappings. The result contains paths and types without field values or inferred populations.
+- Cross-check local source operands before saving a private handoff. Request a bounded private summary with job pins, signed differences and gaps. Independent verification is still required.
+- Shorten the installed manual to fit a 24,000-byte command response.
+
+## 4.1.0.dev1
+
+- Freeze declared mappings and pre-run revision inputs. Save a private report after full local replay and retrieve individual findings with both pins.
+
+- Add compact profile discovery, shared declarations and ordered suites. Investigate and freshly replay a pinned plan with `--verify`, returning a private handoff.
+- Batch ordered proof questions with integrity checks. Report missing-state changes and check declared deletion-only repairs and restored bytes.
+
 ## 4.0.0
 
 - Kill and reap the second reader and proof checker even when Ctrl-C arrives during launch.

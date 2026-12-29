@@ -8,9 +8,9 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from bettong.canonical import digest_of, loads_strict, sha256_hex
+from bettong.canonical import digest_of, sha256_hex
 from bettong.errors import BlockedError
-from bettong.reconcile_rules import declaration, evaluate
+from bettong.reconcile_rules import ProofBatch, declaration, evaluate
 from bettong.store import guard_git_destination
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,6})?\Z")
@@ -40,6 +40,8 @@ def run(
     resume: str | None,
     retry: str | None,
     directory: str | None,
+    bindings: list[dict[str, Any]] | None = None,
+    case: tuple[Path, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     import os
     import stat
@@ -58,8 +60,9 @@ def run(
 
     if directory is not None or checkpoint_only or resume is not None or retry is not None:
         raise _invalid()
-    base = Path.cwd()
-    spec = loads_strict(_read(base / "reconcile.json", 65536))
+    if case is None:
+        raise _invalid()
+    base, spec = case
     fields = {
         "profile",
         "basis",
@@ -129,6 +132,8 @@ def run(
     }
     pin = digest_of(binding)
     if command == "plan":
+        if bindings is not None:
+            bindings.append(binding)
         return {
             "schema": binding["schema"],
             "plan": pin,
@@ -230,6 +235,7 @@ def run(
         ):
             raise ValueError("partition disagrees with source")
         deadline = time.monotonic() + 120
+        batch = ProofBatch(checker, environment["checker"], deadline)
 
         def proof(values: list[tuple[str, int]], method: str, report: int) -> dict[str, Any]:
             if gap_count or not values:
@@ -247,6 +253,7 @@ def run(
                 [str(report)],
                 checker,
                 environment["checker"],
+                batch=batch,
             )
             if time.monotonic() >= deadline:
                 raise BlockedError("Time limit reached.", code="budget_exceeded")
@@ -266,6 +273,7 @@ def run(
         partition_proof = proof(
             [(name, len(entries)) for name, entries in buckets.items()], "sum", len(items)
         )
+        batch.finish()
         result = {
             "schema": "bettong.threshold-census-evidence/1",
             "plan": pin,

@@ -14,7 +14,8 @@ contains only invented examples.
 ## Choose a comparison
 
 Use [group reconciliation](docs/CLI.md#reconcile-groups)
-to check exact sums, counts, means or extrema against a second file. Run
+to check exact sums, counts, means or extrema against a second file. In 4.1 development builds,
+start with `bettong capabilities --task start`. On v4.0.0, run
 `bettong capabilities --task reconciliation` for the installed guide.
 
 For an ordered search across every candidate at a timestamp, use

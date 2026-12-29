@@ -8,7 +8,8 @@ Dynamic codes propagated by a lab adapter or other caller cannot be enumerated a
 
 ## Reconcile groups
 
-Use `bettong capabilities --task reconciliation` to read the installed [recipe](../src/bettong/SKILL.md).
+In 4.1 development builds, begin with `bettong capabilities --task start`.
+On v4.0.0 or for more detail, use `bettong capabilities --task reconciliation` to read the installed [recipe](../src/bettong/SKILL.md).
 Work outside Git in a private directory. Use a proof-bearing installation. The commands operate
 on the two local files named in `reconcile.json`. The records contain a group, text ID and exact
 integer amount. The reports contain a group and an exact result. Set `claim` to sum (default), count, mean, min or max. A mean may be an exact fraction or decimal. Count checks row multiplicity independently of the amounts. Specify all expected groups and the

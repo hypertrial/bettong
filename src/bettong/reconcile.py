@@ -75,8 +75,7 @@ def _names(value: Any, maximum: int) -> bool:
     )
 
 
-def _specification(base: Path, *, structure: bool) -> Document:
-    spec = loads_strict(_read(base / "reconcile.json", 65536))
+def _specification(spec: Document, *, structure: bool) -> Document:
     if not isinstance(spec, dict) or spec.keys() - {
         "records",
         "reports",
@@ -366,6 +365,7 @@ def _calculate(
 ) -> Document:
     results: Document = {}
     deadline = time.monotonic() + 120
+    batch = reconcile_rules.ProofBatch(checker, binding["environment"]["checker"], deadline)
     for group, source in groups.items():
         if time.monotonic() >= deadline:
             raise BlockedError("Time limit reached.", code="budget_exceeded")
@@ -385,6 +385,7 @@ def _calculate(
                 checker,
                 binding["environment"]["checker"],
                 cached=None if cached is None else cached[group],
+                batch=batch,
             )
         except ValueError:
             raise BlockedError(
@@ -393,6 +394,10 @@ def _calculate(
                 next_action="Check the pinned installation and the certificate.",
             ) from None
         results[group] = result
+    try:
+        batch.finish()
+    except ValueError:
+        raise BlockedError("The proof was not accepted.", code="reconciliation_unverified") from None
     if time.monotonic() >= deadline:
         raise BlockedError("Time limit reached.", code="budget_exceeded")
     return results
@@ -411,14 +416,27 @@ def _asset(root: Path, digest: str) -> Document:
         return data
 
 
-def _save(root: Path, document: Document) -> str:
-    if len(canonical_json_bytes(document)) > _MAX_ASSET:
+def _save(root: Path, document: Document | bytes) -> str:
+    payload = document if isinstance(document, bytes) else canonical_json_bytes(document)
+    if len(payload) > _MAX_ASSET:
         raise BlockedError("Evidence limit reached.", code="budget_exceeded")
     # Only open a writer on a new store. Never sweep an existing investigation's scratch.
-    digest = digest_of(document)
+    digest = sha256_hex(payload)
     folder = root / digest
+
+    def validate() -> None:
+        if isinstance(document, bytes):
+            with Store(folder, readonly=True) as store:
+                raw = folder / "raw"
+                if raw.is_symlink() or _read(raw / digest, _MAX_ASSET) != payload:
+                    raise _mismatch()
+                if store.raw_path(digest) != raw / digest:
+                    raise _mismatch()
+        else:
+            _asset(folder, digest)
+
     if folder.exists():
-        _asset(folder, digest)
+        validate()
         return digest
     # Only the invocation's own temporary directory is disposable. A competing
     # publisher may already have installed the same immutable object.
@@ -426,14 +444,21 @@ def _save(root: Path, document: Document) -> str:
         staging = Path(temporary) / "store"
         staging.mkdir(mode=0o700)
         with Store(staging, max_total_bytes=_MAX_ASSET) as store:
-            if store.put_asset(document) != digest:
+            stored = (
+                store.ingest_stream([document])[0]
+                if isinstance(document, bytes)
+                else store.put_asset(document)
+            )
+            if stored != digest:
                 raise _mismatch()
+            path = staging / ("raw" if isinstance(document, bytes) else "assets")
+            (path / (digest if isinstance(document, bytes) else digest + ".json")).chmod(0o600)
         try:
             staging.rename(folder)
         except OSError:
             if not folder.exists():
                 raise
-            _asset(folder, digest)
+            validate()
     return digest
 
 
@@ -528,6 +553,9 @@ def run(
     resume: str | None = None,
     retry: str | None = None,
     directory: str | None = None,
+    bindings: list[dict[str, Any]] | None = None,
+    job: tuple[str, Document] | None = None,
+    for_handoff: bool = False,
 ) -> Document:
     """Inspect, pin, investigate or replay a private case in the current directory."""
     if (
@@ -546,11 +574,42 @@ def run(
         base = base / directory
         if base.is_symlink() or not base.is_dir():
             raise _invalid()
-    candidate = loads_strict(_read(base / "reconcile.json", 65536))
-    if isinstance(candidate, dict) and candidate.get("profile") == "threshold-census":
-        from bettong.reconcile_census import run as run_census
+    if job is None:
+        candidate = loads_strict(_read(base / "reconcile.json", 65536))
+        if bindings is not None and isinstance(candidate, dict):
+            bindings.append(candidate.copy())
+    else:
+        folder, candidate = job
+        if directory is not None or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", folder):
+            raise _invalid()
+        base = base / folder
+        if base.is_symlink() or not base.is_dir():
+            raise _invalid()
+        candidate = candidate.copy()
+    if not isinstance(candidate, dict):
+        raise _invalid()
+    profile = candidate.get("profile")
+    if profile == "suite":
+        from bettong.reconcile_suite import suite
 
-        return run_census(
+        if (
+            job is not None
+            or directory is not None
+            or checkpoint_only
+            or resume is not None
+            or retry is not None
+        ):
+            raise _invalid()
+        return suite(candidate, command, plan, evidence, details, bindings, for_handoff=for_handoff)
+    if profile in ("threshold-census", "keyed-revision", "nested-balance"):
+        from bettong import reconcile_balance, reconcile_census, reconcile_revision
+
+        handler = {
+            "threshold-census": reconcile_census.run,
+            "keyed-revision": reconcile_revision.run,
+            "nested-balance": reconcile_balance.run,
+        }[profile]
+        result = handler(
             command,
             plan=plan,
             evidence=evidence,
@@ -559,34 +618,15 @@ def run(
             resume=resume,
             retry=retry,
             directory=directory,
+            case=(base, candidate),
+            bindings=bindings,
         )
-    if isinstance(candidate, dict) and candidate.get("profile") == "keyed-revision":
-        from bettong.reconcile_revision import run as run_revision
+        if for_handoff and details and command == "verify" and result["schema"] == "bettong.nested-balance/1":
+            from bettong.reconcile_handoff import project_nested
 
-        return run_revision(
-            command,
-            plan=plan,
-            evidence=evidence,
-            details=details,
-            checkpoint_only=checkpoint_only,
-            resume=resume,
-            retry=retry,
-            directory=directory,
-        )
-    if isinstance(candidate, dict) and candidate.get("profile") == "nested-balance":
-        from bettong.reconcile_balance import run as run_balance
-
-        return run_balance(
-            command,
-            plan=plan,
-            evidence=evidence,
-            details=details,
-            checkpoint_only=checkpoint_only,
-            resume=resume,
-            retry=retry,
-            directory=directory,
-        )
-    spec = _specification(base, structure=command == "inspect")
+            return project_nested(result)
+        return result
+    spec = _specification(candidate, structure=command == "inspect")
     originals = {k: _read(base / spec[k], _MAX_FILE) for k in ("records", "reports")}
     inputs = {k: _content(spec, k, v) for k, v in originals.items()}
     exports = {k: _read(base / ex["file"], _MAX_FILE) for k, ex in spec["exports"].items()}
@@ -627,6 +667,8 @@ def run(
     }
     pin = digest_of(binding)
     if command == "plan":
+        if bindings is not None:
+            bindings.append(binding)
         return {
             "schema": binding["schema"],
             "plan": pin,

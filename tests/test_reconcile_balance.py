@@ -354,6 +354,7 @@ def test_checker_overrun_rejects_result_before_next_relation(case, monkeypatch):
         return [True] * len(questions)
 
     monkeypatch.setattr(reconcile_balance, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr("bettong.reconcile_rules.time", reconcile_balance.time)
     monkeypatch.setattr(reconcile_balance, "check_lines", slow_check)
     refused("budget_exceeded", "investigate", plan=reconcile.run("plan")["plan"])
     assert calls == [60]
@@ -479,3 +480,230 @@ def test_single_file_array_uses_ordinal_and_compact_details(grouped):
     assert all(
         set(unit) == {"group", "locator", "gaps", "inequality", "balance"} for unit in units(result).values()
     )
+
+
+def test_explicit_document_roster_for_batch(grouped):
+    from bettong.reconcile_suite import investigate_verified
+
+    spec, calls = grouped
+    spec["document_groups"] = spec.pop("parents")[0]["groups"]
+    Path("reconcile.json").write_text(json.dumps(spec))
+    pin = reconcile.run("plan")["plan"]
+    result = investigate_verified(pin, True)
+    assert result["parents"] and len(calls) == 2 and calls[0] == calls[1]
+    assert result["proof"]["verified"] > 0
+    spec["parents"] = []
+    Path("reconcile.json").write_text(json.dumps(spec))
+    refused("reconciliation_invalid", "plan")
+
+
+def test_private_report_retains_exact_terms_and_positions(case):
+    from bettong.reconcile_handoff import finding, freeze
+    from bettong.reconcile_suite import investigate_verified
+
+    pin = freeze(False)["plan"]
+    response = investigate_verified(pin, True, handoff=True)
+    assert response["findings"] == 2
+    unit = finding(pin, response["evidence"], "0")["finding"]
+    assert unit["group"] == "A"
+    assert unit["start"][0]["locator"][-2:] == [1, "count"]
+    assert unit["balance"]["difference"] == "0"
+    assert "milestones" in Path(response["report"]["path"]).read_text()
+
+
+@pytest.mark.parametrize(
+    "part,index,position", [("milestones", 0, 1), ("milestones", 1, 0), ("reasons", 0, 1)]
+)
+@pytest.mark.parametrize("invalid", [None, 42, "boxes", "absent"])
+def test_scoped_item_units_pause_before_calculation(case, part, index, position, invalid):
+    from bettong.reconcile_suite import investigate_verified
+
+    source, spec, calls = case
+    spec["mapping"].update(item_unit_field="measure", item_unit_value="crates")
+    p = source["studies"][0]["flow"]["periods"][0]
+    for row in p["milestones"] + p["reasons"]:
+        for entry in row["items"]:
+            entry["measure"] = "crates"
+    write_source(source)
+    write_spec(spec)
+    pin = reconcile.run("plan")["plan"]
+    target = p[part][index]["items"][position]
+    assert target["group"] == "A"
+    if invalid == "absent":
+        del target["measure"]
+    else:
+        target["measure"] = invalid
+    write_source(source)
+    refused("reconciliation_mismatch", "investigate", plan=pin)
+    assert not calls
+    new = reconcile.run("plan")["plan"]
+    data = investigate_verified(new, True, handoff=True)
+    a, b = data["parents"][0]["units"]
+    assert a["inequality"][0] == ("SAT" if part == "reasons" else "UNKNOWN")
+    assert a["balance"] == ["UNKNOWN", None]
+    assert a["gaps"][0]["locator"][-5:] == [part, index, "items", position, "measure"]
+    assert b["balance"][0] == b["inequality"][0] == "SAT"
+    assert data["proof"]["verified"] == (3 if part == "reasons" else 2)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"item_unit_field": "units"},
+        {"item_unit_value": "kg"},
+        {"item_unit_field": "count", "item_unit_value": "kg"},
+    ],
+)
+def test_unit_roles_must_be_complete_and_distinct(case, fields):
+    _, spec, _ = case
+    spec["mapping"].update(fields)
+    write_spec(spec)
+    refused("reconciliation_invalid", "plan")
+
+
+def test_batch_summary_keeps_operands_and_addresses_original_findings(grouped):
+    from bettong.reconcile_handoff import finding
+    from bettong.reconcile_suite import investigate_verified
+
+    pin = reconcile.run("plan")["plan"]
+    result = investigate_verified(pin, False, handoff=True, summary=True)
+    entry = next(row for row in result["preview"] if row.get("group") == "A" and row["locator"][0] == 1)
+    assert entry["start"] == ["10"] and entry["end"] == ["7"]
+    assert [row[1] for row in entry["terms"]] == ["2"]
+    assert entry["end+terms-start"] == ["UNSAT", "-1"]
+    full = finding(pin, result["evidence"], str(entry["index"]))["finding"]
+    assert full["terms"][0]["value"] == "2" and full["terms"][0]["locator"][0] == 1
+    assert full["locator"] == entry["locator"]
+    assert "questions" not in full["balance"]
+    assert result["omitted_entries"] == 0
+
+
+def test_handoff_cannot_use_an_unbound_batch_asset(grouped, monkeypatch):
+    from bettong.reconcile_handoff import record, with_operands
+
+    pin, result = investigate()
+    fresh = reconcile.run("verify", plan=pin, evidence=result["evidence"], details=True)
+    binding = record(pin)
+    actual_asset = reconcile._asset
+
+    def changed(*args):
+        asset = actual_asset(*args)
+        asset["parents"][0]["units"][0]["group"] = "swapped"
+        return asset
+
+    monkeypatch.setattr(reconcile, "_asset", changed)
+    with pytest.raises(BettongError):
+        with_operands(binding, fresh)
+
+
+def test_multi_batch_handoff_budget_excludes_sealed_certificates(grouped, monkeypatch):
+    from bettong.canonical import canonical_json_bytes
+    from bettong.reconcile_handoff import record, with_operands
+
+    spec, _ = grouped
+    jobs = []
+    for name in ("alpha", "beta", "gamma"):
+        folder = Path(name)
+        folder.mkdir()
+        for source in spec["source"]:
+            (folder / source).write_bytes(Path(source).read_bytes())
+        jobs.append({"dir": name, "spec": spec})
+    write_spec({"profile": "suite", "jobs": jobs})
+    pin, result = investigate()
+    fresh = reconcile.run("verify", plan=pin, evidence=result["evidence"], details=True)
+    bindings = record(pin)
+    actual = with_operands(bindings, fresh)
+    projected = sum(len(canonical_json_bytes(job)) for job in actual["jobs"])
+    largest = 0
+    full = 0
+    for desc, job in zip(jobs, fresh["jobs"], strict=True):
+        folder = Path.cwd() / desc["dir"] / (".bettong-" + job["plan"]) / job["evidence"]
+        asset = reconcile._asset(folder, job["evidence"])
+        largest = max(largest, len(canonical_json_bytes(asset)))
+        full += len(canonical_json_bytes(job | {"parents": asset["parents"]}))
+    limit = max(largest, projected)
+    assert full > limit
+    monkeypatch.setattr(reconcile, "_MAX_ASSET", limit)
+    assert with_operands(bindings, fresh) == actual
+    for job in actual["jobs"]:
+        unit = job["parents"][0]["units"][0]
+        assert unit["start"] and unit["terms"]
+        assert "questions" not in unit["balance"] and "decision" not in unit["inequality"]
+
+
+def test_scalar_suite_projects_before_budget_for_verified_finding(case, monkeypatch):
+    from bettong.canonical import canonical_json_bytes
+    from bettong.reconcile_handoff import finding
+    from bettong.reconcile_suite import investigate_verified
+
+    _, spec, _ = case
+    jobs = []
+    for name in ("alpha", "beta", "gamma"):
+        folder = Path(name)
+        folder.mkdir()
+        (folder / spec["source"]).write_bytes(Path(spec["source"]).read_bytes())
+        jobs.append({"dir": name, "spec": spec})
+    write_spec({"profile": "suite", "jobs": jobs})
+    pin, result = investigate()
+    options = {"plan": pin, "evidence": result["evidence"], "details": True}
+    full = reconcile.run("verify", **options)
+    compact = reconcile.run("verify", **options, for_handoff=True)
+    projected = sum(len(canonical_json_bytes(job)) for job in compact["jobs"])
+    largest = max(
+        (
+            Path.cwd()
+            / d["dir"]
+            / (".bettong-" + j["plan"])
+            / j["evidence"]
+            / "assets"
+            / (j["evidence"] + ".json")
+        )
+        .stat()
+        .st_size
+        for d, j in zip(jobs, full["jobs"], strict=True)
+    )
+    limit = max(largest, projected)
+    assert limit < sum(len(canonical_json_bytes(job)) for job in full["jobs"])
+    assert full["jobs"][0]["parents"][0]["units"][0]["balance"]["questions"]
+    monkeypatch.setattr(reconcile, "_MAX_ASSET", limit)
+    refused("budget_exceeded", "verify", **options)
+    brief = investigate_verified(pin, True)
+    assert brief["mode"] == "replayed" and len(brief["jobs"]) == 3
+    assert brief["jobs"][0]["parents"][0]["units"][0]["balance"] == ["SAT", "0"]
+    selected = finding(pin, result["evidence"], "0")["finding"]
+    assert "questions" not in selected["balance"] and selected["start"] and selected["terms"]
+
+
+@pytest.mark.parametrize("identity", ["", " ", "\t", "\u00a0", " \u2003 ", "withdrawn", " withdrawn "])
+def test_term_identity_is_nonblank_distinct_and_exact(case, identity):
+    from bettong.reconcile_crossbalance import check
+    from bettong.reconcile_suite import investigate_verified
+
+    source, _, _ = case
+    periods = source["studies"][0]["flow"]["periods"]
+    periods[0]["reasons"].append({"id": identity, "items": [item("A", 0), item("B", 0)]})
+    periods.append(period())
+    write_source(source)
+    bindings = []
+    pin = reconcile.run("plan", bindings=bindings)["plan"]
+    data = investigate_verified(pin, False, handoff=True, summary=True)
+    valid = identity == " withdrawn "
+    assert data["verified"] == (8 if valid else 6)
+    assert data["local_crosscheck"] == "matched" and data["independent_review"] == "pending"
+    replay = reconcile.run("verify", plan=pin, evidence=data["evidence"], details=True)
+    check(Path.cwd(), bindings[-1], replay)
+    for (loc, _), unit in units(replay).items():
+        assert unit["inequality"]["verdict"] == "SAT"
+        if loc[-1] == 1 or valid:
+            assert unit["balance"]["verdict"] == "SAT" and not unit["gaps"]
+            if loc[-1] == 0:
+                assert [term["id"] for term in unit["terms"]] == ["withdrawn", identity]
+        else:
+            assert [g["reason"] for g in unit["gaps"]] == ["term_identity"]
+            assert unit["balance"]["verdict"] == "UNKNOWN"
+            assert unit["balance"]["proof"] == "inapplicable"
+            assert not unit["balance"].get("questions")
+    forged = copy.deepcopy(replay)
+    forged["parents"][0]["units"][0]["balance"]["verdict"] = "UNKNOWN" if valid else "SAT"
+    with pytest.raises(ValueError):
+        check(Path.cwd(), bindings[-1], forged)

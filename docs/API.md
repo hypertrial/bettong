@@ -47,7 +47,7 @@ A population search alone does not establish a proof of raw source extraction.
 
 ### `__version__`
 
-The package version, `"4.0.0"`. It matches the version in `pyproject.toml`.
+The package version, `"4.1.0.dev3"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -2723,3 +2723,100 @@ decoded rows and verdicts are unchanged.
 The checkpoint pins the agreed records and the evidence pins the decisions and questions.
 A proof establishes arithmetic on those operands. Source interpretation, independent findings and
 qualification remain separate. Existing lab APIs and promotion requirements are unchanged.
+
+
+## Private reconciliation in 4.1 development builds
+
+`bettong capabilities --task tables|balance|census|revision|suite` returns a short profile recipe.
+Use `bettong capabilities --task start` for a single response with all five examples and a shared workflow, or `bettong capabilities --task index` to choose a single installed recipe. The full installed guide remains available with `--task reconciliation`. See [the installed recipes](../src/bettong/SKILL.md).
+
+`bettong plan --details` expands individual suite plans. Use `bettong plan --freeze --summary` for a `bettong.plan-receipt/1` with the plan, ordered child pins for suites,
+freeze descriptor and replay workflow. Retain the full private freeze and pin its digest outside the store.
+This option cannot be combined with details or pre-run revision staging.
+Pass both external pins to `bettong investigate --plan P --frozen F --verify --handoff --summary`.
+The optional `--frozen F` requires a saved, private matching receipt before calculation and after fresh replay.
+It cannot establish the history of the files or the operator's authority. The pre-run receipt must be retained
+externally. Without this option, the handoff can still create a copy of the bindings after calculation. The investigation summary includes
+zero-based indexes into the saved report. Table operands start with their source ordinal. Use the complete
+report for every omitted entry and keep child evidence for independent verification.
+A suite binds the ordered child plans and complete
+manifest in one digest. Shared fields are explicit, shallow and disjoint. Each job has a unique direct child
+directory. The limits are eight jobs, 64 KiB of declaration, 8 MiB per asset and 8 MiB of combined child
+results. Individual limits still apply. Use the same private directory and preserve every child store.
+
+`bettong investigate --plan PLAN --verify` saves local evidence then freshly reruns the readers, calculations
+and eligible proofs. It excludes checkpoint, resume and retry modes. A success returns a compact `bettong.reconciliation-handoff/1` with
+pending review. With `--details`, the handoff includes private findings. Nested pairs contain verdict and
+signed difference in that order. Census checks cover population, total sum, partition count and each category's
+count and sum. Original files, declarations, approved installation and both pins are needed for offline
+`bettong verify --plan PLAN --evidence EVIDENCE --details`. Local checks cannot promote a result.
+
+Each proof batch contains at most 64 questions and 512 KiB, within the original calculation deadline.
+The bundled checker echoes each claim and question ordinal and exact question. Missing, rejected, reordered
+or altered responses block the pass. There is no cross-pass cache. Use the original installation for older pins.
+Keyed revision checks can verify a declared deletion-only correction and the restored bytes without running
+untrusted programs. Missing-state transitions remain visible even for inconclusive value comparisons.
+
+
+### Private records and individual findings
+
+Use `bettong plan --freeze` to save a `bettong.reconciliation-freeze/1` asset in the private store.
+It contains the declaration, expanded bindings, source digests and current plan. Suite bindings follow
+manifest order. The returned `freeze` has a relative path and SHA-256. Retain both and the plan digest
+externally. All commands validate the current inputs. A receipt never supplies the trusted plan.
+
+For keyed revisions, add a nonblank `change` statement with intended scope to the initial declaration.
+Before running any code, use `bettong plan --before-revision` with the original program, its declared
+digest and all edition sources. No outputs or restored copy are needed yet. Keep the resulting private
+`bettong.before-revision/1` record. After the authorized disposable run and restoration, add its externally
+retained `before` digest to the same declaration together with any optional `repair`. The final plan and
+replay require the matching record and unchanged original, sources, population, policy and planned names.
+The operator and independent reviewer remain responsible for establishing authority and chronology.
+For a key present in both tables, `changed_missing_state` records a change in the number of empty
+values, including when a duplicate appears or disappears. Population gaps and unknown values remain separate.
+
+For edition sources in a direct child directory use `bettong plan --before-revision --stage TARGET --sources DIR`.
+Place the declaration and original program in the current private directory outside Git. TARGET must be a
+new direct child. DIR must already exist. Use plain names. This copies only the declared sources, program
+and declaration, creates a working copy named by `restored`, and returns a receipt path relative to the
+invocation directory. It never executes the program. Continue the disposable work in TARGET. On failure
+keep originals intact and use a new target for a new attempt. Never trust a receipt without its external pin.
+
+Add `--handoff` to `investigate --verify` to generate a deterministic private text report after fresh
+replay. It returns `report` and `freeze` paths and SHA-256 values plus a finding count. Only an explicit
+pre-run freeze establishes a record before calculation. The report includes sensitive source values,
+locations, checks, limitations and the independent review task. Keep the entire private store. Each asset
+is limited to 8 MiB. A failed report write does not invalidate already sealed evidence. Retain failures.
+
+Use `bettong verify --plan PLAN --evidence EVIDENCE --finding N` for one authorized private finding after
+complete fresh replay. Use `--details` separately for all results. The `bettong.reconciliation-finding/1`
+response binds the index to both pins and the job. Indexes start at zero in report order, across jobs.
+Tables sort by group. Nested parents and units retain extraction order, including parent gaps.
+The census lists the population, sorted buckets and then source rows. Each revision edition lists source,
+proposed and repaired tables followed by source updates. An absent index is an error.
+
+### Structure discovery and private summaries
+
+Use `bettong inspect --structure a.json b.json` before declaring mappings. The ordered files list includes
+source digests. Each path lists observed types. A null path component denotes an array item. Missing lists
+zero-based file positions with an absent field or unavailable ancestor, including within-file variation.
+Variants identify files with a narrower set of types. Field names and paths can be sensitive. This command
+does not extract values or infer a population. It accepts up to 32 distinct local JSON names, 2 MiB total,
+100,000 nodes, 16 levels, 2,048 paths and 20,000 bytes of default JSON data. Exceeding a limit stops discovery.
+
+Every saved handoff requires successful local reconstruction from the pinned sources after fresh proof replay.
+This uses the installed readers and a separate calculation. It cannot provide independent acceptance.
+Use `bettong investigate --plan PLAN --verify --handoff --summary` in an authorized private session for
+`bettong.reconciliation-summary/1`. The output includes all job pins, verdict counts and an indexed preview.
+Check `omitted_entries` and consult the report for the full record, including valid census rows. Revision
+restoration notes have no finding index. Omit `--summary` to suppress the private preview. Use `--details`
+instead for expanded private results. Output limits refer to default JSON formatting.
+
+
+Within each period, term IDs must be distinct and nonblank. Keep padding on valid IDs. Blank or
+duplicate IDs leave the balance unknown without blocking a separately supported inequality.
+
+For nested balances, `mapping.item_unit_field` and `mapping.item_unit_value` form an optional pair.
+When supplied, every selected milestone and term item must contain that exact text unit. A missing or
+incompatible item unit prevents calculation of the affected relation. The separate parent-level
+`unit_field` and `unit_value` check a parent unit when present. Declare both pairs when both apply.
