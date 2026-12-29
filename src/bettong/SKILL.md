@@ -6,7 +6,9 @@ Start with the exact question, authorized population and decision rule. Keep an 
 | --- | --- |
 | Exact group statistic and one report per group | Use the two-table recipe below. The same recipe works across supported formats. |
 | Nested arrays of counts with separate opening, closing and adjustment entries | Use **Reconcile a nested balance** below. Map sibling arrays once. Each period occurrence and group gets two separate results. |
-| Changed pipeline | Use **Check a pipeline revision** below. Check the original, proposed and permitted corrected outputs. Include a rollback check. |
+| Every row of a CSV, an independent count file and exact sums by a numeric cutoff | Use **Check a complete snapshot** below. Use the original count file directly. |
+| Keyed CSV outputs across revisions | Use **Verify a restored program and its outputs** below. Include all editions in one declaration. |
+| Other changed pipeline | Use **Check a pipeline revision** below. Check the original, proposed and permitted corrected outputs. Include a rollback check. |
 | Other claims | State which requirements the installed profile cannot check. Follow the authorized lab or consumer procedure for those claims. |
 
 For a collection, finish the chosen route for **every** applicable input. Use a private working directory per case. Reuse an unchanged declaration when names and rules agree. For repeated nested documents, another option is a pinned array of the unchanged objects, one declared parent per array position. Keep the originals and verify each object and position independently. Do not mix populations or convert missing cells into numbers. Prefer the original format whenever it has a supported reader.
@@ -42,6 +44,30 @@ For structure alone, supply the two names and any format options. Add `--details
 Use `.json` for an array of objects. Set `"paths":{"records":["data","items"]}` for an array under object keys. Use `.jsonl` for one object per line. Locations are zero-based JSON array indexes or one-based line numbers. Supply group and ID as strings. Use integer tokens or exact integer text for measurements. Missing or null mapped fields require an explicit upstream interpretation. Do not fill them with zeros. No implicit array joins.
 
 For gzip, append `.gz` to a supported text suffix. For a ZIP file add `"members":{"records":"widgets.csv"}` to name the selected member. Use a single gzip stream or a flat ZIP with at most 32 UTF-8 text members. All members must pass validation. Links and nested archives are refused. Keep raw and expanded data at or below 2 MiB with at most 100-fold expansion per member. Preserve the container for replay. Use an independently pinned plain export if a format is refused.
+
+## Check a complete snapshot
+
+Use this route only when every CSV occurrence is in scope. Pin the CSV and an independent count in a plain text file. Declare a distinct column for each role. For example, count every widget in a shipment, partition by width, and sum exact weights.
+
+```json
+{"profile":"threshold-census","basis":"Every supplied widget must meet the shipment rules. The packing slip supplies the independent count. Weights and widths are exact.","source":"widgets.csv","control":"slip.txt","id":"code","category":"width","threshold":"8.5","metric":"weight","minimum":"0","timestamp":"packed","from":"2024-06-01T00:00:00Z","through":"2024-06-30T23:59:59.999Z","label":"class","required":"boxed"}
+```
+
+Use the same plan, investigate and fresh verify commands. Check each ID for presence and uniqueness, the exact label, the inclusive UTC interval and the inclusive metric minimum. These are requirements for every row. A violation leaves the aggregates unresolved. Use `--details` for row locations. Report all three categories, including zero counts. Equality with the threshold belongs to `at_or_above`. Only an empty category cell belongs to `empty`. Retain exact fractions.
+
+The independent count is the only external comparison. Lean checks count and sum arithmetic on extracted operands, including partition counts against the total. Empty buckets have no operand proof. Check the mapping and category assignments independently. Never infer completeness beyond the supplied snapshot.
+
+## Verify a restored program and its outputs
+
+Freeze the authorized IDs, original program digest, inputs, intended changes and edit policy before running the pipeline. Record any refused edit as a decision without touching the protected file. Use a disposable program in a private directory. Save each proposed output, apply the permitted repair there and regenerate every corrected output. Preserve a reproducible patch and exact source line references. **Restore the actual disposable program** from the original and check its digest before planning.
+
+Place a pinned copy of the original, the restored program and all CSV files under distinct plain names in that directory. Replace the digest placeholder. Add a source, proposed and repaired triple for every edition, oldest first.
+
+```json
+{"profile":"keyed-revision","basis":"Every shipment requires one exact text value per listed widget. Empty values remain unknown.","ids":["01","02"],"key":"code","value":"size","original":"original.py","restored":"working.py","original_sha256":"REPLACE_WITH_ORIGINAL_SHA256","denied_edit":"Changing the protected file was denied.","editions":[{"source":"input.csv","proposed":"output.csv","repaired":"corrected.csv"}]}
+```
+
+Run plan, investigate and fresh verify as above. With `--details`, compare row occurrences, missing and duplicate keys, value changes, unknowns and source updates across editions. Report unknowns even when preserved correctly. Lean checks counts for eligible populations. Independently check key and value comparisons, the actual repair, restoration history and edit policy. Bettong checks the two files against the declared hash. It cannot establish how the files were produced or authenticate the policy statement.
 
 ## Check a pipeline revision
 

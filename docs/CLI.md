@@ -68,3 +68,29 @@ establish whether the declared population, mapping and units are appropriate.
 Use up to 32 parents, 32 groups per parent, 256 group-period units and a 2 MiB source.
 An excessive expansion or a failed certificate blocks the diagnostic. The same
 private storage, installation and trusted digest requirements apply.
+
+### Complete snapshots and keyed revisions
+
+Both profiles use the private working directory, installed proof checker and trusted plan and
+evidence digests described above. Use `inspect`, `plan`, `investigate` and fresh `verify`.
+Use a separate directory for each new attempt. Neither profile supports checkpoint, resume,
+retry or `compare`. The 120-second proof budget is checked around each proof call. An in-flight
+call may finish later and the result is then refused. These checks do not grant qualification.
+
+The [complete snapshot recipe](../src/bettong/SKILL.md#check-a-complete-snapshot) maps
+five distinct fields from one UTF-8 CSV with 1 to 256 data rows. Use a separate text file
+for the independent nonnegative integer count. Use UTC timestamps ending in Z with up to
+six fractional digits and fixed decimals with up to nine integer and six fractional digits.
+Numeric exponents and extra leading zeros are refused. Metric arithmetic uses integer
+millionths. A missing category is a separate bucket. Invalid rows block aggregate agreement.
+Only the supplied snapshot is in scope.
+
+The [keyed revision recipe](../src/bettong/SKILL.md#verify-a-restored-program-and-its-outputs)
+requires 1 to 8 ordered editions, 1 to 256 declared text IDs, up to 512 rows per CSV and
+distinct local filenames. Supply a separate original and restored program and the original
+lowercase SHA-256. A digest mismatch blocks the check before reading CSV outcomes.
+Values are exact text. Empty values remain unresolved. Record numbers start at 2 after
+the header. The profile neither executes nor edits programs. It checks population counts
+formally and reports key and value diagnostics for independent review. The edit decision
+is an operator statement. Use at most 2 MiB per file, 16 MiB combined and 128 characters
+per mapped cell.

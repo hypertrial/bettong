@@ -547,6 +547,32 @@ def run(
         if base.is_symlink() or not base.is_dir():
             raise _invalid()
     candidate = loads_strict(_read(base / "reconcile.json", 65536))
+    if isinstance(candidate, dict) and candidate.get("profile") == "threshold-census":
+        from bettong.reconcile_census import run as run_census
+
+        return run_census(
+            command,
+            plan=plan,
+            evidence=evidence,
+            details=details,
+            checkpoint_only=checkpoint_only,
+            resume=resume,
+            retry=retry,
+            directory=directory,
+        )
+    if isinstance(candidate, dict) and candidate.get("profile") == "keyed-revision":
+        from bettong.reconcile_revision import run as run_revision
+
+        return run_revision(
+            command,
+            plan=plan,
+            evidence=evidence,
+            details=details,
+            checkpoint_only=checkpoint_only,
+            resume=resume,
+            retry=retry,
+            directory=directory,
+        )
     if isinstance(candidate, dict) and candidate.get("profile") == "nested-balance":
         from bettong.reconcile_balance import run as run_balance
 
