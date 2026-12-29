@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bettong"
-version = "4.0.0.dev2"
+version = "4.0.0"
 description = "Agent-operated harness for frozen, exact, replayable data investigations."
 readme = "README.md"
 license = "MIT"
@@ -17,8 +17,8 @@ dependencies = [
 
 [project.urls]
 Source = "https://github.com/hypertrial/bettong"
-Documentation = "https://github.com/hypertrial/bettong/tree/v3.0.0/docs"
-Changelog = "https://github.com/hypertrial/bettong/blob/v3.0.0/CHANGELOG.md"
+Documentation = "https://github.com/hypertrial/bettong/tree/v4.0.0/docs"
+Changelog = "https://github.com/hypertrial/bettong/blob/v4.0.0/CHANGELOG.md"
 Issues = "https://github.com/hypertrial/bettong/issues"
 
 [project.optional-dependencies]

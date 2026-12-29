@@ -546,6 +546,20 @@ def run(
         base = base / directory
         if base.is_symlink() or not base.is_dir():
             raise _invalid()
+    candidate = loads_strict(_read(base / "reconcile.json", 65536))
+    if isinstance(candidate, dict) and candidate.get("profile") == "nested-balance":
+        from bettong.reconcile_balance import run as run_balance
+
+        return run_balance(
+            command,
+            plan=plan,
+            evidence=evidence,
+            details=details,
+            checkpoint_only=checkpoint_only,
+            resume=resume,
+            retry=retry,
+            directory=directory,
+        )
     spec = _specification(base, structure=command == "inspect")
     originals = {k: _read(base / spec[k], _MAX_FILE) for k in ("records", "reports")}
     inputs = {k: _content(spec, k, v) for k, v in originals.items()}

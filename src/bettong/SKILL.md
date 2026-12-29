@@ -41,3 +41,15 @@ For canonical text-only Parquet supply `"exports":{"records":{"file":"agreed.csv
 ## Choose a group calculation
 
 The default claim is an exact sum. To check a different claim, declare "claim" as "count", "min", "max" or "mean" before planning. The report's total column holds that statistic. Count checks the number of records and does not check the amount values. All claims still require the declared ID population. Means of integer records can be reported as exact integer, decimal or fraction text. For rounded or weighted reports use a declared lab rule with explicit precision, units and denominator. Do not select a different claim after seeing a discrepancy.
+
+## Reconcile a nested balance
+
+For a bounded nested JSON document, declare `"profile":"nested-balance"`, one plain `.json` source, a basis for exact counts and the complete parent paths and expected group IDs before planning. Parent paths contain object keys and zero-based array indexes. Each array occurrence must be declared; extra occurrences are reported. Configure every source field and both milestone selectors. For example, with an invented `flow` object in each object of a `batches` array:
+
+```json
+{"profile":"nested-balance","source":"flow.json","basis":"The declared groups and exact whole-item counts are required for every batch.","parents":[{"path":["batches",0],"groups":["A","B"]}],"mapping":{"parent_path":["flow"],"groups":"groups","group_id":"id","periods":"periods","milestones":"milestones","milestone_kind":"kind","start":"opened","end":"closed","milestone_items":"items","terms":"reasons","term_id":"id","term_items":"items","item_group":"group","value":"count","unit_field":"units","unit_value":"items"}}
+```
+
+The optional unit field and value must be supplied together. An absent unit field is permitted; a conflicting present value blocks the affected checks. Values must be nonnegative integer strings. Group and term IDs are exact text. Every declared group must appear once in the parent and once in each selected milestone and each supplied term. Sibling arrays are matched by group ID, never by position. Empty or absent terms make the balance check inapplicable. Missing, malformed, duplicate or extra entries produce gaps; they are not zero. Each period occurrence is separate.
+
+Use the same `inspect`, `plan`, `investigate` and fresh `verify` commands above. With `--details`, each unit includes locators and independent results for `end <= start` and `end + sum(terms) = start`. The balance difference is `end + sum(terms) - start`. Lean checks each decisive relation; source interpretation and population completeness still need an independent verifier. The profile does not support checkpoints, retry or comparison. Keep the pinned source and private evidence. Limits are 2 MiB per source, 256 group-period units and bounded arrays; larger cases require a separately planned export.

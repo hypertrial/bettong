@@ -48,3 +48,23 @@ calculation. Malformed input, changed dependencies and damaged stored objects ca
 `reconciliation_invalid`, `reconciliation_mismatch` or `object_corrupt`. Missing checker, timeout,
 process failure and rejection halt the operation without accepting a result. Restore pinned
 prerequisites and validate the checkpoint before resuming.
+
+### Nested balances
+
+Use the [nested balance recipe](../src/bettong/SKILL.md#reconcile-a-nested-balance)
+to map one JSON document by parent path, period occurrence and exact group ID.
+Declare the expected groups for each parent and the basis for using exact counts.
+Inspect reports the input size. Plan freezes the mapping and source. Investigate saves
+one evidence record. Verify reads the original document and checks the proofs again.
+Checkpoints, retries and comparison are unavailable for this profile.
+
+Each unit has two separate checks. The ending count must be at most the starting count.
+When terms are supplied, their sum plus the ending count must equal the starting count.
+The signed difference is that sum plus the ending count minus the starting count.
+Absent or empty terms make the second check inapplicable. Incomplete terms leave it
+unresolved. Details include source positions and gaps. Independent review must still
+establish whether the declared population, mapping and units are appropriate.
+
+Use up to 32 parents, 32 groups per parent, 256 group-period units and a 2 MiB source.
+An excessive expansion or a failed certificate blocks the diagnostic. The same
+private storage, installation and trusted digest requirements apply.
