@@ -305,3 +305,67 @@ def test_nested_profile_refuses_directory_verification(case):
             directory="old",
         )
     assert error.value.code == "reconciliation_invalid"
+
+
+@pytest.mark.parametrize("kind", ["unit", "milestone"])
+def test_numeric_tokens_do_not_match_text_selectors(case, kind):
+    source, spec, calls = case
+    flow = source["studies"][0]["flow"]
+    if kind == "unit":
+        flow["units"] = 1
+        spec["mapping"]["unit_value"] = "1"
+    else:
+        flow["periods"][0]["milestones"][0]["kind"] = 1
+        spec["mapping"]["start"] = "1"
+    write_source(source)
+    write_spec(spec)
+    _, result = investigate()
+    assert result["verdicts"] == {"UNKNOWN": 4}
+    assert not calls
+
+
+def test_distinct_nested_source_states_and_duplicate_locations(case):
+    source, _, _ = case
+    repeated = period()
+    repeated["milestones"].append(repeated["milestones"][0])
+    source["studies"][0]["flow"]["periods"] = [
+        {},
+        {"milestones": None, "reasons": None},
+        {"milestones": [], "reasons": []},
+        repeated,
+    ]
+    write_source(source)
+    _, result = investigate()
+    rows = result["parents"][0]["units"][::2]
+    for field in ("milestones_state", "terms_state"):
+        assert [row[field] for row in rows] == ["missing", "null", "empty", "present"]
+    assert [loc[-1] for loc in rows[3]["gaps"][0]["occurrences"]] == [0, 2]
+
+
+def test_checker_overrun_rejects_result_before_next_relation(case, monkeypatch):
+    from types import SimpleNamespace
+
+    now = [0.0]
+    calls = []
+
+    def slow_check(command, seconds, questions):
+        calls.append(seconds)
+        now[0] += 121
+        return [True] * len(questions)
+
+    monkeypatch.setattr(reconcile_balance, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(reconcile_balance, "check_lines", slow_check)
+    refused("budget_exceeded", "investigate", plan=reconcile.run("plan")["plan"])
+    assert calls == [60]
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [("milestones", "terms"), ("groups", "periods"), ("term_id", "term_items"), ("unit_field", "groups")],
+)
+def test_overlapping_sibling_fields_are_refused_before_planning(case, a, b):
+    _, spec, calls = case
+    spec["mapping"][a] = spec["mapping"][b]
+    write_spec(spec)
+    refused("reconciliation_invalid", "plan")
+    assert not calls

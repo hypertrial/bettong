@@ -79,7 +79,19 @@ def _config(base: Path, read: Any, invalid: Any, *, structure: bool) -> dict[str
         if k != "parent_path"
     ):
         raise invalid()
-    if mapping["start"] == mapping["end"] or mapping["item_group"] == mapping["value"]:
+    # Sibling fields have distinct roles. Names in unrelated objects may coincide.
+    siblings = [
+        ("start", "end"),
+        ("groups", "periods", "unit_field"),
+        ("terms", "milestones"),
+        ("milestone_kind", "milestone_items"),
+        ("term_id", "term_items"),
+        ("item_group", "value"),
+    ]
+    if any(
+        len({mapping[k] for k in keys if k in mapping}) != sum(k in mapping for k in keys)
+        for keys in siblings
+    ):
         raise invalid()
     path = mapping.get("parent_path", [])
     if (
@@ -201,7 +213,7 @@ def _extract(root: Any, spec: dict[str, Any]) -> list[dict[str, Any]]:
             parent["gaps"].append({"reason": "missing_parent", "locator": pp, "state": _state(module)})
             continue
         unit = module.get(m.get("unit_field", ""), _MISSING)
-        unit_ok = "unit_field" not in m or unit is _MISSING or unit == m["unit_value"]
+        unit_ok = "unit_field" not in m or unit is _MISSING or (type(unit) is str and unit == m["unit_value"])
         if not unit_ok:
             parent["gaps"].append({"reason": "unit_mismatch", "locator": pp + [m["unit_field"]]})
         declared_groups = module.get(m["groups"], _MISSING)
@@ -224,7 +236,9 @@ def _extract(root: Any, spec: dict[str, Any]) -> list[dict[str, Any]]:
                     locators = [
                         pp + [m["groups"], i]
                         for i, row in enumerate(declared_groups)
-                        if isinstance(row, dict) and row.get(m["group_id"]) == g
+                        if isinstance(row, dict)
+                        and type(row.get(m["group_id"])) is str
+                        and row[m["group_id"]] == g
                     ]
                     parent["gaps"].append(
                         {
@@ -291,6 +305,12 @@ def _extract(root: Any, spec: dict[str, Any]) -> list[dict[str, Any]]:
                     "locator": loc,
                     "group": group,
                     "gaps": _Gaps(budget),
+                    "terms_state": "present"
+                    if isinstance(terms, list) and terms
+                    else _state(period.get(m["terms"], _MISSING)),
+                    "milestones_state": "present"
+                    if isinstance(milestones, list) and milestones
+                    else _state(milestones),
                     "start": [],
                     "end": [],
                     "terms": [],
@@ -305,7 +325,9 @@ def _extract(root: Any, spec: dict[str, Any]) -> list[dict[str, Any]]:
                         else [
                             (i, v)
                             for i, v in enumerate(milestones)
-                            if isinstance(v, dict) and v.get(m["milestone_kind"]) == m[name]
+                            if isinstance(v, dict)
+                            and type(v.get(m["milestone_kind"])) is str
+                            and v[m["milestone_kind"]] == m[name]
                         ]
                     )
                     if len(choices) != 1:
@@ -314,6 +336,7 @@ def _extract(root: Any, spec: dict[str, Any]) -> list[dict[str, Any]]:
                                 "reason": "milestone_cardinality",
                                 "locator": loc + [m["milestones"]],
                                 "kind": name,
+                                "occurrences": [loc + [m["milestones"], i] for i, _ in choices],
                             }
                         )
                         continue
@@ -382,6 +405,7 @@ def _items(
             not isinstance(item, dict)
             or type(item.get(m["item_group"])) is not str
             or not item[m["item_group"]]
+            or len(item[m["item_group"]]) > 128
         ):
             entry["gaps"].append({"reason": "invalid_item_key", "locator": iloc, "part": name})
         elif item[m["item_group"]] not in expected:
@@ -410,9 +434,24 @@ def _items(
             entry[name].append(record)
 
 
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BlockedError("Time limit reached.", code="budget_exceeded")
+    return remaining
+
+
 def _proof(
-    start: str, values: list[str], basis: str, checker: Path, checker_hash: str, *, inequality: bool
+    start: str,
+    values: list[str],
+    basis: str,
+    checker: Path,
+    checker_hash: str,
+    *,
+    inequality: bool,
+    deadline: float,
 ) -> dict[str, Any]:
+    _remaining(deadline)
     ids = [str(i) for i in range(len(values))]
     rule = declaration(ids, basis)
     if inequality:
@@ -423,7 +462,7 @@ def _proof(
         "reported": [{"total": start}],
         "records": [{"id": k, "amount": v} for k, v in zip(ids, values, strict=True)],
     }
-    decision = decide(compiled, "sum", operands, timeout_seconds=30)
+    decision = decide(compiled, "sum", operands, timeout_seconds=min(30, _remaining(deadline)))
     if not check_decision(compiled, "sum", operands, decision):
         raise ValueError("decision rejected")
     lines = list(checker_questions(compiled, "sum", operands, decision))
@@ -438,7 +477,9 @@ def _proof(
     try:
         if file_sha256(checker) != checker_hash:
             raise ValueError("checker mismatch")
-        if lines and check_lines([str(checker.resolve())], 60, lines) != [True] * len(lines):
+        if lines and check_lines([str(checker.resolve())], min(60, _remaining(deadline)), lines) != [
+            True
+        ] * len(lines):
             raise ValueError("checker rejected proof")
         if file_sha256(checker) != checker_hash:
             raise ValueError("checker mismatch")
@@ -446,6 +487,7 @@ def _proof(
         raise BlockedError("Proof deadline expired.", code="reconciliation_timeout") from None
     except OSError:
         raise BlockedError("Proof checker unavailable.", code="redecider_missing") from None
+    _remaining(deadline)
     difference = sum(map(int, values)) - int(start)
     if decision["verdict"] in ("SAT", "UNSAT"):
         holds = difference <= 0 if inequality else difference == 0
@@ -499,7 +541,9 @@ def _calculate(
                 )
                 continue
             start, end = entry["start"][0]["value"], entry["end"][0]["value"]
-            entry["inequality"] = _proof(start, [end], basis, checker, checker_hash, inequality=True)
+            entry["inequality"] = _proof(
+                start, [end], basis, checker, checker_hash, inequality=True, deadline=deadline
+            )
             if not entry["terms_supplied"]:
                 entry["balance"] = {
                     "verdict": "INAPPLICABLE",
@@ -517,7 +561,9 @@ def _calculate(
                     checker,
                     checker_hash,
                     inequality=False,
+                    deadline=deadline,
                 )
+    _remaining(deadline)
     return parents
 
 
