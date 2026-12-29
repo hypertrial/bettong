@@ -15,6 +15,7 @@ from instances import (
     TIMESTAMP,
     ZERO_DIGEST,
     claiming_manifest,
+    reconciliation_manifest,
     with_value,
     without,
 )
@@ -874,3 +875,11 @@ def test_review_counts_are_known_nonnegative_integers(kind: str, key: str, value
     validate_instance(kind, document)
     counts[key] = value
     _assert_code(document, kind)
+
+
+@pytest.mark.parametrize(("field", "bad"), [("skill", ""), ("task", "unknown"), ("z3_available", "false")])
+def test_reconciliation_discovery_fields(field: str, bad: str) -> None:
+    document = reconciliation_manifest()
+    validate_instance("capability-manifest", document)
+    document[field] = bad
+    _assert_code(document, "capability-manifest")

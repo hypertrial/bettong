@@ -465,3 +465,27 @@ def test_hostile_lines_are_refused_and_the_next_line_is_still_answered(lean: Lea
     answers = lean([each for line in lines for each in (line, GOOD.encode())])
     expected = {name: (answer, True) for name, (_, answer) in HOSTILE.items()}
     assert dict(zip(HOSTILE, zip(answers[::2], answers[1::2], strict=True), strict=True)) == expected
+
+
+def test_reconciliation_sends_witness_and_refutation_to_lean(lean: Lean) -> None:
+    from bettong.canonical import file_sha256
+    from bettong.reconcile_rules import declaration, evaluate
+
+    rules = declaration(["01", "02"], "Whole widget counts")
+    for amount, verdict in [("6", "SAT"), ("5", "UNSAT")]:
+        result = evaluate(rules, [("01", "4"), ("02", amount)], ["10"], PROGRAM, file_sha256(PROGRAM))
+        assert result["verdict"] == verdict and result["proof"] == "accepted"
+        assert result["questions"]
+        assert all(lean([q.encode() for q in result["questions"]]))
+
+
+def test_exact_aggregate_proof_questions(lean: Lean) -> None:
+    from bettong.canonical import file_sha256
+    from bettong.reconcile_rules import declaration, evaluate
+
+    for method, report in [("min", "4"), ("max", "5"), ("mean", "4.5"), ("count", "2")]:
+        rules = declaration(["01", "02"], "Whole widget counts", method)
+        for total, verdict in [(report, "SAT"), ("0", "UNSAT")]:
+            result = evaluate(rules, [("01", "4"), ("02", "5")], [total], PROGRAM, file_sha256(PROGRAM))
+            assert result["verdict"] == verdict and result["proof"] == "accepted"
+            assert result["questions"] and all(lean([q.encode() for q in result["questions"]]))

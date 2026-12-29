@@ -388,6 +388,11 @@ def capability_manifest() -> dict[str, Any]:
     }
 
 
+def reconciliation_manifest() -> dict[str, Any]:
+    """The optional discovery fields on the existing manifest."""
+    return {**capability_manifest(), "task": "reconciliation", "skill": "Recipe", "z3_available": False}
+
+
 def run_state() -> dict[str, Any]:
     """Checkpoint pointing at ledger event 1."""
     return {

@@ -7,6 +7,9 @@
   "properties": {
     "schema": {"const": "bettong.capability-manifest/1"},
     "bettong_version": {"type": "string", "minLength": 1},
+    "task": {"const": "reconciliation"},
+    "z3_available": {"type": "boolean"},
+    "skill": {"type": "string", "minLength": 1},
     "commands": {
       "type": "array",
       "items": {

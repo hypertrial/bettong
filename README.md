@@ -13,6 +13,10 @@ contains only invented examples.
 
 ## Choose a comparison
 
+In the v4 development build, use [group reconciliation](docs/CLI.md#reconcile-groups)
+to check exact sums, counts, means or extrema against a second file. Run
+`bettong capabilities --task reconciliation` for the installed guide.
+
 For an ordered search across every candidate at a timestamp, use
 [`population_run.run_search`](docs/API.md#commit-an-ordered-population-search).
 It accepts up to 65,536 occurrences per minute in each table. Preserve empty

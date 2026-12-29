@@ -4,6 +4,30 @@ from bettong.errors import ValidationError
 
 # Text here is deliberately independent of contracts, paths and investigation data.
 _ENTRIES: dict[str, tuple[str, str]] = {
+    "reconciliation_timeout": (
+        "The proof checker exceeded its deadline. No result was accepted.",
+        "Check the installation and available resources before resuming the checkpoint.",
+    ),
+    "revision_blocked": (
+        "The later edition has a verdict listed in the declared blocking policy.",
+        "Check the detailed comparison and preserve the trusted baseline.",
+    ),
+    "reconciliation_invalid": (
+        "The declaration or a local table does not meet the bounded reconciliation profile.",
+        "Check file names, dialect, columns, sizes and exact text IDs against the installed guide.",
+    ),
+    "reconciliation_mismatch": (
+        "A plan, reader, checkpoint or evidence binding did not match.",
+        "Restore the independently pinned inputs and original receipt or start a new plan.",
+    ),
+    "population_required": (
+        "The expected groups, IDs or basis are missing.",
+        "Obtain the authorized population and exactness rule before calculating any totals.",
+    ),
+    "reconciliation_unverified": (
+        "The exact calculation or its proof could not be verified.",
+        "Check the pinned installation, proof and inputs before relying on any result.",
+    ),
     "native_binding_invalid": (
         "A native input or asset binding is invalid.",
         "Check the frozen bindings and independently pinned assets.",

@@ -1,0 +1,43 @@
+# Reconcile exact integer totals
+
+Run `bettong capabilities --task reconciliation` for the installed commands and this guide. Use a private working directory outside Git with two local UTF-8 files. The first has a header and one row per record. The second has a header and one total per group. No reader code is needed.
+
+1. Establish the groups, the text IDs required in each group and the basis for exact integer counts from authorized instructions. If missing, stop before calculating totals. Never infer completeness from observed rows.
+2. Write `reconcile.json` in that directory. For example, with records headed `group,id,amount` and reports headed `group,total`, use this declaration.
+
+```json
+{"records":"widgets.csv","reports":"reports.csv","groups":["A","B","C"],"ids":["01","02"],"basis":"The widget register requires both IDs in every listed group and counts whole items exactly."}
+```
+
+3. Use `bettong inspect` for column counts. Run `bettong plan` and retain the plan digest outside the evidence. Run the returned command, `bettong investigate --plan PLAN`. Use the actual digest in place of PLAN.
+4. Save the returned evidence digest separately. Execute the returned replay command, `bettong verify --plan PLAN --evidence EVIDENCE`. Add `--details` to investigate or verify only when authorized to show group and record identifiers. Default output contains counts and digests.
+5. Explain the checked claims and limitations. SAT means the declared equality holds. UNSAT is a contradiction. Difference means observed minus reported. UNKNOWN leaves agreement unresolved. Check duplicate, missing and extra IDs even when the total matches. A successful command can report a contradiction.
+6. Hand the pinned inputs, declaration, independent installation identity and replay command to a separate verifier. Keep expected answers, operator findings and code away from a blind reference author until their calculation is frozen. Local replay does not grant qualification or promotion.
+
+Use plain file names. For tabs add `"delimiter":"\t"`. For different headers add a complete mapping such as `"columns":{"group":"batch","id":"code","amount":"count","total":"count"}`. Use distinct headers within each table. The records and reports may share a measurement header. IDs retain leading zeros. Each file is limited to 2 MiB, 10,000 data records and 64 columns. Use up to 32 groups and 256 records per group. The pinned proof wheel is required for planning and execution. This sum needs no Z3.
+
+To stop after reader agreement, add `--checkpoint-only` to investigate. Use its returned resume command. To recover a completed request, use `bettong investigate --plan PLAN --retry EVIDENCE` with the original trusted digest. Always use verify for fresh checks. On a pipeline revision, preserve the old directory, pin a new plan in a separate directory and check each version against its original evidence. Never advance an accepted baseline automatically.
+
+Evidence is private under `.bettong-PLAN`. It includes mapped values and proof inputs. Keep the originals. Do not send private details to external services. Use `bettong explain CODE` for a refusal.
+
+## Inspect and select inputs
+
+For structure alone, supply the two names and any format options. Add `--details` to inspect for exploratory row and empty-cell counts. JSON counts cover mapped fields only.
+
+Use `.json` for an array of objects. Set `"paths":{"records":["data","items"]}` for an array under object keys. Use `.jsonl` for one object per line. Locations are zero-based JSON array indexes or one-based line numbers. Supply group and ID as strings. Use integer tokens or exact integer text for measurements. Missing or null mapped fields require an explicit upstream interpretation. Do not fill them with zeros. No implicit array joins.
+
+For gzip, append `.gz` to a supported text suffix. For a ZIP file add `"members":{"records":"widgets.csv"}` to name the selected member. Use a single gzip stream or a flat ZIP with at most 32 UTF-8 text members. All members must pass validation. Links and nested archives are refused. Keep raw and expanded data at or below 2 MiB with at most 100-fold expansion per member. Preserve the container for replay. Use an independently pinned plain export if a format is refused.
+
+## Check a pipeline revision
+
+Keep the trusted edition in `old` and create `new` beside it. Pin the intended change and blocking verdicts before seeing results. Run the recipe in each directory with the same installation. From the parent run `bettong compare --before old P E --after new Q F --block-on UNKNOWN --block-on UNSAT` with each edition's trusted plan and evidence digests. This example blocks an unresolved or contradictory new result. Choose the policy for the question. Add `--details` only when authorized. Preserve both originals and have a separate verifier check the changed rows and proofs. This command never repairs inputs or advances a baseline.
+
+## Narrow binary profiles
+
+For a minimal single-sheet workbook set `"sheets":{"reports":{"name":"Widgets","header":1,"range":"A1:B4","namespace":"http://schemas.example/"}}`. Replace the illustrative namespace with the trusted workbook schema base ending in a slash. No network request occurs. Use a dense rectangle from A1, up to 26 columns and 10,000 cells including headers. Only the five essential package parts and inline text are supported. Formulas, cached results, dates, styles, numeric cells, shared strings, hidden or merged cells and extra parts are refused. Positions are one-based worksheet rows. Most editor exports need an independently checked text export.
+
+For canonical text-only Parquet supply `"exports":{"records":{"file":"agreed.csv","group_size":2}}`. The independently obtained CSV must contain exactly the mapped columns in order. Preserve it for replay. A revision comparison reports changes to its bytes even if the rows agree. Bettong checks both readers and regenerates the canonical bytes before decoding any Parquet. The writer uses the installed PyArrow version, string columns, uncompressed Parquet 2.6, plain encoding, data pages 1.0, no statistics and no stored Arrow schema. Both Arrow projections share the same decoder. Positions count rows from zero across row groups. Typed numeric or timestamp columns, nulls and other encodings require a separately verified export. Never infer precision from a displayed value.
+
+## Choose a group calculation
+
+The default claim is an exact sum. To check a different claim, declare "claim" as "count", "min", "max" or "mean" before planning. The report's total column holds that statistic. Count checks the number of records and does not check the amount values. All claims still require the declared ID population. Means of integer records can be reported as exact integer, decimal or fraction text. For rounded or weighted reports use a declared lab rule with explicit precision, units and denominator. Do not select a different claim after seeing a discrepancy.
