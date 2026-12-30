@@ -286,11 +286,8 @@ class Preparation:
             )
             request_digest = digest_of(request)
             prior = state["receipts"].get(key)
-            if prior is not None:
-                if prior["request"] != request_digest:
-                    raise _error("commitment_conflict")
-                self._again("commit", role, None, auth)
-                return deepcopy(prior["receipt"])
+            if prior is not None and prior["request"] != request_digest:
+                raise _error("commitment_conflict")
             payload = request["payload"]
             if not isinstance(payload, dict):
                 raise _error("record_invalid")
@@ -306,6 +303,11 @@ class Preparation:
                 }.items()
             ):
                 raise _error("binding_mismatch")
+            if prior is not None:
+                if digest_of(state["roles"][role]["commitment"]) != prior["receipt"]["commitment"]:
+                    raise _error("binding_mismatch")
+                self._again("commit", role, None, auth)
+                return deepcopy(prior["receipt"])
             try:
                 valid = self._validate_reconstruction(deepcopy(payload))
             except Exception:
