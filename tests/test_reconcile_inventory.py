@@ -235,3 +235,22 @@ def test_invalid_dependency_graph_rejected(dependency):
     with pytest.raises(BettongError) as error:
         inventory(pin["candidates"], requirements)
     assert error.value.code == "record_invalid"
+
+
+def test_shared_undeclared_operand_is_not_complete():
+    args = fixture()
+    for rows in args[1:4]:
+        rows[0]["bindings"]["undeclared"] = "42"
+    assert not compare(*args)["complete"]
+
+
+def test_duplicate_finding_ordinals_are_not_complete():
+    args = fixture()
+    args[6][1]["ordinal"] = args[6][0]["ordinal"]
+    assert not compare(*args)["complete"]
+
+
+def test_unlinked_conflicting_attempt_is_not_complete():
+    args = fixture()
+    args[4].append({"id": "unlinked", "query": args[4][0]["query"], "verdict": "UNSAT"})
+    assert not compare(*args)["complete"]

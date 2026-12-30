@@ -325,3 +325,13 @@ def test_new_exposure_links_inherited_history():
     state = host.journal.state
     assert state["exposures"][-1]["prior"] == digest_of(inherited)
     assert state["exposure_head"] == digest_of(state["exposures"][-1])
+
+
+def test_prior_commit_cannot_cross_a_grant_change():
+    host = Host()
+    request = host.request("operator")
+    host.instance().commit("operator", request)
+    frozen = deepcopy(host.journal.state)
+    host.grants["operator"]["grant"] = "different"
+    refused("binding_mismatch", lambda: host.instance().commit("operator", request))
+    assert host.journal.state == frozen
