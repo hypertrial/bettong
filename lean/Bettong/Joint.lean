@@ -365,18 +365,43 @@ theorem checkUnits_sound (p : Plan) (h : checkUnits p = true) : unitsValid p := 
   intro c hc t ht
   exact h c hc t ht
 
+def planValid (p : Plan) : Prop :=
+  p.groups ≠ [] ∧ p.groups.Nodup ∧ p.admissible.Nodup ∧
+  (∀ v ∈ p.variables, v.low ≤ v.high) ∧
+  (∀ c ∈ p.constraints, c.requires.Nodup ∧
+    (∀ g ∈ c.requires, g ∈ p.groups) ∧ c.terms ≠ [] ∧
+    (c.terms.map Prod.fst).Nodup ∧ (∀ t ∈ c.terms, t.2 ≠ 0))
+
+def checkPlan (p : Plan) : Bool :=
+  (!p.groups.isEmpty) && decide p.groups.Nodup && decide p.admissible.Nodup &&
+  p.variables.all (fun v => decide (v.low ≤ v.high)) &&
+  p.constraints.all (fun c =>
+    decide c.requires.Nodup && c.requires.all p.groups.contains && !c.terms.isEmpty &&
+    decide (c.terms.map Prod.fst).Nodup && c.terms.all (fun t => t.2 != 0))
+
+theorem checkPlan_sound (p : Plan) (h : checkPlan p = true) : planValid p := by
+  simp only [checkPlan, Bool.and_eq_true, List.all_eq_true, List.contains_iff_mem,
+    Bool.not_eq_true', decide_eq_true_eq, bne_iff_ne] at h
+  rcases h with ⟨⟨⟨⟨hg, hn⟩, hr⟩, hv⟩, hc⟩
+  refine ⟨?_, hn, hr, hv, ?_⟩
+  · simpa using hg
+  · intro c cm
+    obtain ⟨⟨⟨⟨ho, hd⟩, ht⟩, hi⟩, hz⟩ := hc c cm
+    refine ⟨ho, hd, ?_, hi, hz⟩
+    simpa using ht
+
 def checkConclusion (p : Plan) (claim : Claim) (premises : List Premise) : Bool :=
-  checkUnits p && scopeCheck p claim && checkPremises p claim premises && checkDisplay claim premises
+  checkPlan p && checkUnits p && scopeCheck p claim && checkPremises p claim premises && checkDisplay claim premises
 
 /-- Acceptance establishes typed unit consistency, scope validation, every
 constructor's required mathematical facts and exact displayed point. -/
 theorem checkConclusion_sound (p : Plan) (claim : Claim) (premises : List Premise)
     (h : checkConclusion p claim premises = true) :
-    unitsValid p ∧ scopeMeaning p claim ∧ claimFacts p claim ∧
+    planValid p ∧ unitsValid p ∧ scopeMeaning p claim ∧ claimFacts p claim ∧
     (∀ r gs pt, (claim = .feasible r gs pt ∨ claim = .possible r gs pt) →
       valuation p r gs (fun i => pt[i]?.getD 0)) := by
   simp only [checkConclusion, Bool.and_eq_true] at h
-  refine ⟨checkUnits_sound p h.1.1.1, scopeCheck_sound p claim h.1.1.2,
+  refine ⟨checkPlan_sound p h.1.1.1.1, checkUnits_sound p h.1.1.1.2, scopeCheck_sound p claim h.1.1.2,
     claimFacts_of_checked p claim premises h.1.2, ?_⟩
   intro r gs pt he
   have checks : premises.all (checkPremise p) = true := by
