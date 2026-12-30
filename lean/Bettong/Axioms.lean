@@ -1,4 +1,5 @@
 import Bettong.Joint
+import Bettong.MeterRoster
 import Bettong.Correspondence
 import Bettong.Fast
 
@@ -78,3 +79,6 @@ import Bettong.Fast
 
 /-- info: 'BettongJoint.checkConclusion_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms BettongJoint.checkConclusion_sound
+
+/-- info: 'BettongJoint.meterCheckConclusion_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.meterCheckConclusion_sound

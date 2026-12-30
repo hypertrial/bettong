@@ -169,7 +169,7 @@ def installed_proof(engine: Engine) -> dict[str, Any]:
             digest = hashlib.sha256(raw)
             pin = digest.hexdigest()
             if (
-                pin != "8385d94c8d2f0945ccb3d9092ab03a12b0edf573b1c238a9ad32be9ba5142725"
+                pin != "1d85f372b55980c7b205dd1df74d473ee400bfd916b8ec10c0bf3fca6a3b5b36"
                 or not record.hash
                 or record.hash.mode != "sha256"
                 or record.size != len(raw)
