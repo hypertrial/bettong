@@ -795,3 +795,226 @@ def build(freeze, arms, reviews):
 
 def diagnostics(freeze, arms, reviews):
     return _assemble(freeze, arms, reviews)[1]
+
+
+# Independent of the comparison/1 score. The supervisor provides a complete,
+# authenticated, serial journal and the separate, pre-outcome work roster.
+_COUNTERS = ("attempts", "custom_steps", "source_bytes", "decoded_bytes", "returned_bytes")
+_PEAKS = ("query_ms", "rss_bytes", "workers")
+_LIMITS = {
+    "attempts": 65536,
+    "workers": 8,
+    "source_bytes": 256 << 30,
+    "decoded_bytes": 1 << 40,
+    "retained_bytes": 1 << 40,
+    "elapsed_ms": 86400000,
+    "query_ms": 3600000,
+}
+_METRICS = {*_COUNTERS, *_PEAKS, "elapsed_ms", "retained_bytes", "calls"}
+_LABELS = {"role", "stage", "purpose", "operation", "category", "inputs"}
+_EVENT = {
+    "id",
+    "work",
+    "attempt",
+    "start_ms",
+    "end_ms",
+    "status",
+    "cache_origin",
+    "objects",
+    *_COUNTERS,
+    *_PEAKS,
+}
+
+
+def _bounded(value, depth=0):
+    require(depth <= 32, "record too deep")
+    if isinstance(value, (list, dict)):
+        require(len(value) <= 65536, "collection too large")
+        if isinstance(value, dict):
+            for key in value:
+                require(isinstance(key, str), "invalid key")
+                _bounded(key, depth + 1)
+        for child in value.values() if isinstance(value, dict) else value:
+            _bounded(child, depth + 1)
+    elif isinstance(value, str):
+        require(len(value.encode()) <= 65536, "text too large")
+    else:
+        require(value is None or type(value) is bool or (integer(value) and value < 2**53), "invalid counter")
+
+
+def _pin(value):
+    try:
+        _bounded(value)
+        raw = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False
+        ).encode()
+        require(len(raw) <= 8 << 20, "asset too large")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise InvalidTrace("bad record encoding") from exc
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _label(name):
+    return isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) is not None
+
+
+def _check_limits(row):
+    require(isinstance(row, dict) and row.keys() == _METRICS, "missing budget")
+    for key, value in row.items():
+        require(integer(value) and 0 < value <= _LIMITS.get(key, value), "invalid budget")
+
+
+def _charge(totals, call, retained, retry):
+    totals["calls"] += 1
+    totals["retries"] += int(retry)
+    totals["retained_bytes"] += retained
+    for name in _COUNTERS:
+        totals[name] += call[name]
+    for name in _PEAKS:
+        totals[name] = max(totals[name], call[name])
+
+
+def _totals():
+    return dict.fromkeys(sorted(_METRICS | {"retries"}), 0)
+
+
+def audit_work(plan, journal, *, plan_sha256, journal_sha256):
+    """Measure all calls against two independently supplied supervisor pins.
+
+    Inputs include the entire history across restarts. A work item is an
+    immutable intended call, independent of session, purpose labels and retries.
+    The inputs digest must cover original arguments and evidence, never volatile
+    IDs. Object entries identify newly retained immutable assets with stable
+    storage IDs. The host resolves reservations and records peak use before
+    sealing the journal. Missing observations cannot pass as zero usage.
+    """
+    require(_pin(plan) == plan_sha256 and _pin(journal) == journal_sha256, "stale trace")
+    require(
+        isinstance(plan, dict)
+        and plan.keys() == {"schema", "roles", "aggregate", "retries_per_role", "work"}
+        and plan["schema"] == "bettong.work-plan/1",
+        "invalid plan",
+    )
+    roles, work = plan["roles"], plan["work"]
+    require(
+        isinstance(roles, dict) and roles and "aggregate" not in roles and all(map(_label, roles)),
+        "invalid roles",
+    )
+    require(integer(plan["retries_per_role"]), "invalid retry allowance")
+    for budget in [plan["aggregate"], *roles.values()]:
+        _check_limits(budget)
+    require(isinstance(work, dict) and 0 < len(work) <= 65536, "invalid work roster")
+    for name, item in work.items():
+        require(
+            _label(name)
+            and isinstance(item, dict)
+            and item.keys() == _LABELS
+            and all(_label(item[k]) for k in _LABELS - {"inputs"})
+            and digest(item["inputs"]),
+            "invalid work item",
+        )
+        require(
+            item["role"] in roles and item["category"] in ("comparable", "independent", "joint"),
+            "unassigned work",
+        )
+    require({v["role"] for v in work.values()} == roles.keys(), "empty role")
+    require(
+        isinstance(journal, dict)
+        and journal.keys() == {"schema", "plan", "start_ms", "end_ms", "calls"}
+        and journal["schema"] == "bettong.work-journal/1"
+        and journal["plan"] == plan_sha256,
+        "wrong journal",
+    )
+    start, end, calls = journal["start_ms"], journal["end_ms"], journal["calls"]
+    require(
+        integer(start) and integer(end) and start <= end and isinstance(calls, list) and len(calls) <= 65536,
+        "invalid clock or call count",
+    )
+    aggregate = _totals()
+    aggregate["elapsed_ms"] = end - start
+    by_role = {role: _totals() for role in roles}
+    categories = {}
+    seen, attempts, objects, first = {}, {}, {}, {}
+    duplicates, attribution = [], []
+    complete, completed_bindings = set(), set()
+    previous = start
+    for call in calls:
+        require(
+            isinstance(call, dict)
+            and call.keys() == _EVENT
+            and _label(call["id"])
+            and call["id"] not in seen
+            and _label(call["work"])
+            and call["work"] in work,
+            "unknown or repeated call",
+        )
+        require(
+            all(integer(call[k]) for k in (*_COUNTERS, *_PEAKS, "start_ms", "end_ms", "attempt"))
+            and previous <= call["start_ms"] <= call["end_ms"] <= end,
+            "invalid usage or chronology",
+        )
+        require(
+            call["workers"] and call["rss_bytes"] and call["query_ms"] <= call["end_ms"] - call["start_ms"],
+            "missing peak or invalid duration",
+        )
+        previous = call["end_ms"]
+        name = call["work"]
+        item = work[name]
+        role = item["role"]
+        binding = (role, item["operation"], item["inputs"])
+        status = call["status"]
+        require(
+            status in ("completed", "interrupted", "failed") and call["attempt"] == attempts.get(name, 0) + 1,
+            "invalid attempt",
+        )
+        attempts[name] = call["attempt"]
+        origin = call["cache_origin"]
+        if origin is not None:
+            require(_label(origin) and seen.get(origin) == (binding, "completed"), "invalid cached evidence")
+        seen[call["id"]] = (binding, status)
+        duplicate = binding in completed_bindings
+        if duplicate:
+            duplicates.append(call["id"])
+        if status == "completed":
+            complete.add(name)
+            completed_bindings.add(binding)
+        retained = 0
+        require(isinstance(call["objects"], dict), "invalid retention")
+        for key, size in call["objects"].items():
+            require(digest(key) and integer(size) and objects.get(key, size) == size, "invalid object")
+            if key not in objects:
+                objects[key] = size
+                retained += size
+        role_total = by_role[role]
+        group = categories.setdefault(item["category"], _totals())
+        for total in (aggregate, role_total, group):
+            _charge(total, call, retained, call["attempt"] > 1)
+        role_total["elapsed_ms"] = previous - first.setdefault(role, call["start_ms"])
+        group["elapsed_ms"] += previous - call["start_ms"]
+        attribution.append(dict(item, id=call["id"], work=name, attempt=call["attempt"], status=status))
+    over = []
+    for scope, total, limits in [
+        ("aggregate", aggregate, plan["aggregate"]),
+        *((r, by_role[r], roles[r]) for r in sorted(roles)),
+    ]:
+        for metric in sorted(limits):
+            if total[metric] > limits[metric]:
+                over.append([scope, metric])
+        if scope != "aggregate" and total["retries"] > plan["retries_per_role"]:
+            over.append([scope, "retries"])
+    missing = sorted(work.keys() - complete)
+    result = dict(
+        schema="bettong.work-cost/1",
+        plan=plan_sha256,
+        journal=journal_sha256,
+        aggregate=aggregate,
+        roles=by_role,
+        categories=categories,
+        attribution=attribution,
+        duplicates=duplicates,
+        missing=missing,
+        overruns=over,
+        within_budget=not (missing or duplicates or over),
+    )
+    _pin(result)
+    return result

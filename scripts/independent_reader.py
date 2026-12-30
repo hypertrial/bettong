@@ -374,8 +374,10 @@ def _check(node, name, attrs):
         raise ValueError("unsupported workbook element")
 
 
-def _sheet(raw, sheet, area):
+def _sheet(raw, sheet, area, expanded=None):
     parts = _archive(raw, None, sheet=True)
+    if expanded is not None:
+        expanded.update({name: hashlib.sha256(data).hexdigest() for name, data in parts.items()})
     documents = {name: _dom(value) for name, value in parts.items()}
     book = documents["xl/workbook.xml"]
     main_ns = book.namespaceURI or ""
@@ -594,6 +596,8 @@ def reconstruct(
     member=None,
     sheet=None,
     area=None,
+    *,
+    bind_members=False,
 ):
     """Reconstruct ordered, typed observations from a bounded original file."""
     if (
@@ -614,8 +618,11 @@ def reconstruct(
         raise ValueError("invalid format or projection")
     raw = _read(source)
     payload = _unpack(raw, container, member)
+    expanded = {}
+    if bind_members and container:
+        expanded[member or "payload"] = hashlib.sha256(payload).hexdigest()
     if fmt == "xlsx":
-        table = _sheet(payload, sheet, area)
+        table = _sheet(payload, sheet, area, expanded if bind_members else None)
         if any(c not in table[0] for c in columns):
             raise ValueError("missing sheet column")
         indexes = [table[0].index(c) for c in columns]
@@ -628,7 +635,8 @@ def reconstruct(
     ids = [json.dumps(row[index], sort_keys=True, separators=(",", ":"), ensure_ascii=False) for row in rows]
     counts = Counter(ids)
     return {
-        "schema": "independent-source/1",
+        "schema": "independent-source/2" if bind_members else "independent-source/1",
+        **({"expanded": expanded} if bind_members else {}),
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "format": fmt,
         "columns": columns,
