@@ -139,6 +139,15 @@ def suite(
             "plan": pin,
             "evidence": evidence,
             "jobs": results,
+            **(
+                {
+                    "proof_execution": "fresh"
+                    if any(job.get("proof_execution") == "fresh" for job in results)
+                    else "no_decisive_checks"
+                }
+                if command == "verify"
+                else {}
+            ),
             "mode": "replayed" if command == "verify" else "computed",
             "qualification": "pending",
             "independent_review": "pending",
@@ -273,10 +282,12 @@ def investigate_verified(
             if frozen is None
             else reconcile_handoff.report(record, fresh, required_freeze=frozen)
         )
-        result.update(report)
+        # The manual handoff returns private artifact references. Only the
+        # authorized workflow exposes the descriptive observations inline.
+        result.update({k: v for k, v in report.items() if k != "observations"})
     return result | {
         "mode": "replayed",
-        "proof_execution": "fresh",
+        "proof_execution": fresh.get("proof_execution", "no_decisive_checks"),
         "replay": fresh["replay"],
         "qualification": "pending",
         "independent_review": "pending",

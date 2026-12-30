@@ -6,11 +6,13 @@ import re
 import stat
 from collections import Counter
 from collections.abc import Iterator
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from bettong import reconcile
 from bettong.canonical import canonical_json_bytes, digest_of, loads_strict
+from bettong.reconcile_guide import investigation
 from bettong.store import guard_git_destination
 
 type Document = dict[str, Any]
@@ -62,11 +64,12 @@ def freeze(details: bool, *, summary: bool = False) -> Document:
             "jobs_total": len(jobs),
             **({"jobs": [{"plan": job["plan"]} for job in jobs]} if "jobs" in plan else {}),
             "scope": "Full bindings and input hashes in freeze. Pin both digests externally before outcomes.",
-            "next_action": f"bettong investigate --plan {pin} --frozen {receipt['sha256']} --verify --handoff --summary",
+            "next_action": investigation(pin, receipt["sha256"]),
         }
+    receipt = _save(pin, document)
     return plan | {
-        "freeze": _save(pin, document),
-        "next_action": f"bettong investigate --plan {pin} --verify --handoff",
+        "freeze": receipt,
+        "next_action": investigation(pin, receipt["sha256"], summary=False),
     }
 
 
@@ -269,11 +272,12 @@ def with_operands(document: Document, fresh: Document) -> Document:
     return fresh | {"jobs": jobs} if "jobs" in fresh else jobs[0]
 
 
-def _crosscheck(document: Document, fresh: Document) -> None:
+def _crosscheck(document: Document, fresh: Document) -> dict[int, list[Document]]:
     """Compare fresh results with the originals before publishing any local handoff."""
     from bettong import reconcile_crossbalance, reconcile_crosscheck
 
     jobs = fresh.get("jobs", [fresh])
+    labels: dict[int, list[Document]] = {}
     try:
         for i, (binding, job) in enumerate(zip(document["bindings"], jobs, strict=True)):
             if digest_of(binding) != job["plan"]:
@@ -283,10 +287,116 @@ def _crosscheck(document: Document, fresh: Document) -> None:
                 folder /= document["declaration"]["jobs"][i]["dir"]
                 if folder.is_symlink() or not folder.is_dir():
                     raise reconcile._mismatch()
-            module = reconcile_crossbalance if "parents" in job else reconcile_crosscheck
-            module.check(folder, binding, job)
+            if "parents" in job:
+                labels[i] = reconcile_crossbalance.check(folder, binding, job)
+            else:
+                reconcile_crosscheck.check(folder, binding, job)
+        return labels
     except (OSError, ValueError, ArithmeticError, KeyError, IndexError, TypeError):
         raise reconcile._mismatch() from None
+
+
+def _observations(
+    document: Document, fresh: Document, labels: dict[int, list[Document]] | None = None
+) -> Document:
+    """Summarize checked operands without changing any proof or population verdict."""
+    from bettong.reconcile_census import _decimal
+    from bettong.reconcile_crosscheck import _pinned
+
+    entries: list[Document] = []
+    omitted = 0
+    remaining = 12000
+    for i, (binding, job) in enumerate(zip(document["bindings"], fresh.get("jobs", [fresh]), strict=True)):
+        spec = binding["spec"]
+        entry: Document = {"job": i}
+        if "groups" in job:
+            sequences: dict[str, list[list[Any]]] = {"records": [], "reports": []}
+            unknown = []
+            for group, result in sorted(job["groups"].items()):
+                operands = result["operands"]
+                for kind in sequences:
+                    sequences[kind].extend([[row[0], group, *row[1:]] for row in operands[kind]])
+                if group in spec["groups"] and spec["claim"] == "sum" and result["verdict"] == "UNKNOWN":
+                    records, reports = operands["records"], operands["reports"]
+                    valid = all(re.fullmatch(r"-?[0-9]+", row[2]) for row in records)
+                    valid = valid and len(reports) == 1 and bool(re.fullmatch(r"-?[0-9]+", reports[0][1]))
+                    difference = None
+                    if valid and records:
+                        try:
+                            difference = _signed(
+                                str(sum(int(row[2]) for row in records) - int(reports[0][1]))
+                            )
+                        except ValueError:
+                            pass
+                    unknown.append(
+                        {
+                            "group": group,
+                            "record_rows": len(records),
+                            "report_rows": len(reports),
+                            "difference": difference,
+                            "status": "observed_only" if difference is not None else "unavailable",
+                        }
+                    )
+            # Source locators use format-specific offsets. Order by locator,
+            # then compare mapped values only. Keep locators in the evidence.
+            for rows in sequences.values():
+                rows.sort(key=lambda row: row[0])
+            entry.update(
+                {
+                    "mapped_sequences_sha256": {
+                        kind: digest_of([row[1:] for row in rows]) for kind, rows in sequences.items()
+                    },
+                    "row_totals": {kind: len(rows) for kind, rows in sequences.items()},
+                    "export_match": {kind: "matched" for kind in sorted(spec.get("exports", {}))},
+                    "unknown_sum_groups": unknown,
+                }
+            )
+            if spec.get("sheets"):
+                entry["validated_inline_text_rectangles"] = {
+                    role: {"sheet": selection["name"], "range": selection["range"]}
+                    for role, selection in spec["sheets"].items()
+                }
+        elif "parents" in job:
+            if not labels or not labels.get(i):
+                continue
+            entry["parent_unit_labels"] = labels[i]
+        elif "buckets" in job:
+            folder = Path.cwd()
+            if "jobs" in fresh:
+                folder /= document["declaration"]["jobs"][i]["dir"]
+            control = int(_pinned(folder, spec["control"], binding["control"], 128).strip())
+            valid_metrics: list[Fraction] = []
+            for row in job["rows"]:
+                if not row["gaps"]:
+                    valid_metrics.append(_decimal(row["metric"]))
+            available = bool(valid_metrics) and len(valid_metrics) == len(job["rows"])
+            entry.update(
+                {
+                    "rows": len(job["rows"]),
+                    "rows_with_gaps": job["gaps"],
+                    "row_count_minus_control": _signed(str(len(job["rows"]) - control)),
+                    "control_derivation": "unverified",
+                    "gap_free_metric_rows": len(valid_metrics),
+                    "invalid_metrics": sum("invalid_metric" in row["gaps"] for row in job["rows"]),
+                    "whole_number": all(v.denominator == 1 for v in valid_metrics) if available else None,
+                    "nonnegative": all(v >= 0 for v in valid_metrics) if available else None,
+                    "metric_checks": "observed_only" if available else "unavailable",
+                }
+            )
+        else:
+            continue
+        size = len(canonical_json_bytes(entry))
+        if size > remaining:
+            omitted += 1
+        else:
+            entries.append(entry)
+            remaining -= size
+    return {
+        "schema": "bettong.reconciliation-observations/1",
+        "jobs": entries,
+        "omitted_jobs": omitted,
+        "scope": "Checked local operands only; observations are not proofs or population verdicts. No cross-job identity or independence is inferred.",
+    }
 
 
 def _checks(item: Document) -> Iterator[Document]:
@@ -348,8 +458,36 @@ def _excerpt(item: Document) -> Document:
             k: v
             for k, v in item.items()
             if k not in ("rows", "population", "plan", "evidence", "job") and v != []
-        } | {"population": item["population"]["verdict"]}
+        } | {
+            "population": item["population"]["verdict"],
+            "rows": item["rows"][:12],
+            "remaining_rows": max(0, len(item["rows"]) - 12),
+        }
     return {k: v for k, v in item.items() if k not in ("job", "plan", "evidence")}
+
+
+def _exception(item: Document) -> bool:
+    return (
+        any(
+            check.get("verdict") in ("UNSAT", "UNKNOWN", "ERROR", "TIMEOUT", "UNAVAILABLE")
+            for check in _checks(item)
+        )
+        or bool(item.get("gaps"))
+        or bool(item.get("source_row", {}).get("gaps"))
+        or any(
+            item.get(k)
+            for k in (
+                "missing",
+                "extra",
+                "duplicates",
+                "unknown",
+                "mismatched",
+                "changed_missing_state",
+                "source_only",
+                "table_only",
+            )
+        )
+    )
 
 
 def summary(fresh: Document) -> Document:
@@ -369,7 +507,15 @@ def summary(fresh: Document) -> Document:
                     "scope": "Proofs cover population counts only. Review authorization and execution history separately.",
                 }
             )
-    for i, item in enumerate(_findings(fresh)):
+    indexed = list(enumerate(_findings(fresh)))
+    indexed.sort(key=lambda pair: not _exception(pair[1]))
+    omitted_indexes = []
+    report_only: list[list[int]] = []
+    exception_pages = set()
+    source_rows: list[Document] = []
+    row_budget = 3000
+    exceptions = 0
+    for rank, (i, item) in enumerate(indexed):
         for check in _checks(item):
             verdict = check["verdict"]
             counts[verdict] += 1
@@ -377,13 +523,27 @@ def summary(fresh: Document) -> Document:
                 if check["proof"] != "accepted":
                     raise reconcile._mismatch()
                 verified += 1
+        exceptions += int(_exception(item))
         excerpt = _excerpt(item)
         if not excerpt:
+            # Keep original report ranges and expose bounded, numbered census rows separately.
+            row = {"index": i, "job": item["job"], **item["source_row"]}
+            cost = len(_display(row)) + 2
+            if cost <= row_budget:
+                source_rows.append(row)
+                row_budget -= cost
+            if report_only and i == report_only[-1][1] + 1:
+                report_only[-1][1] = i
+            else:
+                report_only.append([i, i])
             continue
         entry = {"index": i, "job": item["job"], **excerpt}
         size = len(_display(entry)) + 2
         if size > remaining:
             omitted += 1
+            omitted_indexes.append(i)
+            if _exception(item):
+                exception_pages.add((rank // 10) * 10)
             continue
         remaining -= size
         preview.append(entry)
@@ -401,17 +561,32 @@ def summary(fresh: Document) -> Document:
         "verified": verified,
         "preview": preview,
         "omitted_entries": omitted,
+        "report_only_ranges": report_only,
+        **({"source_rows": source_rows} if report_only else {}),
+        "exception_count": exceptions,
+        "omitted_ordinals": sorted(omitted_indexes),
+        "omitted_exception_pages": [{"offset": offset, "limit": 10} for offset in sorted(exception_pages)],
         "scope": "Cite report digest and [index]. Table operands begin with source ordinal. Difference is observed minus reported. Valid census rows in report. Append --finding N to replay for one indexed finding.",
         "lookup": fresh["replay"] + " --finding N" if "replay" in fresh else None,
     }
 
 
-def report(document: Document, fresh: Document, *, required_freeze: str | None = None) -> Document:
+def report(
+    document: Document,
+    fresh: Document,
+    *,
+    required_freeze: str | None = None,
+    scope: Document | None = None,
+) -> Document:
     """Publish a bounded plaintext companion after successful replay of the entire investigation."""
     pin = fresh["plan"]
     if document["plan"] != pin or fresh["mode"] != "replayed":
         raise reconcile._mismatch()
-    _crosscheck(document, fresh)
+    labels = _crosscheck(document, fresh)
+    try:
+        observations = _observations(document, fresh, labels)
+    except (ValueError, KeyError, TypeError, IndexError, OSError, ArithmeticError):
+        raise reconcile._mismatch() from None
     if required_freeze is None:
         frozen = _save(pin, document)
     else:
@@ -436,6 +611,15 @@ def report(document: Document, fresh: Document, *, required_freeze: str | None =
         "Check source authenticity, intended populations, mappings and execution history independently.",
         "Preserve the originals and both pins. Challenge the assumptions and replay every eligible proof.",
     ]
+    lines.append("Observations " + _display(observations))
+    if scope is not None:
+        lines.extend(
+            [
+                "Declared authorization and population scope " + _display(scope["population"]),
+                "Private scope digest " + scope["policy"],
+                "Assignment, membership and finding coverage " + _display(scope["links"]),
+            ]
+        )
     jobs = fresh.get("jobs", [fresh])
     for j, (binding, job) in enumerate(zip(document["bindings"], jobs, strict=True)):
         if digest_of(binding) != job["plan"]:
@@ -463,6 +647,17 @@ def report(document: Document, fresh: Document, *, required_freeze: str | None =
             )
         }
         folder = document["declaration"]["jobs"][j]["dir"] if "jobs" in fresh else "."
+        if scope is not None:
+            request = scope["jobs"][j]
+            lines.append(
+                "Question and authorization "
+                + _display(
+                    {
+                        k: request[k]
+                        for k in ("id", "authority", "selection", "units", "interpretation", "edition")
+                    }
+                )
+            )
         lines.extend(
             [
                 "",
@@ -485,6 +680,19 @@ def report(document: Document, fresh: Document, *, required_freeze: str | None =
                 "Scope and checks " + _display(summary),
             ]
         )
+        if binding["spec"].get("profile") == "threshold-census":
+            lines.append(
+                "The supplied count alone establishes neither independent derivation nor upstream completeness."
+            )
+        if binding["spec"].get("profile") == "nested-balance":
+            mapping = binding["spec"]["mapping"]
+            if "unit_field" in mapping:
+                lines.append("Parent units are checked only when present.")
+            lines.append(
+                "Selected items require explicit units."
+                if "item_unit_field" in mapping
+                else "Item units are assumed from the declared basis. Arithmetic cannot establish them."
+            )
     lines.extend(
         [
             "",
@@ -493,6 +701,7 @@ def report(document: Document, fresh: Document, *, required_freeze: str | None =
         ]
     )
     total = 0
+    entries = []
     counts: Counter[str] = Counter()
     accepted = 0
     for i, item in enumerate(_findings(fresh)):
@@ -502,12 +711,22 @@ def report(document: Document, fresh: Document, *, required_freeze: str | None =
                 if check["proof"] != "accepted":
                     raise reconcile._mismatch()
                 accepted += 1
+        entries.append(
+            {
+                "job": item["job"],
+                "plan": item["plan"],
+                "evidence": item["evidence"],
+                "exception": _exception(item),
+            }
+        )
         j = item.pop("job")
         item.pop("plan")
         item.pop("evidence")
         lines.append(f"[{i}] Job {j}  " + _label(item))
         lines.append("    " + _display(item))
         total += 1
+    if not accepted:
+        lines[2] = "Local source reconstruction complete. No decisive checks required proof replay."
     lines.insert(
         2,
         f"Coverage  {len(jobs)} jobs  {total} numbered findings  {accepted} formally verified decisive checks",
@@ -515,10 +734,41 @@ def report(document: Document, fresh: Document, *, required_freeze: str | None =
     lines.insert(3, "Outcomes  " + _display(dict(counts)))
     if required_freeze is not None:
         check_freeze(document, required_freeze)
+    payload = ("\n".join(lines) + "\n").encode()
+    report_receipt = _save(pin, payload)
+    offset = 0
+    finding_index = 0
+    for line in lines:
+        raw = (line + "\n").encode()
+        if line.startswith("    ") and finding_index < len(entries):
+            finding_bytes = raw[4:-1]
+            entries[finding_index].update(
+                {
+                    "offset": offset + 4,
+                    "length": len(finding_bytes),
+                    "sha256": reconcile.sha256_hex(finding_bytes),
+                }
+            )
+            finding_index += 1
+        offset += len(raw)
+    if finding_index != total:
+        raise reconcile._mismatch()
+    index_receipt = _save(
+        pin,
+        {
+            "schema": "bettong.reconciliation-index/1",
+            "plan": pin,
+            "evidence": fresh["evidence"],
+            "report": report_receipt["sha256"],
+            "entries": entries,
+        },
+    )
     return {
         **({"freeze_checked": "before and after calculation"} if required_freeze is not None else {}),
         "local_crosscheck": "matched",
-        "report": _save(pin, ("\n".join(lines) + "\n").encode()),
+        "observations": observations,
+        "report": report_receipt,
+        "index": index_receipt,
         "findings": total,
         "freeze": frozen,
     }

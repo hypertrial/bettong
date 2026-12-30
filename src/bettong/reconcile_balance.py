@@ -61,9 +61,22 @@ def _config(spec: dict[str, Any], invalid: Any, *, structure: bool) -> dict[str,
             raise invalid()
         groups = spec.pop("document_groups")
         spec["parents"] = [{"path": [i], "groups": groups} for i in range(len(documents))]
-    if not isinstance(spec, dict) or set(spec) - {"profile", "source", "basis", "parents", "mapping"}:
+    if not isinstance(spec, dict) or set(spec) - {
+        "profile",
+        "source",
+        "basis",
+        "parents",
+        "mapping",
+        "source_sha256",
+    }:
         raise invalid()
     source = spec.get("source")
+    if "source_sha256" in spec and (
+        not isinstance(source, str)
+        or not isinstance(spec["source_sha256"], str)
+        or not re.fullmatch(r"[a-f0-9]{64}", spec["source_sha256"])
+    ):
+        raise invalid()
     names: list[Any] = source if isinstance(source, list) else [source]
     if (
         spec.get("profile") != "nested-balance"
@@ -607,7 +620,7 @@ def _summary(result: dict[str, Any], digest: str, mode: str, details: bool) -> d
         "evidence": digest,
         "qualification": "pending",
         "independent_review": "pending",
-        "proof_execution": "fresh",
+        "proof_execution": "fresh" if any(c["proof"] == "accepted" for c in checks) else "no_decisive_checks",
         "scope": "Exact relations on configured operands; extraction and population require independent review.",
         "parents": len(result["parents"]),
         "units": len(units),
@@ -643,7 +656,15 @@ def run(
     bindings: list[dict[str, Any]] | None = None,
     case: tuple[Path, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    from bettong.reconcile import _asset, _environment, _invalid, _mismatch, _read, _save, solver_available
+    from bettong.reconcile import (
+        _asset,
+        _invalid,
+        _job_environment,
+        _mismatch,
+        _read,
+        _save,
+        solver_available,
+    )
 
     if directory is not None or checkpoint_only or resume is not None or retry is not None:
         raise _invalid()
@@ -663,6 +684,8 @@ def run(
             if size > 2 << 20:
                 raise BlockedError("Combined source limit reached.", code="budget_exceeded")
             sources.append({"ordinal": i, "name": name, "sha256": sha256_hex(raw)})
+            if "source_sha256" in spec and spec["source_sha256"] != sources[-1]["sha256"]:
+                raise _mismatch()
             documents.append(_decode(raw))
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise _invalid() from None
@@ -672,7 +695,7 @@ def run(
             "source_bytes": size,
             "next_action": "Declare the parent paths, groups and exactness basis before planning.",
         }
-    environment, checker = _environment()
+    environment, checker = _job_environment()
     binding = {
         "schema": "bettong.nested-balance-batch-plan/1" if batch else "bettong.nested-balance-plan/1",
         "spec": spec,

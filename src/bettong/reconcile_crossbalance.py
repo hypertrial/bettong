@@ -133,15 +133,15 @@ def _outcome(outcome: Any, difference: int | None, inequality: bool, inapplicabl
         raise ValueError
 
 
-def check(folder: Path, binding: dict[str, Any], result: dict[str, Any]) -> None:
+def check(folder: Path, binding: dict[str, Any], result: dict[str, Any]) -> list[dict[str, Any]]:
     """Fail closed if replay coverage or decisive arithmetic disagrees with originals."""
     try:
-        _check(folder, binding, result)
+        return _check(folder, binding, result)
     except Exception:
         raise ValueError("Nested balance reconstruction failed.") from None
 
 
-def _check(folder: Path, binding: dict[str, Any], result: dict[str, Any]) -> None:
+def _check(folder: Path, binding: dict[str, Any], result: dict[str, Any]) -> list[dict[str, Any]]:
     spec = binding["spec"]
     m = spec["mapping"]
     batch = isinstance(spec["source"], list)
@@ -190,6 +190,7 @@ def _check(folder: Path, binding: dict[str, Any], result: dict[str, Any]) -> Non
                     if len(p) > offset and tuple(p[:offset]) == prefix and type(p[offset]) is int
                 }
                 extra_parents.update(prefix + (i,) for i in range(len(siblings)) if i not in selected)
+    unit_labels: list[dict[str, Any]] = []
     declared_parents = {}
     for declaration in spec["parents"]:
         path = declaration["path"] + m.get("parent_path", [])
@@ -216,6 +217,15 @@ def _check(folder: Path, binding: dict[str, Any], result: dict[str, Any]) -> Non
                 and module[m["unit_field"]] == m["unit_value"]
             )
         )
+        if "unit_field" in m:
+            field = m["unit_field"]
+            if not isinstance(module, dict):
+                status = "parent_unavailable"
+            elif field not in module:
+                status = "absent"
+            else:
+                status = "matched" if unit_ok else "mismatch"
+            unit_labels.append({"locator": [*path, field], "expected": m["unit_value"], "status": status})
         parent_ok = (
             isinstance(rows, list)
             and len(rows) <= 256
@@ -278,3 +288,4 @@ def _check(folder: Path, binding: dict[str, Any], result: dict[str, Any]) -> Non
         )
         _outcome(entry["inequality"], ordering, True)
         _outcome(entry["balance"], balance, False, not supplied)
+    return unit_labels

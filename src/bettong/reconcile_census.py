@@ -49,8 +49,8 @@ def run(
     from bettong.reconcile import (
         _MAX_ASSET,
         _asset,
-        _environment,
         _invalid,
+        _job_environment,
         _mismatch,
         _read,
         _save,
@@ -120,7 +120,7 @@ def run(
             "source_bytes": len(raw),
             "next_action": "Plan the declared census.",
         }
-    environment, checker = _environment()
+    environment, checker = _job_environment()
     binding = {
         "schema": "bettong.threshold-census-plan/1",
         "spec": spec,
@@ -327,6 +327,8 @@ def run(
             "buckets": public_buckets,
             "replay": f"bettong verify --plan {pin} --evidence {digest}",
         }
+        if command == "verify" and batch.claims:
+            out["proof_execution"] = "fresh"
         if details:
             out["rows"] = rows
             out["evidence_reference"] = {"asset": digest, "proofs": "sealed evidence"}

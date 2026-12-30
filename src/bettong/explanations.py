@@ -4,6 +4,35 @@ from bettong.errors import ValidationError
 
 # Text here is deliberately independent of contracts, paths and investigation data.
 _ENTRIES: dict[str, tuple[str, str]] = {
+    "scope_required": (
+        "A required scope decision or authorization is missing.",
+        "Check authority, members, edition, units and assigned checks. Only use --exploratory for authorized exploratory work.",
+    ),
+    "vault_busy": ("Another process has locked this private vault.", "Retry after that process finishes."),
+    "reference_invalid": (
+        "The reference must identify a receipt in the private vault.",
+        "Use --ref audit or another short lowercase name.",
+    ),
+    "reference_exists": (
+        "This reference already has a receipt.",
+        "Check --status. Resume or choose another reference.",
+    ),
+    "host_denied": ("The host could not authorize access.", "Verify the host grant and the approved scope."),
+    "control_failed": (
+        "The synthetic result differs from the independent expectation.",
+        "Resolve the discrepancy before using live inputs.",
+    ),
+    "declaration_missing": (
+        "Missing reconcile.json.",
+        "Create the declaration beside the authorized inputs.",
+    ),
+    "declaration_invalid_ids": ("Invalid identifiers.", "Provide unique exact text identifiers."),
+    "declaration_invalid_path": (
+        "Invalid inspection path.",
+        "Check the file exists and use its authorized basename.",
+    ),
+    "declaration_invalid_claim": ("Invalid table claim.", "Choose sum, count, min, max or mean."),
+    "declaration_unknown_field": ("The declaration has an unsupported field.", "Consult the profile schema."),
     "reconciliation_timeout": (
         "The proof checker exceeded its deadline. No result was accepted.",
         "Check the installation and available resources before resuming the checkpoint.",

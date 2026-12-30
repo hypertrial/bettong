@@ -11,6 +11,7 @@ _PARTS = {
     "xl/_rels/workbook.xml.rels",
     "xl/worksheets/sheet1.xml",
 }
+_NAMESPACE_BASE = r"https?://[A-Za-z0-9.-]{1,120}/"
 _RANGE = re.compile(r"A1:([A-Z]{1,3})([1-9][0-9]{0,5})\Z")
 _LIMIT = 2 * 1024 * 1024
 _MAX_CELLS = 10000
@@ -133,7 +134,7 @@ def read_sheet(parts: dict[str, bytes], sheet: str, area: str, namespace: str) -
     Only the five essential parts are accepted, without optional workbook features.
     """
     # Match the supplied schema identifiers locally. Never resolve a namespace.
-    if not re.fullmatch(r"https?://[A-Za-z0-9.-]{1,120}/", namespace):
+    if not re.fullmatch(_NAMESPACE_BASE, namespace):
         raise ValueError("invalid namespace base")
     main = namespace + "spreadsheetml/2006/main"
     document = namespace + "officeDocument/2006/relationships"

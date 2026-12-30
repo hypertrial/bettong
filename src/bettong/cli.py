@@ -149,6 +149,51 @@ class _Lab:
 class _Parser(argparse.ArgumentParser):
     """An ArgumentParser whose usage errors raise ValidationError, so argparse never writes its own output."""
 
+    def format_help(self) -> str:
+        if self.prog == "bettong inspect":
+            return (
+                self.format_usage()
+                + "Use approved basenames. --brief compacts workspace and file metadata.\n"
+            )
+        brief = {
+            "bettong prepare": "Compile intent with --write. Full schemas are large.",
+            "bettong run": "Private vault. --ref audit names a receipt.",
+            "bettong lookup": "Stored exceptions or ordinal.",
+        }
+        if self.prog in brief:
+            return " ".join(self.format_usage().split()) + "\n" + brief[self.prog] + "\n"
+        if self.prog != "bettong":
+            return super().format_help()
+        labels = {
+            "prepare": "reconcile.json",
+            "run": "Handoff",
+            "lookup": "Findings",
+            "inspect": "--metadata FILE... --brief",
+            "plan": "Freeze",
+            "investigate": "Compute",
+            "verify": "Proofs",
+            "compare": "Editions",
+            "explain": "Codes",
+            "population": "Recount",
+            "projection": "Rows",
+            "review": "Findings",
+            "kit": "Evidence",
+            "capabilities": "Recipes",
+            "doctor": "Setup",
+            "init": "Scaffold",
+            "compile": "Routes",
+            "validate": "Records",
+            "check": "Lab",
+            "example": "Tutorial",
+            "replay": "Evidence",
+        }
+        return (
+            self.format_usage()
+            + "prepare --intent FILE --write then run. bettong capabilities --task TOPIC\n"
+            + "tables (totals), balance (nested), revision, census, suite (mixed)\n"
+            + "".join(f"    {name}  {labels.get(name, cmd.purpose)}\n" for name, cmd in COMMANDS.items())
+        )
+
     def error(self, message: str) -> NoReturn:
         """Raise ValidationError (usage_invalid) with argparse's own message."""
         raise ValidationError(
@@ -284,7 +329,10 @@ def run_command(
             pass
         elif name == "compare" and [err.code for err in errors] == ["revision_blocked"]:
             pass
-        elif name in {"inspect", "plan", "investigate", "verify", "compare"} and not errors:
+        elif (
+            name in {"inspect", "plan", "investigate", "verify", "compare", "run", "lookup", "prepare"}
+            and not errors
+        ):
             pass
         elif name == "population" and not errors:
             data = {key: data[key] for key in ("scope", "recounted")}
@@ -321,13 +369,19 @@ def run_command(
         else:
             data = {}
         artifacts = []
+        from bettong.reconcile_declaration import DeclarationError
+
         errors = [
-            type(error)(
+            DeclarationError(error.code, field=error.field, job_index=error.job_index)
+            if type(error) is DeclarationError and name in {"prepare", "plan", "inspect", "run", "lookup"}
+            else type(error)(
                 "The command failed.",
                 code=error.code,
                 next_action=(
                     "Restore the ledger of this file's investigation from a trusted copy."
                     if name == "check" and error.code == "edition_not_in_ledger"
+                    else "Use --scope FILE alone for authorized work or --exploratory alone for snapshots. Review missing decisions with prepare --scope FILE."
+                    if name == "run" and error.code == "scope_required"
                     else "Check the error code and private inputs."
                 ),
                 retryable=error.retryable,
@@ -380,7 +434,7 @@ def run_command(
     if trace is not None:
         log["traceback"] = trace
     if sys.stderr is not None:  # closed at start: print would add the line to the envelope on stdout
-        print(json.dumps(log), file=sys.stderr)
+        print(json.dumps(log, separators=(",", ":")), file=sys.stderr)
     return code
 
 
@@ -413,11 +467,20 @@ def _envelope(
         "errors": [_console_error(error) for error in errors],
         "data": data,
     }
+    if not pretty and name in {"run", "inspect", "prepare", "lookup"}:
+        return json.dumps(envelope, separators=(",", ":"), allow_nan=False)
     if (
         not pretty
         and isinstance(data, dict)
         and data.get("schema")
-        in ("bettong.starter/1", "bettong.reconciliation-summary/1", "bettong.plan-receipt/1")
+        in (
+            "bettong.capability-manifest/1",
+            "bettong.guide/1",
+            "bettong.metadata/1",
+            "bettong.starter/1",
+            "bettong.reconciliation-summary/1",
+            "bettong.plan-receipt/1",
+        )
     ):
         return json.dumps(envelope, separators=(",", ":"), allow_nan=False)
     return json.dumps(envelope, indent=2 if pretty else None, allow_nan=False)
@@ -538,6 +601,9 @@ def _generic_sensitive(args: argparse.Namespace) -> bool:
         "projection",
         "population",
         "inspect",
+        "prepare",
+        "run",
+        "lookup",
         "plan",
         "investigate",
         "verify",
@@ -646,7 +712,7 @@ def _parser(
     parser = _Parser(prog=prog)
     verbs = parser.add_subparsers(dest="command", metavar="command", required=True)
     for name, command in commands.items():
-        subparser = verbs.add_parser(name, help=command.purpose)
+        subparser = verbs.add_parser(name, help=command.purpose, description=command.purpose)
         exclusive = subparser.add_mutually_exclusive_group() if name == "investigate" else None
         for names, options in (*shared, *command.arguments):
             target = (
@@ -681,7 +747,8 @@ def _capabilities(args: argparse.Namespace) -> CommandResult:
         manifest["commands"] = [
             command
             for command in manifest["commands"]
-            if command["name"] in {"inspect", "plan", "investigate", "verify", "compare"}
+            if command["name"]
+            in {"inspect", "plan", "investigate", "verify", "compare", "run", "prepare", "lookup"}
         ]
         from bettong.reconcile import solver_available
 
@@ -718,7 +785,172 @@ def _compare_reconciliations(args: argparse.Namespace) -> CommandResult:
     return CommandResult(data)
 
 
+def _private_json(name: str, *, limit: int = 65536) -> dict[str, Any]:
+    import re
+
+    from bettong import reconcile
+    from bettong.canonical import loads_strict
+
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}\.json", name):
+        raise reconcile._invalid()
+    obj = loads_strict(reconcile._read(Path(name), limit))
+    if not isinstance(obj, dict):
+        raise reconcile._invalid()
+    return obj
+
+
+def _prepare(args: argparse.Namespace) -> CommandResult:
+    from bettong import reconcile
+    from bettong import reconcile_declaration as declaration
+
+    if args.pins is not None and args.diff is None:
+        raise reconcile._invalid()
+    if args.from_template and args.intent is None:
+        raise reconcile._invalid()
+    if args.write and args.template is None and args.intent is None:
+        raise reconcile._invalid()
+    if (
+        sum(
+            x is not None
+            for x in (args.schema, args.diff, args.template, args.control, args.scope, args.intent)
+        )
+        > 1
+    ):
+        raise reconcile._invalid()
+    if args.intent is not None:
+        from bettong.reconcile_compile import compile_intent
+
+        intent = _private_json(args.intent)
+        source = args.from_template
+        result = compile_intent(
+            intent, template=_private_json(source[0]) if source else None, pin=source[1] if source else None
+        )
+        if result["state"] != "ready":
+            return CommandResult(
+                {k: result[k] for k in ("schema", "state", "decisions")}
+                | {"next_action": "Resolve only the listed decisions and prepare again."}
+            )
+        return CommandResult(declaration.materialize(result) if args.write else result)
+    if args.scope is not None:
+        from bettong.reconcile_obligations import decisions
+
+        return CommandResult(
+            decisions(_private_json(args.scope, limit=reconcile._MAX_ASSET), _private_json("reconcile.json"))
+        )
+    if args.control is not None:
+        from bettong import reconcile_controls
+        from bettong.canonical import digest_of
+
+        packet = _private_json(args.control, limit=reconcile._MAX_ASSET)
+        if digest_of(packet.get("declaration")) != digest_of(_private_json("reconcile.json")):
+            raise reconcile._mismatch()
+        control = reconcile_controls.check(packet)
+        if not control["passed"]:
+            raise ValidationError("Synthetic control failed.", code="control_failed")
+        return CommandResult(control)
+    if args.schema is not None:
+        return CommandResult(declaration.schema(args.schema))
+    if args.diff is not None:
+        limit = reconcile._MAX_ASSET if args.pins is not None else 65536
+        left, right = (_private_json(n, limit=limit) for n in args.diff)
+        if args.pins is None:
+            return CommandResult(declaration.diff(left, right))
+        return CommandResult(declaration.diff(left, right, left_pin=args.pins[0], right_pin=args.pins[1]))
+    if args.template is not None:
+        name, pin, overrides = args.template
+        expansion = declaration.expand(_private_json(name), pin, _private_json(overrides))
+        return CommandResult(declaration.materialize(expansion) if args.write else expansion)
+    if not Path("reconcile.json").exists():
+        raise declaration.DeclarationError("declaration_missing")
+    return CommandResult(declaration.validate(_private_json("reconcile.json")))
+
+
+def _workflow(args: argparse.Namespace) -> CommandResult:
+    from bettong import reconcile
+    from bettong import reconcile_workflow as workflow
+
+    vault = Path(args.vault)
+    if args.command == "lookup":
+        if args.start is not None and (
+            args.finding is not None or args.offset is not None or args.job is not None
+        ):
+            raise reconcile._invalid()
+        return CommandResult(
+            workflow.lookup(
+                vault,
+                args.ref,
+                ordinal=args.finding,
+                job=args.job,
+                offset=args.start if args.start is not None else (args.offset or 0),
+                limit=args.limit,
+                all_rows=args.start is not None,
+            )
+        )
+    if args.status:
+        if args.resume or args.scope is not None or args.exploratory:
+            raise reconcile._invalid()
+        stored = workflow.status(vault, args.ref)
+        return CommandResult(
+            {
+                k: v
+                for k, v in stored.items()
+                if k in {"ref", "state", "blocked", "mode", "next_action", "qualification", "exploratory"}
+            }
+        )
+    policy = _private_json(args.scope, limit=reconcile._MAX_ASSET) if args.scope is not None else None
+    try:
+        return CommandResult(
+            workflow.run(vault, args.ref, resume=args.resume, policy=policy, exploratory=args.exploratory)
+        )
+    except ValidationError as error:
+        if not args.resume and error.code == "reconciliation_invalid":
+            _raise_declaration_diagnostic()
+        raise
+
+
+def _raise_declaration_diagnostic() -> None:
+    """Replace a generic planning failure only with a screened structural error."""
+    from bettong import reconcile_declaration as declaration
+
+    try:
+        declaration.validate(_private_json("reconcile.json"))
+    except declaration.DeclarationError as diagnostic:
+        if diagnostic.code.startswith("declaration_") or diagnostic.field == "namespace":
+            raise diagnostic from None
+    except BettongError:
+        pass
+
+
 def _reconcile(args: argparse.Namespace) -> CommandResult:
+    from bettong import reconcile
+    from bettong import reconcile_declaration as declaration
+
+    if getattr(args, "workspace", None) is not None:
+        from bettong.reconcile_compile import inspect_workspace
+
+        if args.details or args.metadata is not None or args.structure is not None:
+            raise reconcile._invalid()
+        return CommandResult(inspect_workspace(args.workspace, brief=args.brief))
+    if getattr(args, "brief", False) and args.metadata is None:
+        raise reconcile._invalid()
+    if getattr(args, "metadata", None) is not None:
+        if args.details or args.structure is not None:
+            raise reconcile._invalid()
+        if len(args.metadata) > 8:
+            raise reconcile._invalid()
+        items = [declaration.inspect_metadata(name, brief=args.brief) for name in args.metadata]
+        return CommandResult(
+            items[0] if len(items) == 1 else {"schema": "bettong.metadata-batch/1", "items": items}
+        )
+    try:
+        return _reconcile_command(args)
+    except ValidationError as error:
+        if args.command == "plan" and error.code == "reconciliation_invalid":
+            _raise_declaration_diagnostic()
+        raise
+
+
+def _reconcile_command(args: argparse.Namespace) -> CommandResult:
     """Run a reconciliation command using the local declaration and private store."""
     from bettong import reconcile, reconcile_handoff
 
@@ -2528,15 +2760,103 @@ _KIT_FLAGS = (
 )
 
 # The commands and their flags. The parser and capability_manifest() are both built from this table.
+_REFERENCE_FLAGS = (
+    (
+        ("--vault",),
+        {"type": _path, "required": True, "help": "existing private host directory outside the case"},
+    ),
+    (("--ref",), {"required": True, "help": "short reference beginning with a lowercase letter"}),
+)
 COMMANDS: dict[str, _Command] = {
+    "prepare": _Command(
+        purpose="Validate reconcile.json or inspect a declaration without reading outcomes.",
+        run=_prepare,
+        arguments=(
+            (("--intent",), {"metavar": "FILE"}),
+            (("--from-template",), {"nargs": 2, "metavar": ("FILE", "PIN")}),
+            (("--schema",), {"help": "tables, nested-balance, keyed-revision, threshold-census or suite"}),
+            (("--scope",), {"help": "review decisions without reading outcomes"}),
+            (("--diff",), {"nargs": 2, "metavar": ("OLD", "NEW")}),
+            (
+                ("--pins",),
+                {"nargs": 2, "metavar": ("OLD_PIN", "NEW_PIN"), "help": "trusted freeze digests for --diff"},
+            ),
+            (("--control",), {"help": "isolated synthetic packet basename"}),
+            (
+                ("--write",),
+                {
+                    "action": "store_true",
+                    "help": "save a new reconcile.json and private expansion with --template",
+                },
+            ),
+            (("--template",), {"nargs": 3, "metavar": ("FILE", "PIN", "OVERRIDES")}),
+        ),
+        outputs=("declaration information",),
+        side_effects=("writes a new declaration and private receipt only with --write",),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+    ),
+    "run": _Command(
+        purpose="Trusted host only. Freeze, compute, replay and save private handoff. No independent qualification.",
+        run=_workflow,
+        arguments=(
+            *_REFERENCE_FLAGS,
+            (("--resume",), {"action": "store_true", "help": "recheck pins and continue, always replay"}),
+            (("--status",), {"action": "store_true", "help": "show stored state only"}),
+            (("--scope",), {"help": "host-provided scope JSON basename"}),
+            (
+                ("--exploratory",),
+                {
+                    "action": "store_true",
+                    "help": "explicit snapshot exploration without a scope record, never for revisions",
+                },
+            ),
+        ),
+        outputs=("workflow receipt",),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+        side_effects=("writes private store and host receipts",),
+    ),
+    "lookup": _Command(
+        purpose="Read existing evidence by global finding number or page of exceptions.",
+        run=_workflow,
+        arguments=(
+            *_REFERENCE_FLAGS,
+            (("--finding",), {"type": int}),
+            (("--job",), {"type": int}),
+            (("--offset",), {"type": int}),
+            (("--start",), {"type": int, "help": "first global ordinal in a range"}),
+            (("--limit",), {"type": int, "default": 10}),
+        ),
+        outputs=("pinned findings",),
+        exit_codes=(0, 1, 2, 3, 4, 5),
+    ),
     "inspect": _Command(
         purpose="Inspect table structure, with optional exploratory counts.",
         arguments=(
+            (
+                ("--metadata",),
+                {
+                    "nargs": "+",
+                    "action": "extend",
+                    "metavar": "FILE",
+                    "help": "up to eight authorized basenames in current directory",
+                },
+            ),
+            (
+                ("--workspace",),
+                {
+                    "nargs": "+",
+                    "action": "extend",
+                    "metavar": "DIR",
+                    "help": "authorized shallow directories",
+                },
+            ),
+            (("--brief",), {"action": "store_true", "help": "compact workspace or file metadata"}),
             (("--details",), {"action": "store_true"}),
             (
                 ("--structure",),
                 {
                     "nargs": "+",
+                    "action": "extend",
                     "metavar": "FILE",
                     "help": "show private JSON field paths and types before mapping",
                 },
@@ -2721,6 +3041,7 @@ COMMANDS: dict[str, _Command] = {
                 {
                     "choices": (
                         "start",
+                        "scope",
                         "index",
                         "reconciliation",
                         "tables",

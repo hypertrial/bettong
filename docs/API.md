@@ -47,7 +47,7 @@ A population search alone does not establish a proof of raw source extraction.
 
 ### `__version__`
 
-The package version, `"4.1.0.dev3"`. It matches the version in `pyproject.toml`.
+The package version, `"4.1.0"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -2725,7 +2725,7 @@ A proof establishes arithmetic on those operands. Source interpretation, indepen
 qualification remain separate. Existing lab APIs and promotion requirements are unchanged.
 
 
-## Private reconciliation in 4.1 development builds
+## Private reconciliation in 4.1
 
 `bettong capabilities --task tables|balance|census|revision|suite` returns a short profile recipe.
 Use `bettong capabilities --task start` for a single response with all five examples and a shared workflow, or `bettong capabilities --task index` to choose a single installed recipe. The full installed guide remains available with `--task reconciliation`. See [the installed recipes](../src/bettong/SKILL.md).
@@ -2806,9 +2806,9 @@ does not extract values or infer a population. It accepts up to 32 distinct loca
 
 Every saved handoff requires successful local reconstruction from the pinned sources after fresh proof replay.
 This uses the installed readers and a separate calculation. It cannot provide independent acceptance.
-Use `bettong investigate --plan PLAN --verify --handoff --summary` in an authorized private session for
+Use `bettong investigate --plan PLAN --frozen FREEZE --verify --handoff --summary` in an authorized private session for
 `bettong.reconciliation-summary/1`. The output includes all job pins, verdict counts and an indexed preview.
-Check `omitted_entries` and consult the report for the full record, including valid census rows. Revision
+Check `omitted_entries` for preview overflow. Valid census rows are listed in the full report and identified separately by inclusive zero-based `report_only_ranges`. Revision
 restoration notes have no finding index. Omit `--summary` to suppress the private preview. Use `--details`
 instead for expanded private results. Output limits refer to default JSON formatting.
 
@@ -2820,3 +2820,185 @@ For nested balances, `mapping.item_unit_field` and `mapping.item_unit_value` for
 When supplied, every selected milestone and term item must contain that exact text unit. A missing or
 incompatible item unit prevents calculation of the affected relation. The separate parent-level
 `unit_field` and `unit_value` check a parent unit when present. Declare both pairs when both apply.
+
+## Trusted reconciliation workflow
+
+The trusted host controls the case, eligibility decisions, grants and external receipts. Use
+a dedicated process in a private case directory outside Git. Keep private output, paths and
+digests away from untrusted operators. CLI flags and file permissions alone cannot isolate
+an operator running with the same account. Independent review and qualification remain pending.
+
+For a threshold census or keyed revision, a successful full `verify` reports
+`proof_execution: fresh` when the checker ran a nonempty batch and the reconstructed
+evidence matched the retained pin. The marker covers the checked arithmetic only.
+A revision proof covers population counts. Review value comparisons, authorization and
+restoration independently.
+
+### Prepare a declaration
+
+Use `reconcile_compile.compile_intent(intent, template=None, pin=None)` in a dedicated,
+authorized working directory. The explicit declaration supplies scientific choices. With a
+trusted template, intent contains permitted overrides. The compiler expands shared fields
+and resolves supported formats from local metadata. It returns `ready` or
+`awaiting_decisions` with field and job diagnostics. An invalid mapping, hostile file,
+ambiguous population or unsupported format cannot authorize any computation.
+The returned expansion retains `original_intent`, the expanded declaration and provenance.
+
+For a single nested JSON source, `parents` in the intent may instead specify
+`{"each_authorized":["studies"],"groups":["A","B"],"id_field":"id","ids":["01","02"]}`.
+Pass this selector as one object. Reserve lists for explicit path and group entries.
+Use this only after an independent eligibility freeze has authorized **every** element
+of that array and its structural metadata. Supply a host-screened projection when
+other entries are excluded or unresolved. The compiler never filters an unauthorized file.
+The path contains up to seven object keys. For an unkeyed array omit both ID fields.
+For a keyed array the supplied unique text IDs must exactly match all source IDs.
+The compiler emits explicit paths in the requested ID order, stores the original
+intent and indices, and pins the exact bytes in `source_sha256`. Any source change
+requires renewed authorization and compilation. An explicit list of parents still works.
+
+Fresh handoffs include `completion.observations` after the source cross-check.
+For table jobs, each digest covers the mapped records or reports in source order,
+including groups, exact text operands and duplicates. Format-specific ordinal offsets
+remain in the evidence and are excluded from these sequence digests. Compare only explicitly
+corresponding observations. Agreement cannot establish independent provenance or completeness.
+For unknown sum groups, the observed difference includes every present record and
+requires one unambiguous report and valid integer operands. Otherwise it is unavailable.
+For validated inline-text sheets, `validated_inline_text_rectangles` records the sheet
+and bounds by role. For configured parent units, `parent_unit_labels` records each
+locator, case-sensitive expectation and status (`matched`, `absent`, `mismatch` or
+`parent_unavailable`). An optional label can be absent without proving the unit.
+For censuses, row count minus control includes all source rows. Whole-number and
+nonnegative checks require a nonempty snapshot without gaps. These observations
+cannot change verdicts or proof coverage. Check `omitted_jobs` for bounded output.
+Resume requires the pinned code environment. Use the original build for prior receipts.
+
+`reconcile_compile.inspect_workspace(names, brief=False)` accepts one to eight shallow
+directories. Use `.` only in an authorized flat case. The compact form returns
+`bettong.workspace-brief/1` with a `directories` map. JSON structure retains missing
+and mixed-type markers. Full inspection includes delimiter and column-type metadata.
+Repeated file or directory flags share the same batch limit. One invalid input blocks the batch.
+Names, headers and structure can identify outcomes. The supervisor must approve and screen
+them before release. Local validation cannot establish eligibility or authenticity.
+
+- `bettong prepare --schema PROFILE` returns the structural schema for `tables`,
+  `nested-balance`, `threshold-census`, `keyed-revision` or `suite`. Run `bettong prepare`
+  to validate `reconcile.json`. Scientific assumptions still need explicit review.
+- `bettong inspect --metadata FILE` takes one to eight authorized basenames. A single input returns
+  `bettong.metadata/1`. Multiple inputs return `bettong.metadata-batch/1` with `items` in
+  argument order. Add `--brief` to encode JSON and JSON Lines paths as a
+  `bettong.metadata-tree/1` tree. Each node lists observed types. The `object` entry
+  holds named fields and `array` holds the merged element shape. Scalar types,
+  `empty_array`, `empty_object` and inherited `missing` are indicated by true flags.
+  A plain text count control returns only the format `txt`, with no value or validation.
+  For workbook declarations, use the namespace base ending in `/`. For example,
+  `http://schemas.example/spreadsheetml/2006/main` has base `http://schemas.example/`.
+  The reader checks the base locally. A bare label or a complete spreadsheet namespace
+  fails declaration validation before freeze.
+  One invalid input blocks the batch. Screen filenames, sheets,
+  headers, counts and paths for sensitive information before releasing any metadata.
+- `bettong prepare --template FILE PIN OVERRIDES` expands a `bettong.declaration-template/1`
+  object with exactly `schema`, `declaration` and `overrides`. The latter lists replaceable
+  top-level fields, for example `["records"]`. PIN is `bettong.canonical.digest_of(template)`.
+  OVERRIDES names a JSON object such as `{"records":"items.csv"}`. Add `--write` to create
+  a new declaration and private expansion receipt. Keep the prior edition intact.
+  For delimited tables a permitted `columns` override can use `bettong.header-selection/1`.
+  Supply `schema`, `records` and `reports`. Each role takes `metadata` from the screened
+  inspection and `positions` with distinct zero-based indexes. Select `group`, `id` and
+  `amount` for records and `group` and `total` for reports. Both group headers must match.
+  Expansion retains the selection and resolves the column names without reopening sources.
+- `bettong prepare --diff OLD NEW` compares declarations. Preserve the previous freeze and
+  exposure record. Add `--pins OLD_PIN NEW_PIN` when comparing complete freeze documents.
+  Supply externally retained freeze digests. Source and execution changes require
+  revalidation under a new reference. The comparison cannot establish exposure history.
+- `bettong prepare --scope FILE` checks the decision record against the declaration before
+  reading outcomes. The result lists job indexes, member counts and unresolved fields.
+  A complete decision record still requires independent authority and verification of the
+  actual inputs. Neither state can grant access.
+- `bettong prepare --control FILE` requires the same declaration and an independently authored
+  packet with exactly `declaration`, `sources` (basename to synthetic UTF-8 content) and
+  `expected` (complete projected findings). Use inline text tables, single-document nested
+  balances, threshold censuses, pre-execution keyed revisions or suites of these profiles.
+  Prefix each suite source with its job directory and a slash. A revision requires `change`
+  and synthetic original and edition files. Omit `before`, `repair` and the restored copy.
+  The child process creates its own before record and restoration copy in temporary storage.
+  It never executes a supplied program. A match grants no authority.
+
+### Scope and authorization
+
+`bettong capabilities --task scope` describes the private contract. Supply a scope file
+with exactly `schema` set to `bettong.scope/1`, `declaration` set to the canonical digest of
+the expanded declaration, and `jobs` in freeze binding order. Each job requires the following.
+
+| Fields | Requirement |
+| --- | --- |
+| `id`, `authority`, `selection`, `units`, `interpretation` | Unique question ID and explicit nonblank decisions made before exposure. |
+| `edition`, `required_edition`, `extracted` | Editions must match. Supply a timezone-aware extraction timestamp in UTC. |
+| `members` | Each entry has a unique text `id`, `authority`, `basis` and `decision` of `included` or `excluded`. Unresolved decisions block execution. Supply an authorized subset if a file mixes populations. |
+| `sources` | Copy exactly those of `source`, `sources`, `control`, `exports`, `original` and `restored` present in that job's binding. Check each against the authorized originals. |
+| `checks` | Every requested relation exactly once. Compare to the assignment independently. |
+
+Use `group/G` for each table group G. For nested parent I and group G require both
+`parent/I/inequality/G` and `parent/I/balance/G`. Census requires `population`, `total_sum_proof`,
+`partition_count_proof` and both `B/count_proof` and `B/sum_proof` for each of `below`,
+`at_or_above` and `empty`. Revision requires `edition/I/R` for every edition and role
+`source`, `proposed`, `repaired`. Indices start at zero.
+
+An optional `inventory` contains an independent `origin`, matching `edition` and complete
+`ids` including exclusions. Without it, scope is limited to the supplied snapshot. Reviewers
+must authenticate the inventory separately. Revisions require an `executor` object with
+`authority`, the pinned `before` digest, `conditions` set to `matched`, `outputs` matching
+the source bindings and `restored` matching the original digest. Verify execution independently.
+
+### Execute and recover
+
+Use `bettong run --vault DIR --ref NAME --scope FILE` for trusted local execution. DIR must
+already exist, be owner-only (0700), outside Git and disjoint from the case. NAME begins with
+a lowercase letter followed by up to 47 lowercase letters, digits, underscores or hyphens.
+Use `--exploratory` in place of scope only for authorized snapshot exploration. Revisions
+always require scope. A local run does not demonstrate operator isolation.
+
+For externally isolated execution, the supervisor must pin an existing freeze, the policy and
+members before dispatch through `bettong.reconcile_host.HostCase`. Its live session callback
+must match the private `bettong.host-grant/1` record. The grant binds `operation` (reconcile),
+`session`, `policy` digest, `members`, `plan`, `freeze`, UTC `expires` and `revoked`.
+The supervisor must independently control all operator tools and storage. Host dispatch returns
+only an opaque status. Never expose the trusted CLI or these records to that operator.
+A grant-backed reference requires host dispatch for resume. The host can retrieve a finding
+through `reconcile_workflow.lookup(vault, ref, ordinal=N, authorize=host.authorize)`. The same
+scope digest must still be authorized before and after the read. Direct CLI lookup is restricted
+to locally created references.
+
+Repeat with `--resume` after interruption. Commit points are frozen, investigated, replayed and
+handed off. Resume verifies the retained bindings and repeats proof replay. Use `--status`
+with just the vault and reference for stored state. Keep the case and external vault intact.
+A scoped report commits to the policy and the coverage asset linking checks to findings.
+
+Use `bettong lookup --vault DIR --ref NAME --finding N` for an original zero-based ordinal.
+Add `--job J` to require that job. Without a finding, use `--offset N --limit L` to page through
+exceptions (default 10, maximum 100). Preview omissions identify global ordinals and exception
+page offsets. Lookup checks retained file identities and selected record hashes. Use `verify`
+with the original plan and evidence pins for fresh replay.
+
+
+### Handoff and trusted adapters
+
+Read `completion` on a successful run. It counts verified checks, unresolved checks and
+unresolved relations, including missing nested parents. With no decisive checks, local
+reconstruction may complete without checker execution. Keep underlying facts unresolved.
+Use `lookup(..., all_rows=True, offset=N, limit=K)` to read a global range, including
+valid census rows and full revision operands. The default still selects exceptions.
+
+`reconcile_tools.protected_host(host)` exposes only the operations allowed by the current
+checkpoint. `approved_preparation` takes fixed inputs, a supervisor recheck and a screening
+callback. It issues no grant. Tool definitions are available through `definitions()` and
+`strict_definitions()` where supported. The source distribution includes the opt-in skill and
+`scripts/reconcile_mcp.py` for a local trusted factory. Never pass a client-selected factory.
+
+For protected revision jobs, the supervisor authenticates receipts before returning them
+through `HostCase.revision_receipts`. Include their ordered digests in the grant under
+`revision_receipts`. The host rechecks session, authority, declaration, program, source,
+repair and restoration bindings. A plain scope file is a local declaration only.
+`scripts/revision_executor.py` is a trusted supervisor helper. Run disposable code only in
+the pinned, offline backend. Discard an interrupted transfer and recheck all protected
+inputs before a new execution. Transfer operator access by replacing the session grant,
+keeping the case and external vault intact. Never infer a new grant from a stored receipt.

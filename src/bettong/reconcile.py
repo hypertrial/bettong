@@ -11,6 +11,8 @@ import stat
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ from bettong.canonical import canonical_json_bytes, digest_of, file_sha256, load
 from bettong.engine import installed_engine, installed_proof
 from bettong.errors import BlockedError, ValidationError
 from bettong.plan import classify
+from bettong.reconcile_sheet import _NAMESPACE_BASE
 from bettong.rules import compile_rules
 from bettong.store import Store, guard_git_destination
 
@@ -47,7 +50,17 @@ def _mismatch() -> ValidationError:
     )
 
 
+_ACCESS: ContextVar[Callable[[], None] | None] = ContextVar("reconciliation_access", default=None)
+
+
+def _authorize_access() -> None:
+    check = _ACCESS.get()
+    if check is not None:
+        check()
+
+
 def _read(path: Path, limit: int) -> bytes:
+    _authorize_access()
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
             info = os.fstat(stream.fileno())
@@ -61,6 +74,7 @@ def _read(path: Path, limit: int) -> bytes:
                 or not os.path.samestat(after, path.lstat())
             ):
                 raise _mismatch()
+            _authorize_access()
             return raw
     except OSError:
         raise _invalid() from None
@@ -143,6 +157,7 @@ def _sources(spec: Document) -> Document:
                     isinstance(sheet[k], str) and 0 < len(sheet[k]) <= 64
                     for k in ("name", "range", "namespace")
                 )
+                or not re.fullmatch(_NAMESPACE_BASE, sheet["namespace"])
             ):
                 raise _invalid()
         elif name in spec["sheets"]:
@@ -197,6 +212,21 @@ def solver_available() -> bool:
         return bool(importlib.import_module("z3").get_version())
     except Exception:
         return False
+
+
+# Only suite siblings in this synchronous stage share the installation measurement.
+# Sources, checker execution and replay are never cached.
+_STAGE: ContextVar[list[tuple[Document, Path]] | None] = ContextVar("reconciliation_stage", default=None)
+
+
+def _job_environment() -> tuple[Document, Path]:
+    stage = _STAGE.get()
+    if stage is None:
+        return _environment()
+    if not stage:
+        stage.append(_environment())
+    env, checker = stage[0]
+    return env.copy(), checker
 
 
 def _environment() -> tuple[Document, Path]:
@@ -404,6 +434,7 @@ def _calculate(
 
 
 def _asset(root: Path, digest: str) -> Document:
+    _authorize_access()
     if not re.fullmatch("[0-9a-f]{64}", digest):
         raise _mismatch()
     with Store(root, readonly=True) as store:
@@ -417,6 +448,7 @@ def _asset(root: Path, digest: str) -> Document:
 
 
 def _save(root: Path, document: Document | bytes) -> str:
+    _authorize_access()
     payload = document if isinstance(document, bytes) else canonical_json_bytes(document)
     if len(payload) > _MAX_ASSET:
         raise BlockedError("Evidence limit reached.", code="budget_exceeded")
@@ -454,6 +486,7 @@ def _save(root: Path, document: Document | bytes) -> str:
             path = staging / ("raw" if isinstance(document, bytes) else "assets")
             (path / (digest if isinstance(document, bytes) else digest + ".json")).chmod(0o600)
         try:
+            _authorize_access()
             staging.rename(folder)
         except OSError:
             if not folder.exists():
@@ -481,7 +514,9 @@ def _summary(result: Document, digest: str, mode: str, details: bool, agreement:
         "qualification": "pending",
         "independent_review": "pending",
         "selection": "every decisive group",
-        "proof_execution": "previously checked" if mode == "retry" else "fresh",
+        "proof_execution": "previously checked"
+        if mode == "retry"
+        else ("fresh" if proved else "no_decisive_checks"),
         "handoff": {
             "role": "independent verifier",
             "inputs": [
@@ -600,7 +635,15 @@ def run(
             or retry is not None
         ):
             raise _invalid()
-        return suite(candidate, command, plan, evidence, details, bindings, for_handoff=for_handoff)
+        stage: list[tuple[Document, Path]] = []
+        token = _STAGE.set(stage)
+        try:
+            result = suite(candidate, command, plan, evidence, details, bindings, for_handoff=for_handoff)
+            if stage and len(candidate["jobs"]) > 1 and stage[0] != _environment():
+                raise _mismatch()
+            return result
+        finally:
+            _STAGE.reset(token)
     if profile in ("threshold-census", "keyed-revision", "nested-balance"):
         from bettong import reconcile_balance, reconcile_census, reconcile_revision
 
@@ -643,7 +686,7 @@ def run(
                 for k, rows in tables.items()
             }
         return data
-    environment, checker = _environment()
+    environment, checker = _job_environment()
     if any(_format(spec, k) == "parquet" for k in inputs):
         from importlib.metadata import version
 
