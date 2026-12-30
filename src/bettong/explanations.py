@@ -17,6 +17,38 @@ _ENTRIES: dict[str, tuple[str, str]] = {
         "This reference already has a receipt.",
         "Check --status. Resume or choose another reference.",
     ),
+    "binding_mismatch": (
+        "A record differs from its authenticated binding.",
+        "Check the assignment, authorized view and predecessor pins.",
+    ),
+    "record_invalid": (
+        "The supplied record does not meet its contract.",
+        "Check required fields, types, keys and canonical encoding.",
+    ),
+    "profile_limit": (
+        "The request exceeds the supported limits.",
+        "Check the frozen profile before dispatch.",
+    ),
+    "independence_lost": (
+        "The required separation between roles is unavailable.",
+        "Preserve exposure history and obtain an eligible assignment.",
+    ),
+    "commitment_conflict": (
+        "The proposed transition conflicts with a stored commitment.",
+        "Recover the original receipt using the identical authorized request.",
+    ),
+    "coverage_mismatch": (
+        "The work and the expected inventory differ.",
+        "Check missing, extra and repeated obligations.",
+    ),
+    "guard_changed": (
+        "A guard differs from the independently established requirement.",
+        "Recheck the eligibility rule, inputs and recorded decision.",
+    ),
+    "reader_unqualified": (
+        "Independent reader checks are incomplete.",
+        "Verify the installation, controls and shared decoder checks.",
+    ),
     "host_denied": ("The host could not authorize access.", "Verify the host grant and the approved scope."),
     "control_failed": (
         "The synthetic result differs from the independent expectation.",
