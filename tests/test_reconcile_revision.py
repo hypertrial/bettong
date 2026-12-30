@@ -73,7 +73,10 @@ def test_editions_population_and_replay(case):
     assert second["tables"]["proposed"]["mismatched"] == []
     assert second["tables"]["repaired"]["mismatched"] == []
     assert result["proofs"] == 5 and len(calls) == 1 and len(calls[0]) >= 5
+    assert "proof_execution" not in result
     replay = reconcile.run("verify", plan=pin, evidence=result["evidence"], details=True)
+    assert replay["proof_execution"] == "fresh" and len(calls) == 2
+    assert replay["evidence"] == result["evidence"] and replay["qualification"] == "pending"
     assert replay["editions"] == result["editions"]
 
 
@@ -121,10 +124,12 @@ def test_restoration_alias_refused(case, alias):
 
 def test_checker_rejection_refuses(case, monkeypatch):
     pin = reconcile.run("plan")["plan"]
+    result = reconcile.run("investigate", plan=pin)
     monkeypatch.setattr(
         reconcile_rules, "check_lines", lambda command, seconds, questions: [False] * len(questions)
     )
     refused("reconciliation_unverified", "investigate", plan=pin)
+    refused("reconciliation_unverified", "verify", plan=pin, evidence=result["evidence"])
 
 
 def test_replay_refuses_drift_and_corrupt_evidence(case):
@@ -255,9 +260,10 @@ def test_replayed_revision_handoff(case):
 
     summary = investigate_verified(reconcile.run("plan")["plan"], False, handoff=True, summary=True)
     assert summary["verified"] == 5
-    assert summary["preview"][-1]["updates"] == ["A"]
-    assert summary["preview"][2]["duplicates"] == ["A"]
-    assert summary["preview"][6]["changed_missing_state"] == ["A"]
+    by_index = {e["index"]: e for e in summary["preview"] if "index" in e}
+    assert by_index[7]["updates"] == ["A"]
+    assert by_index[1]["duplicates"] == ["A"]
+    assert by_index[5]["changed_missing_state"] == ["A"]
 
 
 @pytest.mark.parametrize(

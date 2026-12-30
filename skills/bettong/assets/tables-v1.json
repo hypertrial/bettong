@@ -1,0 +1,11 @@
+{
+  "schema": "bettong.declaration-template/1",
+  "declaration": {
+    "records": "items.csv",
+    "reports": "reports.csv",
+    "groups": ["A"],
+    "ids": ["01", "02"],
+    "basis": "Declared widgets, one row per ID in each group."
+  },
+  "overrides": ["records", "reports", "groups", "ids", "basis"]
+}

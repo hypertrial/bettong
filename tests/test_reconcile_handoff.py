@@ -84,6 +84,7 @@ def test_handoff_is_private_deterministic_and_selectors_replay(case, capsys):
     assert "Independent review pending" in content and "UNKNOWN" in content
     assert pin in content and data["evidence"] in content
     assert "groups" not in data
+    assert "observations" not in data and "Observations " in content
     assert all(json.dumps(group) not in json.dumps(envelope) for group in SPEC["groups"])
     assert "widgets.csv" not in json.dumps(envelope)
     status, again = invoke(capsys, "investigate", "--plan", pin, "--verify", "--handoff")
@@ -226,8 +227,9 @@ def test_private_summary_and_diagnostic_gate(case, capsys, monkeypatch):
     assert data["verified"] == 2 and data["local_crosscheck"] == "matched"
     assert data["independent_review"] == data["qualification"] == "pending"
     assert data["verdicts"] == {"SAT": 1, "UNSAT": 1, "UNKNOWN": 1}
-    assert data["preview"][1]["difference"] == "-1"
-    assert data["preview"][2]["duplicates"] == ["01"]
+    preview = {e["index"]: e for e in data["preview"]}
+    assert preview[1]["difference"] == "-1"
+    assert preview[2]["duplicates"] == ["01"]
     assert data["omitted_entries"] == 0 and data["jobs_total"] == 1
     assert invoke(capsys, *args, "--details")[0] != 0
     assert invoke(capsys, *args[:-2], "--summary")[0] != 0
@@ -264,11 +266,12 @@ def test_compact_freeze_has_same_full_bindings_and_citable_rows(case, capsys):
     data = response["data"]
     assert status == 0 and len(calls) == 2 and data["local_crosscheck"] == "matched"
     report = private_file(data["report"], pin).read_text()
-    assert data["preview"][1]["operands"] == {
+    preview = {e["index"]: e for e in data["preview"]}
+    assert preview[1]["operands"] == {
         "records": [[4, "01", "4"], [5, "02", "5"]],
         "reports": [[3, "10"]],
     }
-    assert data["preview"][2]["operands"]["records"] == [[6, "01", "5"], [7, "01", "5"]]
+    assert preview[2]["operands"]["records"] == [[6, "01", "5"], [7, "01", "5"]]
     for entry in data["preview"]:
         assert f"[{entry['index']}] Job {entry['job']} " in report
 

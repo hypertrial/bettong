@@ -1,5 +1,32 @@
 # Changelog
 
+## 4.1.0
+
+- Report checked worksheet bounds and parent unit labels. Distinguish an absent label from a match. Show the authorized array selector as one object and diagnose accidental list wrapping.
+- Require independent review of extra authored reports and invalidate clearance when the reviewed content changes.
+
+- Expand an explicitly authorized parent array, validate its optional exact ID roster and pin the source through replay. Keep the synthetic control copy separate.
+- Include ordered mapped table digests, observed differences and census metric checks in private reports. Preserve unknown verdicts and the manual handoff’s private envelope.
+- Account for read-only Python discovery and detect additional authored reports for independent review.
+
+- Compile approved intent or pinned overrides into explicit jobs. Screen workspace metadata and report missing decisions before calculation.
+- Include coverage, source rows, revision details and local verification status in the private handoff. Retrieve ordinal ranges without repeating verification.
+- Require authenticated execution receipts on protected revision grants. Add opt-in structured and MCP adapters, a portable skill and concurrent trajectory accounting.
+
+- Reject invalid workbook namespace bases before freeze and return a screened correction for standalone and suite declarations. Report fresh proof execution on full census and revision replays that check a nonempty batch.
+
+- Review unresolved scope decisions before opening sources. Reject duplicate question IDs, incomplete grants and unbound checks. Link both the original requests and the generated findings to coverage.
+- Inspect several authorized files together, use `--brief` for compact JSON metadata and resolve pinned template mappings by header position. Identify valid census rows outside the preview with `report_only_ranges`. Compare externally pinned freezes, including source, environment and restoration changes.
+- Extend isolated synthetic controls to threshold censuses, disposable revision evidence and mixed suites. Clarify unit assumptions in nested reports.
+- Exercise host grant ordering, paired pre-freeze views, session teardown and revoked access in a scripted macOS rehearsal. Preserve failed attempts when accounting for replay retries. Trial12 passed both rounds of local synthetic acceptance after earlier comparisons fell short. Release and migration require separate authorization.
+
+## 4.1.0.dev4
+
+- Validate all five reconciliation profiles with `prepare`. Inspect bounded metadata, expand a pinned template, compare declarations and check synthetic controls.
+- Follow the pinned freeze command through fresh replay. Use `run` on a trusted host for private receipts and recovery. Supply the authorized scope or explicitly restrict exploration to a snapshot.
+- Bind scoped reports to membership decisions and required checks. Retrieve numbered findings and pages of exceptions with `lookup` without launching the checker.
+- Add development-only independent readers, a macOS boundary probe and comparison accounting. Independent qualification remains open.
+
 ## 4.1.0.dev3
 
 - Reject whitespace-only term identities in nested balances and local reconstruction. Preserve exact nonblank IDs and independently supported ordering checks.

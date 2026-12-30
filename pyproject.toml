@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bettong"
-version = "4.1.0.dev3"
+version = "4.1.0"
 description = "Agent-operated harness for frozen, exact, replayable data investigations."
 readme = "README.md"
 license = "MIT"
@@ -17,14 +17,16 @@ dependencies = [
 
 [project.urls]
 Source = "https://github.com/hypertrial/bettong"
-Documentation = "https://github.com/hypertrial/bettong/tree/v4.0.0/docs"
-Changelog = "https://github.com/hypertrial/bettong/blob/v4.0.0/CHANGELOG.md"
+Documentation = "https://github.com/hypertrial/bettong/tree/v4.1.0/docs"
+Changelog = "https://github.com/hypertrial/bettong/blob/v4.1.0/CHANGELOG.md"
 Issues = "https://github.com/hypertrial/bettong/issues"
 
 [project.optional-dependencies]
 solver = ["z3-solver>=4.13,<5"]
 dev = [
     "build>=1.2,<2",
+    "hypothesis>=6.100,<7",
+    "duckdb>=1.4,<2",
     "hatchling>=1.27,<2",
     "mypy>=1.13,<2",
     "pytest>=8,<9",
@@ -42,7 +44,7 @@ packages = ["src/bettong"]
 path = "hatch_build.py"
 
 [tool.hatch.build.targets.sdist]
-only-include = ["hatch_build.py", "lean/Bettong", "lean/Bettong.lean", "lean/Main.lean", "lean/lean-toolchain", "lean/lakefile.toml", "lean/lake-manifest.json", "uv.lock", "engine/src", "engine/Cargo.toml", "engine/Cargo.lock", "src", "tests", "scripts/check_linux_wheel.py", "scripts/release_artifacts.py", "scripts/verification_runner.py", "scripts/verified.py", "README.md", "LICENSE", "CHANGELOG.md"]
+only-include = ["hatch_build.py", "lean/Bettong", "lean/Bettong.lean", "lean/Main.lean", "lean/lean-toolchain", "lean/lakefile.toml", "lean/lake-manifest.json", "uv.lock", "engine/src", "engine/Cargo.toml", "engine/Cargo.lock", "src", "tests", "scripts/check_linux_wheel.py", "scripts/independent_reader.py", "scripts/operator_boundary.py", "scripts/isolation_host.py", "scripts/score_comparison.py", "scripts/trajectory.py", "scripts/revision_executor.py", "scripts/reconcile_mcp.py", "skills/bettong", "scripts/release_artifacts.py", "scripts/verification_runner.py", "scripts/verified.py", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [tool.ruff]
 line-length = 110

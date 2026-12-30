@@ -31,8 +31,8 @@ def run(
     from bettong.reconcile import (
         _MAX_ASSET,
         _asset,
-        _environment,
         _invalid,
+        _job_environment,
         _mismatch,
         _read,
         _save,
@@ -174,7 +174,7 @@ def run(
             "restoration": "matched",
             "next_action": "Plan the declared population and exact comparisons.",
         }
-    environment, checker = _environment()
+    environment, checker = _job_environment()
     rule = declaration(ids, spec["basis"], "count")
     binding = {
         "schema": "bettong.keyed-revision-plan/1",
@@ -360,6 +360,8 @@ def run(
             "proofs": sum(t["population"]["proof"] == "accepted" for t in outcomes),
             "replay": f"bettong verify --plan {pin} --evidence {digest}",
         }
+        if command == "verify" and batch.claims:
+            out["proof_execution"] = "fresh"
         out["roles"] = {
             kind: {
                 "population_verdicts": dict(

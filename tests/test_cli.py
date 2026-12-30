@@ -728,6 +728,9 @@ def test_the_capability_manifest_validates_against_its_schema(capsys: pytest.Cap
 def test_the_manifest_lists_the_parser_commands_in_order(capsys: pytest.CaptureFixture[str]) -> None:
     names = [command["name"] for command in capability_manifest()["commands"]]
     assert names == [
+        "prepare",
+        "run",
+        "lookup",
         "inspect",
         "plan",
         "investigate",
@@ -2843,6 +2846,9 @@ def test_reconciliation_capabilities(capsys: pytest.CaptureFixture[str]) -> None
     data = result.envelope["data"]
     validate_instance("capability-manifest", data)
     assert [entry["name"] for entry in data["commands"]] == [
+        "prepare",
+        "run",
+        "lookup",
         "inspect",
         "plan",
         "investigate",

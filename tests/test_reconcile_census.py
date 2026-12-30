@@ -100,10 +100,12 @@ def test_drift_and_resealed_evidence_refused(case):
 
 def test_checker_rejection_cannot_claim_proof(case, monkeypatch):
     pin = reconcile.run("plan")["plan"]
+    result = reconcile.run("investigate", plan=pin)
     monkeypatch.setattr(
         reconcile_rules, "check_lines", lambda command, seconds, questions: [False] * len(questions)
     )
     refused("reconciliation_unverified", "investigate", plan=pin)
+    refused("reconciliation_unverified", "verify", plan=pin, evidence=result["evidence"])
 
 
 def test_exact_boundaries_partition_proofs_and_replay(case):
@@ -122,8 +124,11 @@ def test_exact_boundaries_partition_proofs_and_replay(case):
     assert all(bucket["count_proof"]["proof"] == "accepted" for bucket in buckets.values())
     assert all(bucket["sum_proof"]["proof"] == "accepted" for bucket in buckets.values())
     assert len(calls) == 1 and len(calls[0]) >= 9
+    assert "proof_execution" not in result
     assert [r["id"] for r in result["rows"] if r["selected"]] == ["A", "B", "C", "D"]
     replay = reconcile.run("verify", plan=pin, evidence=result["evidence"], details=True)
+    assert replay["proof_execution"] == "fresh" and len(calls) == 2
+    assert replay["evidence"] == result["evidence"] and replay["qualification"] == "pending"
     assert replay["rows"] == result["rows"] and replay["buckets"] == buckets
 
 
@@ -141,12 +146,14 @@ def test_invalid_occurrences_block_decisive_census(case, mutation):
     else:
         text = text.replace("2025-01-31T23:59:59Z", "2025-02-30T00:00:00Z")
     Path("source.csv").write_text(text)
-    _, result = investigate()
+    pin, result = investigate()
     assert result["gaps"] >= 1
     assert any(row["gaps"] for row in result["rows"])
     assert result["population"]["verdict"] == "UNKNOWN"
     assert result["population"]["proof"] == "inapplicable"
     assert all(b["sum_proof"]["proof"] == "inapplicable" for b in result["buckets"].values())
+    replay = reconcile.run("verify", plan=pin, evidence=result["evidence"])
+    assert "proof_execution" not in replay
 
 
 def test_wrong_independent_control_is_unsat(case):

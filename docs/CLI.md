@@ -6,9 +6,53 @@ A recursive static scan of Python `code=` keyword arguments and the literal call
 
 Dynamic codes propagated by a lab adapter or other caller cannot be enumerated as a closed set. Indirect call patterns outside the scan and future code additions also require review. Unknown codes must not be interpreted as successful checks.
 
+## Trusted reconciliation workflow
+
+After authorization, use `bettong inspect --workspace DIR ... --brief` to see filenames,
+headers and JSON structure in up to eight approved directories. Use `.` for a flat case
+before creating outputs. Omit `--brief` for full metadata. Screen labels before exposing
+them to an operator. A separate count file alone cannot prove independent derivation.
+Use `bettong prepare --intent intent.json --write` to compile and save a new declaration,
+or supply `--from-template template.json PIN` with allowed overrides in the intent file.
+Without `--write`, inspect the expansion first. Resolve any field or job decisions before
+execution. Use the existing declaration path below when one has already been prepared.
+
+For a single JSON file, when the **entire** array was authorized before inspection,
+use `"parents":{"each_authorized":["studies"],"groups":["A","B"]}` in the intent.
+Add `"id_field":"id","ids":["01","02"]` inside that object for an exact keyed roster.
+The compiler expands all members and pins the source bytes. See the
+[selector rules](API.md#prepare-a-declaration). Use explicit paths for selected subsets.
+
+A successful `run` includes local replay and a source check. Cite the report once.
+For a range of existing findings use `bettong lookup --vault VAULT --ref audit --start 0 --limit 5`.
+Neither lookup nor status repeats proof verification.
+
+Use `bettong capabilities --task scope` for the installed scope and template formats. See the
+[workflow API](API.md#trusted-reconciliation-workflow) for the trust boundary and private receipts.
+Run these commands only in an authorized private case directory. VAULT is a separate, existing
+owner-only directory outside Git.
+
+```text
+bettong inspect --metadata items.csv totals.csv --brief
+bettong prepare
+bettong prepare --scope scope.json
+bettong run --vault VAULT --ref audit --scope scope.json
+bettong run --vault VAULT --ref audit --status
+bettong lookup --vault VAULT --ref audit --offset 0 --limit 10
+bettong lookup --vault VAULT --ref audit --job 0 --finding 1
+```
+
+A reference such as `audit` names a receipt in the vault. The declaration is always
+`reconcile.json`. Use either `--scope FILE` for authorized work or `--exploratory` for
+a permitted snapshot. Revisions require scope. To compare two saved freeze documents use
+`bettong prepare --diff first.json second.json --pins P Q` with their retained freeze digests.
+
+For recovery, repeat the scoped run with `--resume`. Status reads stored state. Lookup retrieves
+existing evidence. Resume rechecks the inputs and runs fresh proof replay.
+
 ## Reconcile groups
 
-In 4.1 development builds, begin with `bettong capabilities --task start`.
+In 4.1, begin with `bettong capabilities --task start`.
 On v4.0.0 or for more detail, use `bettong capabilities --task reconciliation` to read the installed [recipe](../src/bettong/SKILL.md).
 Work outside Git in a private directory. Use a proof-bearing installation. The commands operate
 on the two local files named in `reconcile.json`. The records contain a group, text ID and exact

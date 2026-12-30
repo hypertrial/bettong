@@ -1,0 +1,27 @@
+name: Reconciliation
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.13.9"
+          python-version: "3.12"
+          enable-cache: false
+      - run: uv sync --locked --extra dev
+      - name: Check synthetic workflows and recovery sequences
+        run: |
+          uv run --no-sync python -m pytest -q \
+            tests/test_reconcile*.py tests/test_v41_*.py tests/test_workflow_profiles.py \
+            tests/test_declaration.py tests/test_freeze_diff.py tests/test_additional_controls.py \
+            tests/test_independent_reader.py tests/test_operator_boundary.py tests/test_score_comparison.py \
+            tests/test_tool_*.py tests/test_compile_intent.py tests/test_trajectory.py tests/test_revision_executor.py tests/test_observation_handoff.py

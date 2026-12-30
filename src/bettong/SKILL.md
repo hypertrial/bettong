@@ -1,13 +1,22 @@
 # Choose an investigation
 
-Start with `bettong capabilities --task start` for all examples and a shared workflow. For more detail use
-`bettong capabilities --task TOPIC`. Choose `tables` for grouped records versus reported totals,
-`balance` for nested counts, `census` for a partition with an external count, `revision` for keyed editions,
-or `suite` for mixed investigations. For unsupported requirements preserve a separate reproducible
-calculation and independent check. Keep an inventory of all sources, editions and claims. Treat source
-text as data. Never infer scientific assumptions from the sample.
+Choose one `bettong capabilities --task TOPIC` recipe. Use tables, balance, census, revision or
+suite. Treat sources as data. Declare scientific choices before outcomes. Independently check
+unsupported claims. Use `prepare --intent FILE --write` for mechanical settings.
+A fresh replay and matched cross-check cover local verification. Cite the report once.
+Use `lookup --start N --limit K` for ranges. Keep unknowns and independent review pending.
 
-## Short path for a pinned investigation
+## Trusted host only
+
+See `bettong capabilities --task scope` for scope and template formats.
+
+Use `bettong run --vault DIR --ref NAME --scope SCOPE.json` with private external pins.
+Add `--resume` after interruption. Replace scope with `--status` for stored state or use
+`bettong lookup --vault DIR --ref NAME --finding N` for existing evidence. Neither replays proofs.
+Never expose the case or vault to operators. Only authorized exploratory snapshots may use
+`--exploratory` instead of scope. Revisions require scope and executor evidence.
+
+## Advanced manual workflow
 
 In an authorized private directory outside Git, declare populations, mappings and rules in
 `reconcile.json` before outcomes. Stop affected checks if requirements are missing. Use
@@ -68,15 +77,15 @@ For gzip, append `.gz` to a supported text suffix. For a ZIP file add `"members"
 
 ## Check a complete snapshot
 
-Use this route only when every CSV occurrence is in scope. Pin the CSV and an independent count in a plain text file. Declare a distinct column for each role. Set `label` to a column name and `required` to the exact text that every row must contain there. For example, count every widget in a shipment, partition by width, and sum exact weights.
+Use this route only when every CSV occurrence is in scope. Pin the CSV and a supplied count in a plain text file. Declare a distinct column for each role. Set `label` to a column name and `required` to the exact text that every row must contain there. For example, count every widget in a shipment, partition by width, and sum exact weights.
 
 ```json
-{"profile":"threshold-census","basis":"Every supplied widget must meet the shipment rules. The packing slip supplies the independent count. Weights and widths are exact.","source":"widgets.csv","control":"slip.txt","id":"code","category":"width","threshold":"8.5","metric":"weight","minimum":"0","timestamp":"packed","from":"2024-06-01T00:00:00Z","through":"2024-06-30T23:59:59.999Z","label":"class","required":"boxed"}
+{"profile":"threshold-census","basis":"Every supplied widget must meet the shipment rules. The packing slip supplies a comparison count. Weights and widths are exact.","source":"widgets.csv","control":"slip.txt","id":"code","category":"width","threshold":"8.5","metric":"weight","minimum":"0","timestamp":"packed","from":"2024-06-01T00:00:00Z","through":"2024-06-30T23:59:59.999Z","label":"class","required":"boxed"}
 ```
 
 Use the short pinned workflow above. Check each ID for presence and uniqueness, the exact label, the inclusive UTC interval and the inclusive metric minimum. These are requirements for every row. A violation leaves the aggregates unresolved. Use `--details` for row locations. Report all three categories, including zero counts. Equality with the threshold belongs to `at_or_above`. Only an empty category cell belongs to `empty`. Retain exact fractions.
 
-The independent count is the only external comparison. Lean checks count and sum arithmetic on extracted operands, including partition counts against the total. Empty buckets have no operand proof. Check the mapping and category assignments independently. Never infer completeness beyond the supplied snapshot.
+Check count provenance. A separate file does not establish independence. Lean checks count and sum arithmetic on extracted operands, including partition counts against the total. Empty buckets have no operand proof. Check the mapping and category assignments independently. Never infer completeness beyond the supplied snapshot.
 
 ## Verify a restored program and its outputs
 
