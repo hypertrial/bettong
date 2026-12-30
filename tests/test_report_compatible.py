@@ -141,3 +141,19 @@ def test_changed_question_receipt_is_rejected(bundle, monkeypatch):
     monkeypatch.setattr(reports, "_lean", altered)
     with pytest.raises(BettongError):
         replay(bundle)
+
+
+def test_cross_build_binds_optional_joint_inventory(monkeypatch):
+    joint = {"semantics": "joint-linear/1", "map_sha256": "4" * 64, "log": "5" * 64}
+    original = dict(ORIGINAL, joint_theorems=joint)
+    local = dict(LOCAL, joint_theorems=joint)
+    monkeypatch.setattr(reports, "installed_engine", lambda: object())
+    monkeypatch.setattr(reports, "installed_proof", lambda _: local)
+    reports._check_builds((original, local))
+    for changed in (ORIGINAL, dict(original, joint_theorems=dict(joint, log="6" * 64))):
+        with pytest.raises(BettongError):
+            reports._check_builds((changed, local))
+    monkeypatch.setattr(reports, "installed_proof", lambda _: LOCAL)
+    reports._check_builds((ORIGINAL, LOCAL))
+    with pytest.raises(BettongError):
+        reports._check_builds((original, LOCAL))

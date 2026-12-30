@@ -125,7 +125,7 @@ def installed_proof(engine: Engine) -> dict[str, Any]:
 
         if (
             type(proof) is not dict
-            or proof.keys() - {"reports"}
+            or proof.keys() - {"reports", "joint_theorems"}
             != {
                 "checked",
                 "theorem",
@@ -159,6 +159,35 @@ def installed_proof(engine: Engine) -> dict[str, Any]:
             )
         ):
             raise _failure()
+        if "joint_theorems" in proof:
+            path = folder.parent / "joint_theorems.json"
+            records = [entry for entry in dist.files or () if str(entry) == "bettong/joint_theorems.json"]
+            if len(records) != 1 or Path(records[0].locate()).absolute() != path:
+                raise _failure()
+            raw = _read(path, 65536)
+            record = records[0]
+            digest = hashlib.sha256(raw)
+            pin = digest.hexdigest()
+            if (
+                pin != "8385d94c8d2f0945ccb3d9092ab03a12b0edf573b1c238a9ad32be9ba5142725"
+                or not record.hash
+                or record.hash.mode != "sha256"
+                or record.size != len(raw)
+                or record.hash.value != base64.urlsafe_b64encode(digest.digest()).decode().rstrip("=")
+            ):
+                raise _failure()
+            table = loads_strict(raw)
+            if proof["joint_theorems"] != {
+                "semantics": "joint-linear/1",
+                "map_sha256": pin,
+                "log": table["log"],
+            }:
+                raise _failure()
+            if any(
+                proof["lean"].get(f"lean/Bettong/{module}.lean") != expected
+                for module, expected in table["modules"].items()
+            ):
+                raise _failure()
         if "reports" in proof:
             report = proof["reports"]
             theorem = "BettongCorrespondence.reportCheck_sound"
