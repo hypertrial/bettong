@@ -89,6 +89,14 @@ _ENTRIES: dict[str, tuple[str, str]] = {
         "Independent reader checks are incomplete.",
         "Verify the installation, controls and shared decoder checks.",
     ),
+    "review_stale": (
+        "The finding or its retained review evidence no longer matches the authenticated record.",
+        "Recheck the handoff, review history and evidence before disclosing the decision.",
+    ),
+    "restore_invalid": (
+        "The relocated evidence failed destination verification.",
+        "Check the complete file inventory, private permissions, destination grant and deadline.",
+    ),
     "host_denied": ("The host could not authorize access.", "Verify the host grant and the approved scope."),
     "control_failed": (
         "The synthetic result differs from the independent expectation.",

@@ -617,3 +617,14 @@ def test_revocation_during_journal_exit_prevents_disclosure(operation):
         assert len(host.journal.state["reviews"]) == 1
     else:
         assert host.journal.state == before
+
+
+def test_identical_reconstruction_commitments_are_denied_before_journal_read():
+    host = Host()
+    shared = host.auth["operator_commitment"]
+    host.auth["verifier_commitment"] = shared
+    host.journal.state["verifier_commitment"] = shared
+    with pytest.raises(PolicyDeniedError):
+        host.instance().review(host.request())
+    assert host.journal.loads == 0
+    assert host.journal.commits == 0

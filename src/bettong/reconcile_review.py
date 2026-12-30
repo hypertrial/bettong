@@ -105,6 +105,8 @@ class Review:
                 raise _denied()
             if not all(_digest(auth[k]) for k in ("operator_commitment", "verifier_commitment")):
                 raise _denied()
+            if auth["operator_commitment"] == auth["verifier_commitment"]:
+                raise _denied()
             if auth["operator"] == auth["verifier"]:
                 raise _denied()
             if operation == "review" and (
