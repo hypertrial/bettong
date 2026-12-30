@@ -262,3 +262,24 @@ def test_malformed_and_oversized_independent_stream_refused():
                 independent_starts=independent,
                 generator=GENERATOR,
             )
+
+
+def test_draw_ceiling_preserves_full_distribution_and_index_cap():
+    def run(count, size):
+        starts = [[0] * size for _ in range(count)]
+        return paired_blocks(
+            bind([row(str(i), "1", "1/2") for i in range(size)]),
+            starts,
+            block_length=1,
+            draws=count,
+            quantiles=["1/40", "39/40"],
+            places=2,
+            independent_starts=copy.deepcopy(starts),
+            generator=GENERATOR,
+        )
+
+    assert run(10000, 1)["draws"] == ["1/2"] * 10000
+    with pytest.raises(ValueError, match="invalid calculation bounds"):
+        run(10001, 1)
+    with pytest.raises(ValueError, match="calculation limit"):
+        run(10000, 101)

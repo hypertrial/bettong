@@ -12,7 +12,7 @@ from bettong.canonical import digest_of
 from bettong.exact import format_rational, parse_rational
 
 _MAX_ROWS = 4096
-_MAX_DRAWS = 4096
+_MAX_DRAWS = 10_000
 _MAX_INDEXES = 1_000_000
 _MAX_RATIONAL = 64
 _MAX_BITS = 4096
@@ -219,7 +219,7 @@ def paired_blocks(
     differences = [_bounded(left - right) for _, left, right in pop.rows]
     results = []
     for draw in starts:
-        indices = [(start + offset) % n for start in draw for offset in range(block_length)][:n]
+        indices = [(draw[i // block_length] + i % block_length) % n for i in range(n)]
         results.append(_bounded(_sum(differences[index] for index in indices) / n))
     ordered = sorted(results)
     output = []
