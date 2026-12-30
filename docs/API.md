@@ -2991,8 +2991,11 @@ valid census rows and full revision operands. The default still selects exceptio
 `reconcile_tools.protected_host(host)` exposes only the operations allowed by the current
 checkpoint. `approved_preparation` takes fixed inputs, a supervisor recheck and a screening
 callback. It issues no grant. Tool definitions are available through `definitions()` and
-`strict_definitions()` where supported. The source distribution includes the opt-in skill and
-`scripts/reconcile_mcp.py` for a local trusted factory. Never pass a client-selected factory.
+`strict_definitions()` where supported. The PyPI wheel contains the library and CLI.
+For the optional [agent skill](../skills/bettong/SKILL.md), [MCP adapter](../scripts/reconcile_mcp.py)
+and [revision executor](../scripts/revision_executor.py), use a verified checkout of
+[`v4.1.0`](https://github.com/hypertrial/bettong/tree/v4.1.0) alongside the matching wheel.
+Configure a local trusted factory for MCP. Never pass a client-selected factory.
 
 For protected revision jobs, the supervisor authenticates receipts before returning them
 through `HostCase.revision_receipts`. Include their ordered digests in the grant under
