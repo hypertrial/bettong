@@ -217,14 +217,15 @@ def compare(
                         required["queries"],
                         actual_queries,
                     )
-                missing_roles = sorted(set(candidates_by_id[key]["roles"]) - row["bindings"].keys())
-                if missing_roles:
+                expected_roles = set(candidates_by_id[key]["roles"])
+                actual_roles = set(row["bindings"])
+                if actual_roles != expected_roles:
                     diff(
                         "binding_mismatch",
                         f"{label}:roles",
                         key,
                         candidates_by_id[key]["roles"],
-                        missing_roles,
+                        sorted(actual_roles),
                     )
             if guard["decision"] == "unknown":
                 diff("coverage_mismatch", f"{label}:unknown_guard", key, "known eligibility", guard)
@@ -359,6 +360,13 @@ def compare(
     for e in ee.values():
         if e["id"] not in linked_evidence:
             diff("coverage_mismatch", "unlinked_evidence", None, None, e)
+    accounted_attempts = {ee[eid]["attempt"] for eid in linked_evidence if ee[eid]["checked"]}
+    for attempt in aa.values():
+        if attempt["verdict"] in ("SAT", "UNSAT") and attempt["id"] not in accounted_attempts:
+            diff("coverage_mismatch", "unaccounted_decisive_attempt", None, None, attempt)
+    ordinals = Counter(f["ordinal"] for f in ff.values())
+    if sorted(ordinals.elements()) != list(range(len(ff))):
+        diff("coverage_mismatch", "finding_ordinals", None, list(range(len(ff))), sorted(ordinals.elements()))
 
     coverage = []
     counts: dict[str, Document] = {}
