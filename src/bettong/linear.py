@@ -924,8 +924,13 @@ def _search_cases(problem: Problem, deadline: float, max_splits: int) -> tuple[V
     }
 
 
-def solve_problem(
-    problem: Problem, *, timeout_seconds: float, max_cases: int = 1000, max_splits: int = 1000
+def _solve_problem(
+    problem: Problem,
+    *,
+    timeout_seconds: float,
+    max_cases: int = 1000,
+    max_splits: int = 1000,
+    max_check_work: int | None = None,
 ) -> Answer:
     """Return whether problem fits, with a certificate of the answer.
 
@@ -956,7 +961,19 @@ def solve_problem(
     if isinstance(outcome, _Undecided):
         return Answer(outcome.verdict, None, outcome.detail)
     verdict, certificate = outcome
-    work = [sys.maxsize]
+    budget = sys.maxsize if max_check_work is None else max_check_work
+    work = [budget]
     if not check_answer(problem, verdict, certificate, max_cases=max_cases, max_splits=max_splits, work=work):
+        if work[0] < 0:
+            return Answer(Verdict.UNKNOWN, None, "check_work_exhausted", budget)
         raise _uncertified()
-    return Answer(verdict, certificate, "", sys.maxsize - work[0])
+    return Answer(verdict, certificate, "", budget - work[0])
+
+
+def solve_problem(
+    problem: Problem, *, timeout_seconds: float, max_cases: int = 1000, max_splits: int = 1000
+) -> Answer:
+    """Solve and check a linear problem; see the internal implementation for details."""
+    return _solve_problem(
+        problem, timeout_seconds=timeout_seconds, max_cases=max_cases, max_splits=max_splits
+    )
