@@ -1,0 +1,37 @@
+{
+  "control": {
+    "declared": [
+      "widget_p1_balance",
+      "widget_p2_balance"
+    ],
+    "extra": [],
+    "missing": []
+  },
+  "duplicate": {
+    "code": "coverage_mismatch",
+    "declared": [
+      "widget_p1_balance",
+      "widget_p1_balance"
+    ],
+    "extra": [
+      "widget_p1_balance"
+    ],
+    "missing": [
+      "widget_p2_balance"
+    ]
+  },
+  "guard": {
+    "candidate": "widget_p2_balance",
+    "code": "guard_changed",
+    "original_applicable": true,
+    "original_denominator": "all",
+    "revised_applicable": false,
+    "revised_denominator": "inspected"
+  },
+  "id": "b2",
+  "inventory": [
+    "widget_p1_balance",
+    "widget_p2_balance"
+  ],
+  "schema": "bettong.test-fixture/1"
+}

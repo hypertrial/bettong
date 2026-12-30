@@ -1,0 +1,1221 @@
+{
+  "access_closure": {
+    "cases": [
+      {
+        "code": null,
+        "follow": false,
+        "id": "rule_without_follow",
+        "requested": "rule",
+        "returned": [
+          "rule"
+        ]
+      },
+      {
+        "code": "host_denied",
+        "follow": true,
+        "id": "guard_transitive",
+        "requested": "guard",
+        "returned": []
+      },
+      {
+        "code": "host_denied",
+        "follow": true,
+        "id": "rule_transitive",
+        "requested": "rule",
+        "returned": []
+      },
+      {
+        "code": "host_denied",
+        "follow": true,
+        "id": "definition_transitive",
+        "requested": "definition",
+        "returned": []
+      },
+      {
+        "code": "host_denied",
+        "follow": false,
+        "id": "hidden_direct",
+        "requested": "hidden_roster",
+        "returned": []
+      }
+    ],
+    "hidden": [
+      "hidden_roster"
+    ],
+    "references": {
+      "definition": [
+        "hidden_roster"
+      ],
+      "guard": [
+        "definition"
+      ],
+      "hidden_roster": [],
+      "rule": [
+        "guard"
+      ]
+    }
+  },
+  "assignment_views": [
+    {
+      "code": null,
+      "id": "same_common",
+      "operator_assignment": "assignment_1",
+      "operator_common": "common_1",
+      "state": "comparison_allowed",
+      "verifier_assignment": "assignment_1",
+      "verifier_common": "common_1"
+    },
+    {
+      "code": "binding_mismatch",
+      "id": "divergent_assignment",
+      "operator_assignment": "assignment_1",
+      "operator_common": "common_1",
+      "state": "comparison_blocked",
+      "verifier_assignment": "assignment_2",
+      "verifier_common": "common_1"
+    },
+    {
+      "code": "binding_mismatch",
+      "id": "divergent_common",
+      "operator_assignment": "assignment_1",
+      "operator_common": "common_1",
+      "state": "comparison_blocked",
+      "verifier_assignment": "assignment_1",
+      "verifier_common": "common_2"
+    }
+  ],
+  "costs": {
+    "events": [
+      {
+        "bytes": 7,
+        "calls": 1,
+        "kind": "lookup",
+        "role": "operator",
+        "subject": "finding_1"
+      },
+      {
+        "bytes": 7,
+        "calls": 1,
+        "kind": "lookup",
+        "role": "verifier",
+        "subject": "finding_1"
+      },
+      {
+        "bytes": 0,
+        "calls": 0,
+        "kind": "restart",
+        "role": "host",
+        "subject": "none"
+      },
+      {
+        "bytes": 7,
+        "calls": 1,
+        "kind": "lookup",
+        "role": "operator",
+        "subject": "finding_1"
+      }
+    ],
+    "expected": {
+      "bytes": 21,
+      "calls": 3,
+      "redundant_event_indexes": [
+        3
+      ]
+    }
+  },
+  "coverage": {
+    "cases": [
+      {
+        "actual": [
+          {
+            "parent": "p1",
+            "period": "t1",
+            "relation": "balance"
+          },
+          {
+            "parent": "p1",
+            "period": "t2",
+            "relation": "balance"
+          },
+          {
+            "parent": "p2",
+            "period": "t1",
+            "relation": "balance"
+          },
+          {
+            "parent": "p2",
+            "period": "t2",
+            "relation": "balance"
+          }
+        ],
+        "code": null,
+        "extra": [],
+        "id": "clean",
+        "missing": []
+      },
+      {
+        "actual": [
+          {
+            "parent": "p2",
+            "period": "t2",
+            "relation": "balance"
+          },
+          {
+            "parent": "p2",
+            "period": "t1",
+            "relation": "balance"
+          },
+          {
+            "parent": "p1",
+            "period": "t2",
+            "relation": "balance"
+          },
+          {
+            "parent": "p1",
+            "period": "t1",
+            "relation": "balance"
+          }
+        ],
+        "code": null,
+        "extra": [],
+        "id": "reordered",
+        "missing": []
+      },
+      {
+        "actual": [
+          {
+            "parent": "p1",
+            "period": "t1",
+            "relation": "balance"
+          },
+          {
+            "parent": "p1",
+            "period": "t2",
+            "relation": "balance"
+          }
+        ],
+        "code": "coverage_mismatch",
+        "extra": [],
+        "id": "missing_parent",
+        "missing": [
+          {
+            "parent": "p2",
+            "period": "t1",
+            "relation": "balance"
+          },
+          {
+            "parent": "p2",
+            "period": "t2",
+            "relation": "balance"
+          }
+        ]
+      },
+      {
+        "actual": [
+          {
+            "parent": "p1",
+            "period": "t1",
+            "relation": "balance"
+          },
+          {
+            "parent": "p2",
+            "period": "t1",
+            "relation": "balance"
+          }
+        ],
+        "code": "coverage_mismatch",
+        "extra": [],
+        "id": "missing_period",
+        "missing": [
+          {
+            "parent": "p1",
+            "period": "t2",
+            "relation": "balance"
+          },
+          {
+            "parent": "p2",
+            "period": "t2",
+            "relation": "balance"
+          }
+        ]
+      },
+      {
+        "actual": [
+          {
+            "parent": "p1",
+            "period": "t1",
+            "relation": "balance"
+          },
+          {
+            "parent": "p1",
+            "period": "t1",
+            "relation": "balance"
+          },
+          {
+            "parent": "p2",
+            "period": "t1",
+            "relation": "balance"
+          },
+          {
+            "parent": "p2",
+            "period": "t2",
+            "relation": "balance"
+          }
+        ],
+        "code": "coverage_mismatch",
+        "extra": [
+          {
+            "parent": "p1",
+            "period": "t1",
+            "relation": "balance"
+          }
+        ],
+        "id": "duplicate_period",
+        "missing": [
+          {
+            "parent": "p1",
+            "period": "t2",
+            "relation": "balance"
+          }
+        ]
+      }
+    ],
+    "inventory": [
+      {
+        "parent": "p1",
+        "period": "t1",
+        "relation": "balance"
+      },
+      {
+        "parent": "p1",
+        "period": "t2",
+        "relation": "balance"
+      },
+      {
+        "parent": "p2",
+        "period": "t1",
+        "relation": "balance"
+      },
+      {
+        "parent": "p2",
+        "period": "t2",
+        "relation": "balance"
+      }
+    ]
+  },
+  "derived_bounds": {
+    "deleted_group": "a",
+    "dependent": {
+      "id": "copied_a",
+      "owner": "a",
+      "source": "a",
+      "value": 4,
+      "variable": "x"
+    },
+    "expected": {
+      "independent_repeat_count": 0,
+      "remaining_count": 1,
+      "remaining_witness": [
+        5,
+        5,
+        10
+      ],
+      "retained_dependent_count": 0
+    },
+    "invalid_refutation": {
+      "code": "conclusion_evidence_invalid",
+      "condition": "refutation does not establish unsatisfiability of the reconstructed question",
+      "state": "claim_rejected"
+    },
+    "missing_origin": {
+      "actual_source": "a",
+      "code": "conclusion_invalid",
+      "maximum": 4,
+      "required_groups": null,
+      "variable": "x"
+    },
+    "remaining_groups": [
+      "b",
+      "c"
+    ],
+    "repeat": {
+      "id": "repeat_a",
+      "owner": "repeat",
+      "source": "repeat",
+      "value": 4,
+      "variable": "x"
+    },
+    "unconditional": {
+      "actual_source": "a",
+      "code": "conclusion_binding",
+      "maximum": 4,
+      "required_groups": [],
+      "variable": "x"
+    }
+  },
+  "id": "boundary_oracles",
+  "limit_cases": [
+    {
+      "code": null,
+      "dimension": "max_cases",
+      "stage": "declared_limit",
+      "used": 1024
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_cases",
+      "stage": "declared_limit",
+      "used": 1025
+    },
+    {
+      "code": null,
+      "dimension": "max_certificate_bytes",
+      "stage": "declared_limit",
+      "used": 524288
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_certificate_bytes",
+      "stage": "declared_limit",
+      "used": 524289
+    },
+    {
+      "code": null,
+      "dimension": "max_check_work",
+      "stage": "declared_limit",
+      "used": 1000000
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_check_work",
+      "stage": "declared_limit",
+      "used": 1000001
+    },
+    {
+      "code": null,
+      "dimension": "max_constraints",
+      "stage": "declared_limit",
+      "used": 256
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_constraints",
+      "stage": "declared_limit",
+      "used": 257
+    },
+    {
+      "code": null,
+      "dimension": "max_groups",
+      "stage": "declared_limit",
+      "used": 64
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_groups",
+      "stage": "declared_limit",
+      "used": 65
+    },
+    {
+      "code": null,
+      "dimension": "max_queries",
+      "stage": "declared_limit",
+      "used": 64
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_queries",
+      "stage": "declared_limit",
+      "used": 65
+    },
+    {
+      "code": null,
+      "dimension": "max_rational_chars",
+      "stage": "declared_limit",
+      "used": 1000
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_rational_chars",
+      "stage": "declared_limit",
+      "used": 1001
+    },
+    {
+      "code": null,
+      "dimension": "max_readings",
+      "stage": "declared_limit",
+      "used": 16
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_readings",
+      "stage": "declared_limit",
+      "used": 17
+    },
+    {
+      "code": null,
+      "dimension": "max_request_bytes",
+      "stage": "declared_limit",
+      "used": 2097152
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_request_bytes",
+      "stage": "declared_limit",
+      "used": 2097153
+    },
+    {
+      "code": null,
+      "dimension": "max_response_bytes",
+      "stage": "declared_limit",
+      "used": 1048576
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_response_bytes",
+      "stage": "declared_limit",
+      "used": 1048577
+    },
+    {
+      "code": null,
+      "dimension": "max_splits",
+      "stage": "declared_limit",
+      "used": 4096
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_splits",
+      "stage": "declared_limit",
+      "used": 4097
+    },
+    {
+      "code": null,
+      "dimension": "max_terms",
+      "stage": "declared_limit",
+      "used": 4096
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_terms",
+      "stage": "declared_limit",
+      "used": 4097
+    },
+    {
+      "code": null,
+      "dimension": "max_variables",
+      "stage": "declared_limit",
+      "used": 64
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "max_variables",
+      "stage": "declared_limit",
+      "used": 65
+    },
+    {
+      "code": null,
+      "dimension": "timeout_ms",
+      "stage": "declared_limit",
+      "used": 60000
+    },
+    {
+      "code": "conclusion_limit",
+      "dimension": "timeout_ms",
+      "stage": "declared_limit",
+      "used": 60001
+    }
+  ],
+  "limits": {
+    "max_cases": 1024,
+    "max_certificate_bytes": 524288,
+    "max_check_work": 1000000,
+    "max_constraints": 256,
+    "max_groups": 64,
+    "max_queries": 64,
+    "max_rational_chars": 1000,
+    "max_readings": 16,
+    "max_request_bytes": 2097152,
+    "max_response_bytes": 1048576,
+    "max_splits": 4096,
+    "max_terms": 4096,
+    "max_variables": 64,
+    "timeout_ms": 60000
+  },
+  "persistence": [
+    {
+      "action": {
+        "authorized": true,
+        "content": "map_1",
+        "kind": "commit"
+      },
+      "after": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "before": {
+        "commitment": null,
+        "disclosed": false,
+        "receipt": null,
+        "review": "pending"
+      },
+      "code": null,
+      "id": "first_commit",
+      "response": "receipt_1"
+    },
+    {
+      "action": {
+        "authorized": true,
+        "content": "map_1",
+        "kind": "commit"
+      },
+      "after": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "before": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "code": null,
+      "id": "repeat_commit",
+      "response": "receipt_1"
+    },
+    {
+      "action": {
+        "authorized": true,
+        "content": "map_2",
+        "kind": "commit"
+      },
+      "after": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "before": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "code": "commitment_conflict",
+      "id": "replace_commit",
+      "response": null
+    },
+    {
+      "action": {
+        "authorized": false,
+        "content": "map_1",
+        "kind": "commit"
+      },
+      "after": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "before": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "code": "host_denied",
+      "id": "unauthorized_retry",
+      "response": null
+    },
+    {
+      "action": {
+        "authorized": true,
+        "kind": "interrupt_review"
+      },
+      "after": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "before": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "code": null,
+      "id": "interrupt_review",
+      "response": null
+    },
+    {
+      "action": {
+        "authorized": true,
+        "kind": "commit_review"
+      },
+      "after": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "accepted"
+      },
+      "before": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "code": null,
+      "id": "commit_review",
+      "response": "review_1"
+    },
+    {
+      "action": {
+        "authorized": false,
+        "kind": "commit_review"
+      },
+      "after": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "before": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "code": "host_denied",
+      "id": "revoked_review",
+      "response": null
+    },
+    {
+      "action": {
+        "authorized": true,
+        "kind": "disclose_early"
+      },
+      "after": {
+        "commitment": "map_1",
+        "disclosed": true,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "before": {
+        "commitment": "map_1",
+        "disclosed": false,
+        "receipt": "receipt_1",
+        "review": "pending"
+      },
+      "code": "independence_lost",
+      "id": "early_disclosure",
+      "response": null
+    }
+  ],
+  "premise_verdicts": [
+    {
+      "code": null,
+      "context": "wire",
+      "id": "sat_wire",
+      "state": "premise_admitted",
+      "verdict": "SAT"
+    },
+    {
+      "code": "conclusion_invalid",
+      "context": "wire",
+      "id": "unknown_wire",
+      "state": "request_rejected",
+      "verdict": "UNKNOWN"
+    },
+    {
+      "code": null,
+      "context": "upstream",
+      "id": "unknown_upstream",
+      "state": "conclusion_withheld",
+      "verdict": "UNKNOWN"
+    }
+  ],
+  "roster": {
+    "cases": [
+      {
+        "actual": [
+          {
+            "groups": [],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "b",
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "b",
+              "c"
+            ],
+            "reading": "base"
+          }
+        ],
+        "code": null,
+        "extra": [],
+        "id": "complete",
+        "missing": []
+      },
+      {
+        "actual": [
+          {
+            "groups": [],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "b",
+              "c"
+            ],
+            "reading": "base"
+          }
+        ],
+        "code": "conclusion_roster",
+        "extra": [],
+        "id": "missing",
+        "missing": [
+          {
+            "groups": [
+              "b",
+              "c"
+            ],
+            "reading": "base"
+          }
+        ]
+      },
+      {
+        "actual": [
+          {
+            "groups": [],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "b",
+              "c"
+            ],
+            "reading": "base"
+          }
+        ],
+        "code": "conclusion_roster",
+        "extra": [
+          {
+            "groups": [
+              "a",
+              "b"
+            ],
+            "reading": "base"
+          }
+        ],
+        "id": "duplicate",
+        "missing": [
+          {
+            "groups": [
+              "b",
+              "c"
+            ],
+            "reading": "base"
+          }
+        ]
+      },
+      {
+        "actual": [
+          {
+            "groups": [],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "b",
+              "c"
+            ],
+            "reading": "alternate"
+          },
+          {
+            "groups": [
+              "a",
+              "b",
+              "c"
+            ],
+            "reading": "base"
+          }
+        ],
+        "code": "conclusion_roster",
+        "extra": [
+          {
+            "groups": [
+              "b",
+              "c"
+            ],
+            "reading": "alternate"
+          }
+        ],
+        "id": "cross_reading",
+        "missing": [
+          {
+            "groups": [
+              "b",
+              "c"
+            ],
+            "reading": "base"
+          }
+        ]
+      },
+      {
+        "actual": [
+          {
+            "groups": [],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "b",
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a",
+              "b",
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [],
+            "reading": "alternate"
+          }
+        ],
+        "code": "conclusion_roster",
+        "extra": [
+          {
+            "groups": [],
+            "reading": "alternate"
+          }
+        ],
+        "id": "extra",
+        "missing": []
+      },
+      {
+        "actual": [
+          {
+            "groups": [],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "a"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "c"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "b",
+              "a"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "c",
+              "a"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "c",
+              "b"
+            ],
+            "reading": "base"
+          },
+          {
+            "groups": [
+              "c",
+              "b",
+              "a"
+            ],
+            "reading": "base"
+          }
+        ],
+        "code": null,
+        "extra": [],
+        "id": "reordered_groups",
+        "missing": []
+      }
+    ],
+    "expected": [
+      {
+        "groups": [],
+        "reading": "base"
+      },
+      {
+        "groups": [
+          "a"
+        ],
+        "reading": "base"
+      },
+      {
+        "groups": [
+          "b"
+        ],
+        "reading": "base"
+      },
+      {
+        "groups": [
+          "c"
+        ],
+        "reading": "base"
+      },
+      {
+        "groups": [
+          "a",
+          "b"
+        ],
+        "reading": "base"
+      },
+      {
+        "groups": [
+          "a",
+          "c"
+        ],
+        "reading": "base"
+      },
+      {
+        "groups": [
+          "b",
+          "c"
+        ],
+        "reading": "base"
+      },
+      {
+        "groups": [
+          "a",
+          "b",
+          "c"
+        ],
+        "reading": "base"
+      }
+    ]
+  },
+  "runtime_deadline": [
+    {
+      "code": null,
+      "elapsed_ms": 59999,
+      "state": "response_accepted",
+      "timeout_ms": 60000
+    },
+    {
+      "code": "conclusion_checker_timeout",
+      "elapsed_ms": 60001,
+      "state": "no_accepted_response",
+      "timeout_ms": 60000
+    }
+  ],
+  "schema": "bettong.test-fixture/1",
+  "storage": {
+    "cases": [
+      {
+        "code": null,
+        "used": 100
+      },
+      {
+        "code": "budget_exhausted",
+        "used": 101
+      }
+    ],
+    "limit": 100
+  }
+}

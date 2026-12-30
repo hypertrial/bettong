@@ -1,0 +1,46 @@
+{
+  "code": "binding_mismatch",
+  "edition_one": [
+    {
+      "batch": "a",
+      "value": 4
+    },
+    {
+      "batch": "b",
+      "value": 6
+    }
+  ],
+  "edition_two": [
+    {
+      "batch": "b",
+      "value": 6
+    },
+    {
+      "batch": "a",
+      "value": 4
+    }
+  ],
+  "id": "c1",
+  "operator_positional": [
+    {
+      "batch": "a",
+      "value": 6
+    },
+    {
+      "batch": "b",
+      "value": 4
+    }
+  ],
+  "schema": "bettong.test-fixture/1",
+  "total": 10,
+  "verifier_keyed": [
+    {
+      "batch": "a",
+      "value": 4
+    },
+    {
+      "batch": "b",
+      "value": 6
+    }
+  ]
+}
