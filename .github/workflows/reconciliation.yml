@@ -17,7 +17,7 @@ jobs:
           version: "0.13.9"
           python-version: "3.12"
           enable-cache: false
-      - run: uv sync --locked --extra dev
+      - run: uv sync --locked --extra dev --extra solver
       - name: Check synthetic workflows and recovery sequences
         run: |
           uv run --no-sync python -m pytest -q \
