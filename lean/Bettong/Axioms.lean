@@ -1,5 +1,5 @@
 import Bettong.Joint
-import Bettong.MeterRoster
+import Bettong.Disposition
 import Bettong.Correspondence
 import Bettong.Fast
 
@@ -82,3 +82,9 @@ import Bettong.Fast
 
 /-- info: 'BettongJoint.meterCheckConclusion_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms BettongJoint.meterCheckConclusion_sound
+
+/-- info: 'BettongJoint.disposition_correct' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.disposition_correct
+
+/-- info: 'BettongJoint.disposition_accepts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.disposition_accepts

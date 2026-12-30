@@ -66,7 +66,7 @@ _verify: format-check lint typecheck test-engine build smoke demo
 
 lean: setup ## Builds and proves the Lean checker, then compares it with linear.py; needs Lean
 	cd lean && lake build
-	BETTONG_LEAN_REQUIRED=1 $(RUN) pytest -q tests/test_lean_checker.py tests/test_report_proof.py
+	BETTONG_LEAN_REQUIRED=1 $(RUN) pytest -q tests/test_lean_checker.py tests/test_report_proof.py tests/test_lean_conclusions.py
 
 ci: verify ## Same as verify
 

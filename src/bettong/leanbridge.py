@@ -460,7 +460,8 @@ def _conclusion_frames(
         raise BlockedError("Checker unavailable.", code="conclusion_checker_unavailable") from None
     except ValidationError:
         raise BlockedError("Changed checker.", code="conclusion_installation") from None
-    if len(output) > _MAX_OUTPUT_BYTES:
+    # The conclusion executable uses exit 65 only when no bounded reply fits.
+    if (status == 65 and not output) or len(output) > _MAX_OUTPUT_BYTES:
         raise BlockedError("Checker output exceeded limit.", code="conclusion_limit")
     if status != 0 or not output.endswith(b"\n") or output.count(b"\n") != len(expected):
         raise BlockedError("Invalid checker invocation.", code="conclusion_protocol")
