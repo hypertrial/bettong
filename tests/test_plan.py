@@ -132,5 +132,10 @@ def test_a_number_filter_has_no_native_plan_and_is_told_in_words(contract: dict)
     with pytest.raises(ValidationError) as error:
         compile_plan(contract)
     assert error.value.code == "range_filter_unsupported"
+    factor = {"count": "parcel", "where": term["where"]}
+    equation_["right"][-1] = {"constant": "0", "unit": f"{unit}/{weight['row_unit']}", "times": [factor]}
+    with pytest.raises(ValidationError) as error:
+        compile_plan(contract)
+    assert error.value.code == "range_filter_unsupported"
     words = _Words(contract["tables"]).term(term, {})
     assert any("at least 0, ends included" in line for line in words)

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A `where` filter of a `linear` claim may test an exact number field, less another one if `minus` is given, against `at_least` and `at_most`. A worked example needs a row inside and one outside each such filter. The native route refuses them with `range_filter_unsupported`.
+
 ## 4.1.0
 
 - Report checked worksheet bounds and parent unit labels. Distinguish an absent label from a match. Show the authorized array selector as one object and diagnose accidental list wrapping.

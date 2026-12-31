@@ -689,6 +689,7 @@ def _rules_document() -> dict[str, Any]:
     bins = {"id": "bins", "role": "record", "description": "d", "key": ["id"], "row_unit": "bins"}
     bins["fields"] = [{"id": "id", **text}, {"id": "state", **text}, {"id": "n", **number}]
     where = [{"field": "bins.state", "keep": ["ok"]}, {"field": "bins.n", "present": True}]
+    where.append({"field": "bins.n", "minus": "bins.n", "at_least": "0", "at_most": "1/2"})
     equation = {
         "left": [{"field": "totals.n", "times": [{"count": "bins"}]}],
         "is": "=",
@@ -731,6 +732,11 @@ BAD_RULES: dict[str, tuple[tuple[str | int, ...], Any]] = {
     "weight-on-a-mean": ((*_RIGHT, 1, "weight"), "bins.n"),
     "weight-on-a-factor-max": ((*_RIGHT, 2, "times", 0, "weight"), "bins.n"),
     "present-with-keep": ((*_RIGHT, 0, "where", 1, "keep"), ["ok"]),
+    "range-without-a-bound": ((*_RIGHT, 0, "where", 2), {"field": "bins.n", "minus": "bins.n"}),
+    "range-with-keep": ((*_RIGHT, 0, "where", 2, "keep"), ["ok"]),
+    "range-with-present": ((*_RIGHT, 0, "where", 2, "present"), True),
+    "range-bound-as-a-number": ((*_RIGHT, 0, "where", 2, "at_least"), 0),
+    "present-with-minus": ((*_RIGHT, 0, "where", 1, "minus"), "bins.n"),
     "keep-empty": ((*_RIGHT, 0, "where", 0, "keep"), []),
     "keep-absent": ((*_RIGHT, 0, "where", 0, "keep"), None),
     "factor-with-times": ((*_LEFT, "times", 0, "times"), []),

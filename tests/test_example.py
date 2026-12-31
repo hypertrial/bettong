@@ -3805,3 +3805,49 @@ def test_a_lab_number_of_any_length_does_not_stop_the_count_of_cases() -> None:
 
 def test_a_dash_is_not_one_of_the_five_words() -> None:
     refused("citation_not_found", quoted, "Fill the tank \u2013 then", "Fill the tank \u2013 then wait.")
+
+
+def ranged_part(kind: str = "mean", where: list | None = None, times: list | None = None) -> dict:
+    term: dict = {kind: "logs.x", "where": where or [{"field": "logs.z", "at_least": "0"}]}
+    term |= {"times": times} if times else {}
+    uses = {"tank.total": constant("0"), "logs.x": constant("0"), "logs.z": constant("0")}
+    claim = linear(
+        reading("r", uses, eq({"field": "tank.total"}, term)), id="total", expect={"logs": {"count": 2}}
+    )
+    tables = [table("tank", num("total")), table("logs", num("x"), num("z"), rows="rows")]
+    return part(tables, [claim])
+
+
+def test_an_authored_range_is_compared_as_written() -> None:
+    mine = ranged_part()
+    assert places(compare_rules(mine, example(of=ranged_part()))) == []
+    halved = ranged_part("sum", times=[{"constant": "1/2", "unit": "1/rows"}])
+    for other in (
+        ranged_part(where=[{"field": "logs.z", "at_least": "1"}]),
+        ranged_part(where=[{"field": "logs.z", "at_most": "0"}]),
+        ranged_part(where=[{"field": "logs.x", "at_least": "0"}]),
+        halved,
+    ):
+        assert places(compare_rules(mine, example(of=other)))
+
+
+def test_a_mean_without_the_range_of_the_contract_differs() -> None:
+    plain_ = ranged_part()
+    del plain_["claims"][0]["readings"][0]["equations"][0]["right"][0]["where"]
+    del plain_["claims"][0]["readings"][0]["uses"]["logs.z"]
+    assert places(compare_rules(ranged_part(), example(of=plain_)))
+
+
+@pytest.mark.parametrize(
+    ("values", "sides"),
+    [
+        (["1", "-1"], []),
+        (["1", "2"], ["outside"]),
+        (["-1", ""], ["inside"]),
+        (["", "?"], ["inside", "outside"]),
+    ],
+)
+def test_a_range_needs_a_row_inside_and_one_outside(values: list, sides: list) -> None:
+    unit = {"tank": [{"total": "0"}], "logs": [{"x": "0", "z": value} for value in values]}
+    found = _uncovered(rules_of(ranged_part()), "total", [unit], [])
+    assert [line.split()[5] for line in found if "range filter" in line] == sides

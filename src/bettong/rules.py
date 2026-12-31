@@ -903,6 +903,22 @@ def claim_cells(rules: Rules, claim_id: str, rows: Mapping[str, int]) -> int:
     )
 
 
+def _range_only(claim: _Claim) -> set[_Cell]:
+    """Return the cells of a linear claim that only a range reads: in the rows the other filters pass."""
+    ranged: set[_Cell] = set()
+    other: set[_Cell] = set()
+    for reading in claim.readings:
+        other.update(
+            (table, argument) for (table, _), (kind, argument) in reading.radius.items() if kind == "field"
+        )
+        for _, terms in reading.equations:
+            for _, term in terms:
+                for item in (term, *term.times):
+                    other.update((item.table, name) for name in (item.name, item.weight) if name)
+                    ranged.update((item.table, name) for bounds in item.ranges for name in bounds[:2] if name)
+    return ranged - other
+
+
 def read_unit(
     rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, Any]]], *, entries: bool = True
 ) -> UnitData:
@@ -917,7 +933,7 @@ def read_unit(
     no number, value None) or "ok" (a rational in lowest terms, or the text of a text field). Also the published
     values, and what the rows forbid. A reported value is None unless its table has exactly one row with it.
     unavailable: a listed reported number is not ok in every row or has no row, a listed record number is ok in no
-    row, or a record table has no row. reason: a reported table without exactly one row, keys that do not tell
+    row (not one that only a range filter reads), or a record table has no row. reason: a reported table without exactly one row, keys that do not tell
     rows apart, or a listed number that breaks its field's whole, min or max.
 
     With entries False, only what judges a record is read: rows is {} and null_fields empty, and the other
@@ -979,6 +995,7 @@ def read_unit(
     unavailable = any(not data[table] for table in records)
     reported: dict[str, str | None] = {}
     broken: set[str] = set()
+    filtering = _range_only(claim)
     for table_id, name in claim.fields:
         field = rules.tables[table_id].fields[name]
         published = rules.tables[table_id].reported
@@ -1001,7 +1018,7 @@ def read_unit(
             reported[f"{table_id}.{name}"] = (
                 _entry(field, data[table_id][0][name])["value"] if single else None
             )
-        if field.number:
+        if field.number and (table_id, name) not in filtering:
             unavailable = unavailable or not ok
 
     cells = {(table, name) for table in records if entries for name in wanted[table]}

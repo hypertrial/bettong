@@ -23,6 +23,7 @@ from bettong.canonical import canonical_json_bytes, digest_of
 from bettong.contracts import contract_content_sha256, reading_bases
 from bettong.documents import rules_of
 from bettong.errors import ValidationError
+from bettong.evidence import decide_record, declared_verdict, replay_evidence, replayer
 from bettong.linear import check_answer, solve_problem
 from bettong.plan import _reading_plan
 from bettong.rules import (
@@ -36,6 +37,7 @@ from bettong.rules import (
     replay_decision,
 )
 from bettong.solver import Verdict
+from bettong.testing import exploratory_contract
 
 EXACT = {"radius": {"constant": "0"}}
 
@@ -2964,3 +2966,93 @@ def test_contracts_without_number_filters_keep_their_hashes() -> None:
     rules = rules_of(contract["tables"], contract["claims"])
     plans = [_reading_plan(rules, item) for item in rules.claims["mean"].readings]
     assert digest_of(plans) == "1163c9c3f4addef167ef4039031e02e55b480908129cd371f3040e7db6baf322"
+
+
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize(("published", "verdict"), [("0", "SAT"), ("4", "UNSAT")])
+def test_a_field_only_a_range_reads_does_not_make_a_unit_unavailable(
+    present: bool, published: str, verdict: str
+) -> None:
+    first = {"field": "logs.t", "present": True} if present else keep_drop("flag", ["ok"], ["no"])
+    rules = ranged(first, between(at_least="0"))
+    rows = sheet(published, ["", ""], flags=["no", "no"])
+    assert declared_verdict(read_unit(rules, "total", rows_of(rows)), run(rules, rows)).value == verdict
+
+
+def rows_of(rows: dict) -> dict:
+    return {
+        table: [{"ref": str(at), "values": row} for at, row in enumerate(found)]
+        for table, found in rows.items()
+    }
+
+
+def test_a_summed_field_without_a_value_is_still_unavailable() -> None:
+    rules = ranged(between(at_least="0"), kind="sum")
+    rows = sheet("0", ["1"])
+    rows["logs"][0]["x"] = ""
+    assert read_unit(rules, "total", rows_of(rows)).unavailable
+
+
+@pytest.mark.parametrize(("kind", "value"), [("mean", "3"), ("min", "2"), ("max", "4")])
+def test_a_range_picks_the_rows_of_a_mean_and_an_extreme(kind: str, value: str) -> None:
+    rows = sheet(value, ["1", "1", "-1"])
+    for row, x in zip(rows["logs"], ["2", "4", "100"], strict=True):
+        row["x"] = x
+    assert outcome(ranged(between(at_least="0"), kind=kind), rows) == SAT
+
+
+@pytest.mark.parametrize("name", ["field", "minus"])
+def test_a_tested_field_in_another_table_is_refused(name: str) -> None:
+    tables = [reported(num("a", "rows")), record(num("t")), record(num("u"), id="other")]
+    where = {"field": "logs.t", "minus": "logs.t", "at_least": "0"} | {name: "other.u"}
+    uses = {"tank.a": EXACT, "logs.t": EXACT, "other.u": EXACT}
+    with pytest.raises(ValidationError) as info:
+        rules_for(tables, reading(uses, eq(f("tank.a"), {"count": "logs", "where": [where]})))
+    assert info.value.code == "rules_invalid"
+
+
+def range_contract() -> dict:
+    tables = [reported(num("a", "rows")), record(num("t"), num("s"), num("u"))]
+    where = [{"field": "logs.t", "minus": "logs.s", "at_least": "0"}]
+    uses = {"tank.a": EXACT, "logs.t": EXACT, "logs.s": EXACT}
+    plain_ = reading(uses, eq(f("tank.a"), {"count": "logs", "where": where}))
+    golden = {"golden_ref": "g", "golden_sha256": "0" * 64, "expected": {"total": {"g": "SAT"}}}
+    claims = [claim(plain_, expect={"logs": {"unstated": "u"}}) | {"population_id": "widgets"}]
+    return exploratory_contract(tables=tables, claims=claims, regression=golden)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda term, uses: term["where"][0].update(at_least="1"),
+        lambda term, uses: term["where"][0].update(at_most="9"),
+        lambda term, uses: (
+            term["where"][0].update(minus="logs.u"),
+            uses.update({"logs.u": uses.pop("logs.s")}),
+        ),
+        lambda term, uses: term["where"][0].pop("minus") and uses.pop("logs.s"),
+        lambda term, uses: (term.pop("where"), uses.pop("logs.t"), uses.pop("logs.s")),
+    ],
+    ids=["bound", "another bound", "minus", "no minus", "no range"],
+)
+def test_a_changed_range_changes_the_reading_basis(change: Any) -> None:
+    contract = range_contract()
+    before = reading_bases(contract)
+    one = contract["claims"][0]["readings"][0]
+    change(one["equations"][0]["right"][0], one["uses"])
+    assert reading_bases(contract) != before
+
+
+@pytest.mark.parametrize(("published", "verdict"), [("1", "SAT"), ("2", "UNSAT")])
+def test_a_record_with_a_range_is_replayed(published: str, verdict: str) -> None:
+    contract = range_contract()
+    under = replayer(contract)
+    values = [("tank", {"a": published}), ("logs", {"n": "0", "t": "2", "s": "1", "u": ""})]
+    values.append(("logs", {"n": "1", "t": "1", "s": "2", "u": ""}))
+    rows: dict = {}
+    for at, (table, row) in enumerate(values):
+        rows.setdefault(table, []).append({"ref": f"r{at}", "source_sha256": "a" * 64, "values": row})
+    sources = {"a" * 64: {"id": "s", "url": "local:s", "sha256": "a" * 64}}
+    record, _ = decide_record(under, "total", "u1", rows, sources, timeout_seconds=under.timeout)
+    found = replay_evidence(record, contract=contract)
+    assert (found.status, found.verdict.value) == ("verified", verdict)

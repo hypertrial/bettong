@@ -1965,7 +1965,8 @@ left untouched. `next_action` tells the agent what to do next.
 `bettong compile CONTRACT --json` validates the declaration and prints its plan version, SHA-256,
 claim IDs, routes, reasons and pair limits. It opens no source data and starts no reader or solver.
 The development compiler accepts declared linear claims. It refuses lab callbacks with
-`lab_claim_unsupported` and invalid or out-of-range slow limits with `slow_limit_invalid`.
+`lab_claim_unsupported`, numeric `where` filters (`at_least`, `at_most`) with `range_filter_unsupported`, and invalid
+or out-of-range slow limits with `slow_limit_invalid`.
 A claim with joint equations, uncertain whole numbers, unbounded unknowns or potentially shared
 extrema takes the slow route. The default is 100,000 pairs per slow claim. Set the claim's
 integer limit in `extensions.x_slow_pair_limits` up to 1,000,000. Compilation alone authorizes no decisions.

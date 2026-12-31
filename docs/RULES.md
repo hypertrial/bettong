@@ -175,6 +175,10 @@ fields). A row that the other filters leave out is not read, so `present` or `dr
 the order of the list. In the other rows a missing code is `missing_value` and a text that is no number is
 `not_a_number`. Each such filter counts as one more pass over the rows. The native route refuses these filters
 (`range_filter_unsupported`).
+A claim is not `UNAVAILABLE` because a field that only such a filter reads has no value in any row.
+
+A worked example needs a row inside and a row outside each such filter. An author's rule is compared with the
+contract's filter as written: `a` less `b` at least 0 and `b` less `a` at most 0 are not normalised, and differ.
 
 ## What is refused when the contract is loaded
 

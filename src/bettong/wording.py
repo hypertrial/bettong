@@ -101,8 +101,8 @@ class _Words:
                     f"{end.replace('_', ' ')} {rule[end]}" for end in ("at_least", "at_most") if end in rule
                 ]
                 lines.append(
-                    f"  only the rows where {value} is {' and '.join(ends)}, ends included; a missing code or a "
-                    "text that is no number there makes the reading UNKNOWN"
+                    f"  only the rows where {value} is {' and '.join(ends)}, ends included; in a row the other "
+                    "filters pass, a missing code or a text that is no number there makes the reading UNKNOWN"
                 )
                 continue
             if "present" in rule:
@@ -218,7 +218,8 @@ objections: what in the documents changes a claim and cannot be said with these 
 cases, worked out by hand from your own rule: for each reading one that fits and one that contradicts it but would
 fit at twice the limits (any contradiction where there are no limits, or say why under "no_near_miss"); for each
 missing code of a field used, including dates, one with it; for each filter a row with each code that it keeps or drops and
-one with a text that it does not name; for each min or max of a field with a limit, one number within its limit of
+one with a text that it does not name; for each "at_least" and "at_most" filter a row inside it and one outside it;
+for each min or max of a field with a limit, one number within its limit of
 it. For a "lab" claim: one SAT and one UNSAT with the same records whose published numbers differ by one unit in the
 last printed place, and the codes as above.
 
