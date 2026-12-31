@@ -23,6 +23,8 @@ selected (`Selected`) or left out (`Dropped`), and for a number to be the count 
 - `eval_sound`: a count or sum that `evalTerm` returns is the specified one. `Term.Totals.unique`: there is only one.
 - `sum_append`, `sum_perm`: it adds over concatenated rows and does not depend on their order.
 - `abs_split`: the sum of the values at least 0, less the sum of those at most 0, is the sum of their absolute values.
+- `fill_shaped`: `Problem.fill` works out nothing unless every row of a table has as many numbers and codes as the
+  others, and every table and column that `sums` names is there.
 - `total_refuted_sound`, `total_point_sound`: the two theorems above, for a problem whose constants `Problem.fill`
   worked out from the rows.
 
@@ -38,13 +40,17 @@ formal conditions are conservative: overlapping extreme groups are excluded even
 - That the compiler enforces the formal conditions, or that any executable engine implements the formula. The proof
   does not cover parsing, fixed-width arithmetic, filters, reasons, or serialization.
 - That the program reads a line correctly. `Bettong/Read.lean` and `Main.lean` turn text into a problem and are not
-  covered; nor are Lean's JSON reader, its compiler and its arithmetic on large numbers.
+  covered, so only tests show that they do; nor are Lean's JSON reader, its compiler and its arithmetic on large
+  numbers.
 - That a right answer is always accepted. `false` means "not shown", never "the opposite is true".
 - That the problem is the right one for the data. That is the work of whatever wrote the problem. With rows on the
   line, only the sums and counts on those rows are covered (Bettong sends the counts and unweighted sums of exact
   cells that way, and folds the rest itself, as it does for the reconciliation workflows): turning text into numbers and codes, selecting a unit's
   rows from packs, which rows, terms, factors and filters are sent, and any link between different units stay outside
   the proof. So do `mean`, `min`, `max`, weights and cells that are not exact.
+- That the reading's rules are all applied. The checker takes a sum over no selected rows as 0, while the rule says
+  that such a reading is `UNKNOWN` (Bettong never sends that case). A field's `whole`, `min` and `max` limits are not
+  checked on the numbers in the rows.
 
 ## How to run it
 
@@ -88,7 +94,9 @@ to its constant and judges the certificate for the problem that results. On seve
 ```
 
 - A table is a list of rows. A row is `[[number, ...], [code, ...]]`: each number is text as above and each code any
-  text, with `null` for missing. Cells are numbered from 0, and one past the end of its list is missing.
+  text, with `null` for missing. A number cell is `false` when the source has a text there that is neither a missing
+  code nor a number. Cells are numbered from 0. All rows of a table have as many numbers as each other, and as many
+  codes, and every table and column that `sums` names must be there, else the line gives `false`.
 - `sums` has one list for each equation, in order, possibly empty. Its entries are
   `[factor, table, number, code filters, ranges]`: `factor` times the sum of that number over the rows that pass every
   filter, or with `null` for `number`, times their count. The sum over no rows is 0.
@@ -98,6 +106,8 @@ to its constant and judges the certificate for the problem that results. On seve
 - The filters have no order. A row with a dropped code goes. Otherwise every code asked for must be in its `keep`,
   else the line gives `false`. Then a row without a `present` number goes. Ranges are read only in the rows that are
   left, and there every one is read: a missing number gives `false`.
+- A `false` cell gives `false` when a `present` filter, a range or a sum reads it, and does no harm in a row that a
+  code, or a missing `present` number, removes before it is read.
 
 ## Projected comparisons
 
