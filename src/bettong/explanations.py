@@ -755,6 +755,10 @@ _ENTRIES.update(
             "An evidence record exceeds the supported size limit.",
             "Inspect the record and declared unit boundaries before rebuilding evidence.",
         ),
+        "checker_rows_unsupported": (
+            "The independent re-decider does not accept lines that carry a unit's rows.",
+            "Pin the checker that comes with this version of Bettong in a new contract version.",
+        ),
         "redecider_failed": (
             "The independent re-decider failed to provide a usable answer.",
             "Inspect the declared independent command, timeout and failure details.",

@@ -1181,9 +1181,7 @@ class _Numbers:
         scale = Fraction(sign)
         for factor in term.times:
             scale = self.bounded(scale * self.term(factor, 1, {}, {}))  # exact, so all of it is constant
-        self.part = (
-            None  # set below for a count or sum that lean/ can work out; after the factors, which are not
-        )
+        self.part = None  # set below for what lean/ works out; after the factors, which are not sent
         kind = term.kind
         if kind == "constant":
             return scale * term.number
@@ -1198,7 +1196,7 @@ class _Numbers:
         else:
             chosen = self.select(term)
             if kind == "count":
-                if self.sums is not None and self.expressible(term):
+                if self.sums is not None:
                     self.part = scale, term
                 return scale * len(chosen)
             if not chosen:
@@ -1232,21 +1230,9 @@ class _Numbers:
                 factor_of = scale * weight if term.weight else scale
                 values[cell] = self.bounded(values[cell] + factor_of if cell in values else factor_of)
         if kind == "sum" and not term.weight and self.sums is not None:
-            if all(isinstance(cell, Fraction) for cell in cells) and self.expressible(term):
+            if all(isinstance(cell, Fraction) for cell in cells):
                 self.part = scale, term
         return scale * total
-
-    def expressible(self, term: _Term) -> bool:
-        """Return whether every number cell that term may read can be written on a line: missing, or a number.
-
-        Another text can stand only in a row that is dropped. It must not pass for missing, so the term stays folded.
-        """
-        fields = self.tables[term.table].fields
-        return all(
-            record[name] in fields[name].missing or _parse(record[name]) is not None
-            for name in _columns(term)[0]
-            for record in self.data[term.table]
-        )
 
     def select(self, term: _Term) -> list[int]:
         """Return the rows that pass every filter. A dropped row is examined no further, and ranges are read only
@@ -1363,10 +1349,13 @@ def _rows_line(rules: Rules, data: _Data, sums: list[list[tuple[Fraction, _Term]
         fields = rules.tables[table].fields
         rows = []
         for record in data[table]:
-            cells: list[str | None] = []
+            cells: list[str | bool | None] = []
             for name in numbers:
-                number = None if record[name] in fields[name].missing else _parse(record[name])
-                cells.append(None if number is None else format_rational(number))  # see _Numbers.expressible
+                if record[name] in fields[name].missing:
+                    cells.append(None)
+                else:  # False: a text that is no number. It must not pass for missing
+                    number = _parse(record[name])
+                    cells.append(False if number is None else format_rational(number))
             texts = [None if record[name] in fields[name].missing else record[name] for name in codes]
             rows.append((cells, texts))
         tables.append(rows)

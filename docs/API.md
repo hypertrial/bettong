@@ -1624,7 +1624,9 @@ and of every golden unit and worked case of a `linear` claim, also goes to the p
 reads one JSON line for each and answers `true` or `false`, as `lean/` (`bettong-check`) does: no adapter, one process
 for a pack of records, within the command's `timeout_seconds`. `solver_calls` is charged one for each such record
 before the first call. A certificate it does not accept is `verdict_mismatch`, a program that cannot start
-`redecider_missing`, and another exit status, a time-out or anything but one answer for each line `redecider_failed`. This
+`redecider_missing`, and another exit status, a time-out or anything but one answer for each line `redecider_failed`. A
+line may carry the unit's rows (`lean/README.md`); a process that gets one is first given a known true line of that kind,
+and unless it answers `true` the error is `checker_rows_unsupported`: pin the checker of this version of Bettong. This
 program and a lab's re-decider get at most the runtime left; a time-out so shortened is `budget_exceeded`.
 The golden run checks exactly the pairs of `regression.expected`: a unit of the
 golden file that no claim lists is `unexpected_unit`. The same gates apply again in `attest_publication` and, except

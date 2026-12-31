@@ -12,16 +12,20 @@ import math
 import os
 import random
 import subprocess
+import sys
+import time
 from collections import Counter
 from collections.abc import Callable
 from fractions import Fraction as F
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from test_rules import EXACT, eq, f, num, over, reading, record, reported, rules_for, word
 
 from bettong.errors import ValidationError
+from bettong.evidence import ask_second
 from bettong.linear import Equation, Extreme, Problem, Value, check_answer, solve_problem
 from bettong.rules import check_decision, checker_questions, decide
 
@@ -524,7 +528,11 @@ def test_exact_aggregate_proof_questions(lean: Lean) -> None:
 
 # --- lines with rows, from declared rules ------------------------------------------------------------
 
-_TABLES = [reported(num("total"), num("bags", "rows")), record(num("x"), num("y"), word("state"))]
+_TABLES = [
+    reported(num("total"), num("bags", "rows"), num("share", "1")),
+    record(num("x"), num("y"), word("state")),
+    record(num("x"), num("y"), word("state"), id="bins"),
+]
 _KEPT = {"field": "logs.state", "keep": ["ok"], "drop": ["no"]}
 _DIFFERENCE = {"field": "logs.x", "minus": "logs.y", "at_least": "0"}
 
@@ -532,13 +540,23 @@ _DIFFERENCE = {"field": "logs.x", "minus": "logs.y", "at_least": "0"}
 def _declared(right: list[Any], total: str = "tank.total") -> Any:
     """Return rules that say: the published total is the sum of the terms right."""
     named = json.dumps(right)
-    uses = {total: EXACT} | {ref: EXACT for ref in ("logs.x", "logs.y") if ref in named}
-    return rules_for(_TABLES, reading(uses, eq(f(total), right)))
+    needed = {"tank.share"} if '"tank.share"' in named else set()
+    for term in right:
+        needed |= {term[kind] for kind in ("sum", "mean", "max") if kind in term}
+        ranges = [rule for rule in term.get("where", ()) if rule.keys() & {"at_least", "at_most"}]
+        needed |= {rule[key] for rule in ranges for key in ("field", "minus") if key in rule}
+    uses = {ref: EXACT for ref in (total, *sorted(needed))}
+    tables = [t for t in _TABLES if t["id"] == "tank" or f'"{t["id"]}' in named]
+    return rules_for(tables, reading(uses, eq(f(total), right)))
 
 
-def _unit(total: str, *cells: tuple[str, str, str]) -> dict[str, Any]:
-    logs = [{"n": str(i), "x": x, "y": y, "state": state} for i, (x, y, state) in enumerate(cells)]
-    return {"tank": [{"total": total, "bags": total}], "logs": logs}
+def _rows(cells: Any) -> list[dict[str, str]]:
+    return [{"n": str(i), "x": x, "y": y, "state": state} for i, (x, y, state) in enumerate(cells)]
+
+
+def _unit(total: str, *cells: tuple[str, str, str], share: str = "1", **more: Any) -> dict[str, Any]:
+    tank = [{"total": total, "bags": total, "share": share}]
+    return {"tank": tank, "logs": _rows(cells), **{table: _rows(found) for table, found in more.items()}}
 
 
 def _asked(rules: Any, rows: dict[str, Any], **options: Any) -> tuple[str, list[Question]]:
@@ -590,10 +608,13 @@ def test_rows_are_worked_out_by_lean_and_agree_with_python(lean: Lean, shape: st
     assert both(lean, [old]) == [True]
 
 
-def test_a_dropped_text_that_is_no_number_keeps_its_term_folded(lean: Lean) -> None:
+def test_a_dropped_text_that_is_no_number_is_sent_as_false(lean: Lean) -> None:
     rules = _declared([over("sum", where=[_KEPT])])
-    verdict, asked = _asked(rules, _unit("5", *_ROWS[:2], ("lots", "7", "no")))
-    assert verdict == "SAT" and "sums" not in asked[0] and both(lean, asked) == [True]
+    verdict, (line, *_) = _asked(rules, _unit("5", *_ROWS[:2], ("lots", "7", "no")))
+    assert verdict == "SAT" and line["sums"] != [[]] and line["tables"][0][2][0] == [False]
+    missing = copy.deepcopy(line)
+    missing["tables"][0][0][0][0] = False  # in a row that is summed, it is no number
+    assert lean([json.dumps(each).encode() for each in (line, missing)]) == [True, False]
 
 
 def test_a_claim_without_counts_or_sums_keeps_the_old_line() -> None:
@@ -606,3 +627,158 @@ def test_a_claim_without_counts_or_sums_keeps_the_old_line() -> None:
 def test_a_sum_over_no_rows_sends_no_line() -> None:
     rules = _declared([over("sum", where=[_KEPT])])
     assert _asked(rules, _unit("0", ("2", "1", "no"))) == ("UNKNOWN", [])
+
+
+_PRESENT = {"field": "logs.x", "present": True}
+_AT_MOST = {"field": "logs.x", "at_most": "2"}
+_BINS = {"field": "bins.state", "keep": ["ok"], "drop": ["no"]}
+_TWICE = [{"constant": "3/2", "unit": "1"}]
+_MORE_ROWS = (("2", "1", "ok"), ("3", "5", "ok"), ("4", "1", "no"))
+# name: the right side, the total that fits, and more of the unit
+MORE = {
+    "present": ([over("count", "logs", where=[_KEPT, _PRESENT])], "2", {}),
+    "at most only": ([over("sum", where=[_KEPT, _AT_MOST])], "2", {}),
+    "two tables": (
+        [over("sum", where=[_KEPT]), over("sum", "bins.x", where=[_BINS])],
+        "12",
+        {"bins": [("7", "0", "ok"), ("8", "0", "no")]},
+    ),
+    "two filters on one table": (
+        [over("sum", where=[_KEPT, _DIFFERENCE]), over("sum", "logs.y", where=[_KEPT])],
+        "8",
+        {},
+    ),
+    "a constant factor": ([over("sum", where=[_KEPT], times=_TWICE)], "15/2", {}),
+    "a negative factor": (
+        [over("sum", where=[_KEPT], times=[{"constant": "-2", "unit": "1"}])],
+        "-10",
+        {},
+    ),
+    "a field factor": ([over("sum", where=[_KEPT], times=[f("tank.share")])], "5/3", {"share": "1/3"}),
+}
+
+
+@pytest.mark.parametrize("name", MORE)
+def test_more_shapes_of_rows(lean: Lean, name: str) -> None:
+    right, total, more = MORE[name]
+    total_ref = "tank.bags" if "count" in right[0] else "tank.total"
+    rules = _declared(right, total_ref)
+    fits = _unit(total, *_MORE_ROWS, **more)
+    for rows, expected in ((fits, "SAT"), (_unit("100", *_MORE_ROWS, **more), "UNSAT")):
+        verdict, asked = _asked(rules, rows)
+        assert verdict == expected and asked and all(sum(map(len, line["sums"])) for line in asked)
+        assert both(lean, asked) == [True] * len(asked)
+    _, (line, *_) = _asked(rules, fits)
+    assert len(line["tables"]) == 1 + (name == "two tables")
+    line["tables"][-1] = line["tables"][-1][1:]  # every first row is one that counts
+    assert both(lean, [line]) == [False]
+
+
+@pytest.mark.parametrize("code", ["", "zz"])
+def test_a_missing_or_unlisted_code(lean: Lean, code: str) -> None:
+    """In a row that has to be decided there is no line; in one that another filter drops there is no harm."""
+    other = {"field": "logs.y", "keep": ["1"], "drop": ["9"]}
+    tables = [_TABLES[0], record(num("x"), word("y"), word("state"))]
+    rules = rules_for(
+        tables,
+        reading(
+            {"tank.total": EXACT, "logs.x": EXACT}, eq(f("tank.total"), [over("sum", where=[_KEPT, other])])
+        ),
+    )
+    assert _asked(rules, _unit("2", ("2", "1", "ok"), ("3", "1", code))) == ("UNKNOWN", [])
+    verdict, asked = _asked(rules, _unit("2", ("2", "1", "ok"), ("3", "9", code)))
+    assert verdict == "SAT" and asked and both(lean, asked) == [True] * len(asked)
+
+
+def test_a_missing_number_inside_a_range(lean: Lean) -> None:
+    rules = _declared([over("sum", where=[_KEPT, _DIFFERENCE])])
+    assert _asked(rules, _unit("2", ("2", "1", "ok"), ("3", "", "ok"))) == ("UNKNOWN", [])
+    _, (line, *_) = _asked(rules, _unit("2", ("2", "1", "ok"), ("3", "5", "ok")))
+    line["tables"][0][1][0][1] = None  # its y
+    assert lean([json.dumps(line).encode()]) == [False]
+
+
+def test_random_units_get_the_same_answer_from_lean(lean: Lean) -> None:
+    rng = random.Random(20270101)
+    filters = [_KEPT, _DIFFERENCE, _PRESENT, _AT_MOST, {"field": "logs.y", "at_least": "1/3"}]
+    numbers = ["0", "1", "2", "-3", "1/3", "5/2", "1.25", "", "junk"]
+    lines, seen = [], Counter()
+    for _ in range(300):
+        terms = [
+            over(kind, "logs" if kind == "count" else "logs.x", where=rng.sample(filters, rng.randint(0, 3)))
+            for kind in rng.choices(["sum", "sum", "count"], k=rng.choice([1, 1, 2]))
+        ]
+        if len({next(iter(term)) for term in terms}) > 1:
+            terms = terms[:1]  # a count and a sum have different units
+        rules = _declared(terms, "tank.bags" if "count" in terms[0] else "tank.total")
+        weights = [30, 30, 30, 8, 8, 8, 8, 3, 8]
+        cells = [
+            (*rng.choices(numbers, weights, k=2), rng.choices(["ok", "no", "", "zz"], [12, 4, 1, 1])[0])
+            for _ in range(rng.randint(1, 4))
+        ]
+        rows = _unit("0", *cells)
+        # Publish what the first decision shows to be the total, when one of these is it, or keep 0.
+        for total in ("0", "1", "2", "3", "7/2", "1/3"):
+            rows = _unit(total, *cells)
+            verdict, asked = _asked(rules, rows)
+            if verdict != "UNSAT" or rng.random() < 0.3:
+                break
+        seen[verdict] += 1
+        assert bool(asked) == (verdict != "UNKNOWN")
+        lines += [json.dumps(line).encode() for line in asked]
+    assert min(seen["SAT"], seen["UNSAT"], seen["UNKNOWN"]) >= 20, seen
+    assert sum(b"false" in line for line in lines) >= 5
+    assert lean(lines) == [True] * len(lines)
+
+
+def test_hostile_lines_with_rows_answer_false(lean: Lean) -> None:
+    _, (line, *_) = _asked(_declared([over("sum", where=[_KEPT])]), _unit("5", *_ROWS))
+
+    def hostile(change: Callable[[Question], Any]) -> bytes:
+        changed = copy.deepcopy(line)
+        change(changed)
+        return json.dumps(changed).encode()
+
+    changes: list[Callable[[Question], Any]] = [
+        lambda q: q["sums"].append([]),
+        lambda q: q["sums"].clear(),
+        lambda q: q["sums"][0][0].__setitem__(1, 1),  # no such table
+        lambda q: q["sums"][0][0].__setitem__(2, 9),  # no such number column
+        lambda q: q["sums"][0][0][3][0].__setitem__(1, 9),  # no such code column
+        lambda q: q["tables"][0][2][0].append("1"),  # ragged
+        lambda q: q["tables"][0][2][1].clear(),
+        lambda q: q["tables"][0][2][0].__setitem__(0, True),
+        lambda q: q.__setitem__("extra", 1),
+        lambda q: q.pop("sums"),
+    ]
+    assert lean([hostile(lambda q: None), *map(hostile, changes)]) == [True] + [False] * len(changes)
+
+
+def _ask_second(command: list[str]) -> dict[int, Any]:
+    rules = _declared([over("sum", where=[_KEPT])])
+    rows = _unit("5", *_ROWS)
+    decision = decide(rules, "total", rows, timeout_seconds=30)
+    assert b'"tables":' in next(checker_questions(rules, "total", rows, decision))
+    record = {
+        "subject": {"grain": {"claim_id": "total"}},
+        "derivation": {"payload": json.dumps(decision)},
+        "rows": {table: [{"values": row} for row in found] for table, found in rows.items()},
+    }
+    under: Any = SimpleNamespace(second=(command, 30, time.monotonic() + 60), rules=rules)
+    return ask_second({0: record}, under)
+
+
+def test_a_rows_line_goes_through_ask_second(lean: Lean) -> None:
+    assert _ask_second([str(PROGRAM)]) == {}
+
+
+def test_a_checker_that_reads_five_keys_only_is_named(tmp_path: Path) -> None:
+    script = tmp_path / "five.py"
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    print('true' if len(json.loads(line)) == 5 else 'false')\n",
+        encoding="utf-8",
+    )
+    command = [sys.executable, str(script)]
+    assert _ask_second(command)[0].code == "checker_rows_unsupported"
