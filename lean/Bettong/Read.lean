@@ -1,5 +1,5 @@
 import Lean.Data.Json
-import Bettong.Check
+import Bettong.Total
 
 /-!
 # Reading a question
@@ -83,6 +83,37 @@ partial def readTree (j : Json) : Option Tree :=
     return .split (← readNat v) cut.num (← readTree low) (← readTree high)
   | _ => none
 
+def readOptional (item : Json → Option α) : Json → Option (Option α)
+  | .null => some none
+  | j => some <$> item j
+
+def readText : Json → Option String
+  | .str s => some s
+  | _ => none
+
+def readRecord : Json → Option Record
+  | .arr #[numbers, codes] =>
+    return ⟨← readList (readOptional readRat) numbers, ← readList (readOptional readText) codes⟩
+  | _ => none
+
+def readCodeFilter : Json → Option CodeFilter
+  | .arr #[.str "code", field, keep, drop] =>
+    return .code (← readNat field) (← readList readText keep) (← readList readText drop)
+  | .arr #[.str "present", field] => .present <$> readNat field
+  | _ => none
+
+def readRange : Json → Option Range
+  | .arr #[field, minus, atLeast, atMost] =>
+    return ⟨← readNat field, ← readOptional readNat minus, ← readOptional readRat atLeast,
+      ← readOptional readRat atMost⟩
+  | _ => none
+
+def readPart : Json → Option Part
+  | .arr #[factor, table, field, codes, ranges] =>
+    return ⟨← readRat factor, ← readNat table,
+      ⟨← readOptional readNat field, ← readList readCodeFilter codes, ← readList readRange ranges⟩⟩
+  | _ => none
+
 /-- Refuse, before the JSON reader sees them, two things it cannot be trusted with. Nesting deeper than 10,000 could
 exhaust the stack and lose the answers to the other lines. A number with an exponent, such as `1e9`, is written out
 in full whatever its size, and `1e0` then looks like the whole number 1; no such number is ever valid here. -/
@@ -105,6 +136,15 @@ def readable (line : String) : Bool := Id.run do
     previous := c
   return true
 
+/-- Whether the certificate shows the verdict for the problem. -/
+def judge (p : Problem) (verdict : String) (certificate : Json) (maxCases maxSplits : Nat) : Option Bool := do
+  match verdict, fields certificate with
+  | "SAT", [("point", point)] => return checkPoint p (← readList readRat point)
+  | "UNSAT", [("cases", cases)] =>
+    let c ← readList readTree cases
+    return withinLimits maxCases maxSplits p c && checkRefuted p c
+  | _, _ => none
+
 /-- The answer to one line. A limit below 0 allows as little as 0 does. -/
 def answer (line : String) : Bool := Option.getD (dflt := false) do
   guard (readable line)
@@ -112,15 +152,12 @@ def answer (line : String) : Bool := Option.getD (dflt := false) do
   match fields j with
   | [("certificate", certificate), ("max_cases", maxCases), ("max_splits", maxSplits), ("problem", problem),
       ("verdict", .str verdict)] =>
-    let maxCases := (← readInt maxCases).toNat
-    let maxSplits := (← readInt maxSplits).toNat
-    let p ← readProblem problem
-    match verdict, fields certificate with
-    | "SAT", [("point", point)] => return checkPoint p (← readList readRat point)
-    | "UNSAT", [("cases", cases)] =>
-      let c ← readList readTree cases
-      return withinLimits maxCases maxSplits p c && checkRefuted p c
-    | _, _ => none
+    judge (← readProblem problem) verdict certificate (← readInt maxCases).toNat (← readInt maxSplits).toNat
+  | [("certificate", certificate), ("max_cases", maxCases), ("max_splits", maxSplits), ("problem", problem),
+      ("sums", sums), ("tables", tables), ("verdict", .str verdict)] =>
+    let tables ← readList (readList readRecord) tables
+    let p ← (← readProblem problem).fill tables (← readList (readList readPart) sums)
+    judge p verdict certificate (← readInt maxCases).toNat (← readInt maxSplits).toNat
   | _ => none
 
 end Bettong
