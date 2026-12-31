@@ -121,6 +121,8 @@ class _Term:
     where: frozenset[tuple[str, frozenset[str] | None, frozenset[str]]]  # keep None: "present"
     weight: str
     times: tuple["_Term", ...]
+    # (field, minus or "", at_least, at_most). Left out of serialized terms when empty, so digests do not move.
+    ranges: frozenset[tuple[str, str, Fraction | None, Fraction | None]] = frozenset()
 
 
 _Terms = tuple[tuple[int, _Term], ...]  # (sign, term)
@@ -440,10 +442,14 @@ class _ReadingCompiler:
             unit = self.tables[table].fields[name].unit
         if table:
             self.touched.add(table)
-        where = frozenset(
-            self.filter(item, table, f"{path}.where[{index}]")
-            for index, item in enumerate(raw.get("where", ()))
-        )
+        filters, ranges = [], []
+        for index, item in enumerate(raw.get("where", ())):
+            at = f"{path}.where[{index}]"
+            if "at_least" in item or "at_most" in item:
+                ranges.append(self.range(item, table, at))
+            else:
+                filters.append(self.filter(item, table, at))
+        where = frozenset(filters)
         weight = ""
         if "weight" in raw and (cell := self.field(raw["weight"], f"{path}.weight", reported=False)):
             if table and cell[0] != table:
@@ -456,7 +462,7 @@ class _ReadingCompiler:
             compiled, other = self.term(item, f"{path}.times[{index}]", factor=True)
             times.append(compiled)
             unit = _product(unit, other)
-        return _Term(kind, table, name, number, where, weight, tuple(times)), unit
+        return _Term(kind, table, name, number, where, weight, tuple(times), frozenset(ranges)), unit
 
     def filter(
         self, raw: dict[str, Any], table: str, path: str
@@ -473,6 +479,29 @@ class _ReadingCompiler:
             self.problems.add(f"{path}: keep and drop must not overlap")
         missing = self.tables[cell[0]].fields[name].missing if cell else frozenset()
         return name, keep, drop - missing  # a missing code is no value, so it cannot drop a row
+
+    def range(
+        self, raw: dict[str, Any], table: str, path: str
+    ) -> tuple[str, str, Fraction | None, Fraction | None]:
+        cells = []
+        for ref in (raw["field"], raw.get("minus")):
+            cell = None if ref is None else self.field(ref, path, reported=False)
+            if cell and table and cell[0] != table:
+                self.problems.add(f"{path}: in another table than its term")
+            elif cell:
+                self.need(cell, path, exact=True)
+            cells.append(cell)
+        first, other = cells
+        if (
+            first
+            and other
+            and self.tables[first[0]].fields[first[1]].unit != self.tables[other[0]].fields[other[1]].unit
+        ):
+            self.problems.add(f"{path}.minus: not of the same unit")
+        low, high = (parse_rational(raw[end]) if end in raw else None for end in ("at_least", "at_most"))
+        if low is not None and high is not None and low > high:
+            self.problems.add(f"{path}: at_least is more than at_most")
+        return first[1] if first else "", other[1] if other else "", low, high
 
 
 def _expectation(
@@ -546,6 +575,8 @@ def _over_caps(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) -> se
             written += [use["radius"] for use in reading["uses"].values()]
             for item in written:
                 numbers(at, item, "constant")
+                for rule in item.get("where", ()):
+                    numbers(at, rule, "at_least", "at_most")
             for unknown in reading["unknowns"].values():
                 numbers(at, unknown, "min", "max")
             common = 1
@@ -587,7 +618,9 @@ def _claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: 
         for _, term in terms
     ]
     items = [item for term in walked for item in (term, *term.times) if item.kind not in _ONE_CELL]
-    walks = 2 * sum(1 + bool(item.weight) + len(item.where) for item in items)  # twice: wider radii
+    walks = 2 * sum(
+        1 + bool(item.weight) + len(item.where) + len(item.ranges) for item in items
+    )  # twice: wider radii
     cells = {cell for reading in readings for cell in reading.radius}
     cells.update(argument for kind, argument in expect.values() if kind == "count_field" and argument)
     used_tables = tuple(table for table in tables if table in touched)
@@ -1100,7 +1133,9 @@ class _Numbers:
         return scale * total
 
     def select(self, term: _Term) -> list[int]:
-        """Return the rows that pass every filter. A dropped row is examined no further, so order is free."""
+        """Return the rows that pass every filter. A dropped row is examined no further, and ranges are read only
+        in rows that the code filters pass, so order is free.
+        """
         fields = self.tables[term.table].fields
         chosen = []
         for row, record in enumerate(self.data[term.table]):
@@ -1120,9 +1155,23 @@ class _Numbers:
                 elif text not in keep:
                     passes = False
                     self.reasons.add("unlisted_code")
+            if passes and term.ranges:
+                # every range of the row is read, whatever the others say
+                passes = all([self.within(term.table, row, *bounds) for bounds in term.ranges])
             if passes:
                 chosen.append(row)
         return chosen
+
+    def within(
+        self, table: str, row: int, name: str, minus: str, low: Fraction | None, high: Fraction | None
+    ) -> bool:
+        """Return whether a row's exact value, less that of minus, lies within the bounds, ends included."""
+        value = self.read(table, name, row)
+        other = self.read(table, minus, row) if minus else Fraction()
+        if not isinstance(value, Fraction) or not isinstance(other, Fraction):
+            return False  # a reason was added
+        value -= other
+        return (low is None or low <= value) and (high is None or value <= high)
 
     def read(self, table: str, name: str, row: int) -> int | Fraction | None:
         cell = table, name, row

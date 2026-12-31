@@ -192,11 +192,29 @@
         "field": {"$ref": "#/$defs/ref"},
         "keep": {"$ref": "#/$defs/texts", "minItems": 1},
         "drop": {"$ref": "#/$defs/texts"},
-        "present": {"const": true}
+        "present": {"const": true},
+        "minus": {"$ref": "#/$defs/ref"},
+        "at_least": {"$ref": "#/$defs/rational"},
+        "at_most": {"$ref": "#/$defs/rational"}
       },
       "oneOf": [
-        {"required": ["keep"], "not": {"required": ["present"]}},
-        {"required": ["present"], "not": {"anyOf": [{"required": ["keep"]}, {"required": ["drop"]}]}}
+        {
+          "required": ["keep"],
+          "not": {"anyOf": [
+            {"required": ["present"]}, {"required": ["minus"]}, {"required": ["at_least"]}, {"required": ["at_most"]}
+          ]}
+        },
+        {
+          "required": ["present"],
+          "not": {"anyOf": [
+            {"required": ["keep"]}, {"required": ["drop"]}, {"required": ["minus"]}, {"required": ["at_least"]},
+            {"required": ["at_most"]}
+          ]}
+        },
+        {
+          "anyOf": [{"required": ["at_least"]}, {"required": ["at_most"]}],
+          "not": {"anyOf": [{"required": ["keep"]}, {"required": ["drop"]}, {"required": ["present"]}]}
+        }
       ]
     }
   }

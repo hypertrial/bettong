@@ -196,13 +196,15 @@ def _equation(rules: Rules, expect: Mapping[str, tuple[str, Any]], relation: str
                 continue
             kind, (expected, argument) = item.kind, expect.get(item.table, ("", None))
             rows = argument if expected == "count" else len(argument) if expected == "keys" else 0
-            if kind == "mean" and rows and not item.where:  # over exactly so many rows, a sum divided by them
+            if (
+                kind == "mean" and rows and not (item.where or item.ranges)
+            ):  # over exactly so many rows, a sum divided by them
                 kind, coefficient = "sum", coefficient / rows
             where = frozenset(
                 (name, None if keep is None else keep - rules.tables[item.table].fields[name].missing, drop)
                 for name, keep, drop in item.where
             )
-            parts[kind, item.table, item.name, where, item.weight] += 1
+            parts[kind, item.table, item.name, where, item.ranges, item.weight] += 1
         key = frozenset(parts.items())
         found[key] = found.get(key, 0) + coefficient
     found = {key: value for key, value in found.items() if value or key}  # a term times 0 still reads rows

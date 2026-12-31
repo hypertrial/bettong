@@ -19,9 +19,12 @@ from typing import Any
 import pytest
 
 import bettong.rules
-from bettong.canonical import canonical_json_bytes
+from bettong.canonical import canonical_json_bytes, digest_of
+from bettong.contracts import contract_content_sha256, reading_bases
+from bettong.documents import rules_of
 from bettong.errors import ValidationError
 from bettong.linear import check_answer, solve_problem
+from bettong.plan import _reading_plan
 from bettong.rules import (
     build_problem,
     check_decision,
@@ -2837,3 +2840,127 @@ def test_late_and_dropped_readings_are_checked_and_replayed() -> None:
     all_late = decide(rules, "total", rows, timeout_seconds=30, late=["new", "old"])
     assert (all_late["verdict"], all_late["reason"]) == ("UNKNOWN", "declared_late")
     assert check_decision(rules, "total", rows, all_late, late=["new", "old"])
+
+
+# --- rows by a number --------------------------------------------------------------------------------------
+
+
+def between(**bounds: str) -> dict:
+    return {"field": "logs.t", **bounds}
+
+
+def ranged(*filters: dict, kind: str = "count", **field: Any) -> Any:
+    tables = [reported(num("a")), record(num("x"), num("t", **field), num("s"), word("flag"))]
+    named = {name for item in filters for name in (item["field"], item.get("minus")) if name != "logs.flag"}
+    uses = dict.fromkeys(["tank.a", *filter(None, named)], EXACT)
+    term = {"count": "logs"} if kind == "count" else {kind: "logs.x"}
+    if kind != "count":
+        uses["logs.x"] = EXACT
+    if kind == "count":
+        tables[0] = reported(num("a", "rows"))
+    return rules_for(tables, reading(uses, eq(f("tank.a"), {**term, "where": list(filters)})))
+
+
+def sheet(a: str, t: list, s: list | None = None, flags: list | None = None) -> dict:
+    columns = {"t": t, "s": s or ["0"] * len(t), "flag": flags or ["ok"] * len(t)}
+    return {"tank": [{"a": a}], "logs": logs(*["1"] * len(t), **columns)}
+
+
+@pytest.mark.parametrize(
+    ("bounds", "count"),
+    [
+        ({"at_least": "0", "at_most": "5"}, "3"),  # both ends included
+        ({"at_least": "5", "at_most": "5"}, "1"),
+        ({"at_least": "0"}, "4"),
+        ({"at_most": "0"}, "2"),
+        ({"at_least": "10"}, "0"),  # no row: count is 0
+    ],
+)
+def test_a_number_filter_includes_its_ends(bounds: dict, count: str) -> None:
+    assert outcome(ranged(between(**bounds)), sheet(count, ["-1/10", "0", "2.5", "5", "5.01"])) == SAT
+
+
+def test_a_number_filter_less_another_field_is_exact() -> None:
+    rules = ranged(between(minus="logs.s", at_least="0.2", at_most="0.2"), kind="sum")
+    assert outcome(rules, sheet("2", ["0.3", "1.2", "1.2"], ["0.1", "1", "1.1"])) == SAT
+    assert outcome(rules, sheet("1", ["0.3"], [""])) == unknown("missing_value")
+    assert outcome(rules, sheet("1", ["0.3"], ["?"])) == unknown("not_a_number")
+
+
+def test_a_number_filter_with_no_number_is_unknown() -> None:
+    rules = ranged(between(at_least="0"))
+    assert outcome(rules, sheet("1", ["1", ""])) == unknown("missing_value")
+    assert outcome(rules, sheet("1", ["1", "<5"])) == unknown("not_a_number")
+
+
+def test_a_row_left_out_by_a_code_filter_is_not_read() -> None:
+    drop = keep_drop("flag", ["ok"], ["no"])
+    rows = sheet("1", ["1", ""], flags=["ok", "no"])
+    for filters in ((drop, between(at_least="0")), (between(at_least="0"), drop)):
+        assert outcome(ranged(*filters), rows) == SAT
+    present = {"field": "logs.t", "present": True}
+    assert outcome(ranged(present, between(at_least="0")), sheet("1", ["1", ""])) == SAT
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"at_least": "1", "at_most": "0"},
+        {"minus": "logs.flag", "at_least": "0"},
+        {"minus": "tank.a", "at_least": "0"},
+        {"at_least": "1" * 201},
+    ],
+)
+def test_a_bad_number_filter_is_refused(bad: dict) -> None:
+    with pytest.raises(ValidationError) as info:
+        ranged(between(**bad))
+    assert info.value.code == "rules_invalid"
+
+
+@pytest.mark.parametrize(
+    "bad", [{}, {"minus": "logs.s"}, {"at_least": "0", "keep": ["a"]}, {"at_least": "0", "present": True}]
+)
+def test_a_number_filter_of_a_bad_shape_is_refused(bad: dict) -> None:
+    with pytest.raises(ValidationError) as info:
+        ranged(between(**bad))
+    assert info.value.code == "schema_invalid"
+
+
+@pytest.mark.parametrize("name", ["t", "s"])
+def test_a_tested_field_is_exact_and_of_one_unit(name: str) -> None:
+    where = [between(minus="logs.s", at_least="0")]
+    tables = [reported(num("a", "rows")), record(num("t"), num("s"))]
+    uses = {"tank.a": EXACT, "logs.t": EXACT, "logs.s": EXACT, f"logs.{name}": const("1")}
+    for bad in (
+        (tables, uses),
+        ([tables[0], record(num("t"), num("s", "m"))], uses | {f"logs.{name}": EXACT}),
+    ):
+        with pytest.raises(ValidationError) as info:
+            rules_for(bad[0], reading(bad[1], eq(f("tank.a"), {"count": "logs", "where": where})))
+        assert info.value.code == "rules_invalid"
+
+
+def test_each_number_filter_is_one_pass() -> None:
+    none, one, two = (
+        ranged(*filters).claims["total"].walks
+        for filters in ((), (between(at_least="0"),), (between(at_least="0"), between(at_most="9")))
+    )
+    assert (one - none, two - one) == (2, 2)  # each is doubled for wider radii
+
+
+# Taken from the unmodified 4.1.0 code: a contract without number filters keeps its hashes.
+def test_contracts_without_number_filters_keep_their_hashes() -> None:
+    path = Path(__file__).parents[1] / "examples" / "synthetic-widgets" / "contract.json"
+    contract = json.loads(path.read_text())
+    assert contract_content_sha256(contract) == (
+        "1571cc7d2d959cbeb097b4ac01d2c1325fbac8eab6d99abcba19ee6f01583a3a"
+    )
+    assert digest_of(reading_bases(contract)) == (
+        "3b8a5b464ddfc1e66e5a055c07103e7d614623b90c46921678405be36717d58e"
+    )
+    contract["claims"] = [item for item in contract["claims"] if item["id"] == "mean"]
+    term = contract["claims"][0]["readings"][0]["equations"][1]["right"][0]
+    term["where"] = [{"field": "reading.reading", "present": True}]
+    rules = rules_of(contract["tables"], contract["claims"])
+    plans = [_reading_plan(rules, item) for item in rules.claims["mean"].readings]
+    assert digest_of(plans) == "1163c9c3f4addef167ef4039031e02e55b480908129cd371f3040e7db6baf322"

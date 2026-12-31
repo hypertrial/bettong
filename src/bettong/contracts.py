@@ -149,7 +149,11 @@ def _basis_value(value: Any) -> Any:
     if isinstance(value, Fraction):
         return str(value)
     if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: _basis_value(getattr(value, field.name)) for field in fields(value)}
+        return {
+            field.name: _basis_value(getattr(value, field.name))
+            for field in fields(value)
+            if field.name != "ranges" or getattr(value, field.name)  # empty ranges keep the old digest
+        }
     if isinstance(value, Mapping):
         # Compiled counters and maps have string keys, except radius, handled by the caller.
         return {key: _basis_value(item) for key, item in value.items()}

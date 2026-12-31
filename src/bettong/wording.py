@@ -93,6 +93,18 @@ class _Words:
         lines = [head]
         for rule in term.get("where", ()):
             field = self.fields[rule["field"]]
+            if "at_least" in rule or "at_most" in rule:
+                value = self.number(rule["field"])
+                if "minus" in rule:
+                    value += f" less {self.number(rule['minus'])}"
+                ends = [
+                    f"{end.replace('_', ' ')} {rule[end]}" for end in ("at_least", "at_most") if end in rule
+                ]
+                lines.append(
+                    f"  only the rows where {value} is {' and '.join(ends)}, ends included; a missing code or a "
+                    "text that is no number there makes the reading UNKNOWN"
+                )
+                continue
             if "present" in rule:
                 lines.append(
                     f"  only the rows where {self.number(rule['field'])} has a value; a row with a missing code "
@@ -192,8 +204,8 @@ rule, in the contract's own format:
   say nothing about rounding), unknowns (unit, whole, min, max) and
   equations: {"left": [term, ...], "is": "=" or "<=" or ">=", "right": [term, ...]}.
   A term is one of "field", "sum", "mean", "min", "max", "count", "unknown" or "constant" (with "unit"), and may
-  hold "where" (filters: "keep" and "drop", or "present"), "weight" and "times" (factors). Every code that the
-  documents name goes into "keep" or "drop".
+  hold "where" (filters: "keep" and "drop", "present", or "at_least" and "at_most" with an optional "minus"),
+  "weight" and "times" (factors). Every code that the documents name goes into "keep" or "drop".
   Write a number that the documents state as a constant, and "count" only where the number of rows varies. An average
   is "mean", not a sum divided by a count. Over exactly one row write "sum".
 

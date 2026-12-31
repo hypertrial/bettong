@@ -164,6 +164,18 @@ A unit is `UNAVAILABLE`, not `UNKNOWN`, when a number that the claim needs is no
 After `UNSAT`, every reading runs once more with every radius doubled. The decision then says whether something fits
 with wider rounding (`fits_wider`) or the wider run could not tell (`wider_undecided`). Neither changes the verdict.
 
+## Rows by a number
+
+A `where` filter may test a number instead of a code: `{"field": "readings.temperature", "minus":
+"readings.setpoint", "at_least": "0", "at_most": "5"}`. A row passes when `field`, less `minus` if given, lies within
+the bounds, ends included. Give `at_least`, `at_most` or both, as exact numbers; equal bounds ask for equality.
+
+`field` and `minus` are number fields of the term's table, of the same unit, listed in `uses` as exact (or key
+fields). A row that the other filters leave out is not read, so `present` or `drop` can remove a row first, whatever
+the order of the list. In the other rows a missing code is `missing_value` and a text that is no number is
+`not_a_number`. Each such filter counts as one more pass over the rows. The native route refuses these filters
+(`range_filter_unsupported`).
+
 ## What is refused when the contract is loaded
 
 A rule that is unclear is refused (`schema_invalid` or `rules_invalid`), so that no unit is decided by a guess:
