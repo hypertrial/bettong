@@ -16,6 +16,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from types import FrameType
 from typing import Any, Protocol
 
+from bettong.canonical import canonical_json_bytes, digest_of, loads_strict, verify_seal
 from bettong.errors import BlockedError, PreconditionError, ValidationError
 from bettong.solver import DECISIVE, SolverResult, Verdict, check_timeout
 
@@ -209,8 +210,17 @@ def _defer_interrupt() -> Iterator[None]:
             before(signal.SIGINT, pending.pop())
 
 
-def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tuple[int | None, bytes]:
+def _run(
+    command: Sequence[str],
+    timeout_seconds: float,
+    payload: bytes,
+    *,
+    reject_stderr: bool = False,
+    deadline: float | None = None,
+) -> tuple[int | None, bytes]:
     """Return the exit status, None after a timeout, and at most one byte over the output limit."""
+    if deadline is None and reject_stderr:
+        deadline = time.monotonic() + timeout_seconds
     exited = threading.Event()
     errors: list[BaseException] = []
     lock = threading.Lock()
@@ -236,33 +246,51 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
                 stdin.write(payload)
                 stdin.seek(0)
                 with _defer_interrupt():
-                    with _starting:
+                    wait = -1.0 if deadline is None else max(0.0, deadline - time.monotonic())
+                    if not _starting.acquire(timeout=wait):
+                        return None, b""
+                    try:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            return None, b""
                         process = subprocess.Popen(
                             command,
                             stdin=stdin,
                             stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE if reject_stderr else subprocess.DEVNULL,
                             env={name: os.environ[name] for name in _ENVIRONMENT if name in os.environ},
                             start_new_session=True,
                         )
                         _running[process] = lock
+                    finally:
+                        _starting.release()
         except OSError as error:
             raise _not_started(error) from error
         observer = threading.Thread(target=observe, daemon=True)
         with _defer_interrupt():
             observer.start()
         assert process.stdout is not None
-        deadline = time.monotonic() + timeout_seconds
+        if deadline is None:
+            deadline = time.monotonic() + timeout_seconds
         descriptor = process.stdout.fileno()
         os.set_blocking(descriptor, False)
+        if process.stderr is not None:
+            os.set_blocking(process.stderr.fileno(), False)
         with selectors.DefaultSelector() as selector:
             selector.register(descriptor, selectors.EVENT_READ)
+            if process.stderr is not None:
+                selector.register(process.stderr.fileno(), selectors.EVENT_READ)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 and not exited.is_set():
                     expired = True
                     break
-                if selector.get_map() and selector.select(max(0, min(remaining, 0.02))):
+                events = selector.select(max(0, min(remaining, 0.02))) if selector.get_map() else []
+                for key, _ in events:
+                    if key.fd != descriptor:
+                        if os.read(key.fd, 1):
+                            raise BlockedError("Unexpected checker diagnostics.", code="conclusion_protocol")
+                        selector.unregister(key.fd)
+                if any(key.fd == descriptor for key, _ in events):
                     try:
                         chunk = os.read(descriptor, _MAX_OUTPUT_BYTES + 1 - len(output))
                     except BlockingIOError:
@@ -276,6 +304,8 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
                 elif not selector.get_map():
                     exited.wait(max(0, min(remaining, 0.02)))
                 if exited.is_set():
+                    if process.stderr is not None and process.stderr.read(1):
+                        raise BlockedError("Unexpected checker diagnostics.", code="conclusion_protocol")
                     # Drain only bytes already available; an escaped descendant may retain the pipe.
                     while len(output) <= _MAX_OUTPUT_BYTES:
                         try:
@@ -297,6 +327,8 @@ def _run(command: Sequence[str], timeout_seconds: float, payload: bytes) -> tupl
                 _running.pop(process, None)
             if process.stdout is not None:
                 process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
     if errors:
         raise errors[0]
     return (None if expired else process.returncode), bytes(output)
@@ -348,3 +380,125 @@ def check_agreement(results: Mapping[str, Verdict]) -> Verdict:
         if undecided in verdicts:
             return undecided
     return Verdict(verdicts.pop())
+
+
+_CONCLUSION_REFUSALS = frozenset(
+    {
+        "conclusion_limit",
+        "conclusion_invalid",
+        "conclusion_unsupported",
+        "conclusion_binding",
+        "conclusion_roster",
+        "conclusion_evidence_invalid",
+    }
+)
+
+
+def _frame_object(frame: bytes, code: str) -> dict[str, Any]:
+    try:
+        record = loads_strict(frame)
+        if type(record) is dict and canonical_json_bytes(record) + b"\n" == frame:
+            return record
+    except (ValidationError, ValueError, RecursionError):
+        pass
+    raise BlockedError("Invalid canonical checker frame.", code=code)
+
+
+def _conclusion_frames(
+    path: str, checker_sha256: str, frames: Sequence[bytes], timeout_ms: int
+) -> list[dict[str, Any]]:
+    """Exchange already authorized frames under one inclusive byte and time reservation.
+
+    Internal transport only. The trusted host owns the installation pin, freeze, request
+    validation, external authority and durable receipt. No response here is a grant.
+    """
+    started = time.monotonic()
+    if type(timeout_ms) is not int or not 0 < timeout_ms <= 60000 or not 1 <= len(frames) <= 64:
+        raise BlockedError("Invalid checker reservation.", code="conclusion_limit")
+    deadline = started + timeout_ms / 1000
+    payload = bytearray()
+    expected = []
+    seen = set()
+    for frame in frames:
+        if type(frame) is not bytes or len(payload) + len(frame) > 2097152:
+            raise BlockedError("Request exceeds transport limit.", code="conclusion_limit")
+        item = _frame_object(frame, "conclusion_invalid")
+        limits = item.get("limits")
+        if type(limits) is not dict or type(item.get("claim")) is not dict:
+            raise BlockedError("Missing checker bindings.", code="conclusion_invalid")
+        for name, cap in (
+            ("max_request_bytes", 2097152),
+            ("max_response_bytes", _MAX_OUTPUT_BYTES),
+            ("max_check_work", 1000000),
+            ("timeout_ms", 60000),
+        ):
+            if type(limits.get(name)) is not int or not 0 < limits[name] <= cap:
+                raise BlockedError("Invalid checker limits.", code="conclusion_limit")
+        if len(frame) > limits["max_request_bytes"] or timeout_ms > limits["timeout_ms"]:
+            raise BlockedError("Request exceeds reservation.", code="conclusion_limit")
+        if item.get("schema") != "bettong.conclusion-request/1" or item.get("semantics") != "joint-linear/1":
+            raise BlockedError("Unsupported request.", code="conclusion_unsupported")
+        if not verify_seal(item) or item["digest"] in seen:
+            raise BlockedError("Unbound or repeated request.", code="conclusion_binding")
+        seen.add(item["digest"])
+        expected.append((item["digest"], digest_of(item["claim"]), limits))
+        payload.extend(frame)
+    if not os.path.isabs(path):
+        raise BlockedError("Checker requires an absolute path.", code="conclusion_installation")
+    try:
+        program = check_program([path], checker_sha256)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CheckerTimeout("Checker deadline expired.", code="conclusion_checker_timeout")
+        status, output = _run(
+            [program, "--conclusions-v1"], remaining, bytes(payload), reject_stderr=True, deadline=deadline
+        )
+        if status is None or time.monotonic() > deadline:
+            raise CheckerTimeout("Checker deadline expired.", code="conclusion_checker_timeout")
+        check_program([path], checker_sha256)
+    except PreconditionError:
+        raise BlockedError("Checker unavailable.", code="conclusion_checker_unavailable") from None
+    except ValidationError:
+        raise BlockedError("Changed checker.", code="conclusion_installation") from None
+    # The conclusion executable uses exit 65 only when no bounded reply fits.
+    if (status == 65 and not output) or len(output) > _MAX_OUTPUT_BYTES:
+        raise BlockedError("Checker output exceeded limit.", code="conclusion_limit")
+    if status != 0 or not output.endswith(b"\n") or output.count(b"\n") != len(expected):
+        raise BlockedError("Invalid checker invocation.", code="conclusion_protocol")
+    replies = []
+    for line, (request, claim, limits) in zip(output[:-1].split(b"\n"), expected, strict=True):
+        if len(line) + 1 > limits["max_response_bytes"]:
+            raise BlockedError("Checker frame exceeded limit.", code="conclusion_limit")
+        reply = _frame_object(line + b"\n", "conclusion_protocol")
+        if (
+            set(reply)
+            != {
+                "schema",
+                "semantics",
+                "request_digest",
+                "claim_digest",
+                "accepted",
+                "reason",
+                "work",
+                "digest",
+            }
+            or reply["schema"] != "bettong.conclusion-response/1"
+            or reply["semantics"] != "joint-linear/1"
+            or type(reply["work"]) is not int
+            or reply["work"] < 0
+            or type(reply["accepted"]) is not bool
+            or (
+                reply["reason"] is not None
+                if reply["accepted"]
+                else type(reply["reason"]) is not str or reply["reason"] not in _CONCLUSION_REFUSALS
+            )
+        ):
+            raise BlockedError("Invalid checker response.", code="conclusion_protocol")
+        if reply["work"] > limits["max_check_work"]:
+            raise BlockedError("Checker work exceeded limit.", code="conclusion_limit")
+        if not verify_seal(reply) or reply["request_digest"] != request or reply["claim_digest"] != claim:
+            raise BlockedError("Mismatched checker response.", code="conclusion_binding")
+        replies.append(reply)
+    if time.monotonic() > deadline:
+        raise CheckerTimeout("Checker deadline expired.", code="conclusion_checker_timeout")
+    return replies

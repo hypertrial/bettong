@@ -4,6 +4,46 @@ from bettong.errors import ValidationError
 
 # Text here is deliberately independent of contracts, paths and investigation data.
 _ENTRIES: dict[str, tuple[str, str]] = {
+    "conclusion_binding": (
+        "A conclusion frame does not match the pinned question or its evidence.",
+        "Compare the request, plan, claim and response seals against the retained pins.",
+    ),
+    "conclusion_checker_timeout": (
+        "The conclusion checker exceeded its reservation.",
+        "Retain the attempt and review the remaining budget before retrying.",
+    ),
+    "conclusion_checker_unavailable": (
+        "The pinned conclusion checker could not start.",
+        "Check that the verified platform wheel and executable are available.",
+    ),
+    "conclusion_installation": (
+        "The checker or its proof inventory differs from the required installation.",
+        "Restore the pinned wheel and check its build receipt before replay.",
+    ),
+    "conclusion_invalid": (
+        "A conclusion record is malformed or noncanonical.",
+        "Validate the exact fields, types and canonical encoding for this protocol.",
+    ),
+    "conclusion_limit": (
+        "The conclusion exceeds a checker or reservation limit.",
+        "Check complete frame sizes, work and time against the frozen limits.",
+    ),
+    "conclusion_protocol": (
+        "The checker exited unsuccessfully or returned an invalid sequence of frames.",
+        "Inspect the checker version, exit status and response framing before replay.",
+    ),
+    "conclusion_unsupported": (
+        "The requested semantics, protocol or claim form is unsupported.",
+        "Check the installed proof inventory and the frozen claim profile.",
+    ),
+    "conclusion_roster": (
+        "The supplied premises differ from the required query roster.",
+        "Check for duplicate, missing, extra or substituted query identities.",
+    ),
+    "conclusion_evidence_invalid": (
+        "A certificate or displayed result failed its check.",
+        "Reconstruct the pinned question and recheck each original premise.",
+    ),
     "scope_required": (
         "A required scope decision or authorization is missing.",
         "Check authority, members, edition, units and assigned checks. Only use --exploratory for authorized exploratory work.",
@@ -16,6 +56,46 @@ _ENTRIES: dict[str, tuple[str, str]] = {
     "reference_exists": (
         "This reference already has a receipt.",
         "Check --status. Resume or choose another reference.",
+    ),
+    "binding_mismatch": (
+        "A record differs from its authenticated binding.",
+        "Check the assignment, authorized view and predecessor pins.",
+    ),
+    "record_invalid": (
+        "The supplied record does not meet its contract.",
+        "Check required fields, types, keys and canonical encoding.",
+    ),
+    "profile_limit": (
+        "The request exceeds the supported limits.",
+        "Check the frozen profile before dispatch.",
+    ),
+    "independence_lost": (
+        "The required separation between roles is unavailable.",
+        "Preserve exposure history and obtain an eligible assignment.",
+    ),
+    "commitment_conflict": (
+        "The proposed transition conflicts with a stored commitment.",
+        "Recover the original receipt using the identical authorized request.",
+    ),
+    "coverage_mismatch": (
+        "The work and the expected inventory differ.",
+        "Check missing, extra and repeated obligations.",
+    ),
+    "guard_changed": (
+        "A guard differs from the independently established requirement.",
+        "Recheck the eligibility rule, inputs and recorded decision.",
+    ),
+    "reader_unqualified": (
+        "Independent reader checks are incomplete.",
+        "Verify the installation, controls and shared decoder checks.",
+    ),
+    "review_stale": (
+        "The finding or its retained review evidence no longer matches the authenticated record.",
+        "Recheck the handoff, review history and evidence before disclosing the decision.",
+    ),
+    "restore_invalid": (
+        "The relocated evidence failed destination verification.",
+        "Check the complete file inventory, private permissions, destination grant and deadline.",
     ),
     "host_denied": ("The host could not authorize access.", "Verify the host grant and the approved scope."),
     "control_failed": (

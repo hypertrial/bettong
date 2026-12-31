@@ -352,7 +352,7 @@ def _check_builds(proofs: _ProofPair) -> None:
     for proof in proofs:
         _require(type(proof) is dict and _pin(proof.get("checker")) and _pin(proof.get("engine")))
         _require(
-            set(proof)
+            set(proof) - {"joint_theorems"}
             == {
                 "axioms",
                 "checked",

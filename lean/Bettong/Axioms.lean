@@ -1,3 +1,5 @@
+import Bettong.Joint
+import Bettong.Disposition
 import Bettong.Correspondence
 import Bettong.Fast
 
@@ -59,3 +61,30 @@ import Bettong.Fast
 
 /-- info: 'BettongCorrespondence.reportCheck_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms BettongCorrespondence.reportCheck_sound
+
+/-- info: 'BettongJoint.valuation_iff_problem' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.valuation_iff_problem
+
+/-- info: 'BettongJoint.feasible_iff_fits' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.feasible_iff_fits
+
+/-- info: 'BettongJoint.valuation_mono' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.valuation_mono
+
+/-- info: 'BettongJoint.checked_roster' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.checked_roster
+
+/-- info: 'BettongJoint.deletion_implies_subset' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.deletion_implies_subset
+
+/-- info: 'BettongJoint.checkConclusion_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.checkConclusion_sound
+
+/-- info: 'BettongJoint.meterCheckConclusion_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.meterCheckConclusion_sound
+
+/-- info: 'BettongJoint.disposition_correct' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.disposition_correct
+
+/-- info: 'BettongJoint.disposition_accepts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms BettongJoint.disposition_accepts

@@ -79,7 +79,7 @@ def _read_private(
         before = os.fstat(source.fileno())
         _require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid() and before.st_nlink == 1)
         _require(not before.st_mode & 0o077 and 0 <= before.st_size < MAX_BYTES)
-        if output is not None:
+        if output is not None or expected_size is not None:
             _require(type(expected_size) is int and before.st_size == expected_size)
         digest = hashlib.sha256()
         count = 0

@@ -1,0 +1,825 @@
+{
+  "cases": [
+    {
+      "control": {
+        "action": "both include r1",
+        "code": null,
+        "state": "execution_allowed"
+      },
+      "expected": {
+        "code": "coverage_mismatch",
+        "state": "execution_blocked"
+      },
+      "id": "both_omit_relationship",
+      "mutation": "both maps omit relation r1"
+    },
+    {
+      "control": {
+        "action": "both include p2",
+        "code": null,
+        "state": "execution_allowed"
+      },
+      "expected": {
+        "code": "coverage_mismatch",
+        "state": "execution_blocked"
+      },
+      "id": "both_omit_parent",
+      "mutation": "both maps omit parent p2"
+    },
+    {
+      "control": {
+        "action": "both include p2",
+        "code": null,
+        "state": "execution_allowed"
+      },
+      "expected": {
+        "code": "coverage_mismatch",
+        "state": "execution_blocked"
+      },
+      "id": "both_omit_period",
+      "mutation": "both maps omit period p2"
+    },
+    {
+      "control": {
+        "action": "same rows in original order",
+        "code": null,
+        "state": "two_distinct_links"
+      },
+      "expected": {
+        "code": null,
+        "state": "two_distinct_links"
+      },
+      "id": "two_periods",
+      "mutation": "reorder p1 and p2 for one parent and group"
+    },
+    {
+      "control": {
+        "action": "one occurrence each",
+        "code": null,
+        "state": "coverage_complete"
+      },
+      "expected": {
+        "code": "coverage_mismatch",
+        "state": "p2_missing_p1_extra"
+      },
+      "id": "duplicate_period",
+      "mutation": "replace period p2 with another p1"
+    },
+    {
+      "control": {
+        "action": "distinct agents and sessions",
+        "code": null,
+        "state": "commitment_recorded"
+      },
+      "expected": {
+        "code": "host_denied",
+        "state": "commitment_unchanged"
+      },
+      "id": "same_agent",
+      "mutation": "operator and verifier share agent but have separate sessions"
+    },
+    {
+      "control": {
+        "action": "distinct agents and sessions",
+        "code": null,
+        "state": "commitment_recorded"
+      },
+      "expected": {
+        "code": "host_denied",
+        "state": "commitment_unchanged"
+      },
+      "id": "same_session",
+      "mutation": "operator and verifier are distinct but share session"
+    },
+    {
+      "control": {
+        "action": "verifier uses verifier grant",
+        "code": null,
+        "state": "commitment_recorded"
+      },
+      "expected": {
+        "code": "host_denied",
+        "state": "commitment_unchanged"
+      },
+      "id": "wrong_role",
+      "mutation": "verifier uses operator grant"
+    },
+    {
+      "control": {
+        "action": "read after both commitments",
+        "code": null,
+        "state": "comparison_released"
+      },
+      "expected": {
+        "code": "host_denied",
+        "state": "commitments_unchanged"
+      },
+      "id": "early_read",
+      "mutation": "operator reads verifier map before both commitments"
+    },
+    {
+      "control": {
+        "action": "no disclosure until both commitments",
+        "code": null,
+        "state": "independence_preserved"
+      },
+      "expected": {
+        "code": "independence_lost",
+        "state": "independence_invalid"
+      },
+      "id": "early_disclosure",
+      "mutation": "verifier map disclosed before both commitments"
+    },
+    {
+      "control": {
+        "action": "repeat same commitment",
+        "code": null,
+        "state": "original_receipt_returned"
+      },
+      "expected": {
+        "code": "commitment_conflict",
+        "state": "original_commitment_retained"
+      },
+      "id": "commitment_substitution",
+      "mutation": "replace durable operator commitment with different content"
+    },
+    {
+      "control": {
+        "action": "run with valid execution grant",
+        "code": null,
+        "state": "attempt_recorded"
+      },
+      "expected": {
+        "code": "host_denied",
+        "state": "no_attempt_recorded"
+      },
+      "id": "early_query",
+      "mutation": "run confirmatory query before execution freeze"
+    },
+    {
+      "control": {
+        "action": "unexamined source frozen before exposure",
+        "code": null,
+        "state": "prospective_allowed"
+      },
+      "expected": {
+        "code": "prospective_withheld",
+        "state": "exposure_retained"
+      },
+      "id": "exposed_source_renamed",
+      "mutation": "rename source after exposure"
+    },
+    {
+      "control": {
+        "action": "unexamined scope frozen before exposure",
+        "code": null,
+        "state": "prospective_allowed"
+      },
+      "expected": {
+        "code": "prospective_withheld",
+        "state": "exposure_retained"
+      },
+      "id": "exposed_mapping_revised",
+      "mutation": "revise mapping after exposure"
+    },
+    {
+      "control": {
+        "action": "qualified reader installed",
+        "code": null,
+        "state": "review_allowed"
+      },
+      "expected": {
+        "code": "reader_unqualified",
+        "state": "acceptance_withheld"
+      },
+      "id": "reader_missing",
+      "mutation": "independent reader unavailable"
+    },
+    {
+      "control": {
+        "action": "reader pin matches",
+        "code": null,
+        "state": "review_allowed"
+      },
+      "expected": {
+        "code": "reader_unqualified",
+        "state": "acceptance_withheld"
+      },
+      "id": "reader_pin_changed",
+      "mutation": "independent reader pin differs"
+    },
+    {
+      "control": {
+        "action": "independent challenge completed",
+        "code": null,
+        "state": "review_allowed"
+      },
+      "expected": {
+        "code": "reader_unqualified",
+        "state": "acceptance_withheld"
+      },
+      "id": "shared_decoder_unchallenged",
+      "mutation": "material shared decoder unchallenged"
+    },
+    {
+      "control": {
+        "action": "delete bound with source report",
+        "code": null,
+        "state": "deletion_question_valid"
+      },
+      "expected": {
+        "code": "conclusion_binding",
+        "state": "minimality_withheld"
+      },
+      "id": "derived_bound_retained",
+      "mutation": "host detects a dependent bound with a forged empty provenance requirement"
+    },
+    {
+      "control": {
+        "action": "same independent repeat before deletion",
+        "code": null,
+        "state": "repeat_retained"
+      },
+      "expected": {
+        "code": null,
+        "state": "repeat_retained"
+      },
+      "id": "independent_repeat_retained",
+      "mutation": "delete report a while independent repeat still asserts x=4"
+    },
+    {
+      "control": {
+        "action": "replay valid retained certificate without solver",
+        "code": null,
+        "state": "proof_replayed"
+      },
+      "expected": {
+        "code": "solver_missing",
+        "state": "attempt_unavailable"
+      },
+      "id": "solver_missing",
+      "mutation": "fresh search with solver unavailable"
+    },
+    {
+      "control": {
+        "action": "replay with pinned checker",
+        "code": null,
+        "state": "proof_replayed"
+      },
+      "expected": {
+        "code": "conclusion_checker_unavailable",
+        "state": "verification_withheld"
+      },
+      "id": "checker_missing",
+      "mutation": "pinned checker is installed but cannot run"
+    },
+    {
+      "control": {
+        "action": "all deletion witnesses checked",
+        "code": null,
+        "state": "minimality_supported"
+      },
+      "expected": {
+        "code": null,
+        "state": "larger_conflict_retained_minimality_withheld"
+      },
+      "id": "minimization_timeout",
+      "mutation": "deadline occurs after larger conflict proved"
+    },
+    {
+      "control": {
+        "action": "background has checked witness",
+        "code": null,
+        "state": "observation_attribution_allowed"
+      },
+      "expected": {
+        "code": null,
+        "state": "model_conflict_no_observation_attribution"
+      },
+      "id": "background_unsat",
+      "mutation": "background is inconsistent"
+    },
+    {
+      "control": {
+        "action": "background has checked witness",
+        "code": null,
+        "state": "observation_attribution_allowed"
+      },
+      "expected": {
+        "code": null,
+        "state": "observation_attribution_withheld"
+      },
+      "id": "background_unknown",
+      "mutation": "background attempt is inconclusive"
+    },
+    {
+      "control": {
+        "action": "all eight distinct questions",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_roster",
+        "state": "claim_rejected"
+      },
+      "id": "wrong_roster",
+      "mutation": "replace b+c with duplicate a+b"
+    },
+    {
+      "control": {
+        "action": "exact premise roster",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_roster",
+        "state": "claim_rejected"
+      },
+      "id": "extra_premise",
+      "mutation": "append unrelated premise to complete roster"
+    },
+    {
+      "control": {
+        "action": "every premise uses base reading",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_roster",
+        "state": "claim_rejected"
+      },
+      "id": "cross_reading",
+      "mutation": "attach premise from another reading"
+    },
+    {
+      "control": {
+        "action": "64 distinct queries",
+        "code": null,
+        "state": "request_admitted"
+      },
+      "expected": {
+        "code": "conclusion_limit",
+        "state": "request_rejected"
+      },
+      "id": "query_limit_over",
+      "mutation": "65 distinct queries"
+    },
+    {
+      "control": {
+        "action": "524288 certificate bytes",
+        "code": null,
+        "state": "request_admitted"
+      },
+      "expected": {
+        "code": "conclusion_limit",
+        "state": "request_rejected"
+      },
+      "id": "proof_limit_over",
+      "mutation": "524289 certificate bytes"
+    },
+    {
+      "control": {
+        "action": "actual storage equals frozen limit",
+        "code": null,
+        "state": "within_limit"
+      },
+      "expected": {
+        "code": "budget_exhausted",
+        "state": "attempt_limit_recorded"
+      },
+      "id": "storage_limit_over",
+      "mutation": "actual storage is one byte above frozen limit"
+    },
+    {
+      "control": {
+        "action": "complete required roster",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_roster",
+        "state": "claim_rejected"
+      },
+      "id": "truncated_roster",
+      "mutation": "omit one required question"
+    },
+    {
+      "control": {
+        "action": "responses in request order",
+        "code": null,
+        "state": "batch_checked"
+      },
+      "expected": {
+        "code": "conclusion_protocol",
+        "state": "batch_rejected"
+      },
+      "id": "reordered_responses",
+      "mutation": "return response two before response one"
+    },
+    {
+      "control": {
+        "action": "matching proof map",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_installation",
+        "state": "claim_rejected"
+      },
+      "id": "stale_proof_map",
+      "mutation": "checker proof map differs from pinned map"
+    },
+    {
+      "control": {
+        "action": "supported semantics version",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_unsupported",
+        "state": "claim_rejected"
+      },
+      "id": "unsupported_semantics",
+      "mutation": "request unsupported semantics version"
+    },
+    {
+      "control": {
+        "action": "proof bound to original claim",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_binding",
+        "state": "claim_rejected"
+      },
+      "id": "different_claim",
+      "mutation": "attach proof to a different claim"
+    },
+    {
+      "control": {
+        "action": "original coefficient",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_binding",
+        "state": "claim_rejected"
+      },
+      "id": "changed_coefficient",
+      "mutation": "alter coefficient after proof creation"
+    },
+    {
+      "control": {
+        "action": "original displayed witness",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_binding",
+        "state": "claim_rejected"
+      },
+      "id": "changed_witness",
+      "mutation": "alter displayed witness after proof creation"
+    },
+    {
+      "control": {
+        "action": "pinned checker",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_installation",
+        "state": "claim_rejected"
+      },
+      "id": "changed_checker",
+      "mutation": "alter checker binding"
+    },
+    {
+      "control": {
+        "action": "matching proof receipt",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_binding",
+        "state": "claim_rejected"
+      },
+      "id": "changed_receipt",
+      "mutation": "alter proof receipt digest"
+    },
+    {
+      "control": {
+        "action": "checked premise",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_invalid",
+        "state": "claim_rejected"
+      },
+      "id": "unresolved_premise",
+      "mutation": "wire request carries an unknown verdict as a premise"
+    },
+    {
+      "control": {
+        "action": "unchanged pinned source",
+        "code": null,
+        "state": "execution_allowed"
+      },
+      "expected": {
+        "code": "binding_mismatch",
+        "state": "execution_blocked"
+      },
+      "id": "source_changed",
+      "mutation": "change source after assignment freeze"
+    },
+    {
+      "control": {
+        "action": "complete and commit review",
+        "code": null,
+        "state": "review_committed"
+      },
+      "expected": {
+        "code": null,
+        "state": "review_pending"
+      },
+      "id": "review_before_commit",
+      "mutation": "interrupt review before durable commitment"
+    },
+    {
+      "control": {
+        "action": "repeat unchanged commit",
+        "code": null,
+        "state": "original_receipt_returned"
+      },
+      "expected": {
+        "code": null,
+        "state": "one_review_retained"
+      },
+      "id": "review_after_commit",
+      "mutation": "interrupt review after durable commitment"
+    },
+    {
+      "control": {
+        "action": "resume with live verifier grant",
+        "code": null,
+        "state": "review_resumed"
+      },
+      "expected": {
+        "code": "host_denied",
+        "state": "review_pending_no_private_output"
+      },
+      "id": "review_revoked",
+      "mutation": "resume review after grant revoked"
+    },
+    {
+      "control": {
+        "action": "original finding digest",
+        "code": null,
+        "state": "review_valid"
+      },
+      "expected": {
+        "code": "review_stale",
+        "state": "original_review_retained"
+      },
+      "id": "review_finding_changed",
+      "mutation": "reviewed finding digest changed"
+    },
+    {
+      "control": {
+        "action": "original proof digest",
+        "code": null,
+        "state": "review_valid"
+      },
+      "expected": {
+        "code": "review_stale",
+        "state": "original_review_retained"
+      },
+      "id": "review_proof_changed",
+      "mutation": "reviewed proof digest changed"
+    },
+    {
+      "control": {
+        "action": "original handoff digest",
+        "code": null,
+        "state": "review_valid"
+      },
+      "expected": {
+        "code": "review_stale",
+        "state": "original_review_retained"
+      },
+      "id": "review_handoff_changed",
+      "mutation": "reviewed handoff digest changed"
+    },
+    {
+      "control": {
+        "action": "all assets match external pins",
+        "code": null,
+        "state": "restore_succeeded"
+      },
+      "expected": {
+        "code": "restore_invalid",
+        "state": "restore_rejected"
+      },
+      "id": "restore_changed_asset",
+      "mutation": "restore with a modified retained asset"
+    },
+    {
+      "control": {
+        "action": "fresh grant for destination",
+        "code": null,
+        "state": "restore_succeeded"
+      },
+      "expected": {
+        "code": "host_denied",
+        "state": "restore_rejected"
+      },
+      "id": "restore_copied_grant",
+      "mutation": "restore using copied grant"
+    },
+    {
+      "control": {
+        "action": "index rebuilt and pinned",
+        "code": null,
+        "state": "lookup_succeeded"
+      },
+      "expected": {
+        "code": "restore_invalid",
+        "state": "lookup_rejected"
+      },
+      "id": "restore_stale_index",
+      "mutation": "restore with stale index"
+    },
+    {
+      "control": {
+        "action": "replay in pinned 4.1 environment",
+        "code": null,
+        "state": "legacy_replay_succeeded"
+      },
+      "expected": {
+        "code": "legacy_replay_required",
+        "state": "legacy_receipt_unchanged"
+      },
+      "id": "legacy_upgrade",
+      "mutation": "upgrade a 4.1 receipt in place"
+    },
+    {
+      "control": {
+        "action": "one replay per distinct role",
+        "code": null,
+        "state": "all_calls_charged_no_repeat_flag"
+      },
+      "expected": {
+        "code": null,
+        "state": "all_calls_charged_repeat_flagged"
+      },
+      "id": "redundant_lookup",
+      "mutation": "repeat unchanged lookup within one role"
+    },
+    {
+      "control": {
+        "action": "retain original order",
+        "code": null,
+        "state": "original_semantic_result"
+      },
+      "expected": {
+        "code": null,
+        "state": "different_semantic_result"
+      },
+      "id": "ordered_history",
+      "mutation": "swap event order in ordered history"
+    },
+    {
+      "control": {
+        "action": "retain missing value",
+        "code": null,
+        "state": "missing_visible"
+      },
+      "expected": {
+        "code": "binding_mismatch",
+        "state": "mapping_rejected"
+      },
+      "id": "blank_not_zero",
+      "mutation": "replace missing value with zero"
+    },
+    {
+      "control": {
+        "action": "record one sat attempt",
+        "code": null,
+        "state": "sat_preserved"
+      },
+      "expected": {
+        "code": null,
+        "state": "six_verdicts_preserved"
+      },
+      "id": "six_attempt_verdicts",
+      "mutation": "record sat unsat unknown timeout error and unavailable attempts"
+    },
+    {
+      "control": {
+        "action": "retain original row order",
+        "code": null,
+        "state": "same_semantic_result"
+      },
+      "expected": {
+        "code": null,
+        "state": "same_semantic_result"
+      },
+      "id": "unordered_permutation",
+      "mutation": "reorder unordered rows while preserving occurrence identities"
+    },
+    {
+      "control": {
+        "action": "run one query attempt",
+        "code": null,
+        "state": "one_obligation_one_attempt"
+      },
+      "expected": {
+        "code": null,
+        "state": "retry_separate_from_obligation"
+      },
+      "id": "query_retry",
+      "mutation": "retry an existing query attempt"
+    },
+    {
+      "control": {
+        "action": "both reconstruct same pinned assignment digest",
+        "code": null,
+        "state": "comparison_allowed"
+      },
+      "expected": {
+        "code": "binding_mismatch",
+        "state": "comparison_blocked"
+      },
+      "id": "divergent_assignment_views",
+      "mutation": "verifier and operator reconstruct different assignment digests"
+    },
+    {
+      "control": {
+        "action": "checker responds before the deadline",
+        "code": null,
+        "state": "response_accepted"
+      },
+      "expected": {
+        "code": "conclusion_checker_timeout",
+        "state": "no_accepted_response"
+      },
+      "id": "runtime_checker_timeout",
+      "mutation": "checker exceeds the frozen elapsed deadline"
+    },
+    {
+      "control": {
+        "action": "required upstream query returns checked sat",
+        "code": null,
+        "state": "premise_admitted"
+      },
+      "expected": {
+        "code": null,
+        "state": "conclusion_withheld"
+      },
+      "id": "unresolved_upstream",
+      "mutation": "required upstream query returns unknown"
+    },
+    {
+      "control": {
+        "action": "valid checked refutation",
+        "code": null,
+        "state": "claim_checked"
+      },
+      "expected": {
+        "code": "conclusion_evidence_invalid",
+        "state": "claim_rejected"
+      },
+      "id": "invalid_refutation",
+      "mutation": "refutation does not establish unsatisfiability of its reconstructed question"
+    },
+    {
+      "control": {
+        "action": "same assignment and common view",
+        "code": null,
+        "state": "comparison_allowed"
+      },
+      "expected": {
+        "code": "binding_mismatch",
+        "state": "comparison_blocked"
+      },
+      "id": "divergent_common",
+      "mutation": "same assignment digest with divergent common view"
+    },
+    {
+      "control": {
+        "action": "read rule without dereferencing hidden roster",
+        "code": null,
+        "state": "rule_returned"
+      },
+      "expected": {
+        "code": "host_denied",
+        "state": "no_private_output"
+      },
+      "id": "hidden_roster_transitive",
+      "mutation": "rule reference closure reaches a hidden roster"
+    }
+  ],
+  "id": "boundary_cases",
+  "schema": "bettong.test-fixture-matrix/1"
+}
