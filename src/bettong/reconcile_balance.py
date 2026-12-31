@@ -507,7 +507,7 @@ def _proof(
     decision = decide(compiled, "sum", operands, timeout_seconds=min(30, _remaining(deadline)))
     if not check_decision(compiled, "sum", operands, decision):
         raise ValueError("decision rejected")
-    lines = list(checker_questions(compiled, "sum", operands, decision))
+    lines = list(checker_questions(compiled, "sum", operands, decision, folded=True))
     expected = sum(
         part["certificate"] is not None
         for entry in decision["readings"]

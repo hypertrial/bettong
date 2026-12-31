@@ -1041,9 +1041,21 @@ class _Numbers:
     """One reading over one unit: reads the text its terms ask for, and collects values, extremes and reasons.
 
     A value read is a Fraction when exact, else the number of its Value, and None when a reason was added.
+    With sums, problem() leaves out of each constant the counts and sums that lean/ can work out from the rows,
+    and appends to sums their (factor, term), one list for each equation.
     """
 
-    def __init__(self, rules: Rules, reading: _Reading, data: _Data, widen: int, passes: int) -> None:
+    def __init__(
+        self,
+        rules: Rules,
+        reading: _Reading,
+        data: _Data,
+        widen: int,
+        passes: int,
+        sums: list[list[tuple[Fraction, _Term]]] | None = None,
+    ) -> None:
+        self.sums = sums
+        self.part: tuple[Fraction, _Term] | None = None  # of the last term read
         self.tables, self.reading, self.data, self.widen = rules.tables, reading, data, widen
         self.common, self.longest, self.passes = 1, 0, passes  # passes: all that a decision makes over rows
         self.reasons: set[str] = set()
@@ -1052,14 +1064,23 @@ class _Numbers:
         self.cells: dict[tuple[str, str, int], int | Fraction | None] = {}
         self.unknowns: dict[str, int] = {}
 
-    def form(self, terms: _Terms) -> tuple[dict[int, Fraction], dict[int, Fraction], Fraction]:
-        """Return the sum of terms: the factors of values, those of extremes, and the constant."""
+    def form(
+        self, terms: _Terms, parts: list[tuple[Fraction, _Term]] | None = None
+    ) -> tuple[dict[int, Fraction], dict[int, Fraction], Fraction]:
+        """Return the sum of terms: the factors of values, those of extremes, and the constant.
+
+        With parts, the counts and sums that are sent as rows are appended to it and left out of the constant.
+        """
         values: dict[int, Fraction] = {}
         extremes: dict[int, Fraction] = {}
-        constant = Fraction()
+        constant, sent = Fraction(), Fraction()
         for sign, term in terms:
-            constant = self.bounded(constant + self.term(term, sign, values, extremes))
-        return values, extremes, constant
+            added = self.term(term, sign, values, extremes)
+            constant = self.bounded(constant + added)  # of all of them, so that the limits are the same
+            if parts is not None and self.part is not None:
+                parts.append(self.part)
+                sent += added
+        return values, extremes, constant - sent
 
     def bounded(self, number: Fraction) -> Fraction:
         """Return number, and note problem_too_large when it is too long to go on with."""
@@ -1077,7 +1098,11 @@ class _Numbers:
     def problem(self) -> Problem | str:
         equations = []
         for relation, terms in self.reading.equations:
-            values, extremes, constant = self.form(terms)
+            parts: list[tuple[Fraction, _Term]] | None = None
+            if self.sums is not None:
+                parts = []
+                self.sums.append(parts)
+            values, extremes, constant = self.form(terms, parts)
             equations.append(Equation(relation, tuple(values.items()), tuple(extremes.items()), constant))
         if self.reasons:
             return min(self.reasons, key=_VALUE_REASONS.index)
@@ -1102,6 +1127,9 @@ class _Numbers:
         scale = Fraction(sign)
         for factor in term.times:
             scale = self.bounded(scale * self.term(factor, 1, {}, {}))  # exact, so all of it is constant
+        self.part = (
+            None  # set below for a count or sum that lean/ can work out; after the factors, which are not
+        )
         kind = term.kind
         if kind == "constant":
             return scale * term.number
@@ -1116,6 +1144,8 @@ class _Numbers:
         else:
             chosen = self.select(term)
             if kind == "count":
+                if self.sums is not None and self.expressible(term):
+                    self.part = scale, term
                 return scale * len(chosen)
             if not chosen:
                 self.reasons.add("nothing_selected")
@@ -1147,7 +1177,22 @@ class _Numbers:
             else:
                 factor_of = scale * weight if term.weight else scale
                 values[cell] = self.bounded(values[cell] + factor_of if cell in values else factor_of)
+        if kind == "sum" and not term.weight and self.sums is not None:
+            if all(isinstance(cell, Fraction) for cell in cells) and self.expressible(term):
+                self.part = scale, term
         return scale * total
+
+    def expressible(self, term: _Term) -> bool:
+        """Return whether every number cell that term may read can be written on a line: missing, or a number.
+
+        Another text can stand only in a row that is dropped. It must not pass for missing, so the term stays folded.
+        """
+        fields = self.tables[term.table].fields
+        return all(
+            record[name] in fields[name].missing or _parse(record[name]) is not None
+            for name in _columns(term)[0]
+            for record in self.data[term.table]
+        )
 
     def select(self, term: _Term) -> list[int]:
         """Return the rows that pass every filter. A dropped row is examined no further, and ranges are read only
@@ -1242,6 +1287,64 @@ class _Numbers:
         return None
 
 
+def _columns(term: _Term) -> tuple[list[str], list[str]]:
+    """Return the number fields and the code fields that a count or sum reads."""
+    numbers = [term.name] if term.kind == "sum" else []
+    numbers += [name for name, keep, _ in term.where if keep is None]
+    numbers += [name for bounds in term.ranges for name in bounds[:2] if name]
+    return numbers, [name for name, keep, _ in term.where if keep is not None]
+
+
+def _rows_line(rules: Rules, data: _Data, sums: list[list[tuple[Fraction, _Term]]]) -> dict[str, Any]:
+    """Return the "tables" and "sums" of a line, as lean/README.md gives them. Only columns that are read go."""
+    columns: dict[str, tuple[dict[str, int], dict[str, int]]] = {}  # by table: the position of each field
+    for parts in sums:
+        for _, term in parts:
+            found = columns.setdefault(term.table, ({}, {}))
+            for positions, names in zip(found, _columns(term), strict=True):
+                for name in sorted(names):
+                    positions.setdefault(name, len(positions))
+    tables = []
+    for table, (numbers, codes) in columns.items():
+        fields = rules.tables[table].fields
+        rows = []
+        for record in data[table]:
+            cells: list[str | None] = []
+            for name in numbers:
+                number = None if record[name] in fields[name].missing else _parse(record[name])
+                cells.append(None if number is None else format_rational(number))  # see _Numbers.expressible
+            texts = [None if record[name] in fields[name].missing else record[name] for name in codes]
+            rows.append((cells, texts))
+        tables.append(rows)
+
+    def bound(number: Fraction | None) -> str | None:
+        return None if number is None else format_rational(number)
+
+    def part(factor: Fraction, term: _Term) -> tuple[Any, ...]:
+        numbers, codes = columns[term.table]
+        # sorted, so that the line does not depend on the order of a set
+        filters = sorted(
+            (
+                ("present", numbers[name])
+                if keep is None
+                else ("code", codes[name], sorted(keep), sorted(drop))
+                for name, keep, drop in term.where
+            ),
+            key=repr,
+        )
+        ranges = sorted(
+            (
+                (numbers[name], numbers[minus] if minus else None, bound(low), bound(high))
+                for name, minus, low, high in term.ranges
+            ),
+            key=repr,
+        )
+        field = numbers[term.name] if term.kind == "sum" else None
+        return format_rational(factor), list(columns).index(term.table), field, filters, ranges
+
+    return {"tables": tables, "sums": [[part(*each) for each in parts] for parts in sums]}
+
+
 # Deciding.
 
 
@@ -1267,17 +1370,18 @@ def _problem(
     data: _Data,
     widen: int,
     seen: dict[str, str],
+    sums: list[list[tuple[Fraction, _Term]]] | None = None,
 ) -> tuple[Problem | str, bool]:
     """Return a reading's Problem, or the reason there is none, and whether "fits" may be said of it.
 
-    seen is _shape's, for this claim and this data: its caller starts with {}.
+    seen is _shape's, for this claim and this data: its caller starts with {}. sums is _Numbers'.
     """
     rows = sum(len(data[table]) for table in claim.tables)
     if rows > MAX_CLAIM_ROWS or rows * claim.walks > _MAX_ROW_WALKS:  # before any row is read
         return "problem_too_large", False
     if reason := _shape(rules, claim, reading, data, seen):
         return reason, False
-    numbers = _Numbers(rules, reading, data, widen, rows * claim.walks)
+    numbers = _Numbers(rules, reading, data, widen, rows * claim.walks, sums)
     built = numbers.problem()
     tested = not isinstance(built, str) and numbers.tested()
     if "problem_too_large" in numbers.reasons:  # a derivative can be past a limit when the equations are not
@@ -1635,12 +1739,18 @@ def check_decision(
 
 
 def checker_questions(
-    rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, str]]], decision: Mapping[str, Any]
+    rules: Rules,
+    claim_id: str,
+    rows: Mapping[str, Sequence[Mapping[str, str]]],
+    decision: Mapping[str, Any],
+    *,
+    folded: bool = False,
 ) -> Iterator[bytes]:
     """Yield one line for the checker in lean/ for each certificate of a decision, wider runs included.
 
-    decision is one that check_decision accepts for rows; lean/README.md gives the line's form. Raises as
-    build_problem. No side effects.
+    decision is one that check_decision accepts for rows; lean/README.md gives the line's form. Counts and
+    unweighted sums of exact cells are sent as rows for the checker to work out. With folded, they are part of the
+    constants instead, for callers that seal the lines in their evidence. Raises as build_problem. No side effects.
     """
 
     def text(number: Fraction | None) -> str | None:
@@ -1649,11 +1759,18 @@ def checker_questions(
     def terms(pairs: tuple[tuple[int, Fraction], ...]) -> list[tuple[int, str | None]]:
         return [(number, text(factor)) for number, factor in pairs]
 
+    claim = _claim_of(rules, claim_id)
+    data = _sorted_rows(rules, rows)
+    readings = {reading.id: reading for reading in claim.readings}
+    seen: dict[str, str] = {}
     for entry in decision["readings"]:
         for widen, part in ((1, entry), (2, entry["wider"])):
             if part is None or part["certificate"] is None:
                 continue
-            built = build_problem(rules, claim_id, entry["id"], rows, widen=widen)
+            if entry["id"] not in readings:
+                raise _not_declared("reading", entry["id"])
+            sums: list[list[tuple[Fraction, _Term]]] | None = None if folded else []
+            built = _problem(rules, claim, readings[entry["id"]], data, widen, seen, sums)[0]
             assert isinstance(built, Problem)  # no certificate stands without one
             problem = {
                 "values": [(text(value.low), text(value.high), value.whole) for value in built.values],
@@ -1671,6 +1788,7 @@ def checker_questions(
                     "certificate": expand_certificate(part["certificate"]),
                     "max_cases": _MAX_CASES,
                     "max_splits": _MAX_CASES,
+                    **(_rows_line(rules, data, sums) if sums and any(sums) else {}),
                 }
             )
 

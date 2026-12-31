@@ -177,7 +177,7 @@ def evaluate(
     )
     if not check_decision(rules, method, values, decision):
         raise ValueError("decision failed its internal check")
-    lines = list(checker_questions(rules, method, values, decision))
+    lines = list(checker_questions(rules, method, values, decision, folded=True))
     expected_lines = sum(
         part["certificate"] is not None
         for entry in decision["readings"]

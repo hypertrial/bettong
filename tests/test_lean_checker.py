@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_rules import EXACT, eq, f, num, over, reading, record, reported, rules_for, word
 
 from bettong.errors import ValidationError
 from bettong.linear import Equation, Extreme, Problem, Value, check_answer, solve_problem
+from bettong.rules import check_decision, checker_questions, decide
 
 PROGRAM = Path(__file__).resolve().parents[1] / "lean" / ".lake" / "build" / "bin" / "bettong-check"
 
@@ -72,9 +74,38 @@ def problem_of(data: Question) -> Problem:
     )
 
 
+def filled(asked: Question) -> Question:
+    """The problem of a line with "sums" added to its constants, for well-formed lines only."""
+    if "sums" not in asked:
+        return asked["problem"]
+
+    def total(part: list[Any]) -> F:
+        factor, table, field, filters, ranges = part
+        found = F()
+        for numbers, codes in asked["tables"][table]:
+            if any(f[0] == "code" and codes[f[1]] in f[3] for f in filters):
+                continue
+            if any(f[0] == "present" and numbers[f[1]] is None for f in filters):
+                continue
+            values = [F(numbers[a]) - (0 if b is None else F(numbers[b])) for a, b, _, _ in ranges]
+            bounds = [r[2:] for r in ranges]
+            if all(
+                (lo is None or F(lo) <= v) and (hi is None or v <= F(hi))
+                for v, (lo, hi) in zip(values, bounds, strict=True)
+            ):
+                found += 1 if field is None else F(numbers[field])
+        return F(factor) * found
+
+    equations = [
+        [*equation[:3], str(F(equation[3]) + sum(map(total, parts), F()))]
+        for equation, parts in zip(asked["problem"]["equations"], asked["sums"], strict=True)
+    ]
+    return {**asked["problem"], "equations": equations}
+
+
 def python_answer(asked: Question) -> bool:
     try:
-        problem = problem_of(asked["problem"])
+        problem = problem_of(filled(asked))
     except ValidationError:
         return False
     limits = {key: asked[key] for key in ("max_cases", "max_splits")}
@@ -489,3 +520,89 @@ def test_exact_aggregate_proof_questions(lean: Lean) -> None:
             result = evaluate(rules, [("01", "4"), ("02", "5")], [total], PROGRAM, file_sha256(PROGRAM))
             assert result["verdict"] == verdict and result["proof"] == "accepted"
             assert result["questions"] and all(lean([q.encode() for q in result["questions"]]))
+
+
+# --- lines with rows, from declared rules ------------------------------------------------------------
+
+_TABLES = [reported(num("total"), num("bags", "rows")), record(num("x"), num("y"), word("state"))]
+_KEPT = {"field": "logs.state", "keep": ["ok"], "drop": ["no"]}
+_DIFFERENCE = {"field": "logs.x", "minus": "logs.y", "at_least": "0"}
+
+
+def _declared(right: list[Any], total: str = "tank.total") -> Any:
+    """Return rules that say: the published total is the sum of the terms right."""
+    named = json.dumps(right)
+    uses = {total: EXACT} | {ref: EXACT for ref in ("logs.x", "logs.y") if ref in named}
+    return rules_for(_TABLES, reading(uses, eq(f(total), right)))
+
+
+def _unit(total: str, *cells: tuple[str, str, str]) -> dict[str, Any]:
+    logs = [{"n": str(i), "x": x, "y": y, "state": state} for i, (x, y, state) in enumerate(cells)]
+    return {"tank": [{"total": total, "bags": total}], "logs": logs}
+
+
+def _asked(rules: Any, rows: dict[str, Any], **options: Any) -> tuple[str, list[Question]]:
+    decision = decide(rules, "total", rows, timeout_seconds=30)
+    assert check_decision(rules, "total", rows, decision)
+    lines = checker_questions(rules, "total", rows, decision, **options)
+    return decision["verdict"], [json.loads(line) for line in lines]
+
+
+# The last row is dropped by its code, and its missing x does no harm.
+_ROWS = (("2", "1", "ok"), ("3", "5", "ok"), ("", "7", "no"))
+_COUNT = [over("count", "logs", where=[_KEPT])]
+_RANGED = [over("count", "logs", where=[_KEPT, _DIFFERENCE])]
+_SUM = [over("sum", where=[_KEPT, _DIFFERENCE])]
+_MIXED = [over("sum", where=[_KEPT]), over("mean", "logs.y", where=[_KEPT])]
+# name: the rules, a unit that fits and one that fails, and the cell of the first row that decides
+SHAPES = {
+    "count": (_declared(_COUNT, "tank.bags"), _unit("2", *_ROWS), _unit("3", *_ROWS), 3),
+    "count in a range": (_declared(_RANGED, "tank.bags"), _unit("1", *_ROWS), _unit("2", *_ROWS), 0),
+    "sum in a range": (_declared(_SUM), _unit("2", *_ROWS), _unit("100", *_ROWS), 0),
+    "sum and mean": (_declared(_MIXED), _unit("8", *_ROWS), _unit("100", *_ROWS), 0),
+}
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_rows_are_worked_out_by_lean_and_agree_with_python(lean: Lean, shape: str) -> None:
+    rules, fits, fails, _ = SHAPES[shape]
+    for rows, expected in ((fits, "SAT"), (fails, "UNSAT")):
+        verdict, asked = _asked(rules, rows)
+        assert verdict == expected and asked
+        assert all(any(line["sums"]) for line in asked)
+        assert both(lean, asked) == [True] * len(asked)
+
+    _, (line, *_) = _asked(rules, fits)
+    removed = copy.deepcopy(line)
+    del removed["tables"][0][0]
+    changed = copy.deepcopy(line)
+    numbers, codes = changed["tables"][0][0]
+    if shape == "count":
+        codes[0] = "no"
+    elif shape == "count in a range":
+        numbers[0] = "0"  # below y, so out of the range
+    else:
+        numbers[0] = "7"
+    assert both(lean, [removed, changed]) == [False, False]
+    # With the constants folded the rows are not there to be altered, and the line has its five old keys.
+    _, (old, *_) = _asked(rules, fits, folded=True)
+    assert set(old) == {"problem", "verdict", "certificate", "max_cases", "max_splits"}
+    assert both(lean, [old]) == [True]
+
+
+def test_a_dropped_text_that_is_no_number_keeps_its_term_folded(lean: Lean) -> None:
+    rules = _declared([over("sum", where=[_KEPT])])
+    verdict, asked = _asked(rules, _unit("5", *_ROWS[:2], ("lots", "7", "no")))
+    assert verdict == "SAT" and "sums" not in asked[0] and both(lean, asked) == [True]
+
+
+def test_a_claim_without_counts_or_sums_keeps_the_old_line() -> None:
+    rules = _declared([over("max", where=[_KEPT])])
+    rows = _unit("3", *_ROWS)
+    _, asked = _asked(rules, rows)
+    assert asked == _asked(rules, rows, folded=True)[1] and "sums" not in asked[0]
+
+
+def test_a_sum_over_no_rows_sends_no_line() -> None:
+    rules = _declared([over("sum", where=[_KEPT])])
+    assert _asked(rules, _unit("0", ("2", "1", "no"))) == ("UNKNOWN", [])

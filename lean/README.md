@@ -41,7 +41,8 @@ formal conditions are conservative: overlapping extreme groups are excluded even
   covered; nor are Lean's JSON reader, its compiler and its arithmetic on large numbers.
 - That a right answer is always accepted. `false` means "not shown", never "the opposite is true".
 - That the problem is the right one for the data. That is the work of whatever wrote the problem. With rows on the
-  line, only the sums and counts on those rows are covered: turning text into numbers and codes, selecting a unit's
+  line, only the sums and counts on those rows are covered (Bettong sends the counts and unweighted sums of exact
+  cells that way, and folds the rest itself, as it does for the reconciliation workflows): turning text into numbers and codes, selecting a unit's
   rows from packs, which rows, terms, factors and filters are sent, and any link between different units stay outside
   the proof. So do `mean`, `min`, `max`, weights and cells that are not exact.
 

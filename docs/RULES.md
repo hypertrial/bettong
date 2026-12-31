@@ -264,7 +264,8 @@ The audit says for each claim whether it is `linear` or `lab`.
 
 - `linear`: anyone can check it. Each record holds the unit's rows and the decision with its proof. `bettong replay`
   checks them with no solver and no lab code. When the contract asks for it, the proven checker in `lean/` checks
-  them too. What this cannot show is that the rows are those of the source, or that the rule is the right one.
+  them too: it works out counts and unweighted sums of exact cells again from the unit's rows, and takes every other
+  constant as Bettong folded it. What this cannot show is that the rows are those of the source, or that the rule is the right one.
 - `lab`: the verdict rests on the lab's code. A second method re-decides what the checker wrote, not whether the
   checker wrote the right thing. A replay kit cannot find a `lab` verdict that was changed to `UNAVAILABLE` or
   `UNKNOWN`, or one that carries another unit's formula.
