@@ -186,8 +186,8 @@ source holds and what is checked, and have the shapes of the `rules` schema. A c
 `fields` the `table.field` references it uses, each once, at least one of them a number field of a reported table.
 The tables of a claim follow from its fields, or, for a `linear` claim, which gives no `fields`, from its readings.
 A record table may give `tested_by`, a claim id (see `docs/RULES.md`); a link that does not hold up is
-`tested_by_not_record`, `tested_by_claim`, `tested_by_self`, `tested_by_reported`, `tested_by_fields` or
-`tested_by_untested`.
+`tested_by_not_record`, `tested_by_claim`, `tested_by_self`, `tested_by_reported`, `tested_by_fields`,
+`tested_by_filtered` or `tested_by_unpinned`.
 An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. So is a rule over a cap: 16
 readings in a claim, 100 terms in a reading, 8 factors in a term, 8 key columns in a table, 200 characters in a number
 written in a rule, 1024 bits (about 300 digits) for the common denominator of the numbers written in one reading, and
@@ -876,6 +876,8 @@ KitResult(
     headline: dict[str, Any],
     history_checked: bool,
     private: bool = False,
+    replay_engine: str | None = None,
+    join_failures: tuple[str, ...] = (),
 ) -> None
 KitResult.fully_replayed -> bool   # property
 ```
@@ -887,6 +889,8 @@ kit needs no solver, so it cannot check them. Qualification and attestation deci
 `claim_id`, `unit_ref`, `digest`, `recorded` (the verdict the record holds), `status`, `verdict` and `detail`.
 `blocking` is the first record that holds SAT or UNSAT and was not verified, in the same form, or None.
 `fully_replayed` is True only when at least one record was verified and there is no blocking one.
+`join_failures` holds `join_undecided` and `join_contradicted` where a kit without an attested manifest fails them;
+`fully_replayed` says nothing about them.
 
 `headline` is recounted from the records; `history_checked` is false. The kit has no ledger history, so late,
 dropped, added and removed readings or units, changed data and earlier counts are as stated, not checked.

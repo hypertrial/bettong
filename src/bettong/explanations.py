@@ -1145,6 +1145,56 @@ _ENTRIES["unknown_schema"] = (
 )
 
 
+_ENTRIES["tested_by_not_record"] = (
+    "Only a record table may be tested by a claim.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_claim"] = (
+    "The claim named by tested_by does not exist or is not linear.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_self"] = (
+    "The claim named by tested_by uses the table itself.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_reported"] = (
+    "The claim named by tested_by does not use exactly one reported table.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_fields"] = (
+    "The tested table and the published table of the named claim declare different fields.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_filtered"] = (
+    "A claim picks rows of a tested table by a code or a number.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_unpinned"] = (
+    "The named claim does not fix a number of the tested table exactly in every reading.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_unsupported"] = (
+    "The compiled route does not take a tested_by table.",
+    "Use the ordinary route.",
+)
+_ENTRIES["join_mismatch"] = (
+    "A tested table does not hold exactly the rows that the member units tested.",
+    "Check the reader, and the unit names of members and totals. Do not rely on the total.",
+)
+_ENTRIES["join_undecided"] = (
+    "A compatible total rests on a member unit that is undecided.",
+    "Decide the member units before relying on the total.",
+)
+_ENTRIES["join_contradicted"] = (
+    "A compatible total rests on a member unit that is contradicted.",
+    "Do not rely on the total: a value it sums is wrong.",
+)
+_ENTRIES["join_unchecked"] = (
+    "The rows of a tested table were not compared, because the packs were not read.",
+    "Check the audit with its evidence packs.",
+)
+
+
 def explain(code: str) -> dict[str, str]:
     """Return only reviewed static text; unknown input is never echoed."""
     entry = _ENTRIES.get(code)

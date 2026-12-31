@@ -889,3 +889,20 @@ def test_reconciliation_discovery_fields(field: str, bad: str) -> None:
     validate_instance("capability-manifest", document)
     document[field] = bad
     _assert_code(document, "capability-manifest")
+
+
+@pytest.mark.parametrize(("claim", "valid"), [("unit-rows", True), ("Not A Slug", False), (3, False)])
+def test_a_table_may_name_the_claim_that_tested_it(claim: Any, valid: bool) -> None:
+    number = {"id": "x", "kind": "number", "meaning": "x", "unit": "parcels", "whole": True, "missing": []}
+    table = {"id": "joined", "role": "record", "description": "rows", "key": ["x"], "row_unit": "parcels"}
+    table |= {"fields": [number], "tested_by": claim}
+    claim_of = {"id": "total", "description": "total", "population_id": "p", "check": "lab"}
+    document = {
+        "schema": "bettong.rules/2",
+        "tables": [table],
+        "claims": [claim_of | {"fields": ["joined.x"]}],
+    }
+    if valid:
+        validate_instance("rules", document)
+    else:
+        _assert_code(document, "rules")

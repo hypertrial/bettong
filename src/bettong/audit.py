@@ -71,8 +71,9 @@ class ReaderCounts:
 class Joins:
     """Hold every row of each "tested_by" table against the rows that its member claim tested.
 
-    Per link, one digest for each member record and for each joined row is kept. The result does not depend on the
-    order of the records.
+    A member unit belongs to the unit of the total claim whose unit_ref, followed by "/", starts its own. Per link,
+    one digest for each member unit and for each joined row is kept. The result does not depend on the order of the
+    records.
     """
 
     def __init__(self, contract: Mapping[str, Any]):
@@ -91,36 +92,51 @@ class Joins:
             ]
 
     def add(self, claim_id: str, record: Mapping[str, Any]) -> None:
+        unit = record["subject"]["ref"]
         for link in self.links:
             if claim_id == link.member:
                 rows = record["rows"].get(link.reported, ())
-                if len(rows) != 1:
-                    link.odd += 1
-                    continue
-                digest = _row_digest(rows[0])
-                link.shared += digest in link.members
-                link.members[digest] = record["verdict"]
+                digest = _row_digest(rows[0]) if len(rows) == 1 else None
+                link.odd += digest is None
+                link.members[unit] = digest, record["verdict"]
             elif claim_id == link.total:
-                for row in record["rows"].get(link.table, ()):
-                    digest = _row_digest(row)
-                    link.repeated += digest in link.joined
-                    link.joined[digest] = link.joined.get(digest, False) or record["verdict"] == "SAT"
+                held = [_row_digest(row) for row in record["rows"].get(link.table, ())]
+                link.repeated += len(held) - len(set(held))
+                link.totals[unit] = set(held), record["verdict"] == "SAT"
 
     def failures(self) -> list[dict[str, str]]:
         failures = []
         for link in self.links:
             name = f"table {link.table!r} of claim {link.total!r}, tested by claim {link.member!r}"
-            unmatched = len(link.joined.keys() - link.members.keys())
-            absent = len(link.members.keys() - link.joined.keys())
-            if unmatched or absent or link.repeated or link.shared or link.odd:
+            digests = [digest for digest, _ in link.members.values() if digest is not None]
+            shared = len(digests) - len(set(digests))
+            matched: set[tuple[str, str]] = set()  # (total unit, row digest)
+            orphans = absent = 0
+            under_sat = []
+            for unit, (digest, verdict) in link.members.items():
+                owners = [
+                    unit[:at] for at, mark in enumerate(unit) if mark == "/" and unit[:at] in link.totals
+                ]
+                if len(owners) != 1:
+                    orphans += 1
+                elif digest is not None:
+                    rows, sat = link.totals[owners[0]]
+                    if digest not in rows:
+                        absent += 1
+                        continue
+                    matched.add((owners[0], digest))
+                    if sat:
+                        under_sat.append(verdict)
+            unmatched = sum(len(rows) for rows, _ in link.totals.values()) - len(matched)
+            if unmatched or absent or orphans or shared or link.repeated or link.odd:
                 action = (
-                    f"Make {name}, hold exactly the tested rows: {unmatched} rows match no member record, "
-                    f"{link.repeated} rows are repeated, {link.shared} member records repeat a row, {absent} "
-                    f"member rows are absent and {link.odd} member records do not hold one row."
+                    f"Make {name}, hold exactly the tested rows: {unmatched} rows match no member of their unit, "
+                    f"{link.repeated} rows are repeated, {shared} member units repeat a row, {absent} member rows "
+                    f"are absent, {orphans} member units are under no unit or several of the total and "
+                    f"{link.odd} do not hold one row."
                 )
                 failures.append({"code": "join_mismatch", "next_action": action})
                 continue
-            under_sat = [link.members[digest] for digest, sat in link.joined.items() if sat]
             if undecided := sum(found not in ("SAT", "UNSAT") for found in under_sat):
                 action = f"Decide the members of {name}: {undecided} are undecided under a compatible total."
                 failures.append({"code": "join_undecided", "next_action": action})
@@ -136,9 +152,8 @@ class _Link:
     table: str
     member: str
     reported: str
-    members: dict[str, str] = field(default_factory=dict)  # row digest: verdict of its member record
-    joined: dict[str, bool] = field(default_factory=dict)  # row digest: whether a total holding it is SAT
-    shared: int = 0
+    members: dict[str, tuple[str | None, str]] = field(default_factory=dict)  # unit: row digest, verdict
+    totals: dict[str, tuple[set[str], bool]] = field(default_factory=dict)  # unit: row digests, whether SAT
     repeated: int = 0
     odd: int = 0
 

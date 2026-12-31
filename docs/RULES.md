@@ -188,20 +188,31 @@ claim may sum all the claimed rows again, from a record table that holds them. S
 
 The named claim is `linear`, does not use the table, and uses exactly one reported table. The record table has that
 table's fields, with the same `id`, `kind`, `unit`, `whole`, `min`, `max` and `missing`. Each of its numbers that any
-claim uses stands in an equation of every reading of the named claim. Otherwise the contract is refused:
-`tested_by_not_record`, `tested_by_claim`, `tested_by_self`, `tested_by_reported`, `tested_by_fields`,
-`tested_by_untested`. The compiled route refuses the property (`tested_by_unsupported`).
+claim uses is pinned by every reading of the named claim: it stands in an `=` equation that holds no other published
+value and no unknown, it is multiplied by nothing but constants other than zero, and its radius is a constant 0. No
+claim filters the table's rows by a code (`keep`, `drop`) or by a number (`at_least`, `at_most`), because no member
+tests what decides such a filter. Otherwise the contract is refused: `tested_by_not_record`, `tested_by_claim`,
+`tested_by_self`, `tested_by_reported`, `tested_by_fields`, `tested_by_filtered`, `tested_by_unpinned`. The compiled
+route refuses the property (`tested_by_unsupported`).
+
+Name the units so that each member says which total it belongs to: the `unit_ref` of the total claim, then `/`, then
+the member's own part. The total `audit/2025-11` holds the members `audit/2025-11/...`. A member unit is under
+exactly one unit of each total claim that uses the table. For two levels, such as months in a study, link both and
+name the units `study`, `study/month` and `study/month/day`.
 
 No verdict changes. The audit gate and kit verification compare each row's `source_sha256`, `ref` and `values`, as
-text, over all the units of both claims:
+text:
 
-- `join_mismatch`: a row no member record holds, a repeated row, two member records with one row, a member record
-  whose row is absent, or one without exactly one reported row. A kit with it never verifies.
+- `join_mismatch`: a row that no member of its total unit holds, a repeated row, two member units with one row, a
+  member whose row is absent from its total unit, a member under no unit of the total claim or under several, or one
+  without exactly one reported row. A kit with it never verifies.
 - `join_undecided`: the rows match, the total that holds a member's row is `SAT`, and the member is undecided.
 - `join_contradicted`: the same, and the member is `UNSAT`. This gate does fail on a contradictory unit: the total
   rests on a claimed value that is wrong.
 
-A unit left out of both the frame and the joined table is not seen.
+A kit without an attested manifest still verifies with the last two, and names them in `join_failures`. A unit left
+out of both the frame and the joined table is not seen. The member claim's own records and tolerances are trusted as
+for any claim.
 
 ## What is refused when the contract is loaded
 

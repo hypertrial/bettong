@@ -4,27 +4,34 @@ Three invented crates each publish a claimed count of late parcels; a depot tota
 """
 
 import copy
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 from instances import example_facts
-from test_replaykit import MADE_BY, bare, evidenced, refusal, write_kit
+from lab import STAND_IN
+from test_replaykit import MADE_BY, attested, bare, evidenced, refusal, second_reader, write_kit
+from test_tables import Study
 
-from bettong.audit import Joins, audit_failures, build_audit, gate_failures, recount
+from bettong import wording
+from bettong.audit import FRAME_KIND, Joins, audit_failures, build_audit, gate_failures, recount
 from bettong.canonical import canonical_json_bytes, sha256_hex
-from bettong.contracts import reading_bases, validate_contract
+from bettong.compare import compare_rules
+from bettong.contracts import contract_content_sha256, reading_bases, validate_contract
 from bettong.documents import compile_contract
 from bettong.errors import BettongError
 from bettong.evidence import Packs, checked_packs, decide_record, replayer
 from bettong.plan import compile_plan
+from bettong.policy import Policy, can_promote
+from bettong.publication import build_manifest, derive_publication, evidence_rows
 from bettong.replaykit import build_replay_kit, verify_replay_kit
 from bettong.testing import exploratory_contract
 from bettong.wording import in_words
 
 SHA, OTHER = "a" * 64, "b" * 64
 EXACT = {"radius": {"constant": "0"}}
-CRATES = {"crate-1": "1", "crate-2": "2", "crate-3": "3"}
+CRATES = {"depot/crate-1": "1", "depot/crate-2": "2", "depot/crate-3": "3"}
 
 
 def _text(name: str) -> dict[str, Any]:
@@ -79,29 +86,53 @@ def claimed(crate: str) -> dict[str, Any]:
     return row(f"row {crate}", crate=crate, late=CRATES[crate])
 
 
+def under_of(doc: dict[str, Any]) -> Any:
+    return replayer(doc)
+
+
+SOURCES = {sha: {"id": "depot", "url": "local:depot", "sha256": sha} for sha in (SHA, OTHER)}
+
+
+def decided(
+    doc: dict[str, Any], claim: str, unit: str, rows: dict[str, Any], **options: Any
+) -> dict[str, Any]:
+    return decide_record(under_of(doc), claim, unit, rows, SOURCES, timeout_seconds=10, **options)[0]
+
+
+def member(
+    doc: dict[str, Any], unit: str, value: str, parcels: str | None = None, ref: str = "", **options: Any
+) -> dict[str, Any]:
+    """One member unit: its claimed row says late, and its parcels sum to parcels."""
+    claimed_row = row(ref or f"row {unit}", crate=unit, late=value)
+    rows = {"claimed": [claimed_row], "parcels": [row("p", n="1", late=parcels or value)]}
+    return decided(doc, "crate", unit, rows, **options)
+
+
+def total(doc: dict[str, Any], unit: str, members: list[dict[str, Any]]) -> dict[str, Any]:
+    """One total unit whose joined rows are those of members, and whose figure is their sum."""
+    joined = [copy.deepcopy(r["rows"]["claimed"][0]) for r in members]
+    figure = str(sum(int(r["values"]["late"]) for r in joined))
+    rows = {"total": [row("t", late=figure)], "joined": joined}
+    return decided(doc, doc["claims"][1]["id"], unit, rows)
+
+
 def records(
     doc: dict[str, Any], joined: list[dict[str, Any]] | None = None, total: str = "6", **parcels: str
 ) -> list[dict[str, Any]]:
     """Decide every unit. parcels replace what a crate's parcels sum to, by crate number: c2="9"."""
-    under = replayer(doc)
-    sources = {sha: {"id": "depot", "url": "local:depot", "sha256": sha} for sha in (SHA, OTHER)}
-    made = []
-    for crate, late in CRATES.items():
-        found = parcels.get(f"c{crate[-1]}", late)
-        rows = {"claimed": [claimed(crate)], "parcels": [row("p", n="1", late=found)]}
-        made.append(decide_record(under, "crate", crate, rows, sources, timeout_seconds=10)[0])
+    made = [member(doc, crate, late, parcels.get(f"c{crate[-1]}")) for crate, late in CRATES.items()]
     rows = {
         "total": [row("t", late=total)],
         "joined": [claimed(crate) for crate in CRATES] if joined is None else joined,
     }
-    name = doc["claims"][1]["id"]
-    made.append(decide_record(under, name, "depot-1", rows, sources, timeout_seconds=10)[0])
+    made.append(decided(doc, doc["claims"][1]["id"], "depot", rows))
     return made
 
 
 def packs(made: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     claims = sorted({r["subject"]["grain"]["claim_id"] for r in made})
-    return [[r for r in made if r["subject"]["grain"]["claim_id"] == claim] for claim in claims]
+    ordered = sorted(made, key=lambda r: r["subject"]["ref"])
+    return [[r for r in ordered if r["subject"]["grain"]["claim_id"] == claim] for claim in claims]
 
 
 def audited(doc: dict[str, Any], made: list[dict[str, Any]]) -> dict[str, Any]:
@@ -110,12 +141,14 @@ def audited(doc: dict[str, Any], made: list[dict[str, Any]]) -> dict[str, Any]:
         build_audit(
             contract=doc,
             example=example_facts(doc),
-            frame={"kind": "discovery", "window": "synthetic window"},
+            frame={"kind": FRAME_KIND[doc["mode"]], "window": "synthetic window"},
             evidence=packs(made),
             expected_refs=refs,
             inputs={},
             made_by=MADE_BY,
-            second_reader=doc["second_reader"],
+            second_reader=doc["second_reader"]
+            if "none_because" in doc["second_reader"]
+            else second_reader(doc, refs, made),
         )
     )
 
@@ -186,13 +219,162 @@ def test_a_missing_member_record_is_a_mismatch() -> None:
     assert joins_failed(doc, records(doc)[1:]) == ["join_mismatch"]
 
 
-def test_two_members_with_one_row_are_a_mismatch() -> None:
+def test_two_member_units_with_one_row_are_a_mismatch() -> None:
     doc = contract()
     made = records(doc)
-    joins = Joins(doc)
-    for record in [*made, made[0]]:
-        joins.add(record["subject"]["grain"]["claim_id"], record)
-    assert [f["code"] for f in joins.failures()] == ["join_mismatch"]
+    rows = {"claimed": [claimed("depot/crate-1")], "parcels": [row("p", n="1", late="1")]}
+    made.append(decided(doc, "crate", "depot/crate-9", rows))
+    assert joins_failed(doc, made) == ["join_mismatch"]
+
+
+def test_regrouping_members_between_totals_is_a_mismatch() -> None:
+    doc = contract("month")
+    jan = [member(doc, "jan/crate-1", "2"), member(doc, "jan/crate-2", "3")]
+    feb = [member(doc, "feb/crate-3", "3"), member(doc, "feb/crate-4", "4")]
+    true = [*jan, *feb, total(doc, "jan", jan), total(doc, "feb", feb)]
+    assert joins_failed(doc, true) == []
+    swapped = [*jan, *feb, total(doc, "jan", [jan[0], feb[1]]), total(doc, "feb", [jan[1], feb[0]])]
+    assert [r["verdict"] for r in swapped] == ["SAT"] * 6
+    assert joins_failed(doc, swapped) == ["join_mismatch"]
+
+
+@pytest.mark.parametrize("unit", ["crate-9", "depot-crate-9", "depot", "other/crate-9"])
+def test_a_member_outside_every_total_is_a_mismatch(unit: str) -> None:
+    doc = contract("all")
+    made = records(doc) + [member(doc, unit, "0")]
+    assert joins_failed(doc, made) == ["join_mismatch"]
+
+
+def test_a_member_under_two_totals_is_a_mismatch() -> None:
+    doc = contract("all")
+    one = member(doc, "a/b/crate-1", "1")
+    made = [one, total(doc, "a", [one]), total(doc, "a/b", [one])]
+    assert joins_failed(doc, made) == ["join_mismatch"]
+
+
+def nested() -> dict[str, Any]:
+    """Days summed into months, and months into a study: two links."""
+    doc = contract("month")
+    doc["claims"][0]["id"] = "day"
+    doc["tables"][3]["tested_by"] = "day"
+    doc["tables"] += [
+        _table("monthly", _number("late")),
+        _table("months", _number("late"), key="late", tested_by="month"),
+    ]
+    month = doc["claims"][1]
+    month["readings"][0]["uses"] = {"monthly.late": EXACT, "joined.late": EXACT}
+    month["readings"][0]["equations"][0]["left"] = [{"field": "monthly.late"}]
+    doc["tables"] = [table for table in doc["tables"] if table["id"] != "total"]
+    doc["claims"].append(_claim("study", "study_total", "months"))
+    doc["tables"].append(_table("study_total", _number("late")))
+    return doc
+
+
+def nested_records(doc: dict[str, Any], stray: str = "s/m1/d1") -> list[dict[str, Any]]:
+    day = decided(
+        doc,
+        "day",
+        stray,
+        {"claimed": [row("d", crate="x", late="2")], "parcels": [row("p", n="1", late="2")]},
+    )
+    held = day["rows"]["claimed"][0]
+    month = decided(doc, "month", "s/m1", {"monthly": [row("m", late="2")], "joined": [held]})
+    study = decided(
+        doc,
+        "study",
+        "s",
+        {"study_total": [row("s", late="2")], "months": [month["rows"]["monthly"][0]]},
+    )
+    return [day, month, study]
+
+
+def test_two_levels_are_two_links() -> None:
+    doc = nested()
+    validate_contract(doc)
+    made = nested_records(doc)
+    assert [r["verdict"] for r in made] == ["SAT"] * 3
+    assert joins_failed(doc, made) == []
+    assert joins_failed(doc, nested_records(doc, "s/m2/d1")) == ["join_mismatch"]
+
+
+def test_two_totals_may_name_one_member_claim() -> None:
+    doc = contract("all")
+    doc["claims"].append(copy.deepcopy(doc["claims"][1]) | {"id": "again"})
+    made = records(doc)
+    assert len(Joins(doc).links) == 2
+    rows = made[-1]["rows"]
+    assert joins_failed(doc, [*made, decided(doc, "again", "depot", rows)]) == []
+    short = rows | {"joined": rows["joined"][:2]}
+    assert joins_failed(doc, [*made, decided(doc, "again", "depot", short)]) == ["join_mismatch"]
+
+
+def test_a_late_member_is_undecided() -> None:
+    doc = contract()
+    made = records(doc)
+    made[0] = member(doc, "depot/crate-1", "1", late=["sum"])
+    assert made[0]["verdict"] == "UNKNOWN"
+    assert joins_failed(doc, made) == ["join_undecided"]
+
+
+@pytest.mark.parametrize(
+    ("parcels", "joined", "code"),
+    [(None, "ref", "join_mismatch"), ("1.5", "", "join_undecided"), ("9", "", "join_contradicted")],
+)
+def test_can_promote_is_blocked_by_each_join_code(parcels: str | None, joined: str, code: str) -> None:
+    doc = contract()
+    made = records(doc, _changed(joined) if joined else None, **({"c2": parcels} if parcels else {}))
+    result = can_promote(
+        doc,
+        audited(doc, made),
+        {"golden": [], "controls": []},
+        None,
+        Policy.from_contract(doc),
+        evidence=packs(made),
+    )
+    assert not result.passed and code in [f["code"] for f in result.failures]
+
+
+def promotable() -> dict[str, Any]:
+    """The contract as one that can be promoted: frozen, with a manual, an example and a second reader."""
+    doc = contract()
+    doc["documents"] = [
+        {"id": "manual", "title": "manual", "file": "m.md", "sha256": SHA, "from": None, "to": None}
+        | {"text": "m.txt", "text_sha256": SHA, "open_because": "No later edition."}
+    ]
+    for claim in doc["claims"]:
+        claim["undated_because"] = "Synthetic crates have no dates."
+        claim["readings"][0]["cites"] = [
+            {"document": "manual", "place": "1", "quote": "the late parcels are counted"}
+        ]
+    doc["mode"] = "frozen"
+    doc["example"] = dict(STAND_IN)
+    doc["regression"]["expected"] = {c["id"]: {"golden": "SAT"} for c in doc["claims"]}
+    program = [{"path": "second.py", "sha256": SHA}]
+    doc["second_reader"] = {"command": ["second.py"], "files": program, "timeout_seconds": 60}
+    return doc | {"content_sha256": contract_content_sha256(doc)}
+
+
+@pytest.mark.parametrize(("parcels", "code"), [("1.5", "join_undecided"), ("9", "join_contradicted")])
+def test_a_kit_names_a_join_gate_and_an_attested_one_fails(tmp_path: Path, parcels: str, code: str) -> None:
+    doc = promotable()
+    made = records(doc, c2=parcels)
+    report = audited(doc, made)
+    build_replay_kit(tmp_path / "kit", contract=doc, audit=report, evidence=packs(made), workers=1)
+    result = verify_replay_kit(tmp_path / "kit", workers=1)
+    assert result.join_failures == (code,) and result.fully_replayed
+
+    _, files = derive_publication(evidence_rows(packs(made)), doc["publication"]["csv_columns"])
+    manifest = build_manifest(
+        contract=doc,
+        status="candidate",
+        fields={"result": "synthetic"},
+        sources=[SOURCES[SHA]],
+        files={"evidence.csv": sha256_hex(files["evidence.csv"]), "figure.svg": SHA},
+        audit=report,
+    )
+    parts = {"contract": doc, "audit": report, "evidence": packs(made), "manifest": manifest}
+    kit = write_kit(tmp_path / "attested", attested(parts))
+    refusal(lambda: verify_replay_kit(kit, workers=1), "kit_not_qualified")
 
 
 @pytest.mark.parametrize(
@@ -237,29 +419,29 @@ def test_a_bare_kit_with_a_mismatch_fails(tmp_path: Path) -> None:
 def _spoiled(change: str) -> dict[str, Any]:
     doc = contract()
     claimed_table, parcels, _, joined = doc["tables"]
-    member = doc["claims"][0]
+    member_claim = doc["claims"][0]
     if change == "tested_by_not_record":
         claimed_table["tested_by"] = "crate"
     elif change == "tested_by_claim":
         joined["tested_by"] = "nobody"
     elif change == "lab":
-        lab = {key: member[key] for key in ("id", "description", "population_id")}
+        lab = {key: member_claim[key] for key in ("id", "description", "population_id")}
         fields = {"check": "lab", "fields": ["claimed.late", "parcels.late"]}
         doc["claims"][0] = lab | fields | {"checker_files": [{"path": "c.py", "sha256": SHA}]}
     elif change == "tested_by_self":
         parcels["tested_by"] = "crate"
     elif change == "tested_by_reported":
-        member["readings"][0]["uses"]["total.late"] = EXACT
-        member["readings"][0]["equations"][0]["left"].append({"field": "total.late"})
+        member_claim["readings"][0]["uses"]["total.late"] = EXACT
+        member_claim["readings"][0]["equations"][0]["left"].append({"field": "total.late"})
     elif change == "tested_by_fields":
         joined["fields"][1]["min"] = "0"
-    else:  # a second reading that does not test the number
-        other = copy.deepcopy(member["readings"][0]) | {"id": "other"}
+    else:  # a second reading that does not pin the number
+        other = copy.deepcopy(member_claim["readings"][0]) | {"id": "other"}
         claimed_table["fields"].append(_number("early"))
         joined["fields"].append(_number("early"))
         other["uses"] = {"claimed.early": EXACT, "parcels.late": EXACT}
         other["equations"][0]["left"] = [{"field": "claimed.early"}]
-        member["readings"].append(other)
+        member_claim["readings"].append(other)
     return doc
 
 
@@ -272,13 +454,131 @@ def _spoiled(change: str) -> dict[str, Any]:
         "tested_by_self",
         "tested_by_reported",
         "tested_by_fields",
-        "tested_by_untested",
+        "tested_by_unpinned",
     ],
 )
 def test_load_refusals(change: str) -> None:
     with pytest.raises(BettongError) as caught:
         validate_contract(_spoiled(change))
     assert caught.value.code == ("tested_by_claim" if change == "lab" else change)
+
+
+def _published(name: str) -> dict[str, Any]:
+    return {"field": f"claimed.{name}"}
+
+
+COUNT = {"sum": "parcels.late"}
+UNPINNED: dict[str, dict[str, Any]] = {
+    "two published values on a side": {"left": [_published("late"), _published("other")]},
+    "a published value on each side": {"right": [_published("other")]},
+    "an inequality": {"is": "<="},
+    "an unknown": {"right": [{"unknown": "u"}]},
+    "an unknown beside the data": {"right": [COUNT, {"unknown": "u"}]},
+    "times zero": {"left": [_published("late") | {"times": [{"constant": "0", "unit": "1"}]}]},
+    "times the data": {
+        "left": [_published("late") | {"times": [{"count": "parcels"}]}],
+        "right": [COUNT | {"times": [{"constant": "1", "unit": "parcels"}]}],
+    },
+    "a constant radius": {"radius": {"constant": "5"}},
+    "a printed radius": {"radius": {"printed": "text"}},
+    "a radius from the row": {"radius": {"field": "claimed.other"}},
+}
+
+
+def pinned_by(change: dict[str, Any]) -> dict[str, Any]:
+    """The contract with a second published number, "other", and the member's one equation changed."""
+    doc = contract()
+    doc["tables"][0]["fields"].append(_number("other"))
+    doc["tables"][3]["fields"].append(_number("other"))
+    reading = doc["claims"][0]["readings"][0]
+    equation = reading["equations"][0]
+    equation.update({key: value for key, value in change.items() if key != "radius"})
+    if "radius" in change:
+        reading["uses"]["claimed.late"] = {"radius": change["radius"]}
+    written = json.dumps([equation, change.get("radius")])
+    if "claimed.other" in written:
+        reading["uses"]["claimed.other"] = EXACT
+    if '"unknown": "u"' in written:
+        reading["unknowns"] = {"u": {"unit": "parcels", "meaning": "u", "whole": True}}
+    if not any("parcels." in json.dumps(term) or "count" in term for term in equation["right"]):
+        del reading["uses"]["parcels.late"]
+        doc["claims"][0]["expect"] = {}
+        doc["claims"][0]["readings"][0]["equations"][0] = equation
+        doc["tables"] = [table for table in doc["tables"] if table["id"] != "parcels"]
+    return doc
+
+
+@pytest.mark.parametrize("name", UNPINNED)
+def test_a_number_that_is_not_pinned_is_refused(name: str) -> None:
+    with pytest.raises(BettongError) as caught:
+        validate_contract(pinned_by(UNPINNED[name]))
+    assert caught.value.code == "tested_by_unpinned", caught.value
+
+
+@pytest.mark.parametrize(
+    "where",
+    [{"field": "joined.crate", "keep": ["x"]}, {"field": "joined.late", "at_least": "0"}],
+    ids=["code", "range"],
+)
+def test_a_filtered_joined_table_is_refused(where: dict[str, Any]) -> None:
+    doc = contract()
+    doc["claims"][1]["readings"][0]["equations"][0]["right"][0]["where"] = [where]
+    with pytest.raises(BettongError) as caught:
+        validate_contract(doc)
+    assert caught.value.code == "tested_by_filtered", caught.value
+
+
+@pytest.mark.parametrize("link", [None, "again"], ids=["missing", "wrong"])
+def test_the_authors_rule_must_state_the_link(link: str | None) -> None:
+    doc = contract()
+    doc["claims"].append(copy.deepcopy(doc["claims"][0]) | {"id": "again"})
+    assert "tested_by" in wording.frame(doc)["rule"]["tables"][3]
+    rule = {"tables": copy.deepcopy(doc["tables"]), "claims": copy.deepcopy(doc["claims"])}
+    example = {"schema": "bettong.example/1", "author": {"agent_id": "a", "session_id": "s"}}
+    example |= {"documents": {}, "copies_confirmed": [], "rule": rule, "rests_on": {}}
+    example |= {"objections": [], "cases": []}
+
+    def differing() -> list[str]:
+        return [found.equation or str(found) for found in compare_rules(doc, example)]
+
+    assert not any("tested_by" in found for found in differing())
+    if link is None:
+        del rule["tables"][3]["tested_by"]
+    else:
+        rule["tables"][3]["tested_by"] = link
+    assert any("tables.joined.tested_by" in found for found in differing())
+
+
+def _reader_rows(parcels: str) -> list[dict[str, Any]]:
+    """What a reader yields: each claimed row under its crate, and again under the depot."""
+
+    def observed(unit: str, table: str, ref: str, **values: str) -> dict[str, Any]:
+        return {"unit_ref": unit, "table": table, "ref": ref, "values": values}
+
+    rows = [observed("depot", "total", "t", late="6")]
+    for number, (crate, late) in enumerate(CRATES.items()):
+        found = parcels if number else late
+        rows.append(observed(crate, "claimed", f"row {crate}", crate=crate, late=late))
+        rows.append(observed("depot", "joined", f"row {crate}", crate=crate, late=late))
+        rows.append(observed(crate, "parcels", "p", n="1", late=late if number != 1 else found))
+    return rows
+
+
+@pytest.mark.parametrize(("parcels", "codes"), [("2", []), ("9", ["join_contradicted"])])
+def test_the_pipeline_reads_decides_and_audits_a_link(tmp_path: Path, parcels: str, codes: list[str]) -> None:
+    doc = contract()
+    rows = _reader_rows(parcels)
+    study = Study(
+        tmp_path,
+        rows,
+        expected=[("crate", crate) for crate in CRATES] + [("depot", "depot")],
+        tables=doc["tables"],
+        claims=doc["claims"],
+    ).go("build_audit_report")
+    listed = study.asset("evidence")["packs"]
+    evidence = [study.run.store.get_pack(entry["sha256"]) for entry in listed]
+    found = audit_failures(study.asset("audit"), study.contract, evidence)
+    assert [f["code"] for f in found if f["code"].startswith("join_")] == codes
 
 
 def test_the_compiled_route_refuses_a_link() -> None:
@@ -305,5 +605,7 @@ def test_the_words_state_the_link() -> None:
     doc["documents"] = [{"id": "manual", "title": "manual", "from": None, "to": None}]
     for claim in doc["claims"]:
         claim["undated_because"] = "Synthetic crates have no dates."
-        claim["readings"][0]["cites"] = [{"document": "manual", "place": "1", "quote": "late parcels"}]
+        claim["readings"][0]["cites"] = [
+            {"document": "manual", "place": "1", "quote": "the late parcels are counted"}
+        ]
     assert "claim crate tested" in in_words(doc, compile_contract(doc))

@@ -23,7 +23,7 @@ _REF = re.compile(r"[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*")
 # The part of a path of compile_rules that holds no name the author chose.
 _PLACE = re.compile(
     r"\$(?:\.(?:tables|claims|fields|readings|equations|left|right|times|where|key|expect|unit|row_unit|weight"
-    r"|radius|uses|unknowns|min|max|keys|count_field|missing|check|is)(?![a-z0-9_])|\[[0-9]+\])*"
+    r"|radius|uses|unknowns|min|max|keys|count_field|missing|check|is|tested_by)(?![a-z0-9_])|\[[0-9]+\])*"
 )
 _TEXT = "not stated"  # stands for every text that carries no rule
 _NOT_RULE = frozenset(("cites", "exact_because", "date_field", "undated_because"))
@@ -262,6 +262,7 @@ def _form(
             here: _Place = ("tables", table_id)
             found[here] = "reported" if table.reported else "record"
             found[*here, "key"] = frozenset(table.key)
+            found[*here, "tested_by"] = raw[table_id].get("tested_by")
             found[*here, "row_unit"] = raw[table_id].get("row_unit") and unit_powers(
                 raw[table_id]["row_unit"]
             )

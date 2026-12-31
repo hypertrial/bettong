@@ -636,8 +636,8 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
     canonical JSON for the tables and claims together.
     Raises ValidationError: schema_invalid when the rules break the rules schema, else rules_invalid, listing each
     problem by its path, at most 20; rules over a cap are refused with only the caps listed. A table's "tested_by" that
-    does not hold up is tested_by_not_record, tested_by_claim, tested_by_self, tested_by_reported, tested_by_fields or
-    tested_by_untested. No side effects.
+    does not hold up is tested_by_not_record, tested_by_claim, tested_by_self, tested_by_reported, tested_by_fields,
+    tested_by_filtered or tested_by_unpinned. No side effects.
     """
     try:
         size = len(canonical_json_bytes([tables, claims]))
@@ -671,8 +671,8 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
 
 
 def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
-    """Refuse a "tested_by" link unless its member claim tests, in every reading, each number of the joined table
-    that any claim uses.
+    """Refuse a "tested_by" link unless its member claim pins, in every reading, each number of the joined table
+    that any claim uses, and no claim picks rows of that table by a code or a number.
     """
 
     def refuse(code: str, message: str) -> ValidationError:
@@ -698,6 +698,15 @@ def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
                 f"{at}: the fields differ from those of {reported[0]!r} in id, kind, unit, whole, min, max "
                 "or missing",
             )
+        if any(
+            item.table == name and (item.ranges or any(keep is not None for _, keep, _ in item.where))
+            for claim in rules.claims.values()
+            for reading in claim.readings
+            for _, terms in reading.equations
+            for _, term in terms
+            for item in (term, *term.times)
+        ):
+            raise refuse("tested_by_filtered", f"{at}: a claim picks rows of the table by a code or a number")
         used = {
             field
             for claim_id, claim in rules.claims.items()
@@ -706,18 +715,30 @@ def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
             if other == name and table.fields[field].number
         }
         for reading in member.readings:
-            tested = {
-                item.name
-                for _, terms in reading.equations
-                for _, term in terms
-                for item in (term, *term.times)
-                if item.kind == "field" and item.table == reported[0]
-            }
-            if untested := sorted(used - tested):
+            if unpinned := sorted(used - _pinned(reading)):
                 raise refuse(
-                    "tested_by_untested",
-                    f"{at}: reading {reading.id!r} of the named claim does not test {', '.join(untested)}",
+                    "tested_by_unpinned",
+                    f"{at}: reading {reading.id!r} of the named claim does not pin {', '.join(unpinned)}",
                 )
+
+
+def _pinned(reading: _Reading) -> set[str]:
+    """Return the published fields that a reading fixes exactly: read without tolerance, in an "=" equation that
+    holds no other published value and no unknown, multiplied by nothing but constants other than zero.
+    """
+    pinned = set()
+    for relation, terms in reading.equations:
+        items = [(term, item) for _, term in terms for item in (term, *term.times)]
+        published = [(term, item) for term, item in items if item.kind == "field"]
+        if relation != "=" or len(published) != 1 or any(item.kind == "unknown" for _, item in items):
+            continue
+        ((term, found),) = published
+        others = [item for item in (term, *term.times) if item is not found]
+        if reading.radius[found.table, found.name] == _EXACT and all(
+            item.kind == "constant" and item.number for item in others
+        ):
+            pinned.add(found.name)
+    return pinned
 
 
 # Reading one unit.

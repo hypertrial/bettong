@@ -192,7 +192,8 @@ null) of each. copies_confirmed: the documents whose text copy you compared with
 
 rule, in the contract's own format:
 - each table: role ("reported" for the published row, else "record"), key (the fields that tell rows apart, [] for a
-  published row), row_unit (what one row is, as a unit), date_field (the field that dates a row) or undated_because;
+  published row), row_unit (what one row is, as a unit), date_field (the field that dates a row) or undated_because,
+  and tested_by, for a record table only: the claim whose units each test one of its rows, as their published row;
 - each field: kind ("number" or "text"), unit (a spelling from the list above), whole, min and max (only if a
   document states them), missing (the texts that mean no value, asked for text fields too: "" unless a document says
   that it is never empty);
@@ -304,7 +305,7 @@ def frame(contract_part: Mapping[str, Any]) -> dict[str, Any]:
 
     tables = [
         blank(
-            "role key row_unit date_field undated_because",
+            "role key row_unit date_field undated_because tested_by",
             id=table["id"],
             fields=[blank("kind unit whole min max missing", id=field["id"]) for field in table["fields"]],
         )
@@ -392,7 +393,8 @@ def in_words(contract_part: Mapping[str, Any], rules: Rules) -> str:
             if "tested_by" in raw:
                 line += (
                     f". Its rows, over all units of this claim, must be exactly the published rows that claim "
-                    f"{raw['tested_by']} tested, one for each of its units"
+                    f"{raw['tested_by']} tested, one for each of its units. A unit of that claim belongs to the unit "
+                    "of this one whose name, followed by /, starts its name"
                 )
             out.append(line)
         out.append("Missing codes of the fields used:")

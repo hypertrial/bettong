@@ -1258,6 +1258,7 @@ def _kit_result(kit: KitResult) -> CommandResult:
                 "private": True,
                 "fully_replayed": kit.fully_replayed,
                 "offline_limits": "The replay does not check documents, sessions, or historical changes.",
+                **({"join_failures": list(kit.join_failures)} if kit.join_failures else {}),
             },
             errors=[]
             if kit.fully_replayed
@@ -1274,6 +1275,7 @@ def _kit_result(kit: KitResult) -> CommandResult:
         "private": False,
         "claim_digest": kit.claim_digest,
         **({"replay_engine": kit.replay_engine} if kit.replay_engine else {}),
+        **({"join_failures": list(kit.join_failures)} if kit.join_failures else {}),
         "status": kit.status,
         "verified": kit.verified,
         "inconclusive": kit.inconclusive,
