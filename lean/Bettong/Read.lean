@@ -91,9 +91,14 @@ def readText : Json → Option String
   | .str s => some s
   | _ => none
 
+def readCell : Json → Option Cell
+  | .null => some .missing
+  | .bool false => some .notNumber
+  | j => .num <$> readRat j
+
 def readRecord : Json → Option Record
   | .arr #[numbers, codes] =>
-    return ⟨← readList (readOptional readRat) numbers, ← readList (readOptional readText) codes⟩
+    return ⟨← readList readCell numbers, ← readList (readOptional readText) codes⟩
   | _ => none
 
 def readCodeFilter : Json → Option CodeFilter

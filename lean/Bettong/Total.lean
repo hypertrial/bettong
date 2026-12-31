@@ -10,16 +10,28 @@ selected and what was added, and not only the linear step after it.
 namespace Bettong
 open Lean.Grind
 
-/-- One row: its numbers and its codes, each by position. `none` is missing, and so is a position past the end. -/
+/-- A cell of a number column: nothing, a text that is no number, or an exact number. -/
+inductive Cell where
+  | missing
+  | notNumber
+  | num (value : Rat)
+
+/-- One row: its numbers and its codes, each by position. A position past the end is missing. -/
 structure Record where
-  numbers : List (Option Rat)
+  numbers : List Cell
   codes : List (Option String)
 
-def Record.number (r : Record) (i : Nat) : Option Rat := r.numbers[i]?.getD none
+def Record.cell (r : Record) (i : Nat) : Cell := r.numbers[i]?.getD .missing
+
+/-- The number of a cell; a missing cell and a text that is no number both have none. -/
+def Record.number (r : Record) (i : Nat) : Option Rat :=
+  match r.cell i with
+  | .num v => some v
+  | _ => none
 
 def Record.code (r : Record) (i : Nat) : Option String := r.codes[i]?.getD none
 
-/-- `number field`, less `number minus` when that is given; `none` when one of them is missing. -/
+/-- `number field`, less `number minus` when that is given; `none` when one of them has no number. -/
 def Record.difference (r : Record) (field : Nat) : Option Nat → Option Rat
   | none => r.number field
   | some other => do return (← r.number field) - (← r.number other)
@@ -54,10 +66,11 @@ def CodeFilter.Drops (r : Record) : CodeFilter → Prop
   | .code i _ drop => ∃ c, r.code i = some c ∧ c ∈ drop
   | .present _ => False
 
-/-- The code that has to be read is there, kept and not dropped. -/
+/-- What has to be read can be: the code is there, kept and not dropped; the number to be present is not a text
+that is no number. -/
 def CodeFilter.Reads (r : Record) : CodeFilter → Prop
   | .code i keep drop => ∃ c, r.code i = some c ∧ c ∈ keep ∧ c ∉ drop
-  | .present _ => True
+  | .present i => r.cell i ≠ .notNumber
 
 def CodeFilter.Admits (r : Record) : CodeFilter → Prop
   | .code i keep drop => (CodeFilter.code i keep drop).Reads r
@@ -95,10 +108,13 @@ def CodeFilter.drops (r : Record) : CodeFilter → Bool
   | .code i _ drop => (r.code i).any (· ∈ drop)
   | .present _ => false
 
-/-- `false` for a missing code, or one in neither list; asked only when nothing drops the row. -/
+/-- `false` for a missing code, one in neither list, or a text where a number is to be present; asked only when
+nothing drops the row. -/
 def CodeFilter.reads (r : Record) : CodeFilter → Bool
   | .code i keep _ => (r.code i).any (· ∈ keep)
-  | .present _ => true
+  | .present i => match r.cell i with
+    | .notNumber => false
+    | _ => true
 
 def CodeFilter.there (r : Record) : CodeFilter → Bool
   | .code .. => true
@@ -141,7 +157,7 @@ theorem drops_iff (f : CodeFilter) (r : Record) : f.drops r = true ↔ f.Drops r
 
 theorem reads_iff (f : CodeFilter) (r : Record) (h : f.drops r = false) : f.reads r = true ↔ f.Reads r := by
   cases f with
-  | present => simp [CodeFilter.reads, CodeFilter.Reads]
+  | present i => cases hc : r.cell i <;> simp [CodeFilter.reads, CodeFilter.Reads, hc]
   | code i keep drop =>
     cases hc : r.code i with
     | none => simp [CodeFilter.reads, CodeFilter.Reads, hc]
@@ -197,7 +213,9 @@ theorem codes_read (t : Term) (r : Record) (nodrop : t.codes.any (·.drops r) = 
   exact ⟨fun a f hf => (reads_iff f r (h f hf)).1 (a f hf), fun a f hf => (reads_iff f r (h f hf)).2 (a f hf)⟩
 
 theorem admits_iff (f : CodeFilter) (r : Record) : f.Admits r ↔ f.Reads r ∧ f.there r = true := by
-  cases f <;> simp [CodeFilter.Admits, CodeFilter.Reads, CodeFilter.there, Option.isSome_iff_exists]
+  cases f with
+  | code => simp [CodeFilter.Admits, CodeFilter.there]
+  | present i => cases h : r.cell i <;> simp [CodeFilter.Admits, CodeFilter.Reads, CodeFilter.there, Record.number, h]
 
 theorem admits_not_drops (f : CodeFilter) (r : Record) (h : f.Admits r) : ¬ f.Drops r := by
   cases f with
@@ -408,8 +426,33 @@ def fillEquations (tables : List (List Record)) : List (List Part) → List Equa
     return { q with constant := q.constant + c } :: (← fillEquations tables rest equations)
   | _, _ => none
 
-/-- The problem with its constants filled in. `sums` has one list of parts, possibly empty, for each equation. -/
+/-! ## The shape of the rows
+
+A position past the end of a row is missing, which a `present` filter drops; so a wrong position must be refused. -/
+
+/-- The number columns that a term names. -/
+def Term.numberColumns (t : Term) : List Nat :=
+  t.sum.toList ++ (t.codes.filterMap fun | .present i => some i | _ => none) ++
+    t.ranges.flatMap fun g => g.field :: g.minus.toList
+
+/-- The code columns that a term names. -/
+def Term.codeColumns (t : Term) : List Nat := t.codes.filterMap fun | .code i _ _ => some i | _ => none
+
+def sameWidth (rows : List Record) : Bool :=
+  rows.all fun r => rows.head?.all fun first =>
+    r.numbers.length == first.numbers.length && r.codes.length == first.codes.length
+
+def Part.inRange (tables : List (List Record)) (p : Part) : Bool :=
+  tables[p.table]?.any fun rows => rows.all fun r =>
+    p.term.numberColumns.all (· < r.numbers.length) && p.term.codeColumns.all (· < r.codes.length)
+
+def wellShaped (tables : List (List Record)) (sums : List (List Part)) : Bool :=
+  tables.all sameWidth && sums.all (·.all (·.inRange tables))
+
+/-- The problem with its constants filled in. `sums` has one list of parts, possibly empty, for each equation.
+`none` unless the rows are well shaped. -/
 def Problem.fill (p : Problem) (tables : List (List Record)) (sums : List (List Part)) : Option Problem := do
+  guard (wellShaped tables sums)
   return { p with equations := ← fillEquations tables sums p.equations }
 
 theorem combineParts_sound (tables : List (List Record)) (parts : List Part) (c : Rat)
@@ -442,9 +485,38 @@ theorem fill_sound (p q : Problem) (tables : List (List Record)) (sums : List (L
     (h : p.fill tables sums = some q) :
     q.values = p.values ∧ q.extremes = p.extremes ∧ Filled tables sums p.equations q.equations := by
   simp only [Problem.fill, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-  obtain ⟨equations, he, h⟩ := h
+  obtain ⟨-, -, equations, he, h⟩ := h
   cases h
   exact ⟨rfl, rfl, fillEquations_sound _ _ _ _ he⟩
+
+/-- What a filled problem says about the rows: each table has one width, and every part names a table and, in each of
+its rows, only columns that are there. A table without rows has no width, so any column of it passes. -/
+theorem fill_shaped (p q : Problem) (tables : List (List Record)) (sums : List (List Part))
+    (h : p.fill tables sums = some q) :
+    (∀ rows ∈ tables, ∀ a ∈ rows, ∀ b ∈ rows,
+      a.numbers.length = b.numbers.length ∧ a.codes.length = b.codes.length) ∧
+    ∀ parts ∈ sums, ∀ part ∈ parts, ∃ rows, tables[part.table]? = some rows ∧ ∀ r ∈ rows,
+      (∀ i ∈ part.term.numberColumns, i < r.numbers.length) ∧ ∀ i ∈ part.term.codeColumns, i < r.codes.length := by
+  simp only [Problem.fill, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨_, guarded, -⟩ := h
+  have shaped : wellShaped tables sums = true := by
+    cases c : wellShaped tables sums
+    · rw [c] at guarded; cases guarded
+    · rfl
+  unfold wellShaped at shaped
+  simp only [Bool.and_eq_true, List.all_eq_true] at shaped
+  refine ⟨fun rows hrows a ha b hb => ?_, fun parts hparts part hpart => ?_⟩
+  · have width := List.all_eq_true.1 (shaped.1 rows hrows)
+    cases rows with
+    | nil => cases ha
+    | cons first rest =>
+      have wa := width a ha
+      have wb := width b hb
+      simp only [List.head?_cons, Option.all_some, Bool.and_eq_true, beq_iff_eq] at wa wb
+      exact ⟨wa.1.trans wb.1.symm, wa.2.trans wb.2.symm⟩
+  · have := shaped.2 parts hparts part hpart
+    simp only [Part.inRange, Option.any_eq_true, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq] at this
+    exact this
 
 /-- An accepted refutation of the filled problem: its constants are the specified sums, and it does not fit. -/
 theorem total_refuted_sound (K : Type u) [Field K] [LE K] [LT K] [Std.IsLinearOrder K] [Std.LawfulOrderLT K]

@@ -31,6 +31,9 @@ import Bettong.Total
 /-- info: 'Bettong.abs_split' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Bettong.abs_split
 
+/-- info: 'Bettong.fill_shaped' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Bettong.fill_shaped
+
 /-- info: 'Bettong.total_refuted_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Bettong.total_refuted_sound
 
