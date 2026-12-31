@@ -1,5 +1,6 @@
 import Bettong.Correspondence
 import Bettong.Fast
+import Bettong.Total
 
 /-! The build fails if a proof is unfinished (`sorryAx`) or rests on anything but Lean's usual three axioms. -/
 
@@ -8,6 +9,33 @@ import Bettong.Fast
 
 /-- info: 'Bettong.point_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Bettong.point_sound
+
+/-- info: 'Bettong.passes_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Bettong.passes_iff
+
+/-- info: 'Bettong.rejects_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Bettong.rejects_iff
+
+/-- info: 'Bettong.eval_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Bettong.eval_sound
+
+/-- info: 'Bettong.Term.Totals.unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Bettong.Term.Totals.unique
+
+/-- info: 'Bettong.sum_append' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Bettong.sum_append
+
+/-- info: 'Bettong.sum_perm' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Bettong.sum_perm
+
+/-- info: 'Bettong.abs_split' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Bettong.abs_split
+
+/-- info: 'Bettong.total_refuted_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Bettong.total_refuted_sound
+
+/-- info: 'Bettong.total_point_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Bettong.total_point_sound
 
 /-- info: 'Bettong.Fast.sum_range_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Bettong.Fast.sum_range_complete
