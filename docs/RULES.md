@@ -180,6 +180,29 @@ A claim is not `UNAVAILABLE` because a field that only such a filter reads has n
 A worked example needs a row inside and a row outside each such filter. An author's rule is compared with the
 contract's filter as written: `a` less `b` at least 0 and `b` less `a` at most 0 are not normalised, and differ.
 
+## A total over rows that were tested one by one
+
+A claim may decide a figure for each small unit, from that unit's own claimed row in a reported table, and a second
+claim may sum all the claimed rows again, from a record table that holds them. Say so on the record table with
+`"tested_by": "<the first claim's id>"`, and Bettong checks that they are the same rows.
+
+The named claim is `linear`, does not use the table, and uses exactly one reported table. The record table has that
+table's fields, with the same `id`, `kind`, `unit`, `whole`, `min`, `max` and `missing`. Each of its numbers that any
+claim uses stands in an equation of every reading of the named claim. Otherwise the contract is refused:
+`tested_by_not_record`, `tested_by_claim`, `tested_by_self`, `tested_by_reported`, `tested_by_fields`,
+`tested_by_untested`. The compiled route refuses the property (`tested_by_unsupported`).
+
+No verdict changes. The audit gate and kit verification compare each row's `source_sha256`, `ref` and `values`, as
+text, over all the units of both claims:
+
+- `join_mismatch`: a row no member record holds, a repeated row, two member records with one row, a member record
+  whose row is absent, or one without exactly one reported row. A kit with it never verifies.
+- `join_undecided`: the rows match, the total that holds a member's row is `SAT`, and the member is undecided.
+- `join_contradicted`: the same, and the member is `UNSAT`. This gate does fail on a contradictory unit: the total
+  rests on a claimed value that is wrong.
+
+A unit left out of both the frame and the joined table is not seen.
+
 ## What is refused when the contract is loaded
 
 A rule that is unclear is refused (`schema_invalid` or `rules_invalid`), so that no unit is decided by a guess:

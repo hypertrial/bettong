@@ -635,7 +635,9 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
     a number written in a rule, 1024 bits for the common denominator of those written in one reading, and 1 MiB of
     canonical JSON for the tables and claims together.
     Raises ValidationError: schema_invalid when the rules break the rules schema, else rules_invalid, listing each
-    problem by its path, at most 20; rules over a cap are refused with only the caps listed. No side effects.
+    problem by its path, at most 20; rules over a cap are refused with only the caps listed. A table's "tested_by" that
+    does not hold up is tested_by_not_record, tested_by_claim, tested_by_self, tested_by_reported, tested_by_fields or
+    tested_by_untested. No side effects.
     """
     try:
         size = len(canonical_json_bytes([tables, claims]))
@@ -663,7 +665,59 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
         if table["id"] not in used
     )
     raise_problems("rule set", problems, code="rules_invalid", next_action="Correct the listed rules.")
-    return Rules(compiled, by_claim)
+    rules = Rules(compiled, by_claim)
+    _check_tested_by(tables, rules)
+    return rules
+
+
+def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
+    """Refuse a "tested_by" link unless its member claim tests, in every reading, each number of the joined table
+    that any claim uses.
+    """
+
+    def refuse(code: str, message: str) -> ValidationError:
+        return ValidationError(message, code=code, next_action='Correct "tested_by" or the claim it names.')
+
+    for index, raw in enumerate(tables):
+        if "tested_by" not in raw:
+            continue
+        at, name, table = f"$.tables[{index}].tested_by", raw["id"], rules.tables[raw["id"]]
+        if table.reported:
+            raise refuse("tested_by_not_record", f"{at}: only a record table may be tested by a claim")
+        member = rules.claims.get(raw["tested_by"])
+        if member is None or not member.readings:
+            raise refuse("tested_by_claim", f'{at}: no "linear" claim has this id')
+        if name in member.tables:
+            raise refuse("tested_by_self", f"{at}: the named claim uses this table itself")
+        reported = [other for other in member.tables if rules.tables[other].reported]
+        if len(reported) != 1:
+            raise refuse("tested_by_reported", f"{at}: the named claim must use exactly one reported table")
+        if rules.tables[reported[0]].fields != table.fields:
+            raise refuse(
+                "tested_by_fields",
+                f"{at}: the fields differ from those of {reported[0]!r} in id, kind, unit, whole, min, max "
+                "or missing",
+            )
+        used = {
+            field
+            for claim_id, claim in rules.claims.items()
+            if name in claim.tables
+            for other, field in used_fields(rules, claim_id)
+            if other == name and table.fields[field].number
+        }
+        for reading in member.readings:
+            tested = {
+                item.name
+                for _, terms in reading.equations
+                for _, term in terms
+                for item in (term, *term.times)
+                if item.kind == "field" and item.table == reported[0]
+            }
+            if untested := sorted(used - tested):
+                raise refuse(
+                    "tested_by_untested",
+                    f"{at}: reading {reading.id!r} of the named claim does not test {', '.join(untested)}",
+                )
 
 
 # Reading one unit.

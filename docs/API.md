@@ -185,6 +185,9 @@ exploratory contract into a frozen one, which may not. Loading reads none of the
 source holds and what is checked, and have the shapes of the `rules` schema. A claim with `check` `lab` lists in
 `fields` the `table.field` references it uses, each once, at least one of them a number field of a reported table.
 The tables of a claim follow from its fields, or, for a `linear` claim, which gives no `fields`, from its readings.
+A record table may give `tested_by`, a claim id (see `docs/RULES.md`); a link that does not hold up is
+`tested_by_not_record`, `tested_by_claim`, `tested_by_self`, `tested_by_reported`, `tested_by_fields` or
+`tested_by_untested`.
 An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. So is a rule over a cap: 16
 readings in a claim, 100 terms in a reading, 8 factors in a term, 8 key columns in a table, 200 characters in a number
 written in a rule, 1024 bits (about 300 digits) for the common denominator of the numbers written in one reading, and
@@ -697,6 +700,10 @@ Hard-fails an audit that does not cover its frame, or in which a claim has no de
 `count_mismatch`, `contract_mismatch` or `claim_coverage_below_minimum`. The last one names the claims. No side
 effects.
 
+A record table with `tested_by` adds gates to `can_promote` and the phases that use it: `join_mismatch`,
+`join_undecided` and `join_contradicted` (see `docs/RULES.md`), and `join_unchecked` where a report is judged without
+its packs. `check_coverage` does not compare the rows.
+
 ## bettong.publication
 
 ### `FormatterAdapter`
@@ -843,7 +850,7 @@ nothing to a claim. With an attestation, or a manifest that is attested, promote
 an exploratory contract is `kit_not_qualified`. Raises `ValidationError` `kit_too_large`, `kit_path_unsafe`,
 `kit_sums_invalid`, `kit_missing_file`, `kit_unlisted_file`, `kit_digest_mismatch`, `invalid_json`,
 `contract_mismatch`, `kit_audit_mismatch`, `audit_mismatch` (the second reader's counts, with or without a manifest),
-`duplicate_unit`, `kit_not_qualified`, `kit_source_uncited`,
+`duplicate_unit`, `join_mismatch` (with or without a manifest), `kit_not_qualified`, `kit_source_uncited`,
 `source_invalid` or `attestation_mismatch`, and the codes of the validators it calls. Raises `PreconditionError`
 `file_missing` or `file_unreadable`. No side effects.
 
@@ -1965,7 +1972,8 @@ left untouched. `next_action` tells the agent what to do next.
 `bettong compile CONTRACT --json` validates the declaration and prints its plan version, SHA-256,
 claim IDs, routes, reasons and pair limits. It opens no source data and starts no reader or solver.
 The development compiler accepts declared linear claims. It refuses lab callbacks with
-`lab_claim_unsupported`, numeric `where` filters (`at_least`, `at_most`) with `range_filter_unsupported`, and invalid
+`lab_claim_unsupported`, numeric `where` filters (`at_least`, `at_most`) with `range_filter_unsupported`, a `tested_by` table with
+`tested_by_unsupported`, and invalid
 or out-of-range slow limits with `slow_limit_invalid`.
 A claim with joint equations, uncertain whole numbers, unbounded unknowns or potentially shared
 extrema takes the slow route. The default is 100,000 pairs per slow claim. Set the claim's

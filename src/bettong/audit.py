@@ -2,10 +2,12 @@
 
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from fractions import Fraction
 from itertools import pairwise
-from typing import Any
+from typing import Any, Literal
 
+from bettong.canonical import digest_of
 from bettong.contracts import contract_content_sha256
 from bettong.documents import compile_contract
 from bettong.errors import BettongError, ValidationError
@@ -66,19 +68,100 @@ class ReaderCounts:
                     self.excluded[key, table] += 1
 
 
+class Joins:
+    """Hold every row of each "tested_by" table against the rows that its member claim tested.
+
+    Per link, one digest for each member record and for each joined row is kept. The result does not depend on the
+    order of the records.
+    """
+
+    def __init__(self, contract: Mapping[str, Any]):
+        self.links: list[_Link] = []
+        linked = [table for table in contract["tables"] if "tested_by" in table]
+        if not linked:
+            return
+        rules = compile_contract(contract)
+        for table in linked:
+            member = table["tested_by"]
+            (reported,) = (name for name in rules.claim_tables(member) if rules.tables[name].reported)
+            self.links += [
+                _Link(total, table["id"], member, reported)
+                for total, claim in rules.claims.items()
+                if table["id"] in claim.tables
+            ]
+
+    def add(self, claim_id: str, record: Mapping[str, Any]) -> None:
+        for link in self.links:
+            if claim_id == link.member:
+                rows = record["rows"].get(link.reported, ())
+                if len(rows) != 1:
+                    link.odd += 1
+                    continue
+                digest = _row_digest(rows[0])
+                link.shared += digest in link.members
+                link.members[digest] = record["verdict"]
+            elif claim_id == link.total:
+                for row in record["rows"].get(link.table, ()):
+                    digest = _row_digest(row)
+                    link.repeated += digest in link.joined
+                    link.joined[digest] = link.joined.get(digest, False) or record["verdict"] == "SAT"
+
+    def failures(self) -> list[dict[str, str]]:
+        failures = []
+        for link in self.links:
+            name = f"table {link.table!r} of claim {link.total!r}, tested by claim {link.member!r}"
+            unmatched = len(link.joined.keys() - link.members.keys())
+            absent = len(link.members.keys() - link.joined.keys())
+            if unmatched or absent or link.repeated or link.shared or link.odd:
+                action = (
+                    f"Make {name}, hold exactly the tested rows: {unmatched} rows match no member record, "
+                    f"{link.repeated} rows are repeated, {link.shared} member records repeat a row, {absent} "
+                    f"member rows are absent and {link.odd} member records do not hold one row."
+                )
+                failures.append({"code": "join_mismatch", "next_action": action})
+                continue
+            under_sat = [link.members[digest] for digest, sat in link.joined.items() if sat]
+            if undecided := sum(found not in ("SAT", "UNSAT") for found in under_sat):
+                action = f"Decide the members of {name}: {undecided} are undecided under a compatible total."
+                failures.append({"code": "join_undecided", "next_action": action})
+            if contradicted := under_sat.count("UNSAT"):
+                action = f"Do not rely on {name}: {contradicted} members are contradicted under a compatible total."
+                failures.append({"code": "join_contradicted", "next_action": action})
+        return failures
+
+
+@dataclass
+class _Link:
+    total: str
+    table: str
+    member: str
+    reported: str
+    members: dict[str, str] = field(default_factory=dict)  # row digest: verdict of its member record
+    joined: dict[str, bool] = field(default_factory=dict)  # row digest: whether a total holding it is SAT
+    shared: int = 0
+    repeated: int = 0
+    odd: int = 0
+
+
+def _row_digest(row: Mapping[str, Any]) -> str:
+    return digest_of([row["source_sha256"], row["ref"], row["values"]])  # the text, never its numbers
+
+
 def recount(
     contract: Mapping[str, Any],
     packs: Checked,
     expected: Mapping[str, int],
     *,
     reader_counts: ReaderCounts | None = None,
+    joins: Joins | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return the eight counts of each claim of contract, in the contract's order, counted from the packs.
 
     packs are those of checked_packs, and expected the number of pairs each claim has to cover. Each record counts
     once under COUNT_FOR. missing is expected less the records, negative when there are more records than that.
     Each claim also has "check", the contract's "linear" or "lab": whose word its verdicts are.
-    If supplied, reader_counts counts decisive lab outputs before filtering out late readings.
+    If supplied, reader_counts counts decisive lab outputs before filtering out late readings, and joins is fed
+    every record, whose rows it needs.
     Raises ValidationError (out_of_frame: a pack of a claim that the contract does not have) and the errors of
     checked_packs. No side effects.
     """
@@ -93,6 +176,8 @@ def recount(
         for record in records:
             if reader_counts is not None:
                 reader_counts.add(entry["claim_id"], record)
+            if joins is not None:
+                joins.add(entry["claim_id"], record)
             counts[COUNT_FOR[record["verdict"]]] += 1
             counts["processed"] += 1
     for claim_id, counts in claims.items():
@@ -249,14 +334,18 @@ def audit_failures(
     without judging them (object_corrupt, and any error that is no ValidationError) passes through. No side effects.
     """
     try:
-        packs = checked_packs(evidence, contract=contract, listed=audit["packs"], need="counts")
+        joins = Joins(contract)
+        need: Literal["records", "counts"] = "records" if joins.links else "counts"  # a join reads the rows
+        packs = checked_packs(evidence, contract=contract, listed=audit["packs"], need=need)
         reader_counts = ReaderCounts(contract)
-        claims = recount(contract, packs, audit["frame"]["expected"], reader_counts=reader_counts)
+        claims = recount(
+            contract, packs, audit["frame"]["expected"], reader_counts=reader_counts, joins=joins
+        )
     except ValidationError as error:
         if error.code == "object_corrupt":  # a damaged store is no finding about the evidence
             raise
         return [failure_from(error)]
-    return gate_failures(audit, contract, claims, reader_counts=reader_counts)
+    return gate_failures(audit, contract, claims, reader_counts=reader_counts, joins=joins)
 
 
 def gate_failures(
@@ -266,6 +355,7 @@ def gate_failures(
     *,
     reader_counts: ReaderCounts | None = None,
     readers_checked: bool = True,
+    joins: Joins | None = None,
 ) -> list[dict[str, str]]:
     """Return what audit_failures returns, given claims as recount counted them from the audit's packs.
 
@@ -275,8 +365,11 @@ def gate_failures(
     reason it gives, or the digest of its files, its tables, the expected pairs of each claim and the "lab" claims,
     and for documents or an example that are not the contract's;
     audit_mismatch, for its counts of rows and verdicts that the claims cannot have; and second_reader_undecided
-    (unless the contract is exploratory) when a "lab" pair was decided by one reader only. Contradictory units
-    never fail a gate. No side effects.
+    (unless the contract is exploratory) when a "lab" pair was decided by one reader only.
+
+    A contract with a "tested_by" table also has join_mismatch, join_undecided and join_contradicted, from joins,
+    which recount fed; without joins it has join_unchecked, unless readers_checked is False, which only a caller
+    that fails anyway passes. Contradictory units never fail a gate, except as join_contradicted. No side effects.
     """
     counts = _total(claims)
     failures = [failure_from(problem) for problem in _coverage_problems(audit, contract, claims)]
@@ -298,6 +391,11 @@ def gate_failures(
         failures.append({"code": "contract_mismatch", "next_action": action})
     if all(failure["code"] != "count_mismatch" for failure in failures):  # else its pairs say nothing
         failures += _second_failures(audit["second_reader"], contract, claims, reader_counts, readers_checked)
+    if joins is not None:
+        failures += joins.failures()
+    elif readers_checked and any("tested_by" in table for table in contract["tables"]):
+        action = "Check the audit with its packs: the rows of a tested_by table were not compared."
+        failures.append({"code": "join_unchecked", "next_action": action})
     if any(found["missing"] > 0 for found in claims.values()) or not counts["processed"]:
         failures.append(
             {

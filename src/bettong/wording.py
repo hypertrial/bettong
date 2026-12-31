@@ -389,6 +389,11 @@ def in_words(contract_part: Mapping[str, Any], rules: Rules) -> str:
             line += dated
             if table in claim.get("expect", {}):
                 line += f". Expected: {words.expected(table, claim['expect'][table])}"
+            if "tested_by" in raw:
+                line += (
+                    f". Its rows, over all units of this claim, must be exactly the published rows that claim "
+                    f"{raw['tested_by']} tested, one for each of its units"
+                )
             out.append(line)
         out.append("Missing codes of the fields used:")
         dates = [

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from bettong import native
-from bettong.audit import Checked, ReaderCounts, gate_failures, recount
+from bettong.audit import Checked, Joins, ReaderCounts, gate_failures, recount
 from bettong.canonical import (
     canonical_json_bytes,
     digest_of,
@@ -240,7 +240,8 @@ def verify_replay_kit(
     """Check a kit using its folder and replay every evidence record.
 
     trusted_digest is an independently obtained claim digest. Required for native column kits.
-    Raises ValidationError (trusted_digest_mismatch) for an absent required or incorrect digest.
+    Raises ValidationError (trusted_digest_mismatch) for an absent required or incorrect digest, and (join_mismatch)
+    when a tested_by table does not hold exactly the tested rows, with or without a manifest.
 
     Memory: this process holds the records of one pack at a time and, with workers, what is kept of the records of
     the packs that wait their turn (at most 2 * workers). Each worker holds one pack too. workers=1 limits it to
@@ -560,7 +561,10 @@ def _check_content(
 
     try:
         reader_counts = ReaderCounts(contract)
-        claims = recount(contract, checked(), audit["frame"]["expected"], reader_counts=reader_counts)
+        joins = Joins(contract)
+        claims = recount(
+            contract, checked(), audit["frame"]["expected"], reader_counts=reader_counts, joins=joins
+        )
     except ValidationError as error:
         if error.code not in ("evidence_mismatch", "out_of_frame"):
             raise
@@ -569,13 +573,14 @@ def _check_content(
         raise _refused("kit_audit_mismatch", "the audit verdict totals do not match its packs")
     if headline.claims != audit["headline"]["claims"]:
         raise _refused("kit_audit_mismatch", "the audit headline does not match its packs")
-    failed = sorted(
-        {failure["code"] for failure in gate_failures(audit, contract, claims, reader_counts=reader_counts)}
-    )
+    gates = gate_failures(audit, contract, claims, reader_counts=reader_counts, joins=joins)
+    failed = sorted({failure["code"] for failure in gates})
     if contract["mode"] == "exploratory":
         failed.append("exploratory_not_promotable")
     if "count_mismatch" in failed:
         raise _refused("kit_audit_mismatch", "the audit's counts do not match its packs")
+    if "join_mismatch" in failed:
+        raise _refused("join_mismatch", "a tested_by table does not hold exactly the tested rows")
     if "audit_mismatch" in failed:
         raise _refused("audit_mismatch", "the second reader's counts in the audit do not fit its claims")
     if "contract_mismatch" in failed:

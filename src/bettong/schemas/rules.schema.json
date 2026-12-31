@@ -26,6 +26,7 @@
         "description": {"$ref": "#/$defs/text"},
         "key": {"type": "array", "items": {"$ref": "#/$defs/id"}},
         "row_unit": {"$ref": "#/$defs/text"},
+        "tested_by": {"$ref": "#/$defs/slug"},
         "fields": {"type": "array", "items": {"$ref": "#/$defs/field"}}
       },
       "if": {"required": ["role"], "properties": {"role": {"const": "record"}}},

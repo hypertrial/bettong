@@ -93,9 +93,14 @@ def _refuse(code: str, message: str) -> ValidationError:
 
 
 def compile_plan(contract: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate and compile without opening data, documents, adapters or solvers."""
+    """Validate and compile without opening data, documents, adapters or solvers.
+
+    A contract with a tested_by table is refused (tested_by_unsupported).
+    """
     validate_contract(contract)
     rules = compile_contract(contract)
+    if any("tested_by" in table for table in contract["tables"]):
+        raise _refuse("tested_by_unsupported", '"tested_by" needs the ordinary route.')
     limits = contract["extensions"].get("x_slow_pair_limits", {})
     if not isinstance(limits, dict) or limits.keys() - rules.claims.keys():
         raise _refuse("slow_limit_invalid", "Supply a map of declared slow claims to maximum pair counts.")
