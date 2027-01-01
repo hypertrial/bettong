@@ -187,7 +187,7 @@ source holds and what is checked, and have the shapes of the `rules` schema. A c
 The tables of a claim follow from its fields, or, for a `linear` claim, which gives no `fields`, from its readings.
 A record table may give `tested_by`, a claim id (see `docs/RULES.md`); a link that does not hold up is
 `tested_by_not_record`, `tested_by_claim`, `tested_by_self`, `tested_by_reported`, `tested_by_fields`,
-`tested_by_filtered` or `tested_by_unpinned`.
+`tested_by_filtered`, `tested_by_unpinned` or `tested_by_unsupported`.
 An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. So is a rule over a cap: 16
 readings in a claim, 100 terms in a reading, 8 factors in a term, 8 key columns in a table, 200 characters in a number
 written in a rule, 1024 bits (about 300 digits) for the common denominator of the numbers written in one reading, and
@@ -338,7 +338,8 @@ collected: `object_corrupt`, and any error from iterating `evidence` that is no 
 pack or a spent budget. Codes include `publish_disabled`, `exploratory_not_promotable`,
 `claim_coverage_below_minimum`, `missing_units`, `blocked_units`, `inconclusive_overrun`, `golden_regression`,
 `negative_control_failed`, `attestation_missing`, `not_verifier`, `attestation_incomplete` and `contract_mismatch`.
-Contradictory units never fail a gate. It does not check the ledger, the session separation or the budgets;
+Contradictory units never fail a gate, with one exception: a `SAT` total is blocked (`join_contradicted`) when a
+unit it sums is contradictory. It does not check the ledger, the session separation or the budgets;
 `promote_publication` does. No side effects.
 
 Coverage is held by each claim on its own: the counts for a claim must have at least one decided unit and

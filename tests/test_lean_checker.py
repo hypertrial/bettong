@@ -91,6 +91,9 @@ def filled(asked: Question) -> Question:
                 continue
             if any(f[0] == "present" and numbers[f[1]] is None for f in filters):
                 continue
+            read = [f[1] for f in filters if f[0] == "present"] + [i for r in ranges for i in r[:2]] + [field]
+            if any(numbers[i] is False for i in read if i is not None):
+                raise ValueError("a text that is no number is read")  # F(False) would be 0
             values = [F(numbers[a]) - (0 if b is None else F(numbers[b])) for a, b, _, _ in ranges]
             bounds = [r[2:] for r in ranges]
             if all(
@@ -110,7 +113,7 @@ def filled(asked: Question) -> Question:
 def python_answer(asked: Question) -> bool:
     try:
         problem = problem_of(filled(asked))
-    except ValidationError:
+    except (ValidationError, ValueError):
         return False
     limits = {key: asked[key] for key in ("max_cases", "max_splits")}
     return check_answer(problem, asked["verdict"], asked["certificate"], **limits)
@@ -615,6 +618,18 @@ def test_a_dropped_text_that_is_no_number_is_sent_as_false(lean: Lean) -> None:
     missing = copy.deepcopy(line)
     missing["tables"][0][0][0][0] = False  # in a row that is summed, it is no number
     assert lean([json.dumps(each).encode() for each in (line, missing)]) == [True, False]
+
+
+@pytest.mark.parametrize(
+    ("rule", "column"), [("present", 0), ("at most", 0), ("minus", 1)], ids=["present", "range", "minus"]
+)
+def test_a_false_cell_that_a_filter_reads(lean: Lean, rule: str, column: int) -> None:
+    where = {"present": _PRESENT, "at most": _AT_MOST, "minus": _DIFFERENCE}[rule]
+    declared = _declared([over("count", "logs", where=[_KEPT, where])], "tank.bags")
+    _, (line, *_) = _asked(declared, _unit("1", ("2", "1", "ok"), ("3", "5", "no")))
+    bad = copy.deepcopy(line)
+    bad["tables"][0][0][0][column] = False  # in a row that the code keeps; a count reads no sum column
+    assert both(lean, [line, bad]) == [True, False]
 
 
 def test_a_claim_without_counts_or_sums_keeps_the_old_line() -> None:

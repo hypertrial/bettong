@@ -357,6 +357,9 @@ def promotable() -> dict[str, Any]:
 @pytest.mark.parametrize(("parcels", "code"), [("1.5", "join_undecided"), ("9", "join_contradicted")])
 def test_a_kit_names_a_join_gate_and_an_attested_one_fails(tmp_path: Path, parcels: str, code: str) -> None:
     doc = promotable()
+    # Loose enough that only the join gate can refuse.
+    doc["promotion"] |= {"max_inconclusive": 1, "min_coverage": "1/2"}
+    doc["content_sha256"] = contract_content_sha256(doc)
     made = records(doc, c2=parcels)
     report = audited(doc, made)
     build_replay_kit(tmp_path / "kit", contract=doc, audit=report, evidence=packs(made), workers=1)
@@ -375,6 +378,40 @@ def test_a_kit_names_a_join_gate_and_an_attested_one_fails(tmp_path: Path, parce
     parts = {"contract": doc, "audit": report, "evidence": packs(made), "manifest": manifest}
     kit = write_kit(tmp_path / "attested", attested(parts))
     refusal(lambda: verify_replay_kit(kit, workers=1), "kit_not_qualified")
+
+
+def test_an_attested_kit_with_a_true_join_passes(tmp_path: Path) -> None:
+    """The control of the test above."""
+    doc = promotable()
+    doc["promotion"] |= {"max_inconclusive": 1, "min_coverage": "1/2"}
+    doc["content_sha256"] = contract_content_sha256(doc)
+    made = records(doc)
+    _, files = derive_publication(evidence_rows(packs(made)), doc["publication"]["csv_columns"])
+    manifest = build_manifest(
+        contract=doc,
+        status="candidate",
+        fields={"result": "synthetic"},
+        sources=[SOURCES[SHA]],
+        files={"evidence.csv": sha256_hex(files["evidence.csv"]), "figure.svg": SHA},
+        audit=audited(doc, made),
+    )
+    parts = {"contract": doc, "audit": audited(doc, made), "evidence": packs(made), "manifest": manifest}
+    kit = write_kit(tmp_path / "attested", attested(parts))
+    assert verify_replay_kit(kit, workers=1).join_failures == ()
+
+
+def test_a_row_that_a_present_filter_drops_leaves_its_member_undecided() -> None:
+    doc = contract()
+    doc["claims"][1]["readings"][0]["equations"][0]["right"][0]["where"] = [
+        {"field": "joined.late", "present": True}
+    ]
+    validate_contract(doc)
+    made = records(doc)[:3]
+    made[1] = member(doc, "depot/crate-2", "", parcels="2")
+    joined = [record["rows"]["claimed"][0] for record in made]
+    made.append(decided(doc, "depot", "depot", {"total": [row("t", late="4")], "joined": joined}))
+    assert [r["verdict"] for r in made] == ["SAT", "UNAVAILABLE", "SAT", "SAT"]
+    assert joins_failed(doc, made) == ["join_undecided"]
 
 
 @pytest.mark.parametrize(
@@ -424,6 +461,11 @@ def _spoiled(change: str) -> dict[str, Any]:
         claimed_table["tested_by"] = "crate"
     elif change == "tested_by_claim":
         joined["tested_by"] = "nobody"
+    elif change == "lab_total":
+        total_claim = doc["claims"][1]
+        lab = {key: total_claim[key] for key in ("id", "description", "population_id")}
+        fields = {"check": "lab", "fields": ["total.late", "joined.late"]}
+        doc["claims"][1] = lab | fields | {"checker_files": [{"path": "c.py", "sha256": SHA}]}
     elif change == "lab":
         lab = {key: member_claim[key] for key in ("id", "description", "population_id")}
         fields = {"check": "lab", "fields": ["claimed.late", "parcels.late"]}
@@ -455,12 +497,31 @@ def _spoiled(change: str) -> dict[str, Any]:
         "tested_by_reported",
         "tested_by_fields",
         "tested_by_unpinned",
+        "lab_total",
     ],
 )
 def test_load_refusals(change: str) -> None:
     with pytest.raises(BettongError) as caught:
         validate_contract(_spoiled(change))
-    assert caught.value.code == ("tested_by_claim" if change == "lab" else change)
+    expected = {"lab": "tested_by_claim", "lab_total": "tested_by_unsupported"}
+    assert caught.value.code == expected.get(change, change)
+
+
+@pytest.mark.parametrize("change", ["radius", "reading without the table"])
+def test_a_total_that_its_rows_do_not_constrain_is_refused(change: str) -> None:
+    doc = contract()
+    total_claim = doc["claims"][1]
+    reading = total_claim["readings"][0]
+    if change == "radius":
+        reading["uses"]["joined.late"] = {"radius": {"constant": "5"}}
+    else:
+        other = copy.deepcopy(reading) | {"id": "other", "uses": {"total.late": EXACT}}
+        other["unknowns"] = {"u": {"unit": "parcels", "meaning": "u", "whole": True}}
+        other["equations"][0]["right"] = [{"unknown": "u"}]
+        total_claim["readings"].append(other)
+    with pytest.raises(BettongError) as caught:
+        validate_contract(doc)
+    assert caught.value.code == "tested_by_unpinned", caught.value
 
 
 def _published(name: str) -> dict[str, Any]:

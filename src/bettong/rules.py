@@ -637,7 +637,7 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
     Raises ValidationError: schema_invalid when the rules break the rules schema, else rules_invalid, listing each
     problem by its path, at most 20; rules over a cap are refused with only the caps listed. A table's "tested_by" that
     does not hold up is tested_by_not_record, tested_by_claim, tested_by_self, tested_by_reported, tested_by_fields,
-    tested_by_filtered or tested_by_unpinned. No side effects.
+    tested_by_filtered, tested_by_unpinned or tested_by_unsupported (a "lab" claim uses the table). No side effects.
     """
     try:
         size = len(canonical_json_bytes([tables, claims]))
@@ -672,7 +672,8 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
 
 def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
     """Refuse a "tested_by" link unless its member claim pins, in every reading, each number of the joined table
-    that any claim uses, and no claim picks rows of that table by a code or a number.
+    that any claim uses, and every claim that uses that table is "linear", reads it in every reading with no
+    tolerance on its numbers, and picks none of its rows by a code or a number.
     """
 
     def refuse(code: str, message: str) -> ValidationError:
@@ -698,6 +699,9 @@ def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
                 f"{at}: the fields differ from those of {reported[0]!r} in id, kind, unit, whole, min, max "
                 "or missing",
             )
+        totals = [claim for claim in rules.claims.values() if name in claim.tables]
+        if any(not claim.readings for claim in totals):
+            raise refuse("tested_by_unsupported", f'{at}: a "lab" claim uses the table')
         if any(
             item.table == name and (item.ranges or any(keep is not None for _, keep, _ in item.where))
             for claim in rules.claims.values()
@@ -720,11 +724,19 @@ def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
                     "tested_by_unpinned",
                     f"{at}: reading {reading.id!r} of the named claim does not pin {', '.join(unpinned)}",
                 )
+        for reading in (reading for claim in totals for reading in claim.readings):
+            loose = any(cell[0] == name and radius != _EXACT for cell, radius in reading.radius.items())
+            if name not in reading.tables or loose:
+                raise refuse(
+                    "tested_by_unpinned",
+                    f"{at}: reading {reading.id!r} of a total leaves the table out, or a tolerance on it",
+                )
 
 
 def _pinned(reading: _Reading) -> set[str]:
-    """Return the published fields that a reading fixes exactly: read without tolerance, in an "=" equation that
-    holds no other published value and no unknown, multiplied by nothing but constants other than zero.
+    """Return the published fields that a reading pins: read without tolerance, in an "=" equation that holds no
+    other published value and no unknown, multiplied by nothing but constants other than zero. A tolerance on the
+    record data of that equation is not checked here: it is trusted, as for any claim.
     """
     pinned = set()
     for relation, terms in reading.equations:

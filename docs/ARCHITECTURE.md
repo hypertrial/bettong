@@ -145,7 +145,8 @@ the pipeline.
   statement the contract requires.
 - Budgets: the charge that would pass a cap is refused with `budget_exceeded`. Runtime, received bytes and earlier
   charges stay spent.
-- Publication: `can_promote` collects every failed gate. A contradiction never fails a gate.
+- Publication: `can_promote` collects every failed gate. A contradiction never fails a gate, with one
+  exception: a `SAT` total is blocked (`join_contradicted`) when a unit it sums is contradictory.
 
 ### The second reader
 

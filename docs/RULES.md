@@ -191,9 +191,11 @@ table's fields, with the same `id`, `kind`, `unit`, `whole`, `min`, `max` and `m
 claim uses is pinned by every reading of the named claim: it stands in an `=` equation that holds no other published
 value and no unknown, it is multiplied by nothing but constants other than zero, and its radius is a constant 0. No
 claim filters the table's rows by a code (`keep`, `drop`) or by a number (`at_least`, `at_most`), because no member
-tests what decides such a filter. Otherwise the contract is refused: `tested_by_not_record`, `tested_by_claim`,
-`tested_by_self`, `tested_by_reported`, `tested_by_fields`, `tested_by_filtered`, `tested_by_unpinned`. The compiled
-route refuses the property (`tested_by_unsupported`).
+tests what decides such a filter. Every claim that uses the table is `linear`, and each of its readings uses the
+table and gives its numbers a constant radius of 0. Otherwise the contract is refused: `tested_by_not_record`, `tested_by_claim`,
+`tested_by_self`, `tested_by_reported`, `tested_by_fields`, `tested_by_filtered`, `tested_by_unpinned`, and
+`tested_by_unsupported` for a `lab` claim that uses the table. The compiled route refuses the property
+(`tested_by_unsupported`).
 
 Name the units so that each member says which total it belongs to: the `unit_ref` of the total claim, then `/`, then
 the member's own part. The total `audit/2025-11` holds the members `audit/2025-11/...`. A member unit is under
@@ -300,7 +302,9 @@ The audit says for each claim whether it is `linear` or `lab`.
   checks them with no solver and no lab code. When the contract asks for it, the proven checker in `lean/` checks
   them too: it works out counts and unweighted sums of exact cells again from the unit's rows. Bettong folds into the
   constants only the `times` factors, field and constant terms, `mean`, `min`, `max`, weighted sums and sums with a
-  cell of inexact radius. What this cannot show is that the rows are those of the source, or that the rule is the right one.
+  cell of inexact radius. A count or sum used as a `times` factor is worked out by Python, also where what it
+  multiplies is sent as rows, and a term multiplied by one carries Python's value: the Lean checker recomputes
+  neither. What this cannot show is that the rows are those of the source, or that the rule is the right one.
 - `lab`: the verdict rests on the lab's code. A second method re-decides what the checker wrote, not whether the
   checker wrote the right thing. A replay kit cannot find a `lab` verdict that was changed to `UNAVAILABLE` or
   `UNKNOWN`, or one that carries another unit's formula.
