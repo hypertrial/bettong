@@ -689,6 +689,7 @@ def _rules_document() -> dict[str, Any]:
     bins = {"id": "bins", "role": "record", "description": "d", "key": ["id"], "row_unit": "bins"}
     bins["fields"] = [{"id": "id", **text}, {"id": "state", **text}, {"id": "n", **number}]
     where = [{"field": "bins.state", "keep": ["ok"]}, {"field": "bins.n", "present": True}]
+    where.append({"field": "bins.n", "minus": "bins.n", "at_least": "0", "at_most": "1/2"})
     equation = {
         "left": [{"field": "totals.n", "times": [{"count": "bins"}]}],
         "is": "=",
@@ -731,6 +732,11 @@ BAD_RULES: dict[str, tuple[tuple[str | int, ...], Any]] = {
     "weight-on-a-mean": ((*_RIGHT, 1, "weight"), "bins.n"),
     "weight-on-a-factor-max": ((*_RIGHT, 2, "times", 0, "weight"), "bins.n"),
     "present-with-keep": ((*_RIGHT, 0, "where", 1, "keep"), ["ok"]),
+    "range-without-a-bound": ((*_RIGHT, 0, "where", 2), {"field": "bins.n", "minus": "bins.n"}),
+    "range-with-keep": ((*_RIGHT, 0, "where", 2, "keep"), ["ok"]),
+    "range-with-present": ((*_RIGHT, 0, "where", 2, "present"), True),
+    "range-bound-as-a-number": ((*_RIGHT, 0, "where", 2, "at_least"), 0),
+    "present-with-minus": ((*_RIGHT, 0, "where", 1, "minus"), "bins.n"),
     "keep-empty": ((*_RIGHT, 0, "where", 0, "keep"), []),
     "keep-absent": ((*_RIGHT, 0, "where", 0, "keep"), None),
     "factor-with-times": ((*_LEFT, "times", 0, "times"), []),
@@ -883,3 +889,20 @@ def test_reconciliation_discovery_fields(field: str, bad: str) -> None:
     validate_instance("capability-manifest", document)
     document[field] = bad
     _assert_code(document, "capability-manifest")
+
+
+@pytest.mark.parametrize(("claim", "valid"), [("unit-rows", True), ("Not A Slug", False), (3, False)])
+def test_a_table_may_name_the_claim_that_tested_it(claim: Any, valid: bool) -> None:
+    number = {"id": "x", "kind": "number", "meaning": "x", "unit": "parcels", "whole": True, "missing": []}
+    table = {"id": "joined", "role": "record", "description": "rows", "key": ["x"], "row_unit": "parcels"}
+    table |= {"fields": [number], "tested_by": claim}
+    claim_of = {"id": "total", "description": "total", "population_id": "p", "check": "lab"}
+    document = {
+        "schema": "bettong.rules/2",
+        "tables": [table],
+        "claims": [claim_of | {"fields": ["joined.x"]}],
+    }
+    if valid:
+        validate_instance("rules", document)
+    else:
+        _assert_code(document, "rules")

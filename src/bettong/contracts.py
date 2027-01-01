@@ -149,7 +149,11 @@ def _basis_value(value: Any) -> Any:
     if isinstance(value, Fraction):
         return str(value)
     if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: _basis_value(getattr(value, field.name)) for field in fields(value)}
+        return {
+            field.name: _basis_value(getattr(value, field.name))
+            for field in fields(value)
+            if field.name != "ranges" or getattr(value, field.name)  # empty ranges keep the old digest
+        }
     if isinstance(value, Mapping):
         # Compiled counters and maps have string keys, except radius, handled by the caller.
         return {key: _basis_value(item) for key, item in value.items()}
@@ -261,6 +265,8 @@ def reading_bases(contract: Mapping[str, Any]) -> dict[str, dict[str, str]]:
                     "date_field": table.get("date_field") if "undated_because" not in raw else None,
                     "fields": {field: _basis_value(compiled.fields[field]) for field in sorted(names)},
                 }
+                if "tested_by" in table:  # only then, so that the other bases do not move
+                    parts[table_id]["tested_by"] = table["tested_by"]
             spans = [documents[doc] for doc in cited[name]]
             interval = (
                 None

@@ -164,6 +164,66 @@ A unit is `UNAVAILABLE`, not `UNKNOWN`, when a number that the claim needs is no
 After `UNSAT`, every reading runs once more with every radius doubled. The decision then says whether something fits
 with wider rounding (`fits_wider`) or the wider run could not tell (`wider_undecided`). Neither changes the verdict.
 
+## Rows by a number
+
+A `where` filter may test a number instead of a code: `{"field": "readings.temperature", "minus":
+"readings.setpoint", "at_least": "0", "at_most": "5"}`. A row passes when `field`, less `minus` if given, lies within
+the bounds, ends included. Give `at_least`, `at_most` or both, as exact numbers; equal bounds ask for equality.
+
+`field` and `minus` are number fields of the term's table, of the same unit, listed in `uses` as exact (or key
+fields). A row that the other filters leave out is not read, so `present` or `drop` can remove a row first, whatever
+the order of the list. In the other rows a missing code is `missing_value` and a text that is no number is
+`not_a_number`. Each such filter counts as one more pass over the rows. The native route refuses these filters
+(`range_filter_unsupported`).
+A claim is not `UNAVAILABLE` because a field that only such a filter reads has no value in any row.
+
+A worked example needs a row inside and a row outside each such filter. An author's rule is compared with the
+contract's filter as written: `a` less `b` at least 0 and `b` less `a` at most 0 are not normalised, and differ.
+
+## A total over rows that were tested one by one
+
+A claim may decide a figure for each small unit, from that unit's own claimed row in a reported table, and a second
+claim may sum all the claimed rows again, from a record table that holds them. Say so on the record table with
+`"tested_by": "<the first claim's id>"`, and Bettong checks that they are the same rows.
+
+The named claim is `linear` or `lab`, does not use the table, and uses exactly one reported table. The record table has that
+table's fields, with the same `id`, `kind`, `unit`, `whole`, `min`, `max` and `missing`. Each of its numbers that any
+claim uses is listed in the `fields` of a `lab` named claim, as a field of its reported table, or is pinned by every reading of a `linear` one: it stands in an `=` equation that holds no other published
+value and no unknown, it is multiplied by nothing but constants other than zero, and its radius is a constant 0. No
+claim filters the table's rows by a code (`keep`, `drop`) or by a number (`at_least`, `at_most`), because no member
+tests what decides such a filter. Every claim that uses the table is `linear`, and each of its readings uses the
+table and gives its numbers a constant radius of 0. Otherwise the contract is refused: `tested_by_not_record`, `tested_by_claim`,
+`tested_by_self`, `tested_by_reported`, `tested_by_fields`, `tested_by_filtered`, `tested_by_unpinned`, and
+`tested_by_unsupported` for a `lab` claim that uses the table. The compiled route refuses the property
+(`tested_by_unsupported`).
+
+Name the units so that each member says which total it belongs to: the `unit_ref` of the total claim, then `/`, then
+the member's own part. The total `audit/2025-11` holds the members `audit/2025-11/...`. A member unit is under
+exactly one unit of each total claim that uses the table. For two levels, such as months in a study, link both and
+name the units `study`, `study/month` and `study/month/day`.
+
+No verdict changes. The audit gate and kit verification compare each row's `source_sha256`, `ref` and `values`, as
+text:
+
+- `join_mismatch`: a row that no member of its total unit holds, a repeated row, two member units with one row, a
+  member whose row is absent from its total unit, a member under no unit of the total claim or under several, or one
+  without exactly one reported row. A kit with it never verifies.
+- `join_undecided`: the rows match, the total that holds a member's row is `SAT`, and the member is undecided.
+- `join_contradicted`: the same, and the member is `UNSAT`. This gate does fail on a contradictory unit: the total
+  rests on a claimed value that is wrong.
+
+A kit without an attested manifest still verifies with the last two, and names them in `join_failures`. A unit left
+out of both the frame and the joined table is not seen. The member claim's own records and tolerances are trusted as
+for any claim.
+
+Under a `lab` named claim, the rows that a total sums hold exactly the numbers that the study's checker tested. How
+the published total relates to their sum is what the total claim's own relation and tolerance say: with `<=` or a
+radius on the published field, a total can pass without equalling the sum. The total rests on `lab` verdicts, and the
+Lean checker covers only the total claim's arithmetic. For each matched row the member's record must give each number that
+the total uses in `recomputed`, as `table.field` of the reported table or, when no other table in the named claim's
+`fields` has a field of that name, as `field`, exactly equal to the value in its reported row; if not, a `SAT` member counts as undecided (`join_undecided`). That the checker really tested the number is
+trusted, as for any `lab` verdict. Report such a total as resting on `lab` verdicts, never as independently verified.
+
 ## What is refused when the contract is loaded
 
 A rule that is unclear is refused (`schema_invalid` or `rules_invalid`), so that no unit is decided by a guess:
@@ -248,7 +308,11 @@ The audit says for each claim whether it is `linear` or `lab`.
 
 - `linear`: anyone can check it. Each record holds the unit's rows and the decision with its proof. `bettong replay`
   checks them with no solver and no lab code. When the contract asks for it, the proven checker in `lean/` checks
-  them too. What this cannot show is that the rows are those of the source, or that the rule is the right one.
+  them too: it works out counts and unweighted sums of exact cells again from the unit's rows. Bettong folds into the
+  constants only the `times` factors, field and constant terms, `mean`, `min`, `max`, weighted sums and sums with a
+  cell of inexact radius. A count or sum used as a `times` factor is worked out by Python, also where what it
+  multiplies is sent as rows, and a term multiplied by one carries Python's value: the Lean checker recomputes
+  neither. What this cannot show is that the rows are those of the source, or that the rule is the right one.
 - `lab`: the verdict rests on the lab's code. A second method re-decides what the checker wrote, not whether the
   checker wrote the right thing. A replay kit cannot find a `lab` verdict that was changed to `UNAVAILABLE` or
   `UNKNOWN`, or one that carries another unit's formula.

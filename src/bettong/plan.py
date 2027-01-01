@@ -61,7 +61,11 @@ def _encode(value: Any) -> Any:
     if isinstance(value, Fraction):
         return [str(value.numerator), str(value.denominator)]
     if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: _encode(getattr(value, field.name)) for field in fields(value)}
+        return {
+            field.name: _encode(getattr(value, field.name))
+            for field in fields(value)
+            if field.name != "ranges"  # compile_plan refuses them
+        }
     if isinstance(value, frozenset):
         return sorted(map(_encode, value), key=canonical_json_bytes)
     if isinstance(value, tuple | list):
@@ -89,9 +93,14 @@ def _refuse(code: str, message: str) -> ValidationError:
 
 
 def compile_plan(contract: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate and compile without opening data, documents, adapters or solvers."""
+    """Validate and compile without opening data, documents, adapters or solvers.
+
+    A contract with a tested_by table is refused (tested_by_unsupported).
+    """
     validate_contract(contract)
     rules = compile_contract(contract)
+    if any("tested_by" in table for table in contract["tables"]):
+        raise _refuse("tested_by_unsupported", '"tested_by" needs the ordinary route.')
     limits = contract["extensions"].get("x_slow_pair_limits", {})
     if not isinstance(limits, dict) or limits.keys() - rules.claims.keys():
         raise _refuse("slow_limit_invalid", "Supply a map of declared slow claims to maximum pair counts.")
@@ -101,6 +110,14 @@ def compile_plan(contract: Mapping[str, Any]) -> dict[str, Any]:
         claim = rules.claims[name]
         if not claim.readings:
             raise _refuse("lab_claim_unsupported", "Replace lab callbacks with declared rules.")
+        if any(
+            item.ranges
+            for reading in claim.readings
+            for _, terms in reading.equations
+            for _, term in terms
+            for item in (term, *term.times)
+        ):
+            raise _refuse("range_filter_unsupported", "Numeric filters need the ordinary route.")
         readings = [_reading_plan(rules, reading) for reading in claim.readings]
         reason = next((item["reason"] for item in readings if item["reason"]), "")
         limit = limits.get(name, DEFAULT_SLOW_PAIRS)

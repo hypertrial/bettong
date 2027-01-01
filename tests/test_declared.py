@@ -1230,7 +1230,7 @@ def test_the_second_checker_is_asked_every_certificate_once_a_pack(
         # One process for the golden units, and one for each pack of records, wider runs included.
         assert len(asked) == 1 + len(packs) == 4
         for pack in packs:
-            asked.remove(certificates(pack))
+            asked.remove(certificates(pack) + 1)  # one more: the probe for lines with rows
         assert certificates(records) == 16  # u1 to u5 in two readings, u2 to u4 in both once more
         spent = run.usage.solver_calls - spent
         log.write_text("", encoding="utf-8")
@@ -1256,7 +1256,7 @@ def test_a_batch_ends_at_its_limit_of_lines(tmp_path: Path, monkeypatch: pytest.
     with opened(lab) as run:
         lab.advance(run, AUDIT)
         refused(MISMATCH, lab.advance, run, QUALIFY)
-    assert max(processes(log)) == 2 and len(processes(log)) > 4
+    assert max(processes(log)) == 3 and len(processes(log)) > 4  # two, and the probe for lines with rows
 
 
 @pytest.mark.parametrize(

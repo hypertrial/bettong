@@ -116,6 +116,8 @@ that every replay makes: the decision follows from the rows under the contract's
 values from both. No solver runs for that check. An `UNKNOWN` that the solver gave a reason for is decided again
 inside the pipeline. When `solver.independent.engine` is `lean`, qualification and attestation also give
 every certificate to the contract's checker, such as the proven one in `lean/`, one process for a pack of records.
+A line carries the unit's rows for counts and unweighted sums of exact cells, which the checker works out itself; other
+terms reach it as Bettong folded them (`docs/RULES.md` lists them).
 
 A decisive verdict (SAT or UNSAT) of a `lab` claim needs a second method for its derivation: `smtlib` goes to the solver,
 `lean-input` to the Lean bridge, and `exact` to the lab's replay adapter. `check_agreement` combines the results.
@@ -143,7 +145,8 @@ the pipeline.
   statement the contract requires.
 - Budgets: the charge that would pass a cap is refused with `budget_exceeded`. Runtime, received bytes and earlier
   charges stay spent.
-- Publication: `can_promote` collects every failed gate. A contradiction never fails a gate.
+- Publication: `can_promote` collects every failed gate. A contradiction never fails a gate, with one
+  exception: a `SAT` total is blocked (`join_contradicted`) when a unit it sums is contradictory.
 
 ### The second reader
 

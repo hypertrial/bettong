@@ -306,6 +306,16 @@ class CheckerTimeout(BlockedError):
     """No response before the deadline. Preserve the existing bridge error code."""
 
 
+# A true line with rows: a number filtered by code, and a dropped row whose number cell is a text. A checker that
+# reads only five keys, or no such cell, answers false to it.
+_ROWS_PROBE = (
+    b'{"certificate":{"point":[]},"max_cases":1,"max_splits":1,'
+    b'"problem":{"equations":[["=",[],[],"-1"]],"extremes":[],"values":[]},'
+    b'"sums":[[["1",0,0,[["code",0,["a"],["b"]]],[]]]],'
+    b'"tables":[[[["1"],["a"]],[[false],["b"]]]],"verdict":"SAT"}'
+)
+
+
 def check_lines(command: Sequence[str], timeout_seconds: float, lines: Sequence[bytes]) -> list[bool]:
     """Ask the checker of lean/ (bettong-check), or a program that speaks its lines, one process for all of them.
 
@@ -313,9 +323,15 @@ def check_lines(command: Sequence[str], timeout_seconds: float, lines: Sequence[
     its own. Raises PreconditionError (redecider_missing), and BlockedError (redecider_failed) past the timeout,
     on another exit status, or unless there is exactly one "true" or "false" for each line.
     The bundled --batch-v1 mode instead requires every complete frame echoed with a true answer.
+
+    A process that gets a line with "tables" first gets one known true such line: BlockedError
+    (checker_rows_unsupported) unless it answers "true" to it.
     """
+    batch_mode = bool(command) and command[-1] == "--batch-v1"
+    probe = [_ROWS_PROBE] if not batch_mode and any(b'"tables":' in line for line in lines) else []
+    lines = [*probe, *lines]
     status, output = _run(command, timeout_seconds, b"".join(line + b"\n" for line in lines))
-    if command and command[-1] == "--batch-v1" and status == 0:
+    if batch_mode and status == 0:
         # The trusted checker echoes the full ordered frame, even for equal questions.
         expected = b"".join(line + b"\ttrue\n" for line in lines)
         if len(output) > _MAX_OUTPUT_BYTES or output != expected:
@@ -330,7 +346,13 @@ def check_lines(command: Sequence[str], timeout_seconds: float, lines: Sequence[
             code="redecider_failed",
             next_action="Check solver.independent.command and timeout_seconds, then run the phase again.",
         )
-    return [answer == b"true" for answer in answers]
+    if probe and answers[0] != b"true":
+        raise BlockedError(
+            "the re-decider does not accept lines with rows",
+            code="checker_rows_unsupported",
+            next_action="Pin the checker that comes with this version of Bettong in a new contract version.",
+        )
+    return [answer == b"true" for answer in answers[len(probe) :]]
 
 
 def check_agreement(results: Mapping[str, Verdict]) -> Verdict:

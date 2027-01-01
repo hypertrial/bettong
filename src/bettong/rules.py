@@ -121,6 +121,8 @@ class _Term:
     where: frozenset[tuple[str, frozenset[str] | None, frozenset[str]]]  # keep None: "present"
     weight: str
     times: tuple["_Term", ...]
+    # (field, minus or "", at_least, at_most). Left out of serialized terms when empty, so digests do not move.
+    ranges: frozenset[tuple[str, str, Fraction | None, Fraction | None]] = frozenset()
 
 
 _Terms = tuple[tuple[int, _Term], ...]  # (sign, term)
@@ -440,10 +442,14 @@ class _ReadingCompiler:
             unit = self.tables[table].fields[name].unit
         if table:
             self.touched.add(table)
-        where = frozenset(
-            self.filter(item, table, f"{path}.where[{index}]")
-            for index, item in enumerate(raw.get("where", ()))
-        )
+        filters, ranges = [], []
+        for index, item in enumerate(raw.get("where", ())):
+            at = f"{path}.where[{index}]"
+            if "at_least" in item or "at_most" in item:
+                ranges.append(self.range(item, table, at))
+            else:
+                filters.append(self.filter(item, table, at))
+        where = frozenset(filters)
         weight = ""
         if "weight" in raw and (cell := self.field(raw["weight"], f"{path}.weight", reported=False)):
             if table and cell[0] != table:
@@ -456,7 +462,7 @@ class _ReadingCompiler:
             compiled, other = self.term(item, f"{path}.times[{index}]", factor=True)
             times.append(compiled)
             unit = _product(unit, other)
-        return _Term(kind, table, name, number, where, weight, tuple(times)), unit
+        return _Term(kind, table, name, number, where, weight, tuple(times), frozenset(ranges)), unit
 
     def filter(
         self, raw: dict[str, Any], table: str, path: str
@@ -473,6 +479,29 @@ class _ReadingCompiler:
             self.problems.add(f"{path}: keep and drop must not overlap")
         missing = self.tables[cell[0]].fields[name].missing if cell else frozenset()
         return name, keep, drop - missing  # a missing code is no value, so it cannot drop a row
+
+    def range(
+        self, raw: dict[str, Any], table: str, path: str
+    ) -> tuple[str, str, Fraction | None, Fraction | None]:
+        cells = []
+        for ref in (raw["field"], raw.get("minus")):
+            cell = None if ref is None else self.field(ref, path, reported=False)
+            if cell and table and cell[0] != table:
+                self.problems.add(f"{path}: in another table than its term")
+            elif cell:
+                self.need(cell, path, exact=True)
+            cells.append(cell)
+        first, other = cells
+        if (
+            first
+            and other
+            and self.tables[first[0]].fields[first[1]].unit != self.tables[other[0]].fields[other[1]].unit
+        ):
+            self.problems.add(f"{path}.minus: not of the same unit")
+        low, high = (parse_rational(raw[end]) if end in raw else None for end in ("at_least", "at_most"))
+        if low is not None and high is not None and low > high:
+            self.problems.add(f"{path}: at_least is more than at_most")
+        return first[1] if first else "", other[1] if other else "", low, high
 
 
 def _expectation(
@@ -546,6 +575,8 @@ def _over_caps(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) -> se
             written += [use["radius"] for use in reading["uses"].values()]
             for item in written:
                 numbers(at, item, "constant")
+                for rule in item.get("where", ()):
+                    numbers(at, rule, "at_least", "at_most")
             for unknown in reading["unknowns"].values():
                 numbers(at, unknown, "min", "max")
             common = 1
@@ -587,7 +618,9 @@ def _claim(tables: dict[str, _Table], raw: dict[str, Any], path: str, problems: 
         for _, term in terms
     ]
     items = [item for term in walked for item in (term, *term.times) if item.kind not in _ONE_CELL]
-    walks = 2 * sum(1 + bool(item.weight) + len(item.where) for item in items)  # twice: wider radii
+    walks = 2 * sum(
+        1 + bool(item.weight) + len(item.where) + len(item.ranges) for item in items
+    )  # twice: wider radii
     cells = {cell for reading in readings for cell in reading.radius}
     cells.update(argument for kind, argument in expect.values() if kind == "count_field" and argument)
     used_tables = tuple(table for table in tables if table in touched)
@@ -602,7 +635,9 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
     a number written in a rule, 1024 bits for the common denominator of those written in one reading, and 1 MiB of
     canonical JSON for the tables and claims together.
     Raises ValidationError: schema_invalid when the rules break the rules schema, else rules_invalid, listing each
-    problem by its path, at most 20; rules over a cap are refused with only the caps listed. No side effects.
+    problem by its path, at most 20; rules over a cap are refused with only the caps listed. A table's "tested_by" that
+    does not hold up is tested_by_not_record, tested_by_claim, tested_by_self, tested_by_reported, tested_by_fields,
+    tested_by_filtered, tested_by_unpinned or tested_by_unsupported (a "lab" claim uses the table). No side effects.
     """
     try:
         size = len(canonical_json_bytes([tables, claims]))
@@ -630,7 +665,104 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
         if table["id"] not in used
     )
     raise_problems("rule set", problems, code="rules_invalid", next_action="Correct the listed rules.")
-    return Rules(compiled, by_claim)
+    rules = Rules(compiled, by_claim)
+    _check_tested_by(tables, rules)
+    return rules
+
+
+def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
+    """Refuse a "tested_by" link unless its member claim pins, in every reading, each number of the joined table
+    that any claim uses (a "lab" member: lists it among its fields), and every claim that uses that table is "linear", reads it in every reading with no
+    tolerance on its numbers, and picks none of its rows by a code or a number.
+    """
+
+    def refuse(code: str, message: str) -> ValidationError:
+        return ValidationError(message, code=code, next_action='Correct "tested_by" or the claim it names.')
+
+    for index, raw in enumerate(tables):
+        if "tested_by" not in raw:
+            continue
+        at, name, table = f"$.tables[{index}].tested_by", raw["id"], rules.tables[raw["id"]]
+        if table.reported:
+            raise refuse("tested_by_not_record", f"{at}: only a record table may be tested by a claim")
+        member = rules.claims.get(raw["tested_by"])
+        if member is None:
+            raise refuse("tested_by_claim", f"{at}: no claim has this id")
+        if name in member.tables:
+            raise refuse("tested_by_self", f"{at}: the named claim uses this table itself")
+        reported = [other for other in member.tables if rules.tables[other].reported]
+        if len(reported) != 1:
+            raise refuse("tested_by_reported", f"{at}: the named claim must use exactly one reported table")
+        if rules.tables[reported[0]].fields != table.fields:
+            raise refuse(
+                "tested_by_fields",
+                f"{at}: the fields differ from those of {reported[0]!r} in id, kind, unit, whole, min, max "
+                "or missing",
+            )
+        totals = [claim for claim in rules.claims.values() if name in claim.tables]
+        if any(not claim.readings for claim in totals):
+            raise refuse("tested_by_unsupported", f'{at}: a "lab" claim uses the table')
+        if any(
+            item.table == name and (item.ranges or any(keep is not None for _, keep, _ in item.where))
+            for claim in rules.claims.values()
+            for reading in claim.readings
+            for _, terms in reading.equations
+            for _, term in terms
+            for item in (term, *term.times)
+        ):
+            raise refuse("tested_by_filtered", f"{at}: a claim picks rows of the table by a code or a number")
+        used = tested_numbers(rules, name)
+        if not member.readings and (
+            unpinned := sorted(f for f in used if (reported[0], f) not in member.fields)
+        ):
+            raise refuse(
+                "tested_by_unpinned",
+                f'{at}: the checker of the "lab" claim is not given {", ".join(unpinned)}',
+            )
+        for reading in member.readings:
+            if unpinned := sorted(used - _pinned(reading)):
+                raise refuse(
+                    "tested_by_unpinned",
+                    f"{at}: reading {reading.id!r} of the named claim does not pin {', '.join(unpinned)}",
+                )
+        for reading in (reading for claim in totals for reading in claim.readings):
+            loose = any(cell[0] == name and radius != _EXACT for cell, radius in reading.radius.items())
+            if name not in reading.tables or loose:
+                raise refuse(
+                    "tested_by_unpinned",
+                    f"{at}: reading {reading.id!r} of a total leaves the table out, or a tolerance on it",
+                )
+
+
+def tested_numbers(rules: Rules, table: str) -> set[str]:
+    """Return the number fields of a table that any claim uses. No errors for a table of rules, no side effects."""
+    return {
+        name
+        for claim_id, claim in rules.claims.items()
+        if table in claim.tables
+        for other, name in used_fields(rules, claim_id)
+        if other == table and rules.tables[table].fields[name].number
+    }
+
+
+def _pinned(reading: _Reading) -> set[str]:
+    """Return the published fields that a reading pins: read without tolerance, in an "=" equation that holds no
+    other published value and no unknown, multiplied by nothing but constants other than zero. A tolerance on the
+    record data of that equation is not checked here: it is trusted, as for any claim.
+    """
+    pinned = set()
+    for relation, terms in reading.equations:
+        items = [(term, item) for _, term in terms for item in (term, *term.times)]
+        published = [(term, item) for term, item in items if item.kind == "field"]
+        if relation != "=" or len(published) != 1 or any(item.kind == "unknown" for _, item in items):
+            continue
+        ((term, found),) = published
+        others = [item for item in (term, *term.times) if item is not found]
+        if reading.radius[found.table, found.name] == _EXACT and all(
+            item.kind == "constant" and item.number for item in others
+        ):
+            pinned.add(found.name)
+    return pinned
 
 
 # Reading one unit.
@@ -870,6 +1002,22 @@ def claim_cells(rules: Rules, claim_id: str, rows: Mapping[str, int]) -> int:
     )
 
 
+def _range_only(claim: _Claim) -> set[_Cell]:
+    """Return the cells of a linear claim that only a range reads: in the rows the other filters pass."""
+    ranged: set[_Cell] = set()
+    other: set[_Cell] = set()
+    for reading in claim.readings:
+        other.update(
+            (table, argument) for (table, _), (kind, argument) in reading.radius.items() if kind == "field"
+        )
+        for _, terms in reading.equations:
+            for _, term in terms:
+                for item in (term, *term.times):
+                    other.update((item.table, name) for name in (item.name, item.weight) if name)
+                    ranged.update((item.table, name) for bounds in item.ranges for name in bounds[:2] if name)
+    return ranged - other
+
+
 def read_unit(
     rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, Any]]], *, entries: bool = True
 ) -> UnitData:
@@ -884,7 +1032,7 @@ def read_unit(
     no number, value None) or "ok" (a rational in lowest terms, or the text of a text field). Also the published
     values, and what the rows forbid. A reported value is None unless its table has exactly one row with it.
     unavailable: a listed reported number is not ok in every row or has no row, a listed record number is ok in no
-    row, or a record table has no row. reason: a reported table without exactly one row, keys that do not tell
+    row (not one that only a range filter reads), or a record table has no row. reason: a reported table without exactly one row, keys that do not tell
     rows apart, or a listed number that breaks its field's whole, min or max.
 
     With entries False, only what judges a record is read: rows is {} and null_fields empty, and the other
@@ -946,6 +1094,7 @@ def read_unit(
     unavailable = any(not data[table] for table in records)
     reported: dict[str, str | None] = {}
     broken: set[str] = set()
+    filtering = _range_only(claim)
     for table_id, name in claim.fields:
         field = rules.tables[table_id].fields[name]
         published = rules.tables[table_id].reported
@@ -968,7 +1117,7 @@ def read_unit(
             reported[f"{table_id}.{name}"] = (
                 _entry(field, data[table_id][0][name])["value"] if single else None
             )
-        if field.number:
+        if field.number and (table_id, name) not in filtering:
             unavailable = unavailable or not ok
 
     cells = {(table, name) for table in records if entries for name in wanted[table]}
@@ -991,9 +1140,21 @@ class _Numbers:
     """One reading over one unit: reads the text its terms ask for, and collects values, extremes and reasons.
 
     A value read is a Fraction when exact, else the number of its Value, and None when a reason was added.
+    With sums, problem() leaves out of each constant the counts and sums that lean/ can work out from the rows,
+    and appends to sums their (factor, term), one list for each equation.
     """
 
-    def __init__(self, rules: Rules, reading: _Reading, data: _Data, widen: int, passes: int) -> None:
+    def __init__(
+        self,
+        rules: Rules,
+        reading: _Reading,
+        data: _Data,
+        widen: int,
+        passes: int,
+        sums: list[list[tuple[Fraction, _Term]]] | None = None,
+    ) -> None:
+        self.sums = sums
+        self.part: tuple[Fraction, _Term] | None = None  # of the last term read
         self.tables, self.reading, self.data, self.widen = rules.tables, reading, data, widen
         self.common, self.longest, self.passes = 1, 0, passes  # passes: all that a decision makes over rows
         self.reasons: set[str] = set()
@@ -1002,14 +1163,23 @@ class _Numbers:
         self.cells: dict[tuple[str, str, int], int | Fraction | None] = {}
         self.unknowns: dict[str, int] = {}
 
-    def form(self, terms: _Terms) -> tuple[dict[int, Fraction], dict[int, Fraction], Fraction]:
-        """Return the sum of terms: the factors of values, those of extremes, and the constant."""
+    def form(
+        self, terms: _Terms, parts: list[tuple[Fraction, _Term]] | None = None
+    ) -> tuple[dict[int, Fraction], dict[int, Fraction], Fraction]:
+        """Return the sum of terms: the factors of values, those of extremes, and the constant.
+
+        With parts, the counts and sums that are sent as rows are appended to it and left out of the constant.
+        """
         values: dict[int, Fraction] = {}
         extremes: dict[int, Fraction] = {}
-        constant = Fraction()
+        constant, sent = Fraction(), Fraction()
         for sign, term in terms:
-            constant = self.bounded(constant + self.term(term, sign, values, extremes))
-        return values, extremes, constant
+            added = self.term(term, sign, values, extremes)
+            constant = self.bounded(constant + added)  # of all of them, so that the limits are the same
+            if parts is not None and self.part is not None:
+                parts.append(self.part)
+                sent += added
+        return values, extremes, constant - sent
 
     def bounded(self, number: Fraction) -> Fraction:
         """Return number, and note problem_too_large when it is too long to go on with."""
@@ -1027,7 +1197,11 @@ class _Numbers:
     def problem(self) -> Problem | str:
         equations = []
         for relation, terms in self.reading.equations:
-            values, extremes, constant = self.form(terms)
+            parts: list[tuple[Fraction, _Term]] | None = None
+            if self.sums is not None:
+                parts = []
+                self.sums.append(parts)
+            values, extremes, constant = self.form(terms, parts)
             equations.append(Equation(relation, tuple(values.items()), tuple(extremes.items()), constant))
         if self.reasons:
             return min(self.reasons, key=_VALUE_REASONS.index)
@@ -1052,6 +1226,7 @@ class _Numbers:
         scale = Fraction(sign)
         for factor in term.times:
             scale = self.bounded(scale * self.term(factor, 1, {}, {}))  # exact, so all of it is constant
+        self.part = None  # set below for what lean/ works out; after the factors, which are not sent
         kind = term.kind
         if kind == "constant":
             return scale * term.number
@@ -1066,6 +1241,8 @@ class _Numbers:
         else:
             chosen = self.select(term)
             if kind == "count":
+                if self.sums is not None:
+                    self.part = scale, term
                 return scale * len(chosen)
             if not chosen:
                 self.reasons.add("nothing_selected")
@@ -1097,10 +1274,15 @@ class _Numbers:
             else:
                 factor_of = scale * weight if term.weight else scale
                 values[cell] = self.bounded(values[cell] + factor_of if cell in values else factor_of)
+        if kind == "sum" and not term.weight and self.sums is not None:
+            if all(isinstance(cell, Fraction) for cell in cells):
+                self.part = scale, term
         return scale * total
 
     def select(self, term: _Term) -> list[int]:
-        """Return the rows that pass every filter. A dropped row is examined no further, so order is free."""
+        """Return the rows that pass every filter. A dropped row is examined no further, and ranges are read only
+        in rows that the code filters pass, so order is free.
+        """
         fields = self.tables[term.table].fields
         chosen = []
         for row, record in enumerate(self.data[term.table]):
@@ -1120,9 +1302,23 @@ class _Numbers:
                 elif text not in keep:
                     passes = False
                     self.reasons.add("unlisted_code")
+            if passes and term.ranges:
+                # every range of the row is read, whatever the others say
+                passes = all([self.within(term.table, row, *bounds) for bounds in term.ranges])
             if passes:
                 chosen.append(row)
         return chosen
+
+    def within(
+        self, table: str, row: int, name: str, minus: str, low: Fraction | None, high: Fraction | None
+    ) -> bool:
+        """Return whether a row's exact value, less that of minus, lies within the bounds, ends included."""
+        value = self.read(table, name, row)
+        other = self.read(table, minus, row) if minus else Fraction()
+        if not isinstance(value, Fraction) or not isinstance(other, Fraction):
+            return False  # a reason was added
+        value -= other
+        return (low is None or low <= value) and (high is None or value <= high)
 
     def read(self, table: str, name: str, row: int) -> int | Fraction | None:
         cell = table, name, row
@@ -1176,6 +1372,67 @@ class _Numbers:
         return None
 
 
+def _columns(term: _Term) -> tuple[list[str], list[str]]:
+    """Return the number fields and the code fields that a count or sum reads."""
+    numbers = [term.name] if term.kind == "sum" else []
+    numbers += [name for name, keep, _ in term.where if keep is None]
+    numbers += [name for bounds in term.ranges for name in bounds[:2] if name]
+    return numbers, [name for name, keep, _ in term.where if keep is not None]
+
+
+def _rows_line(rules: Rules, data: _Data, sums: list[list[tuple[Fraction, _Term]]]) -> dict[str, Any]:
+    """Return the "tables" and "sums" of a line, as lean/README.md gives them. Only columns that are read go."""
+    columns: dict[str, tuple[dict[str, int], dict[str, int]]] = {}  # by table: the position of each field
+    for parts in sums:
+        for _, term in parts:
+            found = columns.setdefault(term.table, ({}, {}))
+            for positions, names in zip(found, _columns(term), strict=True):
+                for name in sorted(names):
+                    positions.setdefault(name, len(positions))
+    tables = []
+    for table, (numbers, codes) in columns.items():
+        fields = rules.tables[table].fields
+        rows = []
+        for record in data[table]:
+            cells: list[str | bool | None] = []
+            for name in numbers:
+                if record[name] in fields[name].missing:
+                    cells.append(None)
+                else:  # False: a text that is no number. It must not pass for missing
+                    number = _parse(record[name])
+                    cells.append(False if number is None else format_rational(number))
+            texts = [None if record[name] in fields[name].missing else record[name] for name in codes]
+            rows.append((cells, texts))
+        tables.append(rows)
+
+    def bound(number: Fraction | None) -> str | None:
+        return None if number is None else format_rational(number)
+
+    def part(factor: Fraction, term: _Term) -> tuple[Any, ...]:
+        numbers, codes = columns[term.table]
+        # sorted, so that the line does not depend on the order of a set
+        filters = sorted(
+            (
+                ("present", numbers[name])
+                if keep is None
+                else ("code", codes[name], sorted(keep), sorted(drop))
+                for name, keep, drop in term.where
+            ),
+            key=repr,
+        )
+        ranges = sorted(
+            (
+                (numbers[name], numbers[minus] if minus else None, bound(low), bound(high))
+                for name, minus, low, high in term.ranges
+            ),
+            key=repr,
+        )
+        field = numbers[term.name] if term.kind == "sum" else None
+        return format_rational(factor), list(columns).index(term.table), field, filters, ranges
+
+    return {"tables": tables, "sums": [[part(*each) for each in parts] for parts in sums]}
+
+
 # Deciding.
 
 
@@ -1201,17 +1458,18 @@ def _problem(
     data: _Data,
     widen: int,
     seen: dict[str, str],
+    sums: list[list[tuple[Fraction, _Term]]] | None = None,
 ) -> tuple[Problem | str, bool]:
     """Return a reading's Problem, or the reason there is none, and whether "fits" may be said of it.
 
-    seen is _shape's, for this claim and this data: its caller starts with {}.
+    seen is _shape's, for this claim and this data: its caller starts with {}. sums is _Numbers'.
     """
     rows = sum(len(data[table]) for table in claim.tables)
     if rows > MAX_CLAIM_ROWS or rows * claim.walks > _MAX_ROW_WALKS:  # before any row is read
         return "problem_too_large", False
     if reason := _shape(rules, claim, reading, data, seen):
         return reason, False
-    numbers = _Numbers(rules, reading, data, widen, rows * claim.walks)
+    numbers = _Numbers(rules, reading, data, widen, rows * claim.walks, sums)
     built = numbers.problem()
     tested = not isinstance(built, str) and numbers.tested()
     if "problem_too_large" in numbers.reasons:  # a derivative can be past a limit when the equations are not
@@ -1569,12 +1827,18 @@ def check_decision(
 
 
 def checker_questions(
-    rules: Rules, claim_id: str, rows: Mapping[str, Sequence[Mapping[str, str]]], decision: Mapping[str, Any]
+    rules: Rules,
+    claim_id: str,
+    rows: Mapping[str, Sequence[Mapping[str, str]]],
+    decision: Mapping[str, Any],
+    *,
+    folded: bool = False,
 ) -> Iterator[bytes]:
     """Yield one line for the checker in lean/ for each certificate of a decision, wider runs included.
 
-    decision is one that check_decision accepts for rows; lean/README.md gives the line's form. Raises as
-    build_problem. No side effects.
+    decision is one that check_decision accepts for rows; lean/README.md gives the line's form. Counts and
+    unweighted sums of exact cells are sent as rows for the checker to work out. With folded, they are part of the
+    constants instead, for callers that seal the lines in their evidence. Raises as build_problem. No side effects.
     """
 
     def text(number: Fraction | None) -> str | None:
@@ -1583,11 +1847,18 @@ def checker_questions(
     def terms(pairs: tuple[tuple[int, Fraction], ...]) -> list[tuple[int, str | None]]:
         return [(number, text(factor)) for number, factor in pairs]
 
+    claim = _claim_of(rules, claim_id)
+    data = _sorted_rows(rules, rows)
+    readings = {reading.id: reading for reading in claim.readings}
+    seen: dict[str, str] = {}
     for entry in decision["readings"]:
         for widen, part in ((1, entry), (2, entry["wider"])):
             if part is None or part["certificate"] is None:
                 continue
-            built = build_problem(rules, claim_id, entry["id"], rows, widen=widen)
+            if entry["id"] not in readings:
+                raise _not_declared("reading", entry["id"])
+            sums: list[list[tuple[Fraction, _Term]]] | None = None if folded else []
+            built = _problem(rules, claim, readings[entry["id"]], data, widen, seen, sums)[0]
             assert isinstance(built, Problem)  # no certificate stands without one
             problem = {
                 "values": [(text(value.low), text(value.high), value.whole) for value in built.values],
@@ -1605,6 +1876,7 @@ def checker_questions(
                     "certificate": expand_certificate(part["certificate"]),
                     "max_cases": _MAX_CASES,
                     "max_splits": _MAX_CASES,
+                    **(_rows_line(rules, data, sums) if sums and any(sums) else {}),
                 }
             )
 

@@ -26,6 +26,7 @@
         "description": {"$ref": "#/$defs/text"},
         "key": {"type": "array", "items": {"$ref": "#/$defs/id"}},
         "row_unit": {"$ref": "#/$defs/text"},
+        "tested_by": {"$ref": "#/$defs/slug"},
         "fields": {"type": "array", "items": {"$ref": "#/$defs/field"}}
       },
       "if": {"required": ["role"], "properties": {"role": {"const": "record"}}},
@@ -192,11 +193,29 @@
         "field": {"$ref": "#/$defs/ref"},
         "keep": {"$ref": "#/$defs/texts", "minItems": 1},
         "drop": {"$ref": "#/$defs/texts"},
-        "present": {"const": true}
+        "present": {"const": true},
+        "minus": {"$ref": "#/$defs/ref"},
+        "at_least": {"$ref": "#/$defs/rational"},
+        "at_most": {"$ref": "#/$defs/rational"}
       },
       "oneOf": [
-        {"required": ["keep"], "not": {"required": ["present"]}},
-        {"required": ["present"], "not": {"anyOf": [{"required": ["keep"]}, {"required": ["drop"]}]}}
+        {
+          "required": ["keep"],
+          "not": {"anyOf": [
+            {"required": ["present"]}, {"required": ["minus"]}, {"required": ["at_least"]}, {"required": ["at_most"]}
+          ]}
+        },
+        {
+          "required": ["present"],
+          "not": {"anyOf": [
+            {"required": ["keep"]}, {"required": ["drop"]}, {"required": ["minus"]}, {"required": ["at_least"]},
+            {"required": ["at_most"]}
+          ]}
+        },
+        {
+          "anyOf": [{"required": ["at_least"]}, {"required": ["at_most"]}],
+          "not": {"anyOf": [{"required": ["keep"]}, {"required": ["drop"]}, {"required": ["present"]}]}
+        }
       ]
     }
   }

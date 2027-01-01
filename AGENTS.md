@@ -129,6 +129,7 @@ Run one file or one test while developing: `uv run --no-sync pytest -q tests/tes
 | regression | `tests/test_regression.py` |
 | publication | `tests/test_publication.py` |
 | replay kits | `tests/test_replaykit.py` |
+| `tested_by` join gate | `tests/test_joins.py` |
 | promotion gate | `tests/test_can_promote.py` |
 | contradiction review and selection | `tests/test_review.py`, `tests/test_review_selection.py` |
 | corrections and restricted material | `tests/test_corrections.py`, `tests/test_restricted.py` |

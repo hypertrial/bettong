@@ -529,6 +529,26 @@ def _uncovered(
                 yield f"no case with code {at} of {table}.{name} in a row"
         if not texts - named - missing:
             yield f"no case with a row whose {table}.{name} is a text that no filter names"
+    ranges = {
+        (item.table, *bounds)
+        for reading in claim.readings
+        for _, terms in reading.equations
+        for _, term in terms
+        for item in (term, *term.times)
+        for bounds in item.ranges
+    }
+    for at, (table, name, minus, low, high) in enumerate(sorted(ranges, key=str), 1):
+        sides = set()
+        for row in rows(table):
+            fields = rules.tables[table].fields
+            found_ = [None if row[n] in fields[n].missing else _number(row[n]) for n in (name, minus) if n]
+            numbers = [number for number in found_ if number is not None]
+            if len(numbers) == len(found_):
+                value = numbers[0] - (numbers[1] if minus else 0)
+                sides.add((low is None or low <= value) and (high is None or value <= high))
+        for side, word in ((True, "inside"), (False, "outside")):
+            if side not in sides:
+                yield f"no case with a row {word} range filter {at}, on {table}.{name}"
     ends: dict[tuple[str, str, str], list[tuple[Fraction, tuple[str, Any]]]] = {}
     for reading in claim.readings:
         for (table, name), radius in sorted(reading.radius.items()):
@@ -556,7 +576,8 @@ def missing_cases(
     doubled; any contradiction will do where no radius moves a number, or the example says "no_near_miss" for it. A
     "lab" claim needs a case of verdict SAT and one of UNSAT, two such with the same records and a published number
     one unit of its last printed place apart. Each claim needs every missing code of every field it uses;
-    for each filter every code it names and a text it does not name; and for each min or max of a field with a radius
+    for each code filter every code it names and a text it does not name; for each range filter a row inside and one outside;
+    and for each min or max of a field with a radius
     a number within its radius of it. Codes are numbered in sorted order. numbers as in check_example.
     Raises ValidationError as check_example. No side effects.
     """

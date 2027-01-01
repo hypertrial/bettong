@@ -166,7 +166,8 @@ def can_promote(
     - attestation_missing, not_verifier, attestation_incomplete (lacks one of STATEMENTS, second_reader_agrees
       among them). An attestation is needed even when
       requires_verifier_attestation is false, because nothing may be promoted without one.
-    Contradictory units never fail a gate. No side effects.
+    Contradictory units never fail a gate, with one exception: a SAT total is blocked (join_contradicted) when a
+    unit it sums is contradictory. No side effects.
 
     One thing is raised instead: what stops the reading of the packs without judging them, such as a pack that is
     missing or damaged, or a budget that runs out, as iterating evidence raises it.

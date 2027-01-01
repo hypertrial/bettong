@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from bettong import native
-from bettong.audit import Checked, ReaderCounts, gate_failures, recount
+from bettong.audit import Checked, Joins, ReaderCounts, gate_failures, recount
 from bettong.canonical import (
     canonical_json_bytes,
     digest_of,
@@ -76,6 +76,9 @@ class KitResult:
     or why there was none. The kit holds the hashes of the program's files (in contract.json), not the program,
     and nothing here runs it.
 
+    join_failures holds join_undecided and join_contradicted where a tested_by table fails them. Only a kit without
+    an attested manifest can hold one, and fully_replayed says nothing about it.
+
     claim_digest and status are those of the kit's manifest, or None without one. They say what the evidence is
     bound to, and the replay does not vouch for it: anyone can make a kit that replays. To know that it is the
     published claim, compare both with the publication or the ledger.
@@ -94,6 +97,7 @@ class KitResult:
     history_checked: bool
     private: bool = False
     replay_engine: str | None = None
+    join_failures: tuple[str, ...] = ()
 
     @property
     def fully_replayed(self) -> bool:
@@ -240,7 +244,8 @@ def verify_replay_kit(
     """Check a kit using its folder and replay every evidence record.
 
     trusted_digest is an independently obtained claim digest. Required for native column kits.
-    Raises ValidationError (trusted_digest_mismatch) for an absent required or incorrect digest.
+    Raises ValidationError (trusted_digest_mismatch) for an absent required or incorrect digest, and (join_mismatch)
+    when a tested_by table does not hold exactly the tested rows, with or without a manifest.
 
     Memory: this process holds the records of one pack at a time and, with workers, what is kept of the records of
     the packs that wait their turn (at most 2 * workers). Each worker holds one pack too. workers=1 limits it to
@@ -306,7 +311,7 @@ def _verify(
     trusted_edition: str | None = None,
 ) -> KitResult:
     documents, digests = _read_kit(kit_dir)
-    contract, audit, manifest, claims = _check_content(kit_dir, documents, digests, workers)
+    contract, audit, manifest, claims, join_failures = _check_content(kit_dir, documents, digests, workers)
     replay_engine = None
     if trusted_digest is not None or native.active(contract):
         if not trusted_digest or not manifest or trusted_digest != manifest["claim_digest"]:
@@ -391,6 +396,7 @@ def _verify(
         history_checked=False,
         private=audit["restricted"],
         replay_engine=replay_engine.sha256 if replay_engine else None,
+        join_failures=join_failures,
     )
 
 
@@ -491,9 +497,9 @@ def _find_files(kit_dir: Path) -> set[str]:
 
 def _check_content(
     folder: Path, files: Mapping[str, bytes], digests: Mapping[str, str], workers: Workers
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, dict[str, dict[str, Any]]]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, dict[str, dict[str, Any]], tuple[str, ...]]:
     """Check that the kit's documents and the packs in folder are valid and agree. Return the contract, the
-    audit, the manifest and the counts of each claim, recounted from the packs.
+    audit, the manifest, the counts of each claim, recounted from the packs, and the join gates that fail.
     """
     for name, data in files.items():
         if len(data) > MAX_LINE_BYTES:
@@ -560,7 +566,10 @@ def _check_content(
 
     try:
         reader_counts = ReaderCounts(contract)
-        claims = recount(contract, checked(), audit["frame"]["expected"], reader_counts=reader_counts)
+        joins = Joins(contract)
+        claims = recount(
+            contract, checked(), audit["frame"]["expected"], reader_counts=reader_counts, joins=joins
+        )
     except ValidationError as error:
         if error.code not in ("evidence_mismatch", "out_of_frame"):
             raise
@@ -569,13 +578,14 @@ def _check_content(
         raise _refused("kit_audit_mismatch", "the audit verdict totals do not match its packs")
     if headline.claims != audit["headline"]["claims"]:
         raise _refused("kit_audit_mismatch", "the audit headline does not match its packs")
-    failed = sorted(
-        {failure["code"] for failure in gate_failures(audit, contract, claims, reader_counts=reader_counts)}
-    )
+    gates = gate_failures(audit, contract, claims, reader_counts=reader_counts, joins=joins)
+    failed = sorted({failure["code"] for failure in gates})
     if contract["mode"] == "exploratory":
         failed.append("exploratory_not_promotable")
     if "count_mismatch" in failed:
         raise _refused("kit_audit_mismatch", "the audit's counts do not match its packs")
+    if "join_mismatch" in failed:
+        raise _refused("join_mismatch", "a tested_by table does not hold exactly the tested rows")
     if "audit_mismatch" in failed:
         raise _refused("audit_mismatch", "the second reader's counts in the audit do not fit its claims")
     if "contract_mismatch" in failed:
@@ -584,6 +594,7 @@ def _check_content(
             "the audit's frame, second reader, documents or worked example do not match the contract",
         )
 
+    join_failures = tuple(code for code in failed if code.startswith("join_"))
     if manifest is not None:
         validate_manifest(manifest, contract=contract, evidence=packs, audit=audit)
         if failed and (attestation is not None or manifest["status"] in _QUALIFIED):
@@ -603,7 +614,7 @@ def _check_content(
     if attestation is None:
         if manifest is not None and manifest["attestation"] is not None:
             raise _refused("kit_missing_file", "the manifest names an attestation that the kit lacks")
-        return contract, audit, manifest, claims
+        return contract, audit, manifest, claims, join_failures
     if manifest is None:
         raise _refused("kit_missing_file", "the kit has an attestation but not the manifest it is about")
     verify_attestation(
@@ -615,7 +626,7 @@ def _check_content(
         raise _refused("attestation_mismatch", "the attestation and manifest have different review totals")
     if manifest["attestation"] not in (None, digest_of(attestation)):
         raise _refused("attestation_mismatch", "the manifest names another attestation")
-    return contract, audit, manifest, claims
+    return contract, audit, manifest, claims, join_failures
 
 
 def _source_key(source: Mapping[str, Any]) -> tuple[str, str, str]:

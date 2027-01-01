@@ -755,6 +755,10 @@ _ENTRIES.update(
             "An evidence record exceeds the supported size limit.",
             "Inspect the record and declared unit boundaries before rebuilding evidence.",
         ),
+        "checker_rows_unsupported": (
+            "The independent re-decider does not accept lines that carry a unit's rows.",
+            "Pin the checker that comes with this version of Bettong in a new contract version.",
+        ),
         "redecider_failed": (
             "The independent re-decider failed to provide a usable answer.",
             "Inspect the declared independent command, timeout and failure details.",
@@ -1138,6 +1142,56 @@ _ENTRIES.update(
 _ENTRIES["unknown_schema"] = (
     "The requested schema is not recognized.",
     "Choose a schema supported by this Bettong release.",
+)
+
+
+_ENTRIES["tested_by_not_record"] = (
+    "Only a record table may be tested by a claim.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_claim"] = (
+    "The claim named by tested_by does not exist.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_self"] = (
+    "The claim named by tested_by uses the table itself.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_reported"] = (
+    "The claim named by tested_by does not use exactly one reported table.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_fields"] = (
+    "The tested table and the published table of the named claim declare different fields.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_filtered"] = (
+    "A claim picks rows of a tested table by a code or a number.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_unpinned"] = (
+    "The named claim does not fix a number of the tested table exactly in every reading, or its checker is not given it.",
+    "Correct the link or the claim it names.",
+)
+_ENTRIES["tested_by_unsupported"] = (
+    "The compiled route does not take a tested_by table.",
+    "Use the ordinary route.",
+)
+_ENTRIES["join_mismatch"] = (
+    "A tested table does not hold exactly the rows that the member units tested.",
+    "Check the reader, and the unit names of members and totals. Do not rely on the total.",
+)
+_ENTRIES["join_undecided"] = (
+    "A compatible total rests on a member unit that is undecided, or whose checker did not recompute its number as reported.",
+    "Decide the member units before relying on the total.",
+)
+_ENTRIES["join_contradicted"] = (
+    "A compatible total rests on a member unit that is contradicted.",
+    "Do not rely on the total: a value it sums is wrong.",
+)
+_ENTRIES["join_unchecked"] = (
+    "The rows of a tested table were not compared, because the packs were not read.",
+    "Check the audit with its evidence packs.",
 )
 
 

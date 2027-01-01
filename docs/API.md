@@ -185,6 +185,11 @@ exploratory contract into a frozen one, which may not. Loading reads none of the
 source holds and what is checked, and have the shapes of the `rules` schema. A claim with `check` `lab` lists in
 `fields` the `table.field` references it uses, each once, at least one of them a number field of a reported table.
 The tables of a claim follow from its fields, or, for a `linear` claim, which gives no `fields`, from its readings.
+A record table may give `tested_by`, a claim id (see `docs/RULES.md`); a link that does not hold up is
+`tested_by_not_record`, `tested_by_claim`, `tested_by_self`, `tested_by_reported`, `tested_by_fields`,
+`tested_by_filtered`, `tested_by_unpinned` or `tested_by_unsupported`. The named claim may be `lab`: the rows summed then
+hold exactly the numbers that the study's checker tested, the published total relates to their sum as the total claim's
+own relation and tolerance say, it rests on `lab` verdicts, and the Lean checker covers only the total claim's arithmetic.
 An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. So is a rule over a cap: 16
 readings in a claim, 100 terms in a reading, 8 factors in a term, 8 key columns in a table, 200 characters in a number
 written in a rule, 1024 bits (about 300 digits) for the common denominator of the numbers written in one reading, and
@@ -335,7 +340,8 @@ collected: `object_corrupt`, and any error from iterating `evidence` that is no 
 pack or a spent budget. Codes include `publish_disabled`, `exploratory_not_promotable`,
 `claim_coverage_below_minimum`, `missing_units`, `blocked_units`, `inconclusive_overrun`, `golden_regression`,
 `negative_control_failed`, `attestation_missing`, `not_verifier`, `attestation_incomplete` and `contract_mismatch`.
-Contradictory units never fail a gate. It does not check the ledger, the session separation or the budgets;
+Contradictory units never fail a gate, with one exception: a `SAT` total is blocked (`join_contradicted`) when a
+unit it sums is contradictory. It does not check the ledger, the session separation or the budgets;
 `promote_publication` does. No side effects.
 
 Coverage is held by each claim on its own: the counts for a claim must have at least one decided unit and
@@ -697,6 +703,10 @@ Hard-fails an audit that does not cover its frame, or in which a claim has no de
 `count_mismatch`, `contract_mismatch` or `claim_coverage_below_minimum`. The last one names the claims. No side
 effects.
 
+A record table with `tested_by` adds gates to `can_promote` and the phases that use it: `join_mismatch`,
+`join_undecided` and `join_contradicted` (see `docs/RULES.md`), and `join_unchecked` where a report is judged without
+its packs. `check_coverage` does not compare the rows.
+
 ## bettong.publication
 
 ### `FormatterAdapter`
@@ -843,7 +853,7 @@ nothing to a claim. With an attestation, or a manifest that is attested, promote
 an exploratory contract is `kit_not_qualified`. Raises `ValidationError` `kit_too_large`, `kit_path_unsafe`,
 `kit_sums_invalid`, `kit_missing_file`, `kit_unlisted_file`, `kit_digest_mismatch`, `invalid_json`,
 `contract_mismatch`, `kit_audit_mismatch`, `audit_mismatch` (the second reader's counts, with or without a manifest),
-`duplicate_unit`, `kit_not_qualified`, `kit_source_uncited`,
+`duplicate_unit`, `join_mismatch` (with or without a manifest), `kit_not_qualified`, `kit_source_uncited`,
 `source_invalid` or `attestation_mismatch`, and the codes of the validators it calls. Raises `PreconditionError`
 `file_missing` or `file_unreadable`. No side effects.
 
@@ -869,6 +879,8 @@ KitResult(
     headline: dict[str, Any],
     history_checked: bool,
     private: bool = False,
+    replay_engine: str | None = None,
+    join_failures: tuple[str, ...] = (),
 ) -> None
 KitResult.fully_replayed -> bool   # property
 ```
@@ -880,6 +892,8 @@ kit needs no solver, so it cannot check them. Qualification and attestation deci
 `claim_id`, `unit_ref`, `digest`, `recorded` (the verdict the record holds), `status`, `verdict` and `detail`.
 `blocking` is the first record that holds SAT or UNSAT and was not verified, in the same form, or None.
 `fully_replayed` is True only when at least one record was verified and there is no blocking one.
+`join_failures` holds `join_undecided` and `join_contradicted` where a kit without an attested manifest fails them;
+`fully_replayed` says nothing about them.
 
 `headline` is recounted from the records; `history_checked` is false. The kit has no ledger history, so late,
 dropped, added and removed readings or units, changed data and earlier counts are as stated, not checked.
@@ -1617,7 +1631,9 @@ and of every golden unit and worked case of a `linear` claim, also goes to the p
 reads one JSON line for each and answers `true` or `false`, as `lean/` (`bettong-check`) does: no adapter, one process
 for a pack of records, within the command's `timeout_seconds`. `solver_calls` is charged one for each such record
 before the first call. A certificate it does not accept is `verdict_mismatch`, a program that cannot start
-`redecider_missing`, and another exit status, a time-out or anything but one answer for each line `redecider_failed`. This
+`redecider_missing`, and another exit status, a time-out or anything but one answer for each line `redecider_failed`. A
+line may carry the unit's rows (`lean/README.md`); a process that gets one is first given a known true line of that kind,
+and unless it answers `true` the error is `checker_rows_unsupported`: pin the checker of this version of Bettong. This
 program and a lab's re-decider get at most the runtime left; a time-out so shortened is `budget_exceeded`.
 The golden run checks exactly the pairs of `regression.expected`: a unit of the
 golden file that no claim lists is `unexpected_unit`. The same gates apply again in `attest_publication` and, except
@@ -1965,7 +1981,9 @@ left untouched. `next_action` tells the agent what to do next.
 `bettong compile CONTRACT --json` validates the declaration and prints its plan version, SHA-256,
 claim IDs, routes, reasons and pair limits. It opens no source data and starts no reader or solver.
 The development compiler accepts declared linear claims. It refuses lab callbacks with
-`lab_claim_unsupported` and invalid or out-of-range slow limits with `slow_limit_invalid`.
+`lab_claim_unsupported`, numeric `where` filters (`at_least`, `at_most`) with `range_filter_unsupported`, a `tested_by` table with
+`tested_by_unsupported`, and invalid
+or out-of-range slow limits with `slow_limit_invalid`.
 A claim with joint equations, uncertain whole numbers, unbounded unknowns or potentially shared
 extrema takes the slow route. The default is 100,000 pairs per slow claim. Set the claim's
 integer limit in `extensions.x_slow_pair_limits` up to 1,000,000. Compilation alone authorizes no decisions.

@@ -2,16 +2,19 @@
 
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from fractions import Fraction
 from itertools import pairwise
-from typing import Any
+from typing import Any, Literal
 
+from bettong.canonical import digest_of
 from bettong.contracts import contract_content_sha256
 from bettong.documents import compile_contract
 from bettong.errors import BettongError, ValidationError
 from bettong.evidence import checked_packs
 from bettong.exact import parse_rational
 from bettong.headline import Headline
+from bettong.rules import tested_numbers
 from bettong.schemas import validate_instance
 from bettong.second import listed_sha256
 
@@ -66,19 +69,154 @@ class ReaderCounts:
                     self.excluded[key, table] += 1
 
 
+class Joins:
+    """Hold every row of each "tested_by" table against the rows that its member claim tested.
+
+    A member unit belongs to the unit of the total claim whose unit_ref, followed by "/", starts its own. Per link,
+    one digest for each member unit and for each joined row is kept. The result does not depend on the order of the
+    records.
+    """
+
+    def __init__(self, contract: Mapping[str, Any]):
+        self.links: list[_Link] = []
+        linked = [table for table in contract["tables"] if "tested_by" in table]
+        if not linked:
+            return
+        rules = compile_contract(contract)
+        for table in linked:
+            member = table["tested_by"]
+            (reported,) = (name for name in rules.claim_tables(member) if rules.tables[name].reported)
+            # A "linear" member pins its numbers by its readings; a "lab" member's record has to show them, under
+            # "table.field", or under "field" when no other table of its fields has one of that name.
+            claim = rules.claims[member]
+            numbers = tuple(
+                (
+                    name,
+                    (f"{reported}.{name}",)
+                    if any(other != reported and field == name for other, field in claim.fields)
+                    else (f"{reported}.{name}", name),
+                    rules.tables[reported].fields[name].missing,
+                )
+                for name in (() if claim.readings else sorted(tested_numbers(rules, table["id"])))
+            )
+            self.links += [
+                _Link(total, table["id"], member, reported, numbers)
+                for total, claim in rules.claims.items()
+                if table["id"] in claim.tables
+            ]
+
+    def add(self, claim_id: str, record: Mapping[str, Any]) -> None:
+        unit = record["subject"]["ref"]
+        for link in self.links:
+            if claim_id == link.member:
+                rows = record["rows"].get(link.reported, ())
+                digest = _row_digest(rows[0]) if len(rows) == 1 else None
+                link.odd += digest is None
+                verdict = record["verdict"]
+                # A matched joined row has the values of this row: both have one digest.
+                if (
+                    verdict == "SAT"
+                    and len(rows) == 1
+                    and not all(
+                        _recomputed_as_row(record["recomputed"], keys, rows[0]["values"][name], missing)
+                        for name, keys, missing in link.numbers
+                    )
+                ):
+                    verdict = "UNKNOWN"
+                link.members[unit] = digest, verdict
+            elif claim_id == link.total:
+                held = [_row_digest(row) for row in record["rows"].get(link.table, ())]
+                link.repeated += len(held) - len(set(held))
+                link.totals[unit] = set(held), record["verdict"] == "SAT"
+
+    def failures(self) -> list[dict[str, str]]:
+        failures = []
+        for link in self.links:
+            name = f"table {link.table!r} of claim {link.total!r}, tested by claim {link.member!r}"
+            digests = [digest for digest, _ in link.members.values() if digest is not None]
+            shared = len(digests) - len(set(digests))
+            matched: set[tuple[str, str]] = set()  # (total unit, row digest)
+            orphans = absent = 0
+            under_sat = []
+            for unit, (digest, verdict) in link.members.items():
+                owners = [
+                    unit[:at] for at, mark in enumerate(unit) if mark == "/" and unit[:at] in link.totals
+                ]
+                if len(owners) != 1:
+                    orphans += 1
+                elif digest is not None:
+                    rows, sat = link.totals[owners[0]]
+                    if digest not in rows:
+                        absent += 1
+                        continue
+                    matched.add((owners[0], digest))
+                    if sat:
+                        under_sat.append(verdict)
+            unmatched = sum(len(rows) for rows, _ in link.totals.values()) - len(matched)
+            if unmatched or absent or orphans or shared or link.repeated or link.odd:
+                action = (
+                    f"Make {name}, hold exactly the tested rows: {unmatched} rows match no member of their unit, "
+                    f"{link.repeated} rows are repeated, {shared} member units repeat a row, {absent} member rows "
+                    f"are absent, {orphans} member units are under no unit or several of the total and "
+                    f"{link.odd} do not hold one row."
+                )
+                failures.append({"code": "join_mismatch", "next_action": action})
+                continue
+            if undecided := sum(found not in ("SAT", "UNSAT") for found in under_sat):
+                action = f"Decide the members of {name}: {undecided} are undecided under a compatible total."
+                failures.append({"code": "join_undecided", "next_action": action})
+            if contradicted := under_sat.count("UNSAT"):
+                action = f"Do not rely on {name}: {contradicted} members are contradicted under a compatible total."
+                failures.append({"code": "join_contradicted", "next_action": action})
+        return failures
+
+
+def _recomputed_as_row(
+    recomputed: Mapping[str, Any], keys: tuple[str, ...], text: str, missing: frozenset[str]
+) -> bool:
+    """Whether a "lab" record recomputed the number that its row holds as text, under one of keys, and every value
+    it gives under them is exactly that number.
+    """
+    found = [recomputed[key] for key in keys if key in recomputed]
+    try:
+        held = parse_rational(text)
+        return text not in missing and bool(found) and all(parse_rational(value) == held for value in found)
+    except ValidationError:  # null or not a number
+        return False
+
+
+@dataclass
+class _Link:
+    total: str
+    table: str
+    member: str
+    reported: str
+    numbers: tuple[tuple[str, tuple[str, ...], frozenset[str]], ...]  # name, keys, missing codes
+    members: dict[str, tuple[str | None, str]] = field(default_factory=dict)  # unit: row digest, verdict
+    totals: dict[str, tuple[set[str], bool]] = field(default_factory=dict)  # unit: row digests, whether SAT
+    repeated: int = 0
+    odd: int = 0
+
+
+def _row_digest(row: Mapping[str, Any]) -> str:
+    return digest_of([row["source_sha256"], row["ref"], row["values"]])  # the text, never its numbers
+
+
 def recount(
     contract: Mapping[str, Any],
     packs: Checked,
     expected: Mapping[str, int],
     *,
     reader_counts: ReaderCounts | None = None,
+    joins: Joins | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return the eight counts of each claim of contract, in the contract's order, counted from the packs.
 
     packs are those of checked_packs, and expected the number of pairs each claim has to cover. Each record counts
     once under COUNT_FOR. missing is expected less the records, negative when there are more records than that.
     Each claim also has "check", the contract's "linear" or "lab": whose word its verdicts are.
-    If supplied, reader_counts counts decisive lab outputs before filtering out late readings.
+    If supplied, reader_counts counts decisive lab outputs before filtering out late readings, and joins is fed
+    every record, whose rows it needs.
     Raises ValidationError (out_of_frame: a pack of a claim that the contract does not have) and the errors of
     checked_packs. No side effects.
     """
@@ -93,6 +231,8 @@ def recount(
         for record in records:
             if reader_counts is not None:
                 reader_counts.add(entry["claim_id"], record)
+            if joins is not None:
+                joins.add(entry["claim_id"], record)
             counts[COUNT_FOR[record["verdict"]]] += 1
             counts["processed"] += 1
     for claim_id, counts in claims.items():
@@ -249,14 +389,18 @@ def audit_failures(
     without judging them (object_corrupt, and any error that is no ValidationError) passes through. No side effects.
     """
     try:
-        packs = checked_packs(evidence, contract=contract, listed=audit["packs"], need="counts")
+        joins = Joins(contract)
+        need: Literal["records", "counts"] = "records" if joins.links else "counts"  # a join reads the rows
+        packs = checked_packs(evidence, contract=contract, listed=audit["packs"], need=need)
         reader_counts = ReaderCounts(contract)
-        claims = recount(contract, packs, audit["frame"]["expected"], reader_counts=reader_counts)
+        claims = recount(
+            contract, packs, audit["frame"]["expected"], reader_counts=reader_counts, joins=joins
+        )
     except ValidationError as error:
         if error.code == "object_corrupt":  # a damaged store is no finding about the evidence
             raise
         return [failure_from(error)]
-    return gate_failures(audit, contract, claims, reader_counts=reader_counts)
+    return gate_failures(audit, contract, claims, reader_counts=reader_counts, joins=joins)
 
 
 def gate_failures(
@@ -266,6 +410,7 @@ def gate_failures(
     *,
     reader_counts: ReaderCounts | None = None,
     readers_checked: bool = True,
+    joins: Joins | None = None,
 ) -> list[dict[str, str]]:
     """Return what audit_failures returns, given claims as recount counted them from the audit's packs.
 
@@ -275,8 +420,11 @@ def gate_failures(
     reason it gives, or the digest of its files, its tables, the expected pairs of each claim and the "lab" claims,
     and for documents or an example that are not the contract's;
     audit_mismatch, for its counts of rows and verdicts that the claims cannot have; and second_reader_undecided
-    (unless the contract is exploratory) when a "lab" pair was decided by one reader only. Contradictory units
-    never fail a gate. No side effects.
+    (unless the contract is exploratory) when a "lab" pair was decided by one reader only.
+
+    A contract with a "tested_by" table also has join_mismatch, join_undecided and join_contradicted, from joins,
+    which recount fed; without joins it has join_unchecked, unless readers_checked is False, which only a caller
+    that fails anyway passes. Contradictory units never fail a gate, except as join_contradicted. No side effects.
     """
     counts = _total(claims)
     failures = [failure_from(problem) for problem in _coverage_problems(audit, contract, claims)]
@@ -298,6 +446,11 @@ def gate_failures(
         failures.append({"code": "contract_mismatch", "next_action": action})
     if all(failure["code"] != "count_mismatch" for failure in failures):  # else its pairs say nothing
         failures += _second_failures(audit["second_reader"], contract, claims, reader_counts, readers_checked)
+    if joins is not None:
+        failures += joins.failures()
+    elif readers_checked and any("tested_by" in table for table in contract["tables"]):
+        action = "Check the audit with its packs: the rows of a tested_by table were not compared."
+        failures.append({"code": "join_unchecked", "next_action": action})
     if any(found["missing"] > 0 for found in claims.values()) or not counts["processed"]:
         failures.append(
             {

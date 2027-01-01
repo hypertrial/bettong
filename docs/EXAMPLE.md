@@ -58,7 +58,8 @@ objection stops the freeze.
 For each reading: one case that fits, and one that contradicts it but would fit with every limit doubled. With no limits
 any contradiction will do; if none can be that close, say why under `"no_near_miss": {claim: {reading: why}}`. Also:
 each missing code of each field the rule uses, including date and filter fields; a row with each code in `keep` or `drop` and one with
-a text in neither; for each `min` or `max` of a field with a limit, a number within that limit of it (of a whole field,
+a text in neither; for each `at_least`
+and `at_most` filter, a row inside it and one outside it; for each `min` or `max` of a field with a limit, a number within that limit of it (of a whole field,
 of the whole number just inside). A `lab` claim has no readings: give a `SAT` and an `UNSAT` case with the same records,
 their published numbers one apart in the last decimal place, and the missing codes. One case may serve several needs.
 

@@ -10,6 +10,7 @@ from test_rules import base, const, equation, over, plain, rules_for, use, with_
 from bettong.canonical import digest_of
 from bettong.errors import ValidationError
 from bettong.plan import check_frame, classify, compile_plan
+from bettong.wording import _Words
 
 
 @pytest.fixture
@@ -116,3 +117,25 @@ def test_compile_cli_explains_plan_without_reading_documents(
     assert envelope["data"]["claims"] == [
         {key: claim[key] for key in ("id", "route", "reason", "max_pairs")} for claim in expected["claims"]
     ]
+
+
+def test_a_number_filter_has_no_native_plan_and_is_told_in_words(contract: dict) -> None:
+    term = {
+        "count": "parcel",
+        "where": [{"field": "parcel.weight", "minus": "parcel.weight", "at_least": "0"}],
+    }
+    equation_ = contract["claims"][0]["readings"][0]["equations"][0]
+    weight = next(item for item in contract["tables"] if item["id"] == "parcel")
+    unit = next(item["unit"] for item in weight["fields"] if item["id"] == "weight")
+    equation_["right"].append({**term, "times": [{"constant": "0", "unit": f"{unit}/{weight['row_unit']}"}]})
+    contract["claims"][0]["readings"][0]["uses"]["parcel.weight"] = {"radius": {"constant": "0"}}
+    with pytest.raises(ValidationError) as error:
+        compile_plan(contract)
+    assert error.value.code == "range_filter_unsupported"
+    factor = {"count": "parcel", "where": term["where"]}
+    equation_["right"][-1] = {"constant": "0", "unit": f"{unit}/{weight['row_unit']}", "times": [factor]}
+    with pytest.raises(ValidationError) as error:
+        compile_plan(contract)
+    assert error.value.code == "range_filter_unsupported"
+    words = _Words(contract["tables"]).term(term, {})
+    assert any("at least 0, ends included" in line for line in words)

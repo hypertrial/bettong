@@ -301,7 +301,23 @@ def verify_records(
     routes = {claim["id"]: claim["route"] for claim in plan_for(contract)["claims"]}
     require(_evidence_only or checker is not None or "slow" not in routes.values(), "native_unsupported")
     require(len(decisions) == len(columns["frame"]))
-    questions = []
+    questions: list[bytes] = []
+    size, asked = 0, 0
+    if checker:
+        expected = contract["extensions"]["x_native"]["checker"]
+
+    def ask() -> None:
+        nonlocal size, asked
+        assert checker is not None
+        require(file_sha256(checker) == expected)
+        limit = min(60, remaining()) if remaining else 60
+        require(all(check_lines([str(checker.resolve())], limit, questions)))
+        if spent is not None:
+            spent.append(len(questions))
+        asked += len(questions)
+        questions.clear()
+        size = 0
+
     iterator = iter(records)
     for pair, result in zip(columns["frame"], decisions, strict=True):
         record = next(iterator, None)
@@ -355,20 +371,17 @@ def verify_records(
             )
             require(len(lines) == expected_questions, "native_sample_invalid")
             require(bool(lines) or result["verdict"] not in ("SAT", "UNSAT"))
-            questions.extend(lines)
+            for line in lines:
+                questions.append(line)
+                size += len(line)
+                if len(questions) == 128 or size >= 1 << 24:
+                    ask()
     require(next(iterator, None) is None)
     if checker:
-        expected = contract["extensions"]["x_native"]["checker"]
+        if questions:
+            ask()
         require(file_sha256(checker) == expected)
-        for start in range(0, len(questions), 128):
-            batch = questions[start : start + 128]
-            require(
-                all(check_lines([str(checker.resolve())], min(60, remaining()) if remaining else 60, batch))
-            )
-            if spent is not None:
-                spent.append(len(batch))
-        require(file_sha256(checker) == expected)
-    return len(questions)
+    return asked
 
 
 def verifier_salt() -> str:

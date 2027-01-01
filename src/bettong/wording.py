@@ -93,6 +93,18 @@ class _Words:
         lines = [head]
         for rule in term.get("where", ()):
             field = self.fields[rule["field"]]
+            if "at_least" in rule or "at_most" in rule:
+                value = self.number(rule["field"])
+                if "minus" in rule:
+                    value += f" less {self.number(rule['minus'])}"
+                ends = [
+                    f"{end.replace('_', ' ')} {rule[end]}" for end in ("at_least", "at_most") if end in rule
+                ]
+                lines.append(
+                    f"  only the rows where {value} is {' and '.join(ends)}, ends included; in a row the other "
+                    "filters pass, a missing code or a text that is no number there makes the reading UNKNOWN"
+                )
+                continue
             if "present" in rule:
                 lines.append(
                     f"  only the rows where {self.number(rule['field'])} has a value; a row with a missing code "
@@ -180,7 +192,8 @@ null) of each. copies_confirmed: the documents whose text copy you compared with
 
 rule, in the contract's own format:
 - each table: role ("reported" for the published row, else "record"), key (the fields that tell rows apart, [] for a
-  published row), row_unit (what one row is, as a unit), date_field (the field that dates a row) or undated_because;
+  published row), row_unit (what one row is, as a unit), date_field (the field that dates a row) or undated_because,
+  and tested_by, for a record table only: the claim whose units each test one of its rows, as their published row;
 - each field: kind ("number" or "text"), unit (a spelling from the list above), whole, min and max (only if a
   document states them), missing (the texts that mean no value, asked for text fields too: "" unless a document says
   that it is never empty);
@@ -192,8 +205,8 @@ rule, in the contract's own format:
   say nothing about rounding), unknowns (unit, whole, min, max) and
   equations: {"left": [term, ...], "is": "=" or "<=" or ">=", "right": [term, ...]}.
   A term is one of "field", "sum", "mean", "min", "max", "count", "unknown" or "constant" (with "unit"), and may
-  hold "where" (filters: "keep" and "drop", or "present"), "weight" and "times" (factors). Every code that the
-  documents name goes into "keep" or "drop".
+  hold "where" (filters: "keep" and "drop", "present", or "at_least" and "at_most" with an optional "minus"),
+  "weight" and "times" (factors). Every code that the documents name goes into "keep" or "drop".
   Write a number that the documents state as a constant, and "count" only where the number of rows varies. An average
   is "mean", not a sum divided by a count. Over exactly one row write "sum".
 
@@ -206,7 +219,8 @@ objections: what in the documents changes a claim and cannot be said with these 
 cases, worked out by hand from your own rule: for each reading one that fits and one that contradicts it but would
 fit at twice the limits (any contradiction where there are no limits, or say why under "no_near_miss"); for each
 missing code of a field used, including dates, one with it; for each filter a row with each code that it keeps or drops and
-one with a text that it does not name; for each min or max of a field with a limit, one number within its limit of
+one with a text that it does not name; for each "at_least" and "at_most" filter a row inside it and one outside it;
+for each min or max of a field with a limit, one number within its limit of
 it. For a "lab" claim: one SAT and one UNSAT with the same records whose published numbers differ by one unit in the
 last printed place, and the codes as above.
 
@@ -291,7 +305,7 @@ def frame(contract_part: Mapping[str, Any]) -> dict[str, Any]:
 
     tables = [
         blank(
-            "role key row_unit date_field undated_because",
+            "role key row_unit date_field undated_because tested_by",
             id=table["id"],
             fields=[blank("kind unit whole min max missing", id=field["id"]) for field in table["fields"]],
         )
@@ -376,6 +390,19 @@ def in_words(contract_part: Mapping[str, Any], rules: Rules) -> str:
             line += dated
             if table in claim.get("expect", {}):
                 line += f". Expected: {words.expected(table, claim['expect'][table])}"
+            if "tested_by" in raw:
+                line += (
+                    f". Its rows, over all units of this claim, must be exactly the published rows that claim "
+                    f"{raw['tested_by']} tested, one for each of its units. A unit of that claim belongs to the unit "
+                    "of this one whose name, followed by /, starts its name"
+                )
+                if not rules.claims[raw["tested_by"]].readings:
+                    line += (
+                        f". The checker of the study decides the units of {raw['tested_by']}: the rows summed hold "
+                        "exactly the numbers that it tested, how a published total relates to their sum is what this "
+                        "claim's relations and tolerances say, it rests on their lab verdicts, and the Lean checker "
+                        "covers only this claim's arithmetic"
+                    )
             out.append(line)
         out.append("Missing codes of the fields used:")
         dates = [
