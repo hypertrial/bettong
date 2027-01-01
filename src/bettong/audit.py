@@ -86,9 +86,19 @@ class Joins:
         for table in linked:
             member = table["tested_by"]
             (reported,) = (name for name in rules.claim_tables(member) if rules.tables[name].reported)
-            # A "linear" member pins its numbers by its readings; a "lab" member's record has to show them.
-            lab = not rules.claims[member].readings
-            numbers = tuple(sorted(tested_numbers(rules, table["id"]))) if lab else ()
+            # A "linear" member pins its numbers by its readings; a "lab" member's record has to show them, under
+            # "table.field", or under "field" when no other table of its fields has one of that name.
+            claim = rules.claims[member]
+            numbers = tuple(
+                (
+                    name,
+                    (f"{reported}.{name}",)
+                    if any(other != reported and field == name for other, field in claim.fields)
+                    else (f"{reported}.{name}", name),
+                    rules.tables[reported].fields[name].missing,
+                )
+                for name in (() if claim.readings else sorted(tested_numbers(rules, table["id"])))
+            )
             self.links += [
                 _Link(total, table["id"], member, reported, numbers)
                 for total, claim in rules.claims.items()
@@ -103,8 +113,14 @@ class Joins:
                 digest = _row_digest(rows[0]) if len(rows) == 1 else None
                 link.odd += digest is None
                 verdict = record["verdict"]
-                if verdict == "SAT" and not all(
-                    _recomputed_as_reported(record, link.reported, name) for name in link.numbers
+                # A matched joined row has the values of this row: both have one digest.
+                if (
+                    verdict == "SAT"
+                    and len(rows) == 1
+                    and not all(
+                        _recomputed_as_row(record["recomputed"], keys, rows[0]["values"][name], missing)
+                        for name, keys, missing in link.numbers
+                    )
                 ):
                     verdict = "UNKNOWN"
                 link.members[unit] = digest, verdict
@@ -155,14 +171,16 @@ class Joins:
         return failures
 
 
-def _recomputed_as_reported(record: Mapping[str, Any], table: str, name: str) -> bool:
-    """Whether a "lab" record recomputed a published number, under "table.field" or "field", and every value it
-    gives under these names is exactly the reported one.
+def _recomputed_as_row(
+    recomputed: Mapping[str, Any], keys: tuple[str, ...], text: str, missing: frozenset[str]
+) -> bool:
+    """Whether a "lab" record recomputed the number that its row holds as text, under one of keys, and every value
+    it gives under them is exactly that number.
     """
-    found = [record["recomputed"][key] for key in (f"{table}.{name}", name) if key in record["recomputed"]]
+    found = [recomputed[key] for key in keys if key in recomputed]
     try:
-        published = parse_rational(record["reported"].get(f"{table}.{name}"))
-        return bool(found) and all(parse_rational(value) == published for value in found)
+        held = parse_rational(text)
+        return text not in missing and bool(found) and all(parse_rational(value) == held for value in found)
     except ValidationError:  # null or not a number
         return False
 
@@ -173,7 +191,7 @@ class _Link:
     table: str
     member: str
     reported: str
-    numbers: tuple[str, ...]
+    numbers: tuple[tuple[str, tuple[str, ...], frozenset[str]], ...]  # name, keys, missing codes
     members: dict[str, tuple[str | None, str]] = field(default_factory=dict)  # unit: row digest, verdict
     totals: dict[str, tuple[set[str], bool]] = field(default_factory=dict)  # unit: row digests, whether SAT
     repeated: int = 0

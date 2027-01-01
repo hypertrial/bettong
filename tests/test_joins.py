@@ -335,18 +335,18 @@ def test_can_promote_is_blocked_by_each_join_code(parcels: str | None, joined: s
     assert not result.passed and code in [f["code"] for f in result.failures]
 
 
-def promotable() -> dict[str, Any]:
+def promotable(doc: dict[str, Any] | None = None) -> dict[str, Any]:
     """The contract as one that can be promoted: frozen, with a manual, an example and a second reader."""
-    doc = contract()
+    doc = contract() if doc is None else doc
     doc["documents"] = [
         {"id": "manual", "title": "manual", "file": "m.md", "sha256": SHA, "from": None, "to": None}
         | {"text": "m.txt", "text_sha256": SHA, "open_because": "No later edition."}
     ]
     for claim in doc["claims"]:
         claim["undated_because"] = "Synthetic crates have no dates."
-        claim["readings"][0]["cites"] = [
-            {"document": "manual", "place": "1", "quote": "the late parcels are counted"}
-        ]
+        cited = [{"document": "manual", "place": "1", "quote": "the late parcels are counted"}]
+        for holder in claim.get("readings", [claim])[:1]:
+            holder["cites"] = cited
     doc["mode"] = "frozen"
     doc["example"] = dict(STAND_IN)
     doc["regression"]["expected"] = {c["id"]: {"golden": "SAT"} for c in doc["claims"]}
@@ -692,12 +692,15 @@ def lab_records(
     recomputed: dict[str, str | None] | None = None,
     parcels: str = "2",
 ) -> list[dict[str, Any]]:
-    """As records, with crates that a checker decides. parcels and recomputed are those of crate 2."""
+    """As records, with crates that a checker decides. parcels and recomputed are those of crate 2.
+
+    parcels.late shares its name with claimed.late, so only the qualified key counts.
+    """
     made = []
     for crate, late in CRATES.items():
         found = parcels if crate.endswith("2") else late
         claim = claim_result(late, [found], unit_ref=crate, claim_id="crate")
-        claim["recomputed"] = {"late": found}
+        claim["recomputed"] = {"claimed.late": found}
         if recomputed is not None and crate.endswith("2"):
             claim["recomputed"] = recomputed
         made.append(
@@ -714,7 +717,7 @@ def lab_records(
     return [*made, decided(doc, "depot", "depot", rows)]
 
 
-@pytest.mark.parametrize("recomputed", [None, {"claimed.late": "2"}, {"late": "4/2"}])
+@pytest.mark.parametrize("recomputed", [None, {"claimed.late": "4/2"}, {"claimed.late": "2", "late": "3"}])
 def test_a_total_of_lab_claims_passes_audit_and_kit(
     tmp_path: Path, recomputed: dict[str, str | None] | None
 ) -> None:
@@ -734,8 +737,15 @@ def test_a_lab_total_wrong_by_one_is_unsat() -> None:
 
 @pytest.mark.parametrize(
     "recomputed",
-    [{"late": "3"}, {"other": "2"}, {"late": None, "other": "2"}, {"late": "2", "claimed.late": "3"}],
-    ids=["differs", "absent", "null", "the two names differ"],
+    [
+        {"claimed.late": "3"},
+        {"other": "2"},
+        {"claimed.late": None, "other": "2"},
+        {"claimed.late": "two"},
+        {"claimed.late": "1/0"},
+        {"late": "2"},
+    ],
+    ids=["differs", "absent", "null", "no number", "no rational", "a bare name of two tables"],
 )
 def test_a_lab_member_that_does_not_recompute_its_number_is_undecided(
     tmp_path: Path, recomputed: dict[str, str | None]
@@ -766,3 +776,129 @@ def test_the_words_say_that_a_lab_total_rests_on_lab_verdicts() -> None:
         for holder in claim.get("readings", [claim]):
             holder["cites"] = cited
     assert "rests on their lab verdicts" in in_words(doc, compile_contract(doc))
+
+
+def _lab_alone(*fields: str) -> dict[str, Any]:
+    """The crates' claim as "lab" with fields of its published table only, so that a bare name is clear."""
+    doc = contract()
+    doc["claims"][0] = _lab_claim(*fields)
+    del doc["tables"][1]  # parcels, which no claim then uses
+    return doc
+
+
+def _lab_member(
+    doc: dict[str, Any],
+    recomputed: dict[str, str],
+    values: dict[str, str],
+    reported: dict[str, str] | None = None,
+    verdict: str = "SAT",
+) -> dict[str, Any]:
+    claim = claim_result("1", ["1"], unit_ref="depot/crate-1", claim_id="crate")
+    claim |= {"recomputed": dict(recomputed), "verdict": verdict}
+    claim["subclaims"][0]["verdict"] = verdict
+    return build_evidence(
+        contract=doc,
+        claim=claim,
+        reported=reported or {f"claimed.{name}": value for name, value in values.items()},
+        source=SOURCES[SHA] | {"ref": "row depot/crate-1"},
+        subject={"ref": "depot/crate-1", "grain": {"claim_id": "crate"}},
+        rows={"claimed": [row("row depot/crate-1", crate="depot/crate-1", **values)]},
+    )
+
+
+def _found(doc: dict[str, Any], one: dict[str, Any]) -> list[str]:
+    """The join codes of one member under a total that sums its row."""
+    joins = Joins(doc)
+    joins.add("crate", one)
+    rows = {"total": [row("t", **_figures(one))], "joined": one["rows"]["claimed"]}
+    joins.add("depot", decided(doc, "depot", "depot", rows))
+    return [failure["code"] for failure in joins.failures()]
+
+
+def _figures(one: dict[str, Any]) -> dict[str, str]:
+    return {name: value for name, value in one["rows"]["claimed"][0]["values"].items() if name != "crate"}
+
+
+def test_a_bare_name_of_one_table_counts() -> None:
+    doc = _lab_alone("claimed.late")
+    assert _found(doc, _lab_member(doc, {"late": "1"}, {"late": "1"})) == []
+
+
+def test_each_used_number_of_a_lab_member_must_be_recomputed() -> None:
+    doc = _lab_alone("claimed.late", "claimed.other")
+    for table in doc["tables"]:
+        table["fields"].append(_number("other"))
+    reading = doc["claims"][1]["readings"][0]
+    reading["uses"] |= {"total.other": EXACT, "joined.other": EXACT}
+    reading["equations"].append(
+        {"left": [{"field": "total.other"}], "is": "=", "right": [{"sum": "joined.other"}]}
+    )
+    values = {"late": "1", "other": "2"}
+    assert _found(doc, _lab_member(doc, {"late": "1", "other": "2"}, values)) == []
+    assert _found(doc, _lab_member(doc, {"late": "1"}, values)) == ["join_undecided"]
+
+
+def test_a_lab_member_is_held_to_its_row_not_to_what_it_reports() -> None:
+    doc = _lab_alone("claimed.late")
+    one = _lab_member(doc, {"late": "3"}, {"late": "1"}, reported={"claimed.late": "3"})
+    assert _found(doc, one) == ["join_undecided"]
+
+
+def test_a_lab_member_without_a_decision_is_undecided() -> None:
+    doc = _lab_alone("claimed.late")
+    one = _lab_member(doc, {"late": "1"}, {"late": "1"}, verdict="UNKNOWN")
+    assert _found(doc, one) == ["join_undecided"]
+
+
+def test_a_lab_member_that_one_reader_decided_is_named() -> None:
+    doc = promotable(lab_contract())
+    made = lab_records(doc)
+    report = audited(doc, made)
+    report["second_reader"]["verdicts"]["crate"] |= {"agreed": 2, "first_decides": 1}
+    codes = [failure["code"] for failure in audit_failures(report, doc, packs(made))]
+    assert "second_reader_undecided" in codes
+
+
+def test_can_promote_is_blocked_by_a_lab_member() -> None:
+    doc = lab_contract()
+    made = lab_records(doc, recomputed={"claimed.late": "3"})
+    result = can_promote(
+        doc,
+        audited(doc, made),
+        {"golden": [], "controls": []},
+        None,
+        Policy.from_contract(doc),
+        evidence=packs(made),
+    )
+    assert not result.passed and "join_undecided" in [failure["code"] for failure in result.failures]
+
+
+@pytest.mark.parametrize(
+    ("change", "code"), [("radius", "tested_by_unpinned"), ("filter", "tested_by_filtered")]
+)
+def test_a_loose_or_filtered_total_of_lab_claims_is_refused(change: str, code: str) -> None:
+    doc = lab_contract()
+    reading = doc["claims"][1]["readings"][0]
+    if change == "radius":
+        reading["uses"]["joined.late"] = {"radius": {"constant": "5"}}
+    else:
+        reading["equations"][0]["right"][0]["where"] = [{"field": "joined.late", "at_least": "0"}]
+    with pytest.raises(BettongError) as caught:
+        validate_contract(doc)
+    assert caught.value.code == code, caught.value
+
+
+def test_a_published_total_may_have_a_tolerance_and_the_words_claim_no_exact_sum() -> None:
+    doc = lab_contract()
+    doc["claims"][1]["readings"][0]["uses"]["total.late"] = {"radius": {"constant": "5"}}
+    validate_contract(doc)
+    made = lab_records(doc, total="7")
+    assert made[-1]["verdict"] == "SAT" and joins_failed(doc, made) == []
+    doc["documents"] = [{"id": "manual", "title": "manual", "from": None, "to": None}]
+    for claim in doc["claims"]:
+        claim["undated_because"] = "Synthetic crates have no dates."
+        cited = [{"document": "manual", "place": "1", "quote": "the late parcels are counted"}]
+        for holder in claim.get("readings", [claim]):
+            holder["cites"] = cited
+    words = in_words(doc, compile_contract(doc))
+    assert "rows summed hold exactly the numbers" in words and "exact sum" not in words

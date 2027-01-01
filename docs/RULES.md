@@ -216,10 +216,12 @@ A kit without an attested manifest still verifies with the last two, and names t
 out of both the frame and the joined table is not seen. The member claim's own records and tolerances are trusted as
 for any claim.
 
-A total whose named claim is `lab` is the exact sum of numbers decided by the study's checker. It rests on `lab`
-verdicts, and the Lean checker covers only the sum. For each matched row the member's record must give each number that
-the total uses in `recomputed`, as `table.field` of the reported table or as `field`, exactly equal to the reported
-value; if not, a `SAT` member counts as undecided (`join_undecided`). That the checker really tested the number is
+Under a `lab` named claim, the rows that a total sums hold exactly the numbers that the study's checker tested. How
+the published total relates to their sum is what the total claim's own relation and tolerance say: with `<=` or a
+radius on the published field, a total can pass without equalling the sum. The total rests on `lab` verdicts, and the
+Lean checker covers only the total claim's arithmetic. For each matched row the member's record must give each number that
+the total uses in `recomputed`, as `table.field` of the reported table or, when no other table in the named claim's
+`fields` has a field of that name, as `field`, exactly equal to the value in its reported row; if not, a `SAT` member counts as undecided (`join_undecided`). That the checker really tested the number is
 trusted, as for any `lab` verdict. Report such a total as resting on `lab` verdicts, never as independently verified.
 
 ## What is refused when the contract is loaded

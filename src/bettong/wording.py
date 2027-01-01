@@ -398,9 +398,10 @@ def in_words(contract_part: Mapping[str, Any], rules: Rules) -> str:
                 )
                 if not rules.claims[raw["tested_by"]].readings:
                     line += (
-                        f". The checker of the study decides the units of {raw['tested_by']}: this total is the exact "
-                        "sum of numbers that it decided, it rests on their lab verdicts, and the Lean checker covers "
-                        "only the sum"
+                        f". The checker of the study decides the units of {raw['tested_by']}: the rows summed hold "
+                        "exactly the numbers that it tested, how a published total relates to their sum is what this "
+                        "claim's relations and tolerances say, it rests on their lab verdicts, and the Lean checker "
+                        "covers only this claim's arithmetic"
                     )
             out.append(line)
         out.append("Missing codes of the fields used:")

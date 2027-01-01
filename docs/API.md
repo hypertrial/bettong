@@ -187,8 +187,9 @@ source holds and what is checked, and have the shapes of the `rules` schema. A c
 The tables of a claim follow from its fields, or, for a `linear` claim, which gives no `fields`, from its readings.
 A record table may give `tested_by`, a claim id (see `docs/RULES.md`); a link that does not hold up is
 `tested_by_not_record`, `tested_by_claim`, `tested_by_self`, `tested_by_reported`, `tested_by_fields`,
-`tested_by_filtered`, `tested_by_unpinned` or `tested_by_unsupported`. The named claim may be `lab`: the total is then the
-exact sum of numbers decided by the study's checker, it rests on `lab` verdicts, and the Lean checker covers only the sum.
+`tested_by_filtered`, `tested_by_unpinned` or `tested_by_unsupported`. The named claim may be `lab`: the rows summed then
+hold exactly the numbers that the study's checker tested, the published total relates to their sum as the total claim's
+own relation and tolerance say, it rests on `lab` verdicts, and the Lean checker covers only the total claim's arithmetic.
 An unknown field, a repeated claim id and a table that no claim uses are `rules_invalid`. So is a rule over a cap: 16
 readings in a claim, 100 terms in a reading, 8 factors in a term, 8 key columns in a table, 200 characters in a number
 written in a rule, 1024 bits (about 300 digits) for the common denominator of the numbers written in one reading, and
