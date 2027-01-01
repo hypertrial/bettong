@@ -5,6 +5,21 @@ an investigation, read `docs/ADOPTION.md`. For the design, read `docs/ARCHITECTU
 codes, read `docs/API.md`. `docs/EXAMPLE.md` is what the author of a contract's worked example reads; a test runs its
 example.
 
+## Notice: this stack was renamed from 4.2 to 5.0 on 1 January 2027
+
+Fetch before any push. Remove this notice once every local checkout has been re-pointed.
+
+- Branches: every `codex/v4.2-*` branch is now `codex/v5.0-*`, and `v4.2` is now `v5.0`. The old names no longer
+  exist on GitHub. Never push to a `v4.2` branch name: that recreates a branch with no pull request.
+- Pull requests: 37 to 44 and 46 to 50 are closed. Their replacements are 55 to 67, in the same order and stacking.
+- Files: `docs/V4.2-*.md` are now `docs/V5.0-*.md`, `tests/test_v42_contracts.py` is now
+  `tests/test_v50_contracts.py`, and `tests/v42/` is now `tests/v50/`.
+- Each branch has new commits on top (renames and merge commits). Nothing was force-pushed.
+- `main` carries the claimed-values extension released as 4.2.0, so this work is planned as 5.0.
+
+Before further work: run `git fetch origin --prune`, rename each local branch to its `v5.0` name, set its upstream
+to `origin/<v5.0 name>`, and fast-forward it before committing.
+
 ## 1. What this repository is
 
 Bettong is the shared machinery for agent-run data investigations: a library, a `bettong` command and a scaffold.
