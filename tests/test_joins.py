@@ -21,12 +21,13 @@ from bettong.compare import compare_rules
 from bettong.contracts import contract_content_sha256, reading_bases, validate_contract
 from bettong.documents import compile_contract
 from bettong.errors import BettongError
-from bettong.evidence import Packs, checked_packs, decide_record, replayer
+from bettong.evidence import Packs, build_evidence, checked_packs, decide_record, replayer
 from bettong.plan import compile_plan
 from bettong.policy import Policy, can_promote
 from bettong.publication import build_manifest, derive_publication, evidence_rows
 from bettong.replaykit import build_replay_kit, verify_replay_kit
-from bettong.testing import exploratory_contract
+from bettong.solver import run_solver
+from bettong.testing import claim_result, exploratory_contract
 from bettong.wording import in_words
 
 SHA, OTHER = "a" * 64, "b" * 64
@@ -466,10 +467,10 @@ def _spoiled(change: str) -> dict[str, Any]:
         lab = {key: total_claim[key] for key in ("id", "description", "population_id")}
         fields = {"check": "lab", "fields": ["total.late", "joined.late"]}
         doc["claims"][1] = lab | fields | {"checker_files": [{"path": "c.py", "sha256": SHA}]}
-    elif change == "lab":
-        lab = {key: member_claim[key] for key in ("id", "description", "population_id")}
-        fields = {"check": "lab", "fields": ["claimed.late", "parcels.late"]}
-        doc["claims"][0] = lab | fields | {"checker_files": [{"path": "c.py", "sha256": SHA}]}
+    elif change == "lab_unpinned":
+        claimed_table["fields"].append(_number("other"))
+        joined["fields"].append(_number("other"))
+        doc["claims"][0] = _lab_claim("claimed.other", "parcels.late")
     elif change == "tested_by_self":
         parcels["tested_by"] = "crate"
     elif change == "tested_by_reported":
@@ -492,7 +493,7 @@ def _spoiled(change: str) -> dict[str, Any]:
     [
         "tested_by_not_record",
         "tested_by_claim",
-        "lab",
+        "lab_unpinned",
         "tested_by_self",
         "tested_by_reported",
         "tested_by_fields",
@@ -503,7 +504,7 @@ def _spoiled(change: str) -> dict[str, Any]:
 def test_load_refusals(change: str) -> None:
     with pytest.raises(BettongError) as caught:
         validate_contract(_spoiled(change))
-    expected = {"lab": "tested_by_claim", "lab_total": "tested_by_unsupported"}
+    expected = {"lab_unpinned": "tested_by_unpinned", "lab_total": "tested_by_unsupported"}
     assert caught.value.code == expected.get(change, change)
 
 
@@ -670,3 +671,98 @@ def test_the_words_state_the_link() -> None:
             {"document": "manual", "place": "1", "quote": "the late parcels are counted"}
         ]
     assert "claim crate tested" in in_words(doc, compile_contract(doc))
+
+
+def _lab_claim(*fields: str) -> dict[str, Any]:
+    head = {"id": "crate", "description": "crate", "population_id": "widgets", "check": "lab"}
+    head |= {"fields": list(fields)}
+    return head | {"checker_files": [{"path": "c.py", "sha256": SHA}]}
+
+
+def lab_contract() -> dict[str, Any]:
+    doc = contract()
+    doc["claims"][0] = _lab_claim("claimed.late", "parcels.late")
+    validate_contract(doc)
+    return doc
+
+
+def lab_records(
+    doc: dict[str, Any],
+    total: str = "6",
+    recomputed: dict[str, str | None] | None = None,
+    parcels: str = "2",
+) -> list[dict[str, Any]]:
+    """As records, with crates that a checker decides. parcels and recomputed are those of crate 2."""
+    made = []
+    for crate, late in CRATES.items():
+        found = parcels if crate.endswith("2") else late
+        claim = claim_result(late, [found], unit_ref=crate, claim_id="crate")
+        claim["recomputed"] = {"late": found}
+        if recomputed is not None and crate.endswith("2"):
+            claim["recomputed"] = recomputed
+        made.append(
+            build_evidence(
+                contract=doc,
+                claim=claim,
+                reported={"claimed.late": late},
+                source=SOURCES[SHA] | {"ref": f"row {crate}"},
+                subject={"ref": crate, "grain": {"claim_id": "crate"}},
+                rows={"claimed": [claimed(crate)], "parcels": [row("p", n="1", late=found)]},
+            )
+        )
+    rows = {"total": [row("t", late=total)], "joined": [claimed(crate) for crate in CRATES]}
+    return [*made, decided(doc, "depot", "depot", rows)]
+
+
+@pytest.mark.parametrize("recomputed", [None, {"claimed.late": "2"}, {"late": "4/2"}])
+def test_a_total_of_lab_claims_passes_audit_and_kit(
+    tmp_path: Path, recomputed: dict[str, str | None] | None
+) -> None:
+    doc = lab_contract()
+    made = lab_records(doc, recomputed=recomputed)
+    assert [r["verdict"] for r in made] == ["SAT"] * 4
+    report = audited(doc, made)
+    assert audit_failures(report, doc, packs(made)) == []
+    build_replay_kit(tmp_path / "kit", contract=doc, audit=report, evidence=packs(made), workers=1)
+    result = verify_replay_kit(tmp_path / "kit", solver=run_solver, workers=1)
+    assert result.verified == 4 and result.join_failures == () and result.blocking is None
+
+
+def test_a_lab_total_wrong_by_one_is_unsat() -> None:
+    assert lab_records(lab_contract(), total="7")[-1]["verdict"] == "UNSAT"
+
+
+@pytest.mark.parametrize(
+    "recomputed",
+    [{"late": "3"}, {"other": "2"}, {"late": None, "other": "2"}, {"late": "2", "claimed.late": "3"}],
+    ids=["differs", "absent", "null", "the two names differ"],
+)
+def test_a_lab_member_that_does_not_recompute_its_number_is_undecided(
+    tmp_path: Path, recomputed: dict[str, str | None]
+) -> None:
+    """The kit case is a lab record that was rewritten, with an audit made to match."""
+    doc = lab_contract()
+    made = lab_records(doc, recomputed=recomputed)
+    assert made[1]["verdict"] == "SAT"
+    assert joins_failed(doc, made) == ["join_undecided"]
+    parts = bare({"contract": doc, "audit": audited(doc, made), "evidence": packs(made)})
+    kit = write_kit(tmp_path / "kit", parts)
+    assert verify_replay_kit(kit, workers=1).join_failures == ("join_undecided",)
+
+
+def test_a_contradicted_lab_member_is_named() -> None:
+    doc = lab_contract()
+    made = lab_records(doc, parcels="9")
+    assert made[1]["verdict"] == "UNSAT" and made[-1]["verdict"] == "SAT"
+    assert joins_failed(doc, made) == ["join_contradicted"]
+
+
+def test_the_words_say_that_a_lab_total_rests_on_lab_verdicts() -> None:
+    doc = lab_contract()
+    doc["documents"] = [{"id": "manual", "title": "manual", "from": None, "to": None}]
+    for claim in doc["claims"]:
+        claim["undated_because"] = "Synthetic crates have no dates."
+        cited = [{"document": "manual", "place": "1", "quote": "the late parcels are counted"}]
+        for holder in claim.get("readings", [claim]):
+            holder["cites"] = cited
+    assert "rests on their lab verdicts" in in_words(doc, compile_contract(doc))

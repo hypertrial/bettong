@@ -1150,7 +1150,7 @@ _ENTRIES["tested_by_not_record"] = (
     "Correct the link or the claim it names.",
 )
 _ENTRIES["tested_by_claim"] = (
-    "The claim named by tested_by does not exist or is not linear.",
+    "The claim named by tested_by does not exist.",
     "Correct the link or the claim it names.",
 )
 _ENTRIES["tested_by_self"] = (
@@ -1170,7 +1170,7 @@ _ENTRIES["tested_by_filtered"] = (
     "Correct the link or the claim it names.",
 )
 _ENTRIES["tested_by_unpinned"] = (
-    "The named claim does not fix a number of the tested table exactly in every reading.",
+    "The named claim does not fix a number of the tested table exactly in every reading, or its checker is not given it.",
     "Correct the link or the claim it names.",
 )
 _ENTRIES["tested_by_unsupported"] = (
@@ -1182,7 +1182,7 @@ _ENTRIES["join_mismatch"] = (
     "Check the reader, and the unit names of members and totals. Do not rely on the total.",
 )
 _ENTRIES["join_undecided"] = (
-    "A compatible total rests on a member unit that is undecided.",
+    "A compatible total rests on a member unit that is undecided, or whose checker did not recompute its number as reported.",
     "Decide the member units before relying on the total.",
 )
 _ENTRIES["join_contradicted"] = (

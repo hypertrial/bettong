@@ -14,6 +14,7 @@ from bettong.errors import BettongError, ValidationError
 from bettong.evidence import checked_packs
 from bettong.exact import parse_rational
 from bettong.headline import Headline
+from bettong.rules import tested_numbers
 from bettong.schemas import validate_instance
 from bettong.second import listed_sha256
 
@@ -85,8 +86,11 @@ class Joins:
         for table in linked:
             member = table["tested_by"]
             (reported,) = (name for name in rules.claim_tables(member) if rules.tables[name].reported)
+            # A "linear" member pins its numbers by its readings; a "lab" member's record has to show them.
+            lab = not rules.claims[member].readings
+            numbers = tuple(sorted(tested_numbers(rules, table["id"]))) if lab else ()
             self.links += [
-                _Link(total, table["id"], member, reported)
+                _Link(total, table["id"], member, reported, numbers)
                 for total, claim in rules.claims.items()
                 if table["id"] in claim.tables
             ]
@@ -98,7 +102,12 @@ class Joins:
                 rows = record["rows"].get(link.reported, ())
                 digest = _row_digest(rows[0]) if len(rows) == 1 else None
                 link.odd += digest is None
-                link.members[unit] = digest, record["verdict"]
+                verdict = record["verdict"]
+                if verdict == "SAT" and not all(
+                    _recomputed_as_reported(record, link.reported, name) for name in link.numbers
+                ):
+                    verdict = "UNKNOWN"
+                link.members[unit] = digest, verdict
             elif claim_id == link.total:
                 held = [_row_digest(row) for row in record["rows"].get(link.table, ())]
                 link.repeated += len(held) - len(set(held))
@@ -146,12 +155,25 @@ class Joins:
         return failures
 
 
+def _recomputed_as_reported(record: Mapping[str, Any], table: str, name: str) -> bool:
+    """Whether a "lab" record recomputed a published number, under "table.field" or "field", and every value it
+    gives under these names is exactly the reported one.
+    """
+    found = [record["recomputed"][key] for key in (f"{table}.{name}", name) if key in record["recomputed"]]
+    try:
+        published = parse_rational(record["reported"].get(f"{table}.{name}"))
+        return bool(found) and all(parse_rational(value) == published for value in found)
+    except ValidationError:  # null or not a number
+        return False
+
+
 @dataclass
 class _Link:
     total: str
     table: str
     member: str
     reported: str
+    numbers: tuple[str, ...]
     members: dict[str, tuple[str | None, str]] = field(default_factory=dict)  # unit: row digest, verdict
     totals: dict[str, tuple[set[str], bool]] = field(default_factory=dict)  # unit: row digests, whether SAT
     repeated: int = 0

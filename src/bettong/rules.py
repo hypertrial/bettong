@@ -672,7 +672,7 @@ def compile_rules(tables: list[dict[str, Any]], claims: list[dict[str, Any]]) ->
 
 def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
     """Refuse a "tested_by" link unless its member claim pins, in every reading, each number of the joined table
-    that any claim uses, and every claim that uses that table is "linear", reads it in every reading with no
+    that any claim uses (a "lab" member: lists it among its fields), and every claim that uses that table is "linear", reads it in every reading with no
     tolerance on its numbers, and picks none of its rows by a code or a number.
     """
 
@@ -686,8 +686,8 @@ def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
         if table.reported:
             raise refuse("tested_by_not_record", f"{at}: only a record table may be tested by a claim")
         member = rules.claims.get(raw["tested_by"])
-        if member is None or not member.readings:
-            raise refuse("tested_by_claim", f'{at}: no "linear" claim has this id')
+        if member is None:
+            raise refuse("tested_by_claim", f"{at}: no claim has this id")
         if name in member.tables:
             raise refuse("tested_by_self", f"{at}: the named claim uses this table itself")
         reported = [other for other in member.tables if rules.tables[other].reported]
@@ -711,13 +711,14 @@ def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
             for item in (term, *term.times)
         ):
             raise refuse("tested_by_filtered", f"{at}: a claim picks rows of the table by a code or a number")
-        used = {
-            field
-            for claim_id, claim in rules.claims.items()
-            if name in claim.tables
-            for other, field in used_fields(rules, claim_id)
-            if other == name and table.fields[field].number
-        }
+        used = tested_numbers(rules, name)
+        if not member.readings and (
+            unpinned := sorted(f for f in used if (reported[0], f) not in member.fields)
+        ):
+            raise refuse(
+                "tested_by_unpinned",
+                f'{at}: the checker of the "lab" claim is not given {", ".join(unpinned)}',
+            )
         for reading in member.readings:
             if unpinned := sorted(used - _pinned(reading)):
                 raise refuse(
@@ -731,6 +732,17 @@ def _check_tested_by(tables: list[dict[str, Any]], rules: Rules) -> None:
                     "tested_by_unpinned",
                     f"{at}: reading {reading.id!r} of a total leaves the table out, or a tolerance on it",
                 )
+
+
+def tested_numbers(rules: Rules, table: str) -> set[str]:
+    """Return the number fields of a table that any claim uses. No errors for a table of rules, no side effects."""
+    return {
+        name
+        for claim_id, claim in rules.claims.items()
+        if table in claim.tables
+        for other, name in used_fields(rules, claim_id)
+        if other == table and rules.tables[table].fields[name].number
+    }
 
 
 def _pinned(reading: _Reading) -> set[str]:

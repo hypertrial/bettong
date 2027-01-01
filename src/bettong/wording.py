@@ -396,6 +396,12 @@ def in_words(contract_part: Mapping[str, Any], rules: Rules) -> str:
                     f"{raw['tested_by']} tested, one for each of its units. A unit of that claim belongs to the unit "
                     "of this one whose name, followed by /, starts its name"
                 )
+                if not rules.claims[raw["tested_by"]].readings:
+                    line += (
+                        f". The checker of the study decides the units of {raw['tested_by']}: this total is the exact "
+                        "sum of numbers that it decided, it rests on their lab verdicts, and the Lean checker covers "
+                        "only the sum"
+                    )
             out.append(line)
         out.append("Missing codes of the fields used:")
         dates = [

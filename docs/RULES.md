@@ -186,9 +186,9 @@ A claim may decide a figure for each small unit, from that unit's own claimed ro
 claim may sum all the claimed rows again, from a record table that holds them. Say so on the record table with
 `"tested_by": "<the first claim's id>"`, and Bettong checks that they are the same rows.
 
-The named claim is `linear`, does not use the table, and uses exactly one reported table. The record table has that
+The named claim is `linear` or `lab`, does not use the table, and uses exactly one reported table. The record table has that
 table's fields, with the same `id`, `kind`, `unit`, `whole`, `min`, `max` and `missing`. Each of its numbers that any
-claim uses is pinned by every reading of the named claim: it stands in an `=` equation that holds no other published
+claim uses is listed in the `fields` of a `lab` named claim, as a field of its reported table, or is pinned by every reading of a `linear` one: it stands in an `=` equation that holds no other published
 value and no unknown, it is multiplied by nothing but constants other than zero, and its radius is a constant 0. No
 claim filters the table's rows by a code (`keep`, `drop`) or by a number (`at_least`, `at_most`), because no member
 tests what decides such a filter. Every claim that uses the table is `linear`, and each of its readings uses the
@@ -215,6 +215,12 @@ text:
 A kit without an attested manifest still verifies with the last two, and names them in `join_failures`. A unit left
 out of both the frame and the joined table is not seen. The member claim's own records and tolerances are trusted as
 for any claim.
+
+A total whose named claim is `lab` is the exact sum of numbers decided by the study's checker. It rests on `lab`
+verdicts, and the Lean checker covers only the sum. For each matched row the member's record must give each number that
+the total uses in `recomputed`, as `table.field` of the reported table or as `field`, exactly equal to the reported
+value; if not, a `SAT` member counts as undecided (`join_undecided`). That the checker really tested the number is
+trusted, as for any `lab` verdict. Report such a total as resting on `lab` verdicts, never as independently verified.
 
 ## What is refused when the contract is loaded
 

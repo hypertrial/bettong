@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `tested_by` may name a `lab` claim. The total is then the exact sum of numbers decided by the study's checker: it rests on `lab` verdicts, and the Lean checker covers only the sum. Each number it uses must be in the `lab` claim's `fields` (`tested_by_unpinned`) and be recomputed exactly as reported (`join_undecided`).
 - Lines for the checker carry a unit's rows, and it works out counts and unweighted sums of exact cells itself, except those used as `times` factors, which Python still works out. A checker that cannot read such lines is refused with `checker_rows_unsupported`.
 - A record table may declare `tested_by`, the id of a `linear` claim. The audit gate and kit verification then require its rows to be exactly the reported rows that the claim's units tested, each member under its total by the unit name `total/...` (`join_mismatch`, `join_undecided`, `join_contradicted`). The compiled route refuses it with `tested_by_unsupported`.
 - A `where` filter of a `linear` claim may test an exact number field, less another one if `minus` is given, against `at_least` and `at_most`. A worked example needs a row inside and one outside each such filter. The native route refuses them with `range_filter_unsupported`.
