@@ -14,25 +14,25 @@ spec.loader.exec_module(module)
 
 def test_draft_binding_and_refusals(tmp_path):
     names = [
-        "bettong-4.2.0-py312-none-macosx_27_0_arm64.whl",
+        "bettong-4.2.1-py312-none-macosx_27_0_arm64.whl",
     ]
     for name in names:
         (tmp_path / name).write_bytes(name.encode())
     annotation = "\n".join(f"{hashlib.sha256(n.encode()).hexdigest()}  {n}" for n in names)
-    release = {"draft": True, "tag_name": "v4.2.0", "assets": [{"name": n} for n in names]}
-    module.validate("v4.2.0", annotation, release, tmp_path)
+    release = {"draft": True, "tag_name": "v4.2.1", "assets": [{"name": n} for n in names]}
+    module.validate("v4.2.1", annotation, release, tmp_path)
     for bad in (
         dict(release, draft=False),
         dict(release, tag_name="v4.0.0"),
         dict(release, assets=release["assets"] + [release["assets"][0]]),
     ):
         with pytest.raises(ValueError):
-            module.validate("v4.2.0", annotation, bad, tmp_path)
+            module.validate("v4.2.1", annotation, bad, tmp_path)
     with pytest.raises(ValueError):
-        module.validate("v4.2.0", annotation + "\n" + annotation.splitlines()[0], release, tmp_path)
+        module.validate("v4.2.1", annotation + "\n" + annotation.splitlines()[0], release, tmp_path)
     (tmp_path / names[0]).write_bytes(b"changed")
     with pytest.raises(ValueError):
-        module.validate("v4.2.0", annotation, release, tmp_path)
+        module.validate("v4.2.1", annotation, release, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -55,9 +55,9 @@ def test_download_only_exact_verified_draft(tmp_path, monkeypatch, capsys, fault
     import json
     import subprocess
 
-    tag, commit, oid = "v4.2.0", "a" * 40, "b" * 40
+    tag, commit, oid = "v4.2.1", "a" * 40, "b" * 40
     names = [
-        "bettong-4.2.0-py312-none-macosx_27_0_arm64.whl",
+        "bettong-4.2.1-py312-none-macosx_27_0_arm64.whl",
     ]
     annotation = "".join(hashlib.sha256(n.encode()).hexdigest() + "  " + n + "\n" for n in names)
     assets = [dict(id=i + 1, name=name, state="uploaded", size=len(name)) for i, name in enumerate(names)]
@@ -115,31 +115,31 @@ def test_download_only_exact_verified_draft(tmp_path, monkeypatch, capsys, fault
 @pytest.mark.parametrize(
     "name",
     [
-        "bettong-4.2.0-py312-none-macosx_26_0_arm64.whl",
-        "bettong-4.2.0-py312-none-macosx_27_0_x86_64.whl",
-        "bettong-4.2.0-py312-none-manylinux_2_39_x86_64.whl",
-        "bettong-4.2.0.tar.gz",
+        "bettong-4.2.1-py312-none-macosx_26_0_arm64.whl",
+        "bettong-4.2.1-py312-none-macosx_27_0_x86_64.whl",
+        "bettong-4.2.1-py312-none-manylinux_2_39_x86_64.whl",
+        "bettong-4.2.1.tar.gz",
         "bettong-3.0.0-py312-none-macosx_27_0_arm64.whl",
     ],
 )
 def test_only_exact_mac_wheel_is_accepted(tmp_path, name):
     (tmp_path / name).write_bytes(b"synthetic")
     annotation = hashlib.sha256(b"synthetic").hexdigest() + "  " + name
-    release = {"draft": True, "tag_name": "v4.2.0", "assets": [{"name": name}]}
+    release = {"draft": True, "tag_name": "v4.2.1", "assets": [{"name": name}]}
     with pytest.raises(ValueError):
-        module.validate("v4.2.0", annotation, release, tmp_path)
+        module.validate("v4.2.1", annotation, release, tmp_path)
 
 
 @pytest.mark.parametrize(
     "fault", ["uppercase", "short", "single-space", "prefix", "blank", "extra-line", "wrong-tag"]
 )
 def test_strict_annotation_and_version_refused(tmp_path, fault):
-    name = "bettong-4.2.0-py312-none-macosx_27_0_arm64.whl"
+    name = "bettong-4.2.1-py312-none-macosx_27_0_arm64.whl"
     (tmp_path / name).write_bytes(b"synthetic")
     digest = hashlib.sha256(b"synthetic").hexdigest()
     annotation = digest + "  " + name
-    release = {"draft": True, "tag_name": "v4.2.0", "assets": [{"name": name}]}
-    tag = "v4.2.0"
+    release = {"draft": True, "tag_name": "v4.2.1", "assets": [{"name": name}]}
+    tag = "v4.2.1"
     if fault == "uppercase":
         annotation = digest.upper() + "  " + name
     elif fault == "short":
@@ -160,20 +160,27 @@ def test_strict_annotation_and_version_refused(tmp_path, fault):
 
 
 def test_extra_download_and_symlink_are_refused(tmp_path):
-    name = "bettong-4.2.0-py312-none-macosx_27_0_arm64.whl"
+    name = "bettong-4.2.1-py312-none-macosx_27_0_arm64.whl"
     data = b"synthetic"
     path = tmp_path / name
     path.write_bytes(data)
     annotation = hashlib.sha256(data).hexdigest() + "  " + name
-    release = {"draft": True, "tag_name": "v4.2.0", "assets": [{"name": name}]}
+    release = {"draft": True, "tag_name": "v4.2.1", "assets": [{"name": name}]}
     extra = tmp_path / "extra.whl"
     extra.write_bytes(b"extra")
     with pytest.raises(ValueError):
-        module.validate("v4.2.0", annotation, release, tmp_path)
+        module.validate("v4.2.1", annotation, release, tmp_path)
     extra.unlink()
     target = tmp_path.parent / (tmp_path.name + "-target")
     target.write_bytes(data)
     path.unlink()
     path.symlink_to(target)
     with pytest.raises(ValueError):
-        module.validate("v4.2.0", annotation, release, tmp_path)
+        module.validate("v4.2.1", annotation, release, tmp_path)
+
+
+def test_manual_run_cannot_stage_or_publish():
+    text = (Path(__file__).parents[1] / ".github/workflows/release.yml").read_text()
+    guard = "    if: github.event_name == 'push' && github.ref_type == 'tag'\n"
+    for job in ("  stage:\n    needs: verify\n", "  publish:\n    needs: stage\n"):
+        assert job + guard in text

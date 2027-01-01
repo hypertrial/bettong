@@ -1,7 +1,10 @@
 # Changelog
 
-## 4.2.0 - 2027-01-01
+## 4.2.1 - 2027-01-01
 
+4.2.0 was tagged but never published because its release verification failed on Linux, so 4.2.1 is the first published release of these changes.
+
+- The wheel hook checks build paths before it probes any file, and refuses an unreadable Cargo config by name.
 - The wheel no longer carries the builder's home directory or build paths: the engine is compiled with `--remap-path-prefix`, and the build refuses a wheel that contains one.
 - `tested_by` may name a `lab` claim. The rows summed then hold exactly the numbers that the study's checker tested, and the published total relates to their sum as the total claim's own relation and tolerance say: it rests on `lab` verdicts, and the Lean checker covers only the total claim's arithmetic. Each number it uses must be in the `lab` claim's `fields` (`tested_by_unpinned`) and be recomputed exactly as its row holds it, under `table.field`, or under `field` when that name is unambiguous (`join_undecided`).
 - Lines for the checker carry a unit's rows, and it works out counts and unweighted sums of exact cells itself, except those used as `times` factors, which Python still works out. A checker that cannot read such lines is refused with `checker_rows_unsupported`.

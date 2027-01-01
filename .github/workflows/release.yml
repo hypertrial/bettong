@@ -1,11 +1,13 @@
 name: Release
 on:
   push:
-    tags: ["v4.2.0"]
+    tags: ["v4.2.1"]
+  # Runs verify alone; stage and publish require the tag push.
+  workflow_dispatch:
 permissions: {}
 jobs:
   verify:
-    if: github.event.created && !github.event.deleted
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -20,11 +22,13 @@ jobs:
           python-version: "3.12"
           enable-cache: false
       - name: Fail if the tag is not the package version
+        if: github.event_name == 'push'
         run: test "$GITHUB_REF_NAME" = "v$(uv version --short)"
       - name: Verify
         run: BETTONG_SLOW=1 make verify
   stage:
     needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -51,11 +55,12 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
-          path: release/bettong-4.2.0-py312-none-macosx_27_0_arm64.whl
+          path: release/bettong-4.2.1-py312-none-macosx_27_0_arm64.whl
           if-no-files-found: error
   # Separate, so that no build or test code can reach the publishing credential.
   publish:
     needs: stage
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
@@ -85,6 +90,6 @@ jobs:
           sha256sum --strict --check ../checksums
           mapfile -t names < <(awk 'NF {print $2}' ../checksums)
           test "${#names[@]}" = 1
-          test "${names[0]}" = "bettong-4.2.0-py312-none-macosx_27_0_arm64.whl"
+          test "${names[0]}" = "bettong-4.2.1-py312-none-macosx_27_0_arm64.whl"
           unset GH_TOKEN
           uv publish --trusted-publishing always "${names[@]}"

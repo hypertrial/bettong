@@ -1,6 +1,6 @@
 # Bettong
 
-> Version 4.2.0 targets one Python 3.12 wheel for Apple Silicon Macs.
+> Version 4.2.1 targets one Python 3.12 wheel for Apple Silicon Macs.
 > The deployment target is macOS 27.0. Testing used macOS 27.3 only. macOS 27.0 itself was not tested.
 > This version has no Linux wheel or source distribution.
 > Use only verified distributions. Keep older investigations in their original isolated environments.
@@ -35,7 +35,7 @@ Bettong needs Python 3.12. After publication, pin an exact published version in 
 extra when the investigation needs Z3.
 
 ```sh
-uv add "bettong[solver]==4.2.0"
+uv add "bettong[solver]==4.2.1"
 uv run --no-sync bettong capabilities
 uv run --no-sync bettong init <slug> --into <repo>
 ```
@@ -59,8 +59,8 @@ in an ignored directory with no tracked descendants.
 
 ## Try the synthetic example
 
-The guides and [widgets example](https://github.com/hypertrial/bettong/tree/v4.2.0/examples/synthetic-widgets)
-are in the release repository. From a checkout of `v4.2.0`, run `make setup` and use a new or empty output directory.
+The guides and [widgets example](https://github.com/hypertrial/bettong/tree/v4.2.1/examples/synthetic-widgets)
+are in the release repository. From a checkout of `v4.2.1`, run `make setup` and use a new or empty output directory.
 
 ```sh
 uv run --no-sync python examples/synthetic-widgets/run_demo.py --out /tmp/bettong-demo --json
@@ -71,12 +71,12 @@ results are invented.
 
 ## Guides
 
-- [Adopt Bettong](https://github.com/hypertrial/bettong/blob/v4.2.0/docs/ADOPTION.md) for the full lab workflow.
-- [Write a rule](https://github.com/hypertrial/bettong/blob/v4.2.0/docs/RULES.md) for tables, readings and verdicts.
-- [Work the example](https://github.com/hypertrial/bettong/blob/v4.2.0/docs/EXAMPLE.md) for the independent author.
-- [Review contradictions](https://github.com/hypertrial/bettong/blob/v4.2.0/docs/REVIEW.md) for findings and restricted material.
-- [What escapes the checks](https://github.com/hypertrial/bettong/blob/v4.2.0/docs/LIMITS.md) for trust boundaries and practical limits.
-- [Move from 1.x](https://github.com/hypertrial/bettong/blob/v4.2.0/docs/MIGRATION.md) for compatibility and migration decisions.
-- [Architecture](https://github.com/hypertrial/bettong/blob/v4.2.0/docs/ARCHITECTURE.md),
-  [API](https://github.com/hypertrial/bettong/blob/v4.2.0/docs/API.md) and
-  [agent instructions](https://github.com/hypertrial/bettong/blob/v4.2.0/AGENTS.md) for details.
+- [Adopt Bettong](https://github.com/hypertrial/bettong/blob/v4.2.1/docs/ADOPTION.md) for the full lab workflow.
+- [Write a rule](https://github.com/hypertrial/bettong/blob/v4.2.1/docs/RULES.md) for tables, readings and verdicts.
+- [Work the example](https://github.com/hypertrial/bettong/blob/v4.2.1/docs/EXAMPLE.md) for the independent author.
+- [Review contradictions](https://github.com/hypertrial/bettong/blob/v4.2.1/docs/REVIEW.md) for findings and restricted material.
+- [What escapes the checks](https://github.com/hypertrial/bettong/blob/v4.2.1/docs/LIMITS.md) for trust boundaries and practical limits.
+- [Move from 1.x](https://github.com/hypertrial/bettong/blob/v4.2.1/docs/MIGRATION.md) for compatibility and migration decisions.
+- [Architecture](https://github.com/hypertrial/bettong/blob/v4.2.1/docs/ARCHITECTURE.md),
+  [API](https://github.com/hypertrial/bettong/blob/v4.2.1/docs/API.md) and
+  [agent instructions](https://github.com/hypertrial/bettong/blob/v4.2.1/AGENTS.md) for details.
