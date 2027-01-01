@@ -222,7 +222,7 @@ The public API is `bettong.__all__`, plus the names of `bettong.pipeline`, `bett
    `uv lock`, and add the version to `CHANGELOG.md`.
 2. Follow [the native release procedure](docs/RELEASE.md). On the exact release commit, run fresh
    `make check`, `BETTONG_SLOW=1 make verify`, `make lean` and `make test-rust` serially. Complete consumer,
-   investigation and independent acceptance checks on the installed distribution. Version 4.1.0 is limited to
+   investigation and independent acceptance checks on the installed distribution. Version 4.2.0 is limited to
    the Python 3.12 Apple Silicon wheel tested on macOS 27.3. See the release procedure for its exact filename.
    Merge only after all required checks pass and main is unchanged. Recheck the exact merged commit.
 3. After acceptance, stage only the verified wheel in an unpublished draft at the exact main commit.

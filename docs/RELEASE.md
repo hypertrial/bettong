@@ -1,8 +1,8 @@
 # Native package release
 
-## Version 4.1.0
+## Version 4.2.0
 
-Release only `bettong-4.1.0-py312-none-macosx_27_0_arm64.whl`, the Python 3.12 Apple Silicon
+Release only `bettong-4.2.0-py312-none-macosx_27_0_arm64.whl`, the Python 3.12 Apple Silicon
 wheel with the Rust engine and Lean checker. The deployment target is macOS 27.0. Testing used
 macOS 27.3 only. macOS 27.0 itself was not tested. There is no Linux wheel or source distribution
 for this version. Tests on the workflow runner check the project and do not qualify another platform.
@@ -15,7 +15,7 @@ proof and engine digests. Inspect the distribution for private material. Check a
 the CLI, representative disconnected replay, negative cases and the investigation. Retain private
 receipts. Recheck affected behavior when the bytes change. Never rebuild after acceptance.
 
-Stage only that wheel in an unpublished draft for `v4.1.0`. Set `target_commitish` to the verified
+Stage only that wheel in an unpublished draft for `v4.2.0`. Set `target_commitish` to the verified
 40-character main commit SHA. A branch name will fail validation. Leave the tag uncreated.
 Recheck the returned `target_commitish` against that SHA before tagging. Download the draft asset by
 ID and compare the bytes with the accepted wheel.
@@ -23,7 +23,7 @@ Keep the approval manifest outside the isolated distribution directory. From ins
 generate the single line containing lowercase SHA-256, two spaces and the exact basename.
 
 ```sh
-shasum -a 256 bettong-4.1.0-py312-none-macosx_27_0_arm64.whl > ../approved.sha256
+shasum -a 256 bettong-4.2.0-py312-none-macosx_27_0_arm64.whl > ../approved.sha256
 ```
 
 Obtain explicit publication approval for this exact main commit and manifest before creating any tag.
@@ -51,7 +51,7 @@ Reject stale binaries and rebuild from a clean source snapshot on failure.
 
 ## Future Linux and source distribution checks
 
-These instructions do not apply to 4.1.0. Revisit the release validator and workflow before adding platforms.
+These instructions do not apply to 4.2.0. Revisit the release validator and workflow before adding platforms.
 
 On Linux, build the proof-bearing wheel in a clean x86-64 environment, then repair it with the
 pinned `auditwheel` and retain both the original and repaired artifacts. For a `manylinux_2_34`

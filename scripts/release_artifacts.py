@@ -10,8 +10,8 @@ import json
 import re
 from pathlib import Path
 
-TAG = "v4.1.0"
-WHEEL = "bettong-4.1.0-py312-none-macosx_27_0_arm64.whl"
+TAG = "v4.2.0"
+WHEEL = "bettong-4.2.0-py312-none-macosx_27_0_arm64.whl"
 
 
 def manifest(tag: str, annotation: str, release: dict) -> dict[str, str]:

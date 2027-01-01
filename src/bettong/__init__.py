@@ -1,6 +1,6 @@
 """Public investigation types and operations. Use bettong.pipeline for guarded phases."""
 
-__version__ = "4.1.0"  # first: the modules below read it
+__version__ = "4.2.0"  # first: the modules below read it
 
 from bettong import (
     audit,
