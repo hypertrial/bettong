@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
+import zipfile
 from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
@@ -46,6 +48,68 @@ def _mac_object(path, major):
         or subprocess.check_output(["lipo", "-archs", str(path)], text=True).strip() != "arm64"
     ):
         raise RuntimeError(f"Incompatible macOS project object: {path.name}")
+
+
+def _local_prefixes(env, root, target):
+    """Map each build machine directory that must not ship to a neutral name."""
+    home = Path.home()
+    prefixes = {
+        str(home): "/home",
+        env.get("CARGO_HOME") or str(home / ".cargo"): "/cargo",
+        env.get("RUSTUP_HOME") or str(home / ".rustup"): "/rustup",
+        str(root): "/bettong",
+        str(root.resolve()): "/bettong",
+        str(target): "/target",
+    }
+    for path in prefixes:
+        # A path such as /bettong or /root also matches ordinary text, such as the project URLs.
+        if not os.path.isabs(path) or min(len(Path(path).parts), len(Path(path).resolve().parts)) < 3:
+            raise RuntimeError(f"Build path is relative, too short or too generic to scan for: {path}")
+    return prefixes
+
+
+def _refuse_dropped_flags(env):
+    """CARGO_ENCODED_RUSTFLAGS silently overrides every other Cargo rustflags setting."""
+    found = [
+        name
+        for name, value in env.items()
+        if value and re.fullmatch(r"CARGO_(BUILD|TARGET_\w+)_RUSTFLAGS", name)
+    ]
+    folders = [folder / ".cargo" for folder in (Path.cwd(), *Path.cwd().parents)]
+    folders.append(Path(env.get("CARGO_HOME") or Path.home() / ".cargo"))
+    for path in (folder / name for folder in folders for name in ("config", "config.toml")):
+        if path.is_file():
+            config = tomllib.loads(path.read_text())
+            tables = [config.get("build", {}), *config.get("target", {}).values()]
+            if "include" in config or any("rustflags" in table for table in tables):
+                found.append(str(path))
+    if found:
+        raise RuntimeError(
+            "The path remaps would drop these Cargo settings; remove them: " + ", ".join(found)
+        )
+
+
+def _rustflags(env, prefixes):
+    """Keep the caller's flags and add the remaps; the encoded form allows spaces in paths."""
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+    else:
+        flags = env.get("RUSTFLAGS", "").split()
+    # rustc applies the last matching remap, so the most specific prefix goes last.
+    flags += [f"--remap-path-prefix={old}={prefixes[old]}" for old in sorted(prefixes, key=len)]
+    return "\x1f".join(filter(None, flags))
+
+
+def _no_local_paths(wheel, paths):
+    needles = {str(p).encode() for path in paths for p in (Path(path), Path(path).resolve())}
+    with zipfile.ZipFile(wheel) as archive:
+        for name in archive.namelist():
+            data = archive.read(name)
+            if name == "bettong/bin/bettong-check":
+                # Lean's prebuilt runtime carries its CI's source paths, which match a /Users/runner home.
+                data = data.replace(b"/Users/runner/work/lean4/", b"")
+            if any(needle in data for needle in needles):
+                raise RuntimeError(f"Home or build path in wheel member {name}")
 
 
 def _lean_inputs(lean):
@@ -91,8 +155,11 @@ class EngineHook(BuildHookInterface):
         else:
             raise RuntimeError("Bettong needs macOS ARM64 or Linux x86-64")
         root = Path(self.root)
-        target = Path(os.environ.get("CARGO_TARGET_DIR", root / "build" / "rust")).resolve()
+        target = Path(os.environ.get("CARGO_TARGET_DIR") or root / "build" / "rust").resolve()
         target_triple = "aarch64-apple-darwin" if sys.platform == "darwin" else "x86_64-unknown-linux-gnu"
+        _refuse_dropped_flags(env)
+        self._local_paths = _local_prefixes(env, root, target)
+        cargo_env = {**env, "CARGO_ENCODED_RUSTFLAGS": _rustflags(env, self._local_paths)}
         subprocess.run(
             [
                 "cargo",
@@ -108,7 +175,7 @@ class EngineHook(BuildHookInterface):
                 "--target-dir",
                 str(target),
             ],
-            env=env,
+            env=cargo_env,
             check=True,
         )
         binary = target / target_triple / "release" / "bettong-engine"
@@ -236,5 +303,13 @@ class EngineHook(BuildHookInterface):
             build_data["force_include"][str(path)] = "bettong/bin/" + path.name
 
     def finalize(self, version, build_data, artifact_path):
-        if hasattr(self, "_lean_temp"):
-            self._lean_temp.cleanup()
+        lean_temp = getattr(self, "_lean_temp", None)
+        if lean_temp:
+            lean_temp.cleanup()
+        if version == "editable":
+            return
+        try:
+            _no_local_paths(artifact_path, [*self._local_paths, *([lean_temp.name] if lean_temp else [])])
+        except RuntimeError:
+            Path(artifact_path).unlink()
+            raise
