@@ -10,6 +10,8 @@
     "claimFacts_of_checked": "[propext, Classical.choice, Quot.sound]",
     "deletion_implies_subset": "[propext, Classical.choice, Quot.sound]",
     "feasible_iff_fits": "[propext, Classical.choice, Quot.sound]",
+    "meterCheckConclusion_correct": "[propext, Classical.choice, Quot.sound]",
+    "meterCheckConclusion_sound": "[propext, Classical.choice, Quot.sound]",
     "scopeCheck_sound": "[propext, Quot.sound]",
     "valuation_iff_problem": "[propext, Classical.choice, Quot.sound]",
     "valuation_mono": "[propext, Classical.choice, Quot.sound]"
@@ -36,12 +38,16 @@
     "scopeCheck_sound",
     "checkUnits_sound",
     "checkPlan_sound",
-    "checkConclusion_sound"
+    "checkConclusion_sound",
+    "meterCheckConclusion_correct",
+    "meterCheckConclusion_sound"
   ],
-  "log": "98919e823d569d5e083d96313f71df03ff022814f2c37c83f818bbd715a83db4",
+  "log": "24a7385f37e2b0f9a527397ebfa1badc0dc4c37c666b278e102cbbeb1fedbea7",
   "modules": {
     "Check": "f3bcf0f7d0fc60bda2f183a16711b97671655f2b570c06bb798bae784adb9267",
     "Joint": "618d21668e266d8ea6e86771299383e1f0cfd42eca5cb6c7bcad16f2f74b7206",
+    "Meter": "b34bf2ce3c134215df63f8796ce1e908f5dd8a471cb7d1f831c6024640abc13e",
+    "MeterRoster": "6a4a11df15a5c8e24395c532f7bca04617f7627f97a237b9fef457bce42f085b",
     "Problem": "13cd4fd650a59f653dbeee01ab93dceb3c675ba214276d47eef5b623e504b30b",
     "Sound": "38a4d9c75dbf61d78dab53c80a1283d410c5f8f36dbd5f236e2e4ea73a7a9c7c"
   },
@@ -58,6 +64,8 @@
     "claimFacts_of_checked": "(p : BettongJoint.Plan) (claim : BettongJoint.Claim) (premises : List BettongJoint.Premise) (h : BettongJoint.checkPremises p claim premises = true) : BettongJoint.claimFacts p claim",
     "deletion_implies_subset": "(p : BettongJoint.Plan) (r : Nat) (groups s : List Nat) (g : Nat) (inside : ∀ (x : Nat), x ∈ s → x ∈ groups) (omits : ¬g ∈ s) (h : BettongJoint.feasible p r (List.filter (fun x => x != g) groups)) : BettongJoint.feasible p r s",
     "feasible_iff_fits": "(p : BettongJoint.Plan) (r : Nat) (groups : List Nat) : BettongJoint.feasible p r groups ↔ Bettong.Fits Rat (BettongJoint.problem p r groups)",
+    "meterCheckConclusion_correct": "(p : BettongJoint.Plan) (claim : BettongJoint.Claim) (premises : List BettongJoint.Premise) (before after : Nat) (result : Bool) (h : BettongJoint.meterCheckConclusion p claim premises before = some (result, after)) : result = BettongJoint.checkConclusion p claim premises",
+    "meterCheckConclusion_sound": "(p : BettongJoint.Plan) (claim : BettongJoint.Claim) (premises : List BettongJoint.Premise) (before after : Nat) (h : BettongJoint.meterCheckConclusion p claim premises before = some (true, after)) : BettongJoint.planValid p ∧ BettongJoint.unitsValid p ∧ BettongJoint.scopeMeaning p claim ∧ BettongJoint.claimFacts p claim ∧ ∀ (r : Nat) (gs : List Nat) (pt : List Rat), claim = BettongJoint.Claim.feasible r gs pt ∨ claim = BettongJoint.Claim.possible r gs pt → BettongJoint.valuation p r gs fun i => pt[i]?.getD 0",
     "scopeCheck_sound": "(p : BettongJoint.Plan) (claim : BettongJoint.Claim) (h : BettongJoint.scopeCheck p claim = true) : BettongJoint.scopeMeaning p claim",
     "valuation_iff_problem": "(p : BettongJoint.Plan) (r : Nat) (groups : List Nat) (x : Nat → Rat) : BettongJoint.valuation p r groups x ↔ (∀ (i : Nat) (v : Bettong.Value), (BettongJoint.problem p r groups).values[i]? = some v → v.Allows (x i)) ∧ ∀ (q : Bettong.Equation), q ∈ (BettongJoint.problem p r groups).equations → q.Holds x fun x => 0",
     "valuation_mono": "(p : BettongJoint.Plan) (r : Nat) (s t : List Nat) (subset : ∀ (g : Nat), g ∈ s → g ∈ t) (x : Nat → Rat) (h : BettongJoint.valuation p r t x) : BettongJoint.valuation p r s x"
