@@ -44,7 +44,8 @@ private directory. It rejects symlinked project inputs and checks both inventori
 Keep the original project available until the build finishes.
 
 The wheel hook builds the engine with path remapping and rejects a wheel whose files contain the
-builder's home directory or a build directory. The checker keeps source paths from Lean's prebuilt
+builder's home directory or a build directory. It also refuses
+Cargo `rustflags` settings that the remapping would override, and build paths too short to scan for. The checker keeps source paths from Lean's prebuilt
 runtime, which begin `/Users/runner/` and name no build machine of ours.
 
 On macOS use a clean build directory. The wheel hook sets the deployment target for Cargo and Lake

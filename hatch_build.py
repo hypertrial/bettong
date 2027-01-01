@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -52,14 +53,40 @@ def _mac_object(path, major):
 def _local_prefixes(env, root, target):
     """Map each build machine directory that must not ship to a neutral name."""
     home = Path.home()
-    return {
+    prefixes = {
         str(home): "/home",
-        env.get("CARGO_HOME", str(home / ".cargo")): "/cargo",
-        env.get("RUSTUP_HOME", str(home / ".rustup")): "/rustup",
+        env.get("CARGO_HOME") or str(home / ".cargo"): "/cargo",
+        env.get("RUSTUP_HOME") or str(home / ".rustup"): "/rustup",
         str(root): "/bettong",
         str(root.resolve()): "/bettong",
         str(target): "/target",
     }
+    for path in prefixes:
+        # A path such as /bettong or /root also matches ordinary text, such as the project URLs.
+        if not os.path.isabs(path) or min(len(Path(path).parts), len(Path(path).resolve().parts)) < 3:
+            raise RuntimeError(f"Build path is relative, too short or too generic to scan for: {path}")
+    return prefixes
+
+
+def _refuse_dropped_flags(env):
+    """CARGO_ENCODED_RUSTFLAGS silently overrides every other Cargo rustflags setting."""
+    found = [
+        name
+        for name, value in env.items()
+        if value and re.fullmatch(r"CARGO_(BUILD|TARGET_\w+)_RUSTFLAGS", name)
+    ]
+    folders = [folder / ".cargo" for folder in (Path.cwd(), *Path.cwd().parents)]
+    folders.append(Path(env.get("CARGO_HOME") or Path.home() / ".cargo"))
+    for path in (folder / name for folder in folders for name in ("config", "config.toml")):
+        if path.is_file():
+            config = tomllib.loads(path.read_text())
+            tables = [config.get("build", {}), *config.get("target", {}).values()]
+            if "include" in config or any("rustflags" in table for table in tables):
+                found.append(str(path))
+    if found:
+        raise RuntimeError(
+            "The path remaps would drop these Cargo settings; remove them: " + ", ".join(found)
+        )
 
 
 def _rustflags(env, prefixes):
@@ -78,6 +105,9 @@ def _no_local_paths(wheel, paths):
     with zipfile.ZipFile(wheel) as archive:
         for name in archive.namelist():
             data = archive.read(name)
+            if name == "bettong/bin/bettong-check":
+                # Lean's prebuilt runtime carries its CI's source paths, which match a /Users/runner home.
+                data = data.replace(b"/Users/runner/work/lean4/", b"")
             if any(needle in data for needle in needles):
                 raise RuntimeError(f"Home or build path in wheel member {name}")
 
@@ -125,8 +155,9 @@ class EngineHook(BuildHookInterface):
         else:
             raise RuntimeError("Bettong needs macOS ARM64 or Linux x86-64")
         root = Path(self.root)
-        target = Path(os.environ.get("CARGO_TARGET_DIR", root / "build" / "rust")).resolve()
+        target = Path(os.environ.get("CARGO_TARGET_DIR") or root / "build" / "rust").resolve()
         target_triple = "aarch64-apple-darwin" if sys.platform == "darwin" else "x86_64-unknown-linux-gnu"
+        _refuse_dropped_flags(env)
         self._local_paths = _local_prefixes(env, root, target)
         cargo_env = {**env, "CARGO_ENCODED_RUSTFLAGS": _rustflags(env, self._local_paths)}
         subprocess.run(
