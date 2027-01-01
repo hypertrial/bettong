@@ -1,4 +1,4 @@
-"""Frozen synthetic expectations for the proposed 4.2 workflow.
+"""Frozen synthetic expectations for the proposed 5.0 workflow.
 
 The boundary catalogue describes future behavior. These tests check fixture
 integrity and independently calculate the numeric examples; they do not
@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-FIXTURES = Path(__file__).parent / "v42"
+FIXTURES = Path(__file__).parent / "v50"
 FROZEN = {
     "a1.json": "84f8b07f4c2a7a0c9665a3a571ea16f6fdaf3fe20e1316b432f365bf8c5a9577",
     "b2.json": "009b146a072d9da7be9c4fe4b7875fb4f65a8db6d892b2340a0e7dd7f1d63338",
