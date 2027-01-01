@@ -78,11 +78,16 @@ def _refuse_dropped_flags(env):
     folders = [folder / ".cargo" for folder in (Path.cwd(), *Path.cwd().parents)]
     folders.append(Path(env.get("CARGO_HOME") or Path.home() / ".cargo"))
     for path in (folder / name for folder in folders for name in ("config", "config.toml")):
-        if path.is_file():
-            config = tomllib.loads(path.read_text())
-            tables = [config.get("build", {}), *config.get("target", {}).values()]
-            if "include" in config or any("rustflags" in table for table in tables):
-                found.append(str(path))
+        try:
+            text = path.read_text()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            raise RuntimeError(f"Cannot check Cargo settings for rustflags: {path}") from error
+        config = tomllib.loads(text)
+        tables = [config.get("build", {}), *config.get("target", {}).values()]
+        if "include" in config or any("rustflags" in table for table in tables):
+            found.append(str(path))
     if found:
         raise RuntimeError(
             "The path remaps would drop these Cargo settings; remove them: " + ", ".join(found)
@@ -157,8 +162,8 @@ class EngineHook(BuildHookInterface):
         root = Path(self.root)
         target = Path(os.environ.get("CARGO_TARGET_DIR") or root / "build" / "rust").resolve()
         target_triple = "aarch64-apple-darwin" if sys.platform == "darwin" else "x86_64-unknown-linux-gnu"
-        _refuse_dropped_flags(env)
         self._local_paths = _local_prefixes(env, root, target)
+        _refuse_dropped_flags(env)
         cargo_env = {**env, "CARGO_ENCODED_RUSTFLAGS": _rustflags(env, self._local_paths)}
         subprocess.run(
             [

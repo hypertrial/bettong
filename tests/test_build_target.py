@@ -1,6 +1,7 @@
 """macOS wheel binaries must match their declared deployment target."""
 
 import importlib.util
+import re
 import subprocess
 import zipfile
 from pathlib import Path
@@ -157,6 +158,8 @@ def test_empty_path_variable_is_unset(host, monkeypatch, name):
 
 @pytest.mark.parametrize("name,value", [("HOME", "/root"), ("CARGO_HOME", "cargo"), ("checkout", "/bettong")])
 def test_short_or_relative_build_path_is_refused_before_building(host, monkeypatch, name, value):
+    # Linux has a /root that other users cannot read, so the path check must come first.
+    monkeypatch.setattr(build, "_refuse_dropped_flags", lambda env: pytest.fail("read Cargo settings first"))
     if name != "checkout":
         monkeypatch.setenv(name, value)
     with pytest.raises(RuntimeError, match="too short"):
@@ -178,6 +181,20 @@ def test_cargo_flags_that_would_be_dropped_are_refused(host, monkeypatch, settin
         (folder / "config.toml").write_text(f'[{table}]\nrustflags = ["-g"]\n')
     with pytest.raises(RuntimeError, match="would drop"):
         host.run()
+    assert host.calls == []
+
+
+def test_unreadable_cargo_settings_are_refused(host):
+    folder = host.path / "home" / ".cargo"
+    folder.mkdir(parents=True)
+    # The superuser can still read this file, and must then refuse its contents.
+    (folder / "config").write_text('[build]\nrustflags = ["-g"]\n')
+    folder.chmod(0)
+    try:
+        with pytest.raises(RuntimeError, match=re.escape(str(folder / "config"))):
+            host.run()
+    finally:
+        folder.chmod(0o700)
     assert host.calls == []
 
 
