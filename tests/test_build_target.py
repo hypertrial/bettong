@@ -2,6 +2,7 @@
 
 import importlib.util
 import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -87,3 +88,23 @@ def test_failed_inspection_cannot_pass(monkeypatch):
     monkeypatch.setattr(subprocess, "check_output", failure)
     with pytest.raises(subprocess.CalledProcessError):
         build._mac_binary(Path("/synthetic/engine"), 27)
+
+
+@pytest.mark.parametrize("member", ["bettong/bin/engine", "bettong/note.txt"])
+def test_wheel_with_a_build_path_is_rejected(tmp_path, member):
+    wheel = tmp_path / "synthetic.whl"
+    with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(member, b"\0/synthetic/home/.cargo/lib.rs\0")
+    build._no_local_paths(wheel, ["/synthetic/checkout"])
+    with pytest.raises(RuntimeError, match="Home or build path"):
+        build._no_local_paths(wheel, ["/synthetic/checkout", "/synthetic/home"])
+
+
+def test_remaps_follow_caller_flags_with_the_most_specific_last():
+    prefixes = {"/a b/checkout/build": "/target", "/a b": "/home"}
+    assert build._rustflags({"RUSTFLAGS": "-C opt-level=3"}, prefixes).split("\x1f") == [
+        "-C",
+        "opt-level=3",
+        "--remap-path-prefix=/a b=/home",
+        "--remap-path-prefix=/a b/checkout/build=/target",
+    ]

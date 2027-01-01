@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
@@ -46,6 +47,39 @@ def _mac_object(path, major):
         or subprocess.check_output(["lipo", "-archs", str(path)], text=True).strip() != "arm64"
     ):
         raise RuntimeError(f"Incompatible macOS project object: {path.name}")
+
+
+def _local_prefixes(env, root, target):
+    """Map each build machine directory that must not ship to a neutral name."""
+    home = Path.home()
+    return {
+        str(home): "/home",
+        env.get("CARGO_HOME", str(home / ".cargo")): "/cargo",
+        env.get("RUSTUP_HOME", str(home / ".rustup")): "/rustup",
+        str(root): "/bettong",
+        str(root.resolve()): "/bettong",
+        str(target): "/target",
+    }
+
+
+def _rustflags(env, prefixes):
+    """Keep the caller's flags and add the remaps; the encoded form allows spaces in paths."""
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+    else:
+        flags = env.get("RUSTFLAGS", "").split()
+    # rustc applies the last matching remap, so the most specific prefix goes last.
+    flags += [f"--remap-path-prefix={old}={prefixes[old]}" for old in sorted(prefixes, key=len)]
+    return "\x1f".join(filter(None, flags))
+
+
+def _no_local_paths(wheel, paths):
+    needles = {str(p).encode() for path in paths for p in (Path(path), Path(path).resolve())}
+    with zipfile.ZipFile(wheel) as archive:
+        for name in archive.namelist():
+            data = archive.read(name)
+            if any(needle in data for needle in needles):
+                raise RuntimeError(f"Home or build path in wheel member {name}")
 
 
 def _lean_inputs(lean):
@@ -93,6 +127,8 @@ class EngineHook(BuildHookInterface):
         root = Path(self.root)
         target = Path(os.environ.get("CARGO_TARGET_DIR", root / "build" / "rust")).resolve()
         target_triple = "aarch64-apple-darwin" if sys.platform == "darwin" else "x86_64-unknown-linux-gnu"
+        self._local_paths = _local_prefixes(env, root, target)
+        cargo_env = {**env, "CARGO_ENCODED_RUSTFLAGS": _rustflags(env, self._local_paths)}
         subprocess.run(
             [
                 "cargo",
@@ -108,7 +144,7 @@ class EngineHook(BuildHookInterface):
                 "--target-dir",
                 str(target),
             ],
-            env=env,
+            env=cargo_env,
             check=True,
         )
         binary = target / target_triple / "release" / "bettong-engine"
@@ -236,5 +272,13 @@ class EngineHook(BuildHookInterface):
             build_data["force_include"][str(path)] = "bettong/bin/" + path.name
 
     def finalize(self, version, build_data, artifact_path):
-        if hasattr(self, "_lean_temp"):
-            self._lean_temp.cleanup()
+        lean_temp = getattr(self, "_lean_temp", None)
+        if lean_temp:
+            lean_temp.cleanup()
+        if version == "editable":
+            return
+        try:
+            _no_local_paths(artifact_path, [*self._local_paths, *([lean_temp.name] if lean_temp else [])])
+        except RuntimeError:
+            Path(artifact_path).unlink()
+            raise
