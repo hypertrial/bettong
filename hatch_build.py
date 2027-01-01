@@ -72,7 +72,7 @@ def _lean_inputs(lean):
     return result
 
 
-_JOINT_MAP = "1d85f372b55980c7b205dd1df74d473ee400bfd916b8ec10c0bf3fca6a3b5b36"
+_JOINT_MAP = "121bbeef8b51e36896ff5c5bb358921690b3b436b3c0ea87f747daddc6d2a7a5"
 
 
 def _joint_statements(path, lean, env):
@@ -92,7 +92,7 @@ def _joint_statements(path, lean, env):
         ):
             raise RuntimeError("Joint semantic module changed")
     names = table["declarations"]
-    query = "import Bettong.MeterRoster\n#print BettongJoint.Claim\n" + "".join(
+    query = "import Bettong.Disposition\n#print BettongJoint.Claim\n" + "".join(
         f"#check BettongJoint.{name}\n#print axioms BettongJoint.{name}\n" for name in names
     )
     result = subprocess.run(

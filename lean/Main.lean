@@ -1,3 +1,4 @@
+import Bettong.Frames
 import Bettong.Read
 import Bettong.Correspondence
 
@@ -38,8 +39,10 @@ partial def loop (reports batch : Bool) : IO Unit := do
     output.flush
     loop reports batch
 
-def main (args : List String) : IO Unit := do
+def main (args : List String) : IO UInt32 := do
+  if args == ["--conclusions-v1"] then return ← BettongConclusion.run
   if args == [] then loop false false
   else if args == ["--batch-v1"] then loop false true
   else if args == ["--reports-v1"] then loop true false
   else throw (IO.userError "unknown arguments")
+  return 0
