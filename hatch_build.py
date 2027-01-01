@@ -72,6 +72,59 @@ def _lean_inputs(lean):
     return result
 
 
+_JOINT_MAP = "8385d94c8d2f0945ccb3d9092ab03a12b0edf573b1c238a9ad32be9ba5142725"
+
+
+def _joint_statements(path, lean, env):
+    """Check elaborated theorem types and axioms independently of wire qualification."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+        raise RuntimeError("Invalid joint theorem map")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != _JOINT_MAP:
+        raise RuntimeError("Unrecognized joint theorem map")
+    table = json.loads(raw)
+    for name, pin in table["modules"].items():
+        module = lean / "Bettong" / (name + ".lean")
+        if (
+            module.is_symlink()
+            or not module.is_file()
+            or hashlib.sha256(module.read_bytes()).hexdigest() != pin
+        ):
+            raise RuntimeError("Joint semantic module changed")
+    names = table["declarations"]
+    query = "import Bettong.Joint\n#print BettongJoint.Claim\n" + "".join(
+        f"#check BettongJoint.{name}\n#print axioms BettongJoint.{name}\n" for name in names
+    )
+    result = subprocess.run(
+        ["lake", "env", "lean", "--stdin"],
+        input=query.encode(),
+        cwd=lean,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    log = result.stdout.decode("utf-8")
+    constructors = re.findall(r"^BettongJoint[.]Claim[.](\w+) :", log, re.MULTILINE)
+    if sorted(constructors) != sorted(table["constructors"].values()) or len(names) != len(set(names)):
+        raise RuntimeError("Joint constructor coverage changed")
+    for name in names:
+        symbol = "BettongJoint." + name
+        head = "\n" + symbol + " "
+        tail = "\n'" + symbol + "' depends on axioms: "
+        if log.count(head) != 1 or log.count(tail) != 1:
+            raise RuntimeError("Missing joint theorem")
+        statement, _, post = log.split(head, 1)[1].partition(tail)
+        if (
+            not post
+            or " ".join(statement.split()) != table["statements"][name]
+            or post.splitlines()[0] != table["axioms"][name]
+        ):
+            raise RuntimeError("Joint theorem statement or axioms changed")
+    if hashlib.sha256(result.stdout).hexdigest() != table["log"] or result.stderr:
+        raise RuntimeError("Joint declaration inventory changed")
+    return dict(semantics=table["semantics"], map_sha256=_JOINT_MAP, log=table["log"])
+
+
 class EngineHook(BuildHookInterface):
     def initialize(self, version, build_data):
         if version == "editable":
@@ -169,6 +222,7 @@ class EngineHook(BuildHookInterface):
                 capture_output=True,
                 input=b"import Bettong.Fast\n#print axioms Bettong.Fast.normalized_range_iff_fits\n",
             )
+            joint = _joint_statements(root / "src/bettong/joint_theorems.json", lean, env)
             report_theorem = "BettongCorrespondence.reportCheck_sound"
             if "#guard_msgs in #print axioms " + report_theorem not in guard:
                 raise RuntimeError("Missing report theorem axiom guard")
@@ -210,6 +264,7 @@ class EngineHook(BuildHookInterface):
                 json.dumps(
                     {
                         "checked": True,
+                        "joint_theorems": joint,
                         "reports": {
                             "protocol": "bettong.report-check/1",
                             "theorem": report_theorem,
