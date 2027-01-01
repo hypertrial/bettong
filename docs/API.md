@@ -47,7 +47,7 @@ A population search alone does not establish a proof of raw source extraction.
 
 ### `__version__`
 
-The package version, `"4.1.0"`. It matches the version in `pyproject.toml`.
+The package version, `"4.2.0"`. It matches the version in `pyproject.toml`.
 
 ## bettong.errors
 
@@ -3012,7 +3012,7 @@ callback. It issues no grant. Tool definitions are available through `definition
 `strict_definitions()` where supported. The PyPI wheel contains the library and CLI.
 For the optional [agent skill](../skills/bettong/SKILL.md), [MCP adapter](../scripts/reconcile_mcp.py)
 and [revision executor](../scripts/revision_executor.py), use a verified checkout of
-[`v4.1.0`](https://github.com/hypertrial/bettong/tree/v4.1.0) alongside the matching wheel.
+[`v4.2.0`](https://github.com/hypertrial/bettong/tree/v4.2.0) alongside the matching wheel.
 Configure a local trusted factory for MCP. Never pass a client-selected factory.
 
 For protected revision jobs, the supervisor authenticates receipts before returning them
